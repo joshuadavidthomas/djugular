@@ -11,6 +11,7 @@ The [Roadmap](roadmap.md) tracks what to build next. Everything else holds decis
 - [Testing against Django](testing-against-django.md): how saved results from real Django check the port.
 - [Blood](blood.md): what the language gives djugular, and what works differently from Python.
 - [Other ports](other-ports.md): Laravel Blood, Laravel for Rust, Artery and Django Rusty Templates, and what each chose.
+- [Packages](packages.md): the third-party packages everybody installs, and which of them djugular should bring in.
 - [Open questions](open-questions.md): everything unanswered and every contradiction, across all areas.
 - [Sources](sources/README.md): one page per ingested source, saying what it holds and what it fed.
 

@@ -34,6 +34,8 @@ Josh agreed to start here ([source](sources/2026-12-23-josh-port-shape.md)). The
 
 hemorm, bloodline, intake and views, in an order Josh hasn't set. Then drip, vitals and specimens. bloodline compares models, so it needs at least hemorm's model definitions.
 
+After Django's own parts, [the packages everybody installs](packages.md). Josh hasn't picked any yet.
+
 [The admin](parts/morgue.md) comes after the first version. Josh hasn't said what else that version leaves out.
 
 ## Open

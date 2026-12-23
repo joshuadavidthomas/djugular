@@ -15,6 +15,13 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **What follows templatelet:** hemorm, or enough HTTP to serve a page. → [Roadmap](roadmap.md#open)
 - **Which Blood version to pin,** and how often to move. → [Blood](blood.md#open)
 
+## Packages
+
+- **Which packages to bring in,** and in what order. Proposed: JSON APIs matter most, and CORS, schedules and htmx are small. → [Packages](packages.md#open)
+- **In the box, or beside it.** → [Packages](packages.md#open)
+- **A name for JSON APIs.** → [Packages](packages.md#open)
+- **CSP is missing from the docs,** and Django has it built in since 6.0. → [Packages](packages.md#open)
+
 ## templatelet
 
 - **Calling methods:** whether `{{ user.get_full_name }}` works, and how. Proposed: no. → [templatelet](parts/templatelet.md#open)
