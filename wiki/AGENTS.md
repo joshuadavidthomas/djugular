@@ -1,8 +1,8 @@
 # djugular wiki
 
-Load the `llm-wiki` skill before editing anything here. It has the rules.
+Load the `llm-wiki` skill before editing pages, ingesting a source, filing an answer, or linting.
 
-- **Owner:** Josh, who reads it on GitHub and in an editor. Agents commit directly.
-- **Plan page:** the [Roadmap](roadmap.md). There are no as-built pages yet. When one is added, list it here and in the root [AGENTS.md](../AGENTS.md).
-- **Not the wiki:** [docs/](../docs/README.md) says how djugular should work, for the people using it.
-- **Built already:** summarize it under **In the framework today**.
+- **Commits:** agents commit directly
+- **As-built:** none yet
+- **Plan:** [Roadmap](roadmap.md), updated in the code commit
+- **Heading for what's built:** `## In the framework today`

@@ -1,6 +1,6 @@
 # djugular wiki
 
-djugular's wiki: what the framework is meant to be, the decisions and ideas behind it, and references, plus the sources behind them. Editing conventions live in [AGENTS.md](AGENTS.md).
+djugular's wiki: what the framework is meant to be, the decisions and ideas behind it, and references, plus the sources behind them. Agent config lives in [AGENTS.md](AGENTS.md).
 
 The [Roadmap](roadmap.md) tracks what to build next. Everything else holds decisions, exploration and references.
 
