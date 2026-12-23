@@ -1,0 +1,108 @@
+namespace templatelet
+
+@derive(Copy, Eq, Show)
+priv enum TokenKind { Text, Variable, Block, Comment }
+
+@derive(Show)
+priv struct Token { kind: TokenKind, contents: str, line: u64 }
+
+/// Splits a template into text, `{{ }}`, `{% %}` and `{# #}`. A tag has to end on the line it starts on.
+priv fn tokenize(source: str) -> Vec<Token> {
+    let tokens: Vec<Token> = []
+    let line: u64 = 1
+    let start: u64 = 0
+    let from: u64 = 0
+    // Inside `{% verbatim %}`, the tag that ends it.
+    let verbatim = ""
+    while true {
+        let at = source.find_from("{", from) ?? break
+        let end = tag_end(source, at)
+        if end is .Some(stop) {
+            let contents = source[at + 2..stop - 2].clone().trim()
+            let kind: TokenKind = match source.byte(at + 1) {
+                37u8 => .Block
+                35u8 => .Comment
+                _ => .Variable
+            }
+            let is_tag = verbatim.is_empty() || (kind == .Block && contents == verbatim)
+            if is_tag {
+                if at > start { line = push_text(mut tokens, source[start..at].clone(), line) }
+                if kind == .Block {
+                    let opens = verbatim.is_empty() && (contents == "verbatim" || contents.starts_with("verbatim "))
+                    verbatim = if opens { "end$contents" } else { "" }
+                }
+                tokens.push(Token { kind, contents, line })
+                start = stop
+            }
+            from = stop
+        } else {
+            from = at + 1
+        }
+    }
+    if start < source.len() { let _ = push_text(mut tokens, source[start..source.len()].clone(), line) }
+    tokens
+}
+
+priv fn push_text(mut tokens: Vec<Token>, move contents: str, line: u64) -> u64 {
+    let after = line + std.text.count(contents, "\n")
+    tokens.push(Token { kind: .Text, contents, line })
+    after
+}
+
+/// Where the tag that opens at `at` stops, if a tag does open there.
+priv fn tag_end(source: str, at: u64) -> Option<u64> {
+    if at + 1 >= source.len() { return .None }
+    let closer = match source.byte(at + 1) {
+        37u8 => "%}"
+        123u8 => "}}"
+        35u8 => "#}"
+        _ => return .None
+    }
+    let end = source.find_from(closer, at + 2) ?? return .None
+    let newline = source.find_from("\n", at) ?? source.len()
+    if newline < end { .None } else { .Some(end + 2) }
+}
+
+/// Splits a tag's contents on spaces, keeping quoted text whole.
+priv fn split_contents(contents: str) -> Vec<str> {
+    let bits: Vec<str> = []
+    let at = skip_spaces(contents, 0)
+    while at < contents.len() {
+        let end = bit_end(contents, at)
+        bits.push(contents[at..end].clone())
+        at = skip_spaces(contents, end)
+    }
+    bits
+}
+
+priv fn skip_spaces(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() && std.text.is_ascii_space(s.byte(at)) { at = at + 1 }
+    at
+}
+
+priv fn bit_end(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let b = s.byte(at)
+        if std.text.is_ascii_space(b) { return at }
+        if b == 34u8 || b == 39u8 {
+            // A quote that never closes is just a character.
+            at = quote_end(s, at) ?? at + 1
+        } else {
+            at = at + 1
+        }
+    }
+    at
+}
+
+/// Where the quoted text that starts at `from` stops, after its closing quote.
+priv fn quote_end(s: str, from: u64) -> Option<u64> {
+    let quote = s.byte(from)
+    let at = from + 1
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == 92u8 { at = at + 2 } else if b == quote { return .Some(at + 1) } else { at = at + 1 }
+    }
+    .None
+}

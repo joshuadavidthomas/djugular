@@ -1,0 +1,136 @@
+namespace templatelet
+
+/// Filters and tags for templates to load by name.
+pub struct Library {
+    priv filters: Vec<(str, fn(Value, Option<Value>) -> Value)>
+    priv tags: Vec<(str, fn(Vec<Value>) -> Value)>
+}
+
+pub fn Library.new() -> Library { Library { filters: [], tags: [] } }
+
+/// Adds a filter. It gets the value and the argument, if the template gives one.
+pub fn Library.filter(mut l: Library, name: str, f: fn(Value, Option<Value>) -> Value) { l.filters.push((name.clone(), f)) }
+
+/// Adds a tag. It gets its arguments, and what it returns is escaped unless it's `.Safe`.
+pub fn Library.simple_tag(mut l: Library, name: str, f: fn(Vec<Value>) -> Value) { l.tags.push((name.clone(), f)) }
+
+/// The names of what's in a library. The functions stay in it: Blood doesn't copy a list of functions.
+pub struct Names { filters: Vec<str>, tags: Vec<str> }
+
+pub fn Library.names(l: Library) -> Names { Names { filters: [f.0.clone() for f in l.filters], tags: [t.0.clone() for t in l.tags] } }
+
+pub fn Library.run_filter(l: Library, name: str, value: Value, arg: Option<Value>) -> Value {
+    for f in l.filters { if f.0 == name { let run = f.1; return run(value, arg).clone() } }
+    .Null
+}
+
+pub fn Library.run_tag(l: Library, name: str, args: Vec<Value>) -> Value {
+    for t in l.tags { if t.0 == name { let run = t.1; return run(args).clone() } }
+    .Null
+}
+
+/// A filter or a tag from a library.
+priv struct Loaded { name: str, library: str }
+
+/// What a template has loaded so far. The last one by a name wins, and can replace a built-in filter.
+priv struct Known { filters: Vec<Loaded>, tags: Vec<Loaded> }
+
+/// Adds what's in a library, or only the names in `only`. Says which of those the library doesn't have.
+priv fn load_names(mut k: Known, library: str, names: Names, only: Option<Vec<str>>) -> Option<str> {
+    if only is .Some(wanted) {
+        for w in wanted { if !names.filters.contains(w) && !names.tags.contains(w) { return .Some(w.clone()) } }
+    }
+    for f in names.filters { if chosen(f, only) { k.filters.push(Loaded { name: f.clone(), library: library.clone() }) } }
+    for t in names.tags { if chosen(t, only) { k.tags.push(Loaded { name: t.clone(), library: library.clone() }) } }
+    .None
+}
+
+priv fn chosen(name: str, only: Option<Vec<str>>) -> bool { if only is .Some(wanted) { wanted.contains(name) } else { true } }
+
+/// Which library `name` comes from.
+priv fn library_of(loaded: Vec<Loaded>, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for l in loaded { if l.name == name { found = .Some(l.library.clone()) } }
+    found
+}
+
+priv enum Filter {
+    Default
+    DefaultIfNone
+    Escape
+    Join
+    Length
+    Lower
+    Safe
+    Upper
+    Custom { library: str, name: str }
+}
+
+priv fn find_filter(name: str, known: Known) -> Filter fails { Problem } {
+    if library_of(known.filters, name) is .Some(library) { return .Custom { library, name: name.clone() } }
+    match name {
+        "default" => .Default
+        "default_if_none" => .DefaultIfNone
+        "escape" => .Escape
+        "join" => .Join
+        "length" => .Length
+        "lower" => .Lower
+        "safe" => .Safe
+        "upper" => .Upper
+        _ => fail Problem { message: "Invalid filter: '$name'" }
+    }
+}
+
+priv fn check_argument(name: str, filter: Filter, given: bool) fails { Problem } {
+    let takes = match filter {
+        .Custom { .. } => return
+        .Default | .DefaultIfNone | .Join => true
+        _ => false
+    }
+    if takes && !given { fail Problem { message: "$name requires 2 arguments, 1 provided" } }
+    if given && !takes { fail Problem { message: "$name requires 1 arguments, 2 provided" } }
+}
+
+priv fn apply(filter: Filter, value: Value, arg: Option<Value>, autoescape: bool) -> Value needs { Templates } {
+    match filter {
+        .Custom { library, name } => Templates.run_filter(library, name, value, arg)
+        .Default => if value.is_true() { value.clone() } else { arg.clone() ?? .Null }
+        .DefaultIfNone => if value is .Null { arg.clone() ?? .Null } else { value.clone() }
+        .Escape => .Safe { value: escaped(value) }
+        .Join => join(value, arg.clone() ?? .Null, autoescape)
+        .Length => .Int { value: length(value).to_i64() }
+        .Lower => {
+            let lower = std.text.lower(value.to_text())
+            if value is .Safe { .. } { .Safe { value: lower } } else { .Str { value: lower } }
+        }
+        .Safe => .Safe { value: value.to_text() }
+        // Changing the case of HTML can break it: `&amp;` isn't `&AMP;`. So the result isn't safe.
+        .Upper => .Str { value: std.text.upper(value.to_text()) }
+    }
+}
+
+priv fn join(value: Value, arg: Value, autoescape: bool) -> Value {
+    let items = members(value) ?? return value.clone()
+    let parts = [if autoescape { escaped(x) } else { x.to_text() } for x in items]
+    let between = if autoescape { escaped(arg) } else { arg.to_text() }
+    .Safe { value: std.text.join(parts, between) }
+}
+
+priv fn length(value: Value) -> u64 {
+    match value {
+        .Str { value: s } | .Safe { value: s } => {
+            let n: u64 = 0
+            for _ in s.chars() { n = n + 1 }
+            n
+        }
+        .List { items } => items.len()
+        .Map { entries } => entries.len()
+        _ => 0
+    }
+}
+
+/// The value's text with HTML's special characters replaced, unless it's already safe.
+priv fn escaped(value: Value) -> str {
+    if value is .Safe { value: html } { return html.clone() }
+    value.to_text().replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#x27;")
+}

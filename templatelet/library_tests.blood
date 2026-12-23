@@ -1,0 +1,162 @@
+namespace templatelet
+
+// What `cases/` can't say: structs, dates, folders, options and libraries.
+
+@derive(Context)
+struct Author { name: str }
+
+@derive(Context)
+struct Post { title: str, author: Author, tags: Vec<str>, subtitle: Option<str> = .None, body: Safe, posted: std.time.Timestamp }
+
+priv fn show(source: str, context: Value) -> str fails { Error } {
+    provide { Memory([("t", source.clone())]) } { render("t", context)? }
+}
+
+priv fn nothing() -> Value { .Map { entries: [] } }
+
+/// The error a template gives.
+priv fn error(source: str) -> str { try { show(source, nothing())? } catch { e => shown(e) } }
+
+test "a struct is a context" {
+    let post = Post {
+        title: "Hi <you>", author: Author { name: "Ada" }, tags: ["a", "b"]
+        body: Safe { html: "<p>" }, posted: std.time.Timestamp { ns: 1798016700000000000 }
+    }
+    let source = "{{ title }} {{ author.name }} {{ tags.1 }} {{ subtitle }} {{ body }} {{ posted }}"
+    provide { Memory([("t", source)]) } {
+        assert render("t", post)? == "Hi &lt;you&gt; Ada b None <p> Dec. 23, 2026, 9:05 a.m."
+    }
+}
+
+test "dates print as in Django" {
+    let expected: Vec<(i64, str)> = [
+        (1772323200, "March 1, 2026, midnight")
+        (1709208000, "Feb. 29, 2024, noon")
+        (-10112400, "Sept. 5, 1969, 11 p.m.")
+        (1778157000, "May 7, 2026, 12:30 p.m.")
+        (1780790820, "June 7, 2026, 12:07 a.m.")
+    ]
+    for e in expected { assert Value.Time { value: std.time.Timestamp { ns: e.0 * 1000000000 } }.to_text() == e.1 }
+}
+
+test "lists and maps print as JSON" {
+    let list = Value.List { items: [text("a\"b"), .Int { value: 1 }, .Null] }
+    assert list.to_text() == "[\"a\\\"b\", 1, None]"
+    assert Value.Map { entries: [entry("a", list)] }.to_text() == "{\"a\": [\"a\\\"b\", 1, None]}"
+}
+
+test "errors Django words differently" {
+    assert error("{% block a %}\n{{ block.super }}{% endblock %}") == "t:2: {{ block.super }} is used in a template that doesn't extend another."
+    assert error("{% load nope %}") == "t:1: 'nope' is not a registered tag library."
+    assert error("{% load a from nope %}") == "t:1: 'nope' is not a registered tag library."
+    assert error("{% block a %}{% extends 'b' %}{% endblock %}") == "t:1: {% extends 'b' %} must be the first tag in 't'."
+    assert error("{{ a|default:gone.x }}") == "no variable: gone.x"
+    assert error("{% for a, b in 'xyz' %}{% endfor %}") == "t:1: Need 2 values to unpack in for loop; got 1."
+    assert error("{% for a in 5 %}{% endfor %}") == "t:1: '5' can't be looped over: it's 5."
+    assert error("{% include 't' %}") == "t:1: Templates include each other more than 100 deep."
+}
+
+priv fn shout(value: Value, arg: Option<Value>) -> Value {
+    let end = match arg { .Some(a) => a.to_text(), .None => "!" }
+    .Str { value: "${value.to_text()}$end" }
+}
+priv fn upper_twice(value: Value, arg: Option<Value>) -> Value { let _ = arg; .Str { value: "${value.to_text()}${value.to_text()}" } }
+priv fn greeting(args: Vec<Value>) -> Value { .Str { value: "Hello, ${(args.get(0) ?? text("you")).to_text()}" } }
+priv fn rule(args: Vec<Value>) -> Value { let _ = args; .Safe { value: "<hr>" } }
+
+priv fn extras() -> Library {
+    let library = Library.new()
+    library.filter("shout", shout)
+    library.simple_tag("greeting", greeting)
+    library.simple_tag("rule", rule)
+    library
+}
+priv fn other() -> Library {
+    let library = Library.new()
+    library.filter("upper", upper_twice)
+    library
+}
+
+test "libraries, folders and options" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("templatelet")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir: str = std.r#test.TempDir.path(folder)
+        std.sys.Fs.make_dir_all("$dir/one/blog")?
+        std.sys.Fs.make_dir_all("$dir/two")?
+        std.sys.write_text("$dir/secret.html", "secret")?
+        std.sys.write_text("$dir/one/a.html", "one")?
+        std.sys.write_text("$dir/two/a.html", "two")?
+        std.sys.write_text("$dir/two/b.html", "{% extends 'base.html' %}{% block a %}{% include './a.html' %}{% endblock %}")?
+        std.sys.write_text("$dir/two/base.html", "<{% block a %}{% endblock %}>")?
+        std.sys.write_text("$dir/one/blog/tags.html", "{% load extras %}{{ n|shout:'?' }}{{ n|shout }}{% greeting n %}{% greeting %}{% rule %}{% greeting n as g %}[{{ g }}]{{ gone }}")?
+        std.sys.write_text("$dir/one/blog/some.html", "{% load shout from extras %}{{ 'a'|shout }}{% rule %}")?
+        std.sys.write_text("$dir/one/blog/none.html", "{% load loud from extras %}")?
+        std.sys.write_text("$dir/one/blog/over.html", "{{ 'a'|upper }}{% load other %}{{ 'a'|upper }}")?
+        std.sys.write_text("$dir/one/blog/scope.html", "{% with x=1 %}{% load extras %}{% greeting x as g %}{{ g }}{% endwith %}[{{ g }}]")?
+        std.sys.write_text("$dir/one/invalid.html", "{{ gone }}|{{ gone|upper }}|{{ gone|default:'x' }}|{% if gone %}a{% else %}b{% endif %}|{% for x in gone %}{{ x }}{% endfor %}|{% with a=gone %}{{ a }}{% endwith %}")?
+
+        provide { Dir("$dir/one") } {
+            assert render("a.html", nothing())? == "one"
+            assert render("invalid.html", nothing())? == "||x|b||"
+            for name in ["../secret.html", "$dir/secret.html", "blog/../../secret.html", "gone.html", ""] {
+                assert (try { render(name, nothing())? } catch { e => shown(e) }) == "no template: $name"
+            }
+            assert (try { render("blog", nothing())? } catch { Error.Unreadable { name, .. } => "can't read $name", e => shown(e) }) == "can't read blog"
+        }
+        provide { Engine(Options { dirs: ["$dir/one", "$dir/two"], libraries: [("extras", extras()), ("other", other())], string_if_invalid: "?%s?" }) } {
+            let context = Value.Map { entries: [entry("n", "<b>")] }
+            assert render("a.html", nothing())? == "one"
+            assert render("b.html", nothing())? == "<one>"
+            assert render("blog/tags.html", context)? == "&lt;b&gt;?&lt;b&gt;!Hello, &lt;b&gt;Hello, you<hr>[Hello, &lt;b&gt;]?gone?"
+            assert (try { render("blog/some.html", nothing())? } catch { e => shown(e) }) == "blog/some.html:1: Invalid block tag on line 1: 'rule'. Did you forget to register or load this tag?"
+            assert (try { render("blog/none.html", nothing())? } catch { e => shown(e) }) == "blog/none.html:1: 'loud' is not a valid tag or filter in tag library 'extras'"
+            assert render("blog/over.html", nothing())? == "Aaa"
+            assert render("blog/scope.html", nothing())? == "Hello, 1[?g?]"
+            assert render("invalid.html", nothing())? == "?gone?|?gone?|?gone?|b||?gone?"
+        }
+    }
+}
+
+test "how long a name set with `as` lasts" {
+    // What Django 6.1.4 renders for each.
+    let cases: Vec<(str, str)> = [
+        ("{% if 1 %}{% greeting 1 as g %}{% endif %}[{{ g }}]", "[Hello, 1]")
+        ("{% autoescape off %}{% greeting 1 as g %}{% endautoescape %}[{{ g }}]", "[Hello, 1]")
+        ("{% for x in l %}[{{ g }}]{% greeting x as g %}{% endfor %}[{{ g }}]", "[][Hello, 1][]")
+        ("{% for x, y in p %}[{{ g }}]{% greeting x as g %}{% endfor %}[{{ g }}]", "[][][]")
+        ("{% for x in l %}{% greeting x as x %}{{ x }};{% endfor %}", "Hello, 1;Hello, 2;")
+        ("{% greeting 0 as g %}{% for x in l %}{{ g }};{% if x == 1 %}{% greeting x as g %}{% endif %}{% endfor %}{{ g }}", "Hello, 0;Hello, 1;Hello, 0")
+        ("{% with g=1 %}{% greeting 2 as g %}{{ g }}{% endwith %}[{{ g }}]", "Hello, 2[]")
+        ("{% greeting 0 as g %}{% include 'inc' %}[{{ g }}]", "Hello, 0Hello, i[Hello, 0]")
+        ("{% block a %}{% greeting 1 as g %}{{ g }}{% endblock %}[{{ g }}]", "Hello, 1[]")
+        ("{% greeting 1 as l %}{{ l }}", "Hello, 1")
+    ]
+    let pairs = Value.List { items: [
+        .List { items: [.Int { value: 1 }, .Int { value: 2 }] }
+        .List { items: [.Int { value: 3 }, .Int { value: 4 }] }
+    ] }
+    let list: Vec<i64> = [1, 2]
+    let context = Value.Map { entries: [entry("l", list), entry("p", pairs)] }
+    for c in cases {
+        provide { Scoped(c.0.clone(), extras()) } { assert render("t", context)? == c.1 }
+    }
+    provide { Scoped("", extras()) } { assert render("ext", context)? == "Hello, bHello, cHello, b" }
+}
+
+/// Templates from memory, with a library.
+priv layer Scoped(source: str, move library: Library): Templates {
+    fn source(name: str) -> str fails { Error } {
+        match name {
+            "t" => "{% load extras %}$source"
+            "base" => "{% load extras %}{% greeting 'b' as g %}{% block a %}{{ g }}{% endblock %}{{ g }}"
+            "inc" => "{% load extras %}{{ g }}{% greeting 'i' as g %}{{ g }}"
+            "ext" => "{% extends 'base' %}{% load extras %}{% block a %}{{ g }}{% greeting 'c' as g %}{{ block.super }}{% endblock %}"
+            _ => fail Error.TemplateDoesNotExist { name: name.clone() }
+        }
+    }
+    fn library(name: str) -> Option<Names> { if name == "extras" { .Some(library.names()) } else { .None } }
+    fn run_filter(from: str, name: str, value: Value, arg: Option<Value>) -> Value { let _ = from; library.run_filter(name, value, arg) }
+    fn run_tag(from: str, name: str, args: Vec<Value>) -> Value { let _ = from; library.run_tag(name, args) }
+    fn string_if_invalid() -> str { "" }
+}

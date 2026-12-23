@@ -1,0 +1,70 @@
+namespace templatelet
+
+// The cases in `cases/` are templates with what Django renders for them.
+
+priv fn from_json(j: std.json.Value) -> Value {
+    match j {
+        .Null => .Null
+        .Bool { value } => .Bool { value }
+        .Number { .. } => if j.as_i64() is .Some(n) { .Int { value: n } } else { .Float { value: j.as_f64() ?? 0.0 } }
+        .Str { value } => text(value)
+        .List { items } => .List { items: [from_json(items[i]) for i in 0..items.len()] }
+        .Object { keys, values } => .Map { entries: [Entry { key: keys[i].clone(), value: from_json(values[i]) } for i in 0..keys.len()] }
+    }
+}
+
+priv fn field(j: std.json.Value, key: str) -> str { if from_json(j).get(key) is .Str { value } { value } else { "" } }
+
+/// Runs one case, and says what's wrong if it doesn't come out as Django's.
+priv fn run_case(case: std.json.Value) -> Option<str> {
+    let name = field(case, "name")
+    let files: Vec<(str, str)> = [(name.clone(), field(case, "source"))]
+    if from_json(case).get("templates") is .Map { entries } { for e in entries { files.push((e.key.clone(), e.value.to_text())) } }
+    let expected = expected_result(case)
+    provide { Memory(files) } {
+        let got = try { render(name, from_json(case).get("context"))? } catch { e => shown(e) }
+        if got == expected { .None } else { .Some("$name\n  expected: $expected\n  got:      $got") }
+    }
+}
+
+/// What a case should render, or how its error is shown.
+priv fn expected_result(case: std.json.Value) -> str {
+    let c = from_json(case)
+    let error = c.get("error")
+    if error is .Map { .. } { return "${error.get("template").to_text()}:${error.get("line").to_text()}: ${error.get("message").to_text()}" }
+    let missing = c.get("missing")
+    if missing is .Str { value } { return "no template: $value" }
+    field(case, "expected")
+}
+
+priv fn shown(e: Error) -> str {
+    match e {
+        .TemplateSyntaxError { template, line, message } => "$template:$line: $message"
+        .TemplateDoesNotExist { name } => "no template: $name"
+        .VariableDoesNotExist { name } => "no variable: $name"
+        .Unreadable { name, reason } => "$name: $reason"
+    }
+}
+
+priv fn failures(cases: std.json.Value) -> Vec<str> {
+    let wrong: Vec<str> = []
+    for i in 0..cases.len() { if cases.at_view(i) is .Some(c) { if run_case(c) is .Some(w) { wrong.push(w) } } }
+    wrong
+}
+
+priv fn read_cases(file: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.Value.parse(std.sys.Fs.read_text("templatelet/cases/$file")?)?
+}
+
+test "the cases from Django Rusty Templates" {
+    provide { std.sys.Host } {
+        let cases = read_cases("parity.json")?
+        assert cases.len() == 38
+        assert std.text.join(failures(cases), "\n") == ""
+        assert run_case(read_cases("catalog.json")?) == .None
+    }
+}
+
+test "the cases checked against Django 6.1.4" {
+    provide { std.sys.Host } { assert std.text.join(failures(read_cases("django.json")?), "\n") == "" }
+}

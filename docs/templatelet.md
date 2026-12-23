@@ -1,7 +1,12 @@
 # templatelet
 
 > [!WARNING]
-> This describes templatelet as it should be. None of it is built yet.
+> This describes templatelet as it should be. So far it has:
+>
+> - **Tags:** `autoescape`, `block`, `comment`, `extends`, `for`, `if`, `include`, `load`, `verbatim` and `with`
+> - **Filters:** `default`, `default_if_none`, `escape`, `join`, `length`, `lower`, `safe` and `upper`
+>
+> Your own filters and tags work too. Any other built-in is a syntax error for now, and templates are read again on every render, even with `debug` off.
 
 templatelet is Django's template language. The syntax, tags and filters are the same, so Django's guides to [the language](https://docs.djangoproject.com/en/6.1/ref/templates/language/) and its [built-in tags and filters](https://docs.djangoproject.com/en/6.1/ref/templates/builtins/) apply here too. This page covers what's different: how you give a template its values, and how you add your own filters and tags.
 
@@ -125,10 +130,12 @@ Filters and tags can't use the database, the clock or anything else a function h
 let html = try { post_page()? } catch {
     templatelet.Error.TemplateDoesNotExist { name } => "no template called $name"
     templatelet.Error.TemplateSyntaxError { template, line, message } => "$template, line $line: $message"
+    templatelet.Error.VariableDoesNotExist { name } => "$name isn't there"
+    templatelet.Error.Unreadable { name, reason } => "couldn't read $name: $reason"
 }
 ```
 
-A variable that isn't there isn't an error. As in Django, it renders as `string_if_invalid`, which is empty unless you change it.
+A variable that isn't there usually isn't an error. As in Django, it renders as `string_if_invalid`, which is empty unless you change it. It is an error as the argument of a filter: `{{ title|default:fallback }}` needs a `fallback`.
 
 ## Test a template
 
@@ -147,3 +154,6 @@ test "the title is escaped" {
 - **Templates don't call methods.** `{{ user.get_full_name }}` looks for a field with that name. Work the value out first and put it in the struct.
 - **An unloaded row is an error,** not a query you didn't mean to make.
 - **No `stringformat` or `pprint`.** Both are about how Python prints things.
+- **Lists and maps print like JSON,** not like Python: `["a", 1]`, not `['a', 1]`.
+- **Some characters change case differently.** `{{ "ß"|upper }}` is `ß` here and `SS` in Django.
+- **Templates can include each other 100 deep.** Django stops when Python does.

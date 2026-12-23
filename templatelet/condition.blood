@@ -1,0 +1,115 @@
+namespace templatelet
+
+/// The expression in `{% if %}`. The parts are kept in one list and point at each other by position.
+priv struct Condition { parts: Vec<Part>, root: u64 }
+
+priv enum Part {
+    Term { value: Expression }
+    Not { a: u64 }
+    Pair { op: Op, a: u64, b: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Op { Or, And, In, NotIn, Is, IsNot, Equal, NotEqual, Greater, GreaterOrEqual, Less, LessOrEqual }
+
+priv struct ConditionParser { words: Vec<str>, at: u64, line: u64, parts: Vec<Part> }
+
+priv fn parse_condition(words: [str], line: u64, known: Known) -> Condition fails { Problem } {
+    let joined: Vec<str> = []
+    let i: u64 = 0
+    while i < words.len() {
+        let next = if i + 1 < words.len() { words[i + 1].clone() } else { "" }
+        if (words[i] == "is" && next == "not") || (words[i] == "not" && next == "in") {
+            joined.push("${words[i]} $next")
+            i = i + 2
+        } else {
+            joined.push(words[i].clone())
+            i = i + 1
+        }
+    }
+    let p = ConditionParser { words: joined, at: 0, line, parts: [] }
+    let root = parse_part(mut p, 0, known)?
+    if p.at < p.words.len() { fail Problem { message: "Unused '${p.words[p.at]}' at end of if expression." } }
+    Condition { parts: p.parts, root }
+}
+
+/// Reads as far as the operators bind tighter than `power`.
+priv fn parse_part(mut p: ConditionParser, power: u64, known: Known) -> u64 fails { Problem } {
+    if p.at >= p.words.len() { fail Problem { message: "Unexpected end of expression in if tag." } }
+    let word = p.words[p.at].clone()
+    p.at = p.at + 1
+    let left = if word == "not" {
+        let a = parse_part(mut p, 8, known)?
+        add(mut p, .Not { a })
+    } else if operator(word).is_some() {
+        fail Problem { message: "Not expecting '$word' in this position in if tag." }
+    } else {
+        let value = parse_expression(word, p.line, known)?
+        add(mut p, .Term { value })
+    }
+    while p.at < p.words.len() {
+        let next = p.words[p.at].clone()
+        if next == "not" { fail Problem { message: "Not expecting 'not' as infix operator in if tag." } }
+        let op = operator(next) ?? fail Problem { message: "Unused '$next' at end of if expression." }
+        if strength(op) <= power { return left }
+        p.at = p.at + 1
+        let b = parse_part(mut p, strength(op), known)?
+        left = add(mut p, .Pair { op, a: left, b })
+    }
+    left
+}
+
+priv fn add(mut p: ConditionParser, move part: Part) -> u64 {
+    p.parts.push(part)
+    p.parts.len() - 1
+}
+
+priv fn operator(word: str) -> Option<Op> {
+    match word {
+        "or" => .Some(.Or)
+        "and" => .Some(.And)
+        "in" => .Some(.In)
+        "not in" => .Some(.NotIn)
+        "is" => .Some(.Is)
+        "is not" => .Some(.IsNot)
+        "==" => .Some(.Equal)
+        "!=" => .Some(.NotEqual)
+        ">" => .Some(.Greater)
+        ">=" => .Some(.GreaterOrEqual)
+        "<" => .Some(.Less)
+        "<=" => .Some(.LessOrEqual)
+        _ => .None
+    }
+}
+
+priv fn strength(op: Op) -> u64 {
+    match op {
+        .Or => 6
+        .And => 7
+        .In | .NotIn => 9
+        _ => 10
+    }
+}
+
+/// Compares two values. Two that can't be compared are false, not an error.
+priv fn compare(op: Op, a: Value, b: Value) -> bool {
+    match op {
+        .In => holds(b, a) ?? false
+        .NotIn => if holds(b, a) is .Some(found) { !found } else { false }
+        .Is => identical(a, b)
+        .IsNot => !identical(a, b)
+        .Equal => a.same(b)
+        .NotEqual => !a.same(b)
+        .Greater => if a.order(b) is .Some(o) { o == .Greater } else { false }
+        .GreaterOrEqual => if a.order(b) is .Some(o) { o != .Less } else { false }
+        .Less => if a.order(b) is .Some(o) { o == .Less } else { false }
+        .LessOrEqual => if a.order(b) is .Some(o) { o != .Greater } else { false }
+        .Or | .And => false
+    }
+}
+
+/// `is` is for `None`, `True` and `False`, and `1` isn't `True`.
+priv fn identical(a: Value, b: Value) -> bool {
+    let bools = (if a is .Bool { .. } { 1u64 } else { 0u64 }) + (if b is .Bool { .. } { 1u64 } else { 0u64 })
+    bools != 1 && a.same(b)
+}

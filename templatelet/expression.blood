@@ -1,0 +1,118 @@
+namespace templatelet
+
+/// `post.title|default:"Untitled"`: something to look up, and the filters it goes through.
+priv struct Expression { source: str, line: u64, root: Operand, filters: Vec<FilterCall> }
+
+priv enum Operand {
+    Literal { value: Value }
+    Path { name: str, parts: Vec<str> }
+}
+
+priv struct FilterCall { filter: Filter, arg: Option<Operand> }
+
+/// Reads an expression, or says what's wrong with it.
+priv fn parse_expression(source: str, line: u64, known: Known) -> Expression fails { Problem } {
+    let end = operand_end(source, 0)
+    if end == 0 { fail Problem { message: "Could not parse the remainder: '$source' from '$source'" } }
+    let root = parse_operand(source[0..end].clone())?
+    let filters: Vec<FilterCall> = []
+    let at = end
+    while at < source.len() {
+        let bar = skip_spaces(source, at)
+        if bar >= source.len() || source.byte(bar) != 124u8 { fail remainder(source, at) }
+        let start = skip_spaces(source, bar + 1)
+        let stop = word_end(source, start)
+        if stop == start { fail remainder(source, at) }
+        let name: str = source[start..stop].clone()
+        let arg: Option<Operand> = .None
+        at = stop
+        if at < source.len() && source.byte(at) == 58u8 {
+            let arg_end = operand_end(source, at + 1)
+            if arg_end > at + 1 {
+                arg = .Some(parse_operand(source[at + 1..arg_end].clone())?)
+                at = arg_end
+            }
+        }
+        let filter = find_filter(name, known)?
+        check_argument(name, filter, arg.is_some())?
+        filters.push(FilterCall { filter, arg })
+    }
+    Expression { source: source.clone(), line, root, filters }
+}
+
+priv fn remainder(source: str, at: u64) -> Problem {
+    Problem { message: "Could not parse the remainder: '${source[at..source.len()]}' from '$source'" }
+}
+
+/// Where the text, number or variable that starts at `from` stops.
+priv fn operand_end(s: str, from: u64) -> u64 {
+    if from >= s.len() { return from }
+    if std.text.matches_at(s, from, "_(") && from + 2 < s.len() && is_quote(s.byte(from + 2)) {
+        let end = quote_end(s, from + 2) ?? return from
+        return if end < s.len() && s.byte(end) == 41u8 { end + 1 } else { from }
+    }
+    if is_quote(s.byte(from)) { return quote_end(s, from) ?? from }
+    let at = from
+    while at < s.len() && (is_word(s.byte(at)) || s.byte(at) == 46u8 || s.byte(at) == 43u8 || s.byte(at) == 45u8) { at = at + 1 }
+    at
+}
+
+priv fn word_end(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() && is_word(s.byte(at)) { at = at + 1 }
+    at
+}
+
+priv fn is_quote(b: u8) -> bool { b == 34u8 || b == 39u8 }
+
+/// Letters, digits and `_`. Anything outside ASCII counts as a letter.
+priv fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == 95u8 || b >= 128u8 }
+
+priv fn parse_operand(source: str) -> Operand fails { Problem } {
+    // `_("..")` marks text to translate. Translation isn't built, so it's the text itself.
+    if source.starts_with("_(") { return parse_operand(source[2..source.len() - 1].clone())? }
+    let first = source.byte(0)
+    if is_quote(first) {
+        let quote = if first == 34u8 { "\"" } else { "'" }
+        let inner: str = source[1..source.len() - 1].clone()
+        return .Literal { value: .Safe { value: inner.replace("\\$quote", quote).replace("\\\\", "\\") } }
+    }
+    if std.text.is_ascii_digit(first) || first == 43u8 || first == 45u8 || first == 46u8 {
+        if parse_number(source) is .Some(value) { return .Literal { value } }
+    }
+    if first == 95u8 || source.contains("._") {
+        fail Problem { message: "Variables and attributes may not begin with underscores: '$source'" }
+    }
+    for sign in ["+", "-"] {
+        if source.contains(sign) { fail Problem { message: "Invalid character ('$sign') in variable name: '$source'" } }
+    }
+    .Path { name: source.clone(), parts: source.split(".") }
+}
+
+priv fn parse_number(source: str) -> Option<Value> {
+    let digits = if source.starts_with("+") { source[1..source.len()].clone() } else { source.clone() }
+    if digits.ends_with(".") { return .None }
+    if !digits.contains(".") && !std.text.ascii_lower_str(digits).contains("e") {
+        if (try std.num.parse_i64(digits)).ok() is .Some(value) { return .Some(.Int { value }) }
+    }
+    if (try std.num.parse_f64(digits)).ok() is .Some(value) { .Some(.Float { value }) } else { .None }
+}
+
+/// `a=1 b=post.title`, from `with` and `include`.
+priv struct Binding { name: str, value: Expression }
+
+/// Bindings, and the place of the first word that isn't one.
+priv struct Bindings { list: Vec<Binding>, end: u64 }
+
+priv fn parse_bindings(bits: Vec<str>, from: u64, line: u64, known: Known) -> Bindings fails { Problem } {
+    let list: Vec<Binding> = []
+    let at = from
+    while at < bits.len() {
+        let bit = bits[at].clone()
+        let end = word_end(bit, 0)
+        if end == 0 || end + 1 >= bit.len() || bit.byte(end) != 61u8 { break }
+        list.push(Binding { name: bit[0..end].clone(), value: parse_expression(bit[end + 1..bit.len()].clone(), line, known)? })
+        at = at + 1
+    }
+    Bindings { list, end: at }
+}

@@ -1,0 +1,270 @@
+namespace templatelet
+
+/// What a template sees. Every context is turned into one of these.
+@derive(Show)
+pub enum Value {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Float { value: f64 }
+    Time { value: std.time.Timestamp }
+    Str { value: str }
+    /// HTML that's left alone when it's printed.
+    Safe { value: str }
+    List { items: Vec<Value> }
+    Map { entries: Vec<Entry> }
+}
+
+@derive(Show)
+pub struct Entry { pub key: str, pub value: Value }
+
+/// HTML to leave alone, for a field of a context.
+@derive(Eq, Show)
+pub struct Safe { pub html: str }
+
+pub fn text(v: str) -> Value { .Str { value: v.clone() } }
+
+/// One field of a row or a struct. `Null` when there's none by that name.
+pub fn Value.get(v: Value, key: str) -> Value {
+    if v is .Map { entries } {
+        for e in entries { if e.key == key { return e.value.clone() } }
+    }
+    .Null
+}
+
+/// The value as a template prints it, before escaping.
+pub fn Value.to_text(v: Value) -> str {
+    match v {
+        .Null => "None"
+        .Bool { value } => if value { "True" } else { "False" }
+        .Int { value } => "$value"
+        .Float { value } => plain_number("$value")
+        .Time { value } => long_date(value)
+        .Str { value } => value.clone()
+        .Safe { value } => value.clone()
+        .List { items } => {
+            let parts = [quoted(x) for x in items]
+            "[${std.text.join(parts, ", ")}]"
+        }
+        .Map { entries } => {
+            let parts = ["\"${e.key}\": ${quoted(e.value)}" for e in entries]
+            "{${std.text.join(parts, ", ")}}"
+        }
+    }
+}
+
+priv fn quoted(v: Value) -> str {
+    match v {
+        .Str { value } | .Safe { value } => "\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+        _ => v.to_text()
+    }
+}
+
+/// Django writes floats without an exponent: `1e16` is `10000000000000000`.
+priv fn plain_number(n: str) -> str {
+    let at = n.find("e") ?? return n.clone()
+    let power = std.num.parse_i64(n[at + 1..n.len()].clone().replace("+", "")) ?? return n.clone()
+    let negative = n.starts_with("-")
+    let mantissa: str = n[if negative { 1u64 } else { 0u64 }..at].clone()
+    let point = mantissa.find(".") ?? mantissa.len()
+    let digits = mantissa.replace(".", "")
+    let whole = point.to_i64() + power
+    let out = if negative { "-" } else { "" }
+    if whole <= 0 {
+        out.push("0.")
+        out.push(std.text.repeat("0", (0 - whole).to_u64()))
+        out.push(digits)
+    } else if whole.to_u64() >= digits.len() {
+        out.push(digits)
+        out.push(std.text.repeat("0", whole.to_u64() - digits.len()))
+    } else {
+        out.push(digits[0..whole.to_u64()])
+        out.push(".")
+        out.push(digits[whole.to_u64()..digits.len()])
+    }
+    out
+}
+
+/// Django's default for a date and time in English, such as `Dec. 23, 2026, 9:05 a.m.`, in UTC.
+priv fn long_date(t: std.time.Timestamp) -> str {
+    let months = ["Jan.", "Feb.", "March", "April", "May", "June", "July", "Aug.", "Sept.", "Oct.", "Nov.", "Dec."]
+    let at = std.time.utc(t)
+    let hour = at.time.hour.to_u64()
+    let minute = at.time.minute.to_u64()
+    let clock = if minute == 0 && hour == 0 {
+        "midnight"
+    } else if minute == 0 && hour == 12 {
+        "noon"
+    } else {
+        let twelve = if hour % 12 == 0 { 12 } else { hour % 12 }
+        let half = if hour < 12 { "a.m." } else { "p.m." }
+        if minute == 0 { "$twelve $half" } else if minute < 10 { "$twelve:0$minute $half" } else { "$twelve:$minute $half" }
+    }
+    "${months[at.date.month.to_u64() - 1]} ${at.date.day.to_u64()}, ${at.date.year}, $clock"
+}
+
+/// Whether `{% if %}` counts it as true: anything but nothing, zero and empty.
+pub fn Value.is_true(v: Value) -> bool {
+    match v {
+        .Null => false
+        .Bool { value } => value
+        .Int { value } => value != 0
+        .Float { value } => value != 0.0
+        .Time { .. } => true
+        .Str { value } | .Safe { value } => !value.is_empty()
+        .List { items } => !items.is_empty()
+        .Map { entries } => !entries.is_empty()
+    }
+}
+
+/// The number in it, counting `True` as 1.
+priv fn number(v: Value) -> Option<f64> {
+    match v {
+        .Bool { value } => .Some(if value { 1.0 } else { 0.0 })
+        .Int { value } => .Some(value.to_f64())
+        .Float { value } => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn string(v: Value) -> Option<str> {
+    match v {
+        .Str { value } | .Safe { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+pub fn Value.same(a: Value, b: Value) -> bool {
+    if a is .Int { value: x } { if b is .Int { value: y } { return x == y } }
+    if number(a) is .Some(x) { return if number(b) is .Some(y) { x == y } else { false } }
+    if string(a) is .Some(x) { return if string(b) is .Some(y) { x == y } else { false } }
+    match a {
+        .Null => b is .Null
+        .Time { value: x } => if b is .Time { value: y } { x.ns == y.ns } else { false }
+        .List { items: x } => {
+            if b is .List { items: y } {
+                if x.len() != y.len() { return false }
+                for i in 0..x.len() { if !x[i].same(y[i]) { return false } }
+                true
+            } else { false }
+        }
+        .Map { entries: x } => {
+            if b is .Map { entries: y } {
+                if x.len() != y.len() { return false }
+                for e in x {
+                    let found = false
+                    for f in y { if f.key == e.key && f.value.same(e.value) { found = true } }
+                    if !found { return false }
+                }
+                true
+            } else { false }
+        }
+        _ => false
+    }
+}
+
+/// Which comes first, if they can be put in order.
+pub fn Value.order(a: Value, b: Value) -> Option<Ordering> {
+    if a is .Int { value: x } { if b is .Int { value: y } { return .Some(x.cmp(y)) } }
+    if number(a) is .Some(x) {
+        if number(b) is .Some(y) {
+            return if x < y { .Some(.Less) } else if x > y { .Some(.Greater) } else if x == y { .Some(.Equal) } else { .None }
+        }
+        return .None
+    }
+    if string(a) is .Some(x) { return if string(b) is .Some(y) { .Some(std.text.cmp(x, y)) } else { .None } }
+    if a is .Time { value: x } { if b is .Time { value: y } { return .Some(x.ns.cmp(y.ns)) } }
+    if a is .List { items: x } {
+        if b is .List { items: y } {
+            for i in 0..x.len() {
+                if i >= y.len() { return .Some(.Greater) }
+                if !x[i].same(y[i]) { return x[i].order(y[i]) }
+            }
+            return .Some(x.len().cmp(y.len()))
+        }
+    }
+    .None
+}
+
+/// Whether `item` is in it: a list's items, a map's keys, or part of some text.
+priv fn holds(v: Value, item: Value) -> Option<bool> {
+    match v {
+        .List { items } => {
+            for x in items { if x.same(item) { return .Some(true) } }
+            .Some(false)
+        }
+        .Map { entries } => {
+            let key = string(item)
+            for e in entries { if key is .Some(k) { if e.key == k { return .Some(true) } } }
+            .Some(false)
+        }
+        .Str { value } | .Safe { value } => if string(item) is .Some(part) { .Some(value.contains(part)) } else { .None }
+        _ => .None
+    }
+}
+
+/// What a loop goes over: a list's items, a map's keys, or text's characters.
+priv fn members(v: Value) -> Option<Vec<Value>> {
+    match v {
+        .List { items } => .Some(items.clone())
+        .Map { entries } => .Some([text(e.key) for e in entries])
+        .Str { value } | .Safe { value } => .Some([text(std.text.from_scalar(c)) for c in value.chars()])
+        _ => .None
+    }
+}
+
+// ── Contexts ────────────────────────────────────────────────────────────────
+
+/// Something a template can use.
+@deriver(derive_context, uses: [Value, Entry, entry])
+pub trait Context {
+    fn to_value(c: Self) -> Value from {}
+}
+
+pub fn entry<T: Context>(key: str, value: T) -> Entry from {} { Entry { key: key.clone(), value: Context.to_value(value) } }
+
+impl Context for Value { fn to_value(c: Self) -> Value { c.clone() } }
+impl Context for bool { fn to_value(c: Self) -> Value { .Bool { value: c } } }
+impl Context for i16 { fn to_value(c: Self) -> Value { .Int { value: c.to_i64() } } }
+impl Context for i32 { fn to_value(c: Self) -> Value { .Int { value: c.to_i64() } } }
+impl Context for i64 { fn to_value(c: Self) -> Value { .Int { value: c } } }
+impl Context for u64 { fn to_value(c: Self) -> Value { .Int { value: c.to_i64() } } }
+impl Context for f64 { fn to_value(c: Self) -> Value { .Float { value: c } } }
+impl Context for str { fn to_value(c: Self) -> Value { .Str { value: c.clone() } } }
+impl Context for Safe { fn to_value(c: Self) -> Value { .Safe { value: c.html.clone() } } }
+impl Context for std.time.Timestamp { fn to_value(c: Self) -> Value { .Time { value: c } } }
+impl<T: Context> Context for Vec<T> {
+    fn to_value(c: Self) -> Value {
+        let items: Vec<Value> = []
+        for x in c { items.push(Context.to_value(x)) }
+        .List { items }
+    }
+}
+impl<T: Context> Context for Option<T> {
+    fn to_value(c: Self) -> Value { match c { .Some(x) => Context.to_value(x), .None => .Null } }
+}
+
+@budget(max_steps: 500000)
+pub fn derive_context(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { context_plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+priv fn context_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let value_def = std.meta.declared_use(s, "templatelet.Value")?
+    let entry_fn = std.meta.declared_use(s, "templatelet.entry")?
+    let b = std.meta.builder(s)
+    let me = std.meta.param(mut b, 0)
+    let entries: Vec<std.meta.Expr> = []
+    match info.shape {
+        .Struct { fields, .. } => {
+            for f in fields {
+                let key = f.name
+                entries.push(quote { $(entry_fn)::<$(f.ty)>($key, $me.$(f.name)) })
+            }
+        }
+        _ => fail std.meta.Refused { field: "", reason: "derive templatelet.Context on a struct" }
+    }
+    let body = quote { $(value_def).Map { entries: [..$entries] } }
+    std.meta.emit(b, [std.meta.ImplFn { name: "to_value", overflow: .Default, body }])
+}

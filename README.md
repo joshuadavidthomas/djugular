@@ -3,7 +3,7 @@
 An arteries included web framework written in [Blood](https://blood-lang.org).
 
 > [!WARNING]
-> None of this works yet. We're writing the docs first, to get the API right, and then building what they describe.
+> Almost none of this works yet. We wrote the docs first, to get the API right, and now we're building what they describe. So far that's [part of templatelet](docs/templatelet.md).
 
 djugular is a port of [Django](https://www.djangoproject.com). If you know Django, you should feel at home: models, migrations, templates, forms, the admin, and one command to manage them. Where Python and Blood pull in different directions, djugular goes with Blood.
 
@@ -113,7 +113,7 @@ Start with [the docs](docs/README.md), or go straight to [coming from Django](do
 
 djugular is licensed under the MIT License. See the [LICENSE](./LICENSE) file for more information.
 
-Anything copied or adapted from Django is under Django's BSD 3-Clause License, in [LICENSE-django](./LICENSE-django).
+Anything copied or adapted from Django is under Django's BSD 3-Clause License, in [LICENSE-django](./LICENSE-django). The [test cases](./templatelet/cases/README.md) from Django Rusty Templates are under [the same license from its contributors](./templatelet/cases/LICENSE).
 
 ---
 

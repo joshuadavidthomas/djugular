@@ -1,0 +1,334 @@
+namespace templatelet
+
+// The error messages are Django's: see LICENSE-django.
+
+/// What's wrong with a piece of a template. The parser adds where.
+priv struct Problem { message: str }
+
+priv enum Node {
+    Text { text: str }
+    Print { value: Expression }
+    If { branches: Vec<Branch>, otherwise: Vec<Node> }
+    For { names: Vec<str>, over: Expression, reversed: bool, body: Vec<Node>, empty: Vec<Node> }
+    With { bindings: Vec<Binding>, body: Vec<Node> }
+    Autoescape { on: bool, body: Vec<Node> }
+    /// The block's place in `Template.blocks`.
+    Block { at: u64 }
+    Extends { parent: Expression }
+    Include { name: Expression, bindings: Vec<Binding>, only: bool }
+    Tag { library: str, name: str, args: Vec<Expression>, into: Option<str> }
+}
+
+priv struct Branch { when: Condition, body: Vec<Node> }
+
+priv struct Block { name: str, nodes: Vec<Node> }
+
+/// A parsed template. All its blocks are in `blocks`, nested ones too.
+priv struct Template { name: str, nodes: Vec<Node>, blocks: Vec<Block> }
+
+priv struct Parser {
+    name: str
+    tokens: Vec<Token>
+    at: u64
+    known: Known
+    blocks: Vec<Block>
+    block_names: Vec<str>
+    /// Whether there's been anything but text, which has to come after `{% extends %}`.
+    started: bool
+    extends: bool
+}
+
+priv fn parse(name: str, source: str) -> Template needs { Templates } fails { Error } {
+    let p = Parser {
+        name: name.clone(), tokens: tokenize(source), at: 0, known: Known { filters: [], tags: [] }
+        blocks: [], block_names: [], started: false, extends: false
+    }
+    let nodes = parse_until(mut p, [], "", 0)?
+    Template { name: name.clone(), nodes, blocks: p.blocks }
+}
+
+priv fn Parser.error(p: Parser, line: u64, message: str) -> Error {
+    .TemplateSyntaxError { template: p.name.clone(), line, message: message.clone() }
+}
+
+priv fn Parser.expression(p: Parser, source: str, line: u64) -> Expression fails { Error } {
+    try { parse_expression(source, line, p.known)? } catch { Problem { message } => fail p.error(line, message) }
+}
+
+priv fn Parser.bindings(p: Parser, bits: Vec<str>, from: u64, line: u64) -> Bindings fails { Error } {
+    try { parse_bindings(bits, from, line, p.known)? } catch { Problem { message } => fail p.error(line, message) }
+}
+
+priv fn Parser.condition(p: Parser, words: [str], line: u64) -> Condition fails { Error } {
+    try { parse_condition(words, line, p.known)? } catch { Problem { message } => fail p.error(line, message) }
+}
+
+/// Reads until a tag named in `ends`, and leaves the parser on it. `opened` and `line` are the tag being closed.
+priv fn parse_until(mut p: Parser, ends: [str], opened: str, line: u64) -> Vec<Node> needs { Templates } fails { Error } {
+    let nodes: Vec<Node> = []
+    while p.at < p.tokens.len() {
+        let token = p.tokens[p.at].clone()
+        match token.kind {
+            .Text => nodes.push(.Text { text: token.contents })
+            .Comment => {}
+            .Variable => {
+                if token.contents.is_empty() { fail p.error(token.line, "Empty variable tag on line ${token.line}") }
+                nodes.push(.Print { value: p.expression(token.contents, token.line)? })
+                p.started = true
+            }
+            .Block => {
+                let bits = split_contents(token.contents)
+                if bits.is_empty() { fail p.error(token.line, "Empty block tag on line ${token.line}") }
+                for end in ends { if bits[0] == end { return nodes } }
+                p.at = p.at + 1
+                parse_tag(mut p, bits, token, ends, mut nodes)?
+                continue
+            }
+        }
+        p.at = p.at + 1
+    }
+    if ends.is_empty() { return nodes }
+    fail unclosed(p, ends, opened, line)
+}
+
+priv fn unclosed(p: Parser, ends: [str], opened: str, line: u64) -> Error {
+    p.error(line, "Unclosed tag on line $line: '$opened'. Looking for one of: ${std.text.join(ends.to_vec(), ", ")}.")
+}
+
+/// Reads one tag, up to and including the one that closes it.
+priv fn parse_tag(mut p: Parser, bits: Vec<str>, token: Token, ends: [str], mut nodes: Vec<Node>) needs { Templates } fails { Error } {
+    let line = token.line
+    let name = bits[0].clone()
+    let first = !p.started
+    p.started = true
+    match name {
+        "autoescape" => {
+            if bits.len() != 2 { fail p.error(line, "'autoescape' tag requires exactly one argument.") }
+            if bits[1] != "on" && bits[1] != "off" { fail p.error(line, "'autoescape' argument should be 'on' or 'off'") }
+            let body = parse_until(mut p, ["endautoescape"], name, line)?
+            p.at = p.at + 1
+            nodes.push(.Autoescape { on: bits[1] == "on", body })
+        }
+        "block" => nodes.push(parse_block(mut p, bits, line)?)
+        "comment" => {
+            while p.at < p.tokens.len() {
+                let t = p.tokens[p.at].clone()
+                p.at = p.at + 1
+                if t.kind == .Block && t.contents == "endcomment" { return }
+            }
+            fail unclosed(p, ["endcomment"], name, line)
+        }
+        "extends" => {
+            if bits.len() != 2 { fail p.error(line, "'extends' takes one argument") }
+            if p.extends { fail p.error(line, "'extends' cannot appear more than once in the same template") }
+            if !first { fail p.error(line, "{% ${token.contents} %} must be the first tag in '${p.name}'.") }
+            p.extends = true
+            let source = relative(p, bits[1], line, false)?
+            let parent = p.expression(source, line)?
+            nodes.push(.Extends { parent })
+        }
+        "for" => nodes.push(parse_for(mut p, bits, token)?)
+        "if" => nodes.push(parse_if(mut p, bits, line)?)
+        "include" => nodes.push(parse_include(p, bits, line)?)
+        "load" => load(mut p, bits, line)?
+        "verbatim" => {
+            let body = parse_until(mut p, ["endverbatim"], name, line)?
+            p.at = p.at + 1
+            for node in body { if node is .Text { text } { nodes.push(.Text { text: text.clone() }) } }
+        }
+        "with" => nodes.push(parse_with(mut p, bits, line)?)
+        _ => {
+            let library = library_of(p.known.tags, name) ?? {
+                let expected = if ends.is_empty() { "" } else { ", expected ${one_of(ends)}" }
+                fail p.error(line, "Invalid block tag on line $line: '$name'$expected. Did you forget to register or load this tag?")
+            }
+            let end = bits.len()
+            let into: Option<str> = .None
+            if end >= 3 && bits[end - 2] == "as" {
+                into = .Some(bits[end - 1].clone())
+                end = end - 2
+            }
+            let args: Vec<Expression> = []
+            for i in 1..end { args.push(p.expression(bits[i], line)?) }
+            nodes.push(.Tag { library, name, args, into })
+        }
+    }
+}
+
+priv fn quote(s: str) -> str { "'$s'" }
+
+/// `'elif', 'else' or 'endif'`
+priv fn one_of(names: [str]) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(if i + 1 == names.len() { " or " } else { ", " }) }
+        out.push(quote(names[i]))
+    }
+    out
+}
+
+priv fn parse_block(mut p: Parser, bits: Vec<str>, line: u64) -> Node needs { Templates } fails { Error } {
+    if bits.len() != 2 { fail p.error(line, "'block' tag takes only one argument") }
+    let name = bits[1].clone()
+    for seen in p.block_names {
+        if seen == name { fail p.error(line, "'block' tag with name '$name' appears more than once") }
+    }
+    p.block_names.push(name.clone())
+    let nodes = parse_until(mut p, ["endblock"], "block", line)?
+    let end = p.tokens[p.at].clone()
+    let closes = split_contents(end.contents)
+    if closes.len() > 2 || (closes.len() == 2 && closes[1] != name) {
+        fail p.error(end.line, "Invalid block tag on line ${end.line}: 'endblock', expected 'endblock' or 'endblock $name'. Did you forget to register or load this tag?")
+    }
+    p.at = p.at + 1
+    p.blocks.push(Block { name, nodes })
+    .Block { at: p.blocks.len() - 1 }
+}
+
+priv fn parse_for(mut p: Parser, bits: Vec<str>, token: Token) -> Node needs { Templates } fails { Error } {
+    let line = token.line
+    if bits.len() < 4 { fail p.error(line, "'for' statements should have at least four words: ${token.contents}") }
+    let reversed = bits[bits.len() - 1] == "reversed"
+    let at = bits.len() - (if reversed { 3u64 } else { 2u64 })
+    if bits[at] != "in" { fail p.error(line, "'for' statements should use the format 'for x in y': ${token.contents}") }
+    let names: Vec<str> = []
+    for part in std.text.join(bits[1..at].to_vec(), " ").split(",") {
+        let name = part.trim()
+        for bad in [" ", "\"", "'", "|"] {
+            if name.contains(bad) { fail p.error(line, "'for' tag received an invalid argument: ${token.contents}") }
+        }
+        if name.is_empty() { fail p.error(line, "'for' tag received an invalid argument: ${token.contents}") }
+        names.push(name)
+    }
+    let over = p.expression(bits[at + 1], line)?
+    let body = parse_until(mut p, ["empty", "endfor"], "for", line)?
+    let empty: Vec<Node> = []
+    let more = p.tokens[p.at].contents == "empty"
+    p.at = p.at + 1
+    if more {
+        empty = parse_until(mut p, ["endfor"], "for", line)?
+        p.at = p.at + 1
+    }
+    .For { names, over, reversed, body, empty }
+}
+
+priv fn parse_if(mut p: Parser, bits: Vec<str>, line: u64) -> Node needs { Templates } fails { Error } {
+    let branches: Vec<Branch> = []
+    let otherwise: Vec<Node> = []
+    let when = p.condition(bits[1..bits.len()], line)?
+    while true {
+        let body = parse_until(mut p, ["elif", "else", "endif"], "if", line)?
+        branches.push(Branch { when, body })
+        let next = p.tokens[p.at].clone()
+        p.at = p.at + 1
+        let words = split_contents(next.contents)
+        if words[0] == "elif" {
+            when = p.condition(words[1..words.len()], next.line)?
+            continue
+        }
+        if next.contents == "else" {
+            otherwise = parse_until(mut p, ["endif"], "if", line)?
+            next = p.tokens[p.at].clone()
+            p.at = p.at + 1
+        }
+        if next.contents != "endif" { fail p.error(next.line, "Malformed template tag at line ${next.line}: \"${next.contents}\"") }
+        break
+    }
+    .If { branches, otherwise }
+}
+
+priv fn parse_include(p: Parser, bits: Vec<str>, line: u64) -> Node fails { Error } {
+    if bits.len() < 2 { fail p.error(line, "'include' tag takes at least one argument: the name of the template to be included.") }
+    let bindings: Vec<Binding> = []
+    let only = false
+    let with = false
+    let at: u64 = 2
+    while at < bits.len() {
+        let option = bits[at].clone()
+        if (option == "with" && with) || (option == "only" && only) {
+            fail p.error(line, "The '$option' option was specified more than once.")
+        }
+        at = at + 1
+        if option == "with" {
+            with = true
+            let found = p.bindings(bits, at, line)?
+            at = found.end
+            bindings = found.list
+            if bindings.is_empty() { fail p.error(line, "\"with\" in 'include' tag needs at least one keyword argument.") }
+        } else if option == "only" {
+            only = true
+        } else {
+            fail p.error(line, "Unknown argument for 'include' tag: '$option'.")
+        }
+    }
+    let source = relative(p, bits[1], line, true)?
+    .Include { name: p.expression(source, line)?, bindings, only }
+}
+
+priv fn parse_with(mut p: Parser, bits: Vec<str>, line: u64) -> Node needs { Templates } fails { Error } {
+    let bindings: Vec<Binding> = []
+    let at: u64 = 1
+    // The older form: `{% with post.title as title and post.author as author %}`.
+    while at + 2 < bits.len() && bits[at + 1] == "as" {
+        bindings.push(Binding { name: bits[at + 2].clone(), value: p.expression(bits[at], line)? })
+        at = at + 3
+        if at < bits.len() && bits[at] == "and" { at = at + 1 }
+    }
+    if bindings.is_empty() {
+        let found = p.bindings(bits, at, line)?
+        at = found.end
+        bindings = found.list
+    }
+    if bindings.is_empty() { fail p.error(line, "'with' expected at least one variable assignment") }
+    if at < bits.len() { fail p.error(line, "'with' received an invalid token: '${bits[at]}'") }
+    let body = parse_until(mut p, ["endwith"], "with", line)?
+    p.at = p.at + 1
+    .With { bindings, body }
+}
+
+/// `{% load blog_extras %}`, or `{% load shout from blog_extras %}` for only some of it.
+priv fn load(mut p: Parser, bits: Vec<str>, line: u64) needs { Templates } fails { Error } {
+    let end = bits.len()
+    if end >= 4 && bits[end - 2] == "from" {
+        let library = Templates.library(bits[end - 1]) ?? fail p.error(line, "'${bits[end - 1]}' is not a registered tag library.")
+        let names: Vec<str> = bits[1..end - 2].to_vec()
+        if load_names(mut p.known, bits[end - 1], library, .Some(names)) is .Some(missing) {
+            fail p.error(line, "'$missing' is not a valid tag or filter in tag library '${bits[end - 1]}'")
+        }
+        return
+    }
+    for i in 1..end {
+        let library = Templates.library(bits[i]) ?? fail p.error(line, "'${bits[i]}' is not a registered tag library.")
+        let _ = load_names(mut p.known, bits[i], library, .None)
+    }
+}
+
+/// Turns a quoted name that starts with `./` or `../` into a full one.
+priv fn relative(p: Parser, source: str, line: u64, may_repeat: bool) -> str fails { Error } {
+    if source.len() < 2 || !is_quote(source.byte(0)) { return source.clone() }
+    let name: str = source[1..source.len() - 1].clone()
+    if !name.starts_with("./") && !name.starts_with("../") { return source.clone() }
+    let folder = if (try p.name.rfind("/")).ok() is .Some(at) { p.name[0..at + 1].clone() } else { "" }
+    let full = tidy("$folder$name") ?? {
+        fail p.error(line, "The relative path '$source' points outside the file hierarchy that template '${p.name}' is in.")
+    }
+    if full == p.name && !may_repeat {
+        fail p.error(line, "The relative path '$source' was translated to template name '$full', the same template in which the tag appears.")
+    }
+    "\"$full\""
+}
+
+/// A path without `.` and `..`. `None` when it leads outside the folder it starts in.
+priv fn tidy(path: str) -> Option<str> {
+    if path.starts_with("/") || path.contains("\\") { return .None }
+    let kept: Vec<str> = []
+    for part in path.split("/") {
+        if part == ".." {
+            if kept.is_empty() { return .None }
+            kept.truncate(kept.len() - 1)
+        } else if !part.is_empty() && part != "." {
+            kept.push(part.clone())
+        }
+    }
+    .Some(std.text.join(kept, "/"))
+}

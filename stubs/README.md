@@ -1,6 +1,6 @@
 # Stubs
 
-The API in [the docs](../docs/README.md), with nothing behind it. Every type and function the docs use is declared here, so Blood can check that the examples compile and fit together. Queries find nothing, templates aren't rendered, and passwords aren't hashed.
+The API in [the docs](../docs/README.md), with nothing behind it. Every type and function the docs use is declared here, except [templatelet's](../templatelet), which is real, so Blood can check that the examples compile and fit together. Queries find nothing, and passwords aren't hashed.
 
 After changing the README or docs, run:
 

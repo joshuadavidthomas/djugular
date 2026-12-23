@@ -1,0 +1,86 @@
+namespace templatelet
+
+/// Where templates come from, and what they can load.
+pub service Templates {
+    fn source(name: str) -> str fails { Error }
+    /// What's in the library called `name`, if there is one.
+    fn library(name: str) -> Option<Names>
+    fn run_filter(library: str, name: str, value: Value, arg: Option<Value>) -> Value
+    fn run_tag(library: str, name: str, args: Vec<Value>) -> Value
+    /// What a variable that isn't there renders as. `%s` in it is the variable's name.
+    fn string_if_invalid() -> str
+}
+
+/// Templates from a list of names and sources, for tests.
+pub layer Memory(move files: Vec<(str, str)>): Templates {
+    fn source(name: str) -> str fails { Error } {
+        for f in files { if f.0 == name { return f.1.clone() } }
+        fail Error.TemplateDoesNotExist { name: name.clone() }
+    }
+    fn library(name: str) -> Option<Names> { let _ = name; .None }
+    fn run_filter(library: str, name: str, value: Value, arg: Option<Value>) -> Value { .Null }
+    fn run_tag(library: str, name: str, args: Vec<Value>) -> Value { .Null }
+    fn string_if_invalid() -> str { "" }
+}
+
+/// No templates at all.
+pub layer Empty: Templates {
+    fn source(name: str) -> str fails { Error } { fail Error.TemplateDoesNotExist { name: name.clone() } }
+    fn library(name: str) -> Option<Names> { let _ = name; .None }
+    fn run_filter(library: str, name: str, value: Value, arg: Option<Value>) -> Value { .Null }
+    fn run_tag(library: str, name: str, args: Vec<Value>) -> Value { .Null }
+    fn string_if_invalid() -> str { "" }
+}
+
+/// Templates from the files in a folder.
+pub layer Dir(dir: str): Templates needs { std.sys.Fs } {
+    fn source(name: str) -> str fails { Error } { read([dir.clone()], name)? }
+    fn library(name: str) -> Option<Names> { let _ = name; .None }
+    fn run_filter(library: str, name: str, value: Value, arg: Option<Value>) -> Value { .Null }
+    fn run_tag(library: str, name: str, args: Vec<Value>) -> Value { .Null }
+    fn string_if_invalid() -> str { "" }
+}
+
+pub struct Options {
+    /// Folders to look in, in order.
+    pub dirs: Vec<str> = []
+    /// What `{% load %}` can load, by name.
+    pub libraries: Vec<(str, Library)> = []
+    pub string_if_invalid: str = ""
+    /// Read templates again on every render.
+    pub debug: bool = false
+}
+
+pub layer Engine(move options: Options): Templates needs { std.sys.Fs } {
+    fn source(name: str) -> str fails { Error } { read(options.dirs, name)? }
+    fn library(name: str) -> Option<Names> {
+        for l in options.libraries { if l.0 == name { return .Some(l.1.names()) } }
+        .None
+    }
+    fn run_filter(library: str, name: str, value: Value, arg: Option<Value>) -> Value {
+        for l in options.libraries { if l.0 == library { return l.1.run_filter(name, value, arg) } }
+        .Null
+    }
+    fn run_tag(library: str, name: str, args: Vec<Value>) -> Value {
+        for l in options.libraries { if l.0 == library { return l.1.run_tag(name, args) } }
+        .Null
+    }
+    fn string_if_invalid() -> str { options.string_if_invalid.clone() }
+}
+
+/// Reads the first file by that name. A name that leads out of the folders isn't there.
+priv fn read(dirs: [str], name: str) -> str needs { std.sys.Fs } fails { Error } {
+    let path = tidy(name) ?? fail Error.TemplateDoesNotExist { name: name.clone() }
+    if path.is_empty() { fail Error.TemplateDoesNotExist { name: name.clone() } }
+    for dir in dirs {
+        let found: Option<str> = try { .Some(std.sys.Fs.read_text("$dir/$path")?) } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .NotFound { fail Error.Unreadable { name: name.clone(), reason: "$kind" } }
+                .None
+            }
+            std.Malformed { .. } => fail Error.Unreadable { name: name.clone(), reason: "it isn't UTF-8" }
+        }
+        if found is .Some(source) { return source }
+    }
+    fail Error.TemplateDoesNotExist { name: name.clone() }
+}
