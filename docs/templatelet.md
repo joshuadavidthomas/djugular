@@ -1,7 +1,7 @@
 # templatelet
 
 > [!WARNING]
-> This describes templatelet as it should be. So far it has:
+> Only part of templatelet is built. So far it has:
 >
 > - **Tags:** `autoescape`, `block`, `comment`, `extends`, `for`, `if`, `include`, `load`, `verbatim` and `with`
 > - **Filters:** `default`, `default_if_none`, `escape`, `join`, `length`, `lower`, `safe` and `upper`

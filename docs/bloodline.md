@@ -1,7 +1,7 @@
 # bloodline
 
 > [!WARNING]
-> This describes bloodline as it should be. None of it is built yet.
+> bloodline isn't built yet. This page describes the plan.
 
 bloodline is migrations. Change a model, and it works out what changed, writes a migration, and applies it.
 

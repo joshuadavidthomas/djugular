@@ -1,7 +1,7 @@
 # Tutorial: a summer camp
 
 > [!WARNING]
-> This describes djugular as it should be. None of it is built yet.
+> You can't follow this tutorial yet. Most of what it uses isn't built.
 
 Welcome to Camp Redwater. The lake is lovely and the campers are all accounted for. The counselors are another matter. You're the third this summer.
 

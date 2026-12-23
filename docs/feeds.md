@@ -1,7 +1,7 @@
 # Feeds and sitemaps
 
 > [!WARNING]
-> This describes feeds as they should be. None of it is built yet.
+> Feeds and sitemaps aren't built yet. This page describes the plan.
 
 ## Feeds
 

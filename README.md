@@ -3,7 +3,11 @@
 An arteries included web framework written in [Blood](https://blood-lang.org).
 
 > [!WARNING]
-> Almost none of this works yet. We wrote the docs first, to get the API right, and now we're building what they describe. So far that's [part of templatelet](docs/templatelet.md).
+> **djugular is an experiment. It's written entirely by agents, and probably won't be maintained. Don't use it in production.**
+>
+> It's early pre-alpha. Much of what's on this page isn't built yet, and any of it can change, with no backward compatibility.
+>
+> [Blood](https://github.com/anomalyco/blood) is early pre-alpha too. Its ownership checker has known gaps, and its cryptography and TLS are unaudited.
 
 djugular is a port of [Django](https://www.djangoproject.com). If you know Django, you should feel at home: models, migrations, templates, forms, the admin, and one command to manage them. Don't mind the dripping. Where Python and Blood pull in different directions, djugular goes with Blood.
 

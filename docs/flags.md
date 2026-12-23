@@ -1,7 +1,7 @@
 # Feature flags
 
 > [!WARNING]
-> This describes flags as they should be. None of it is built yet.
+> Feature flags aren't built yet. This page describes the plan.
 
 A flag turns part of your site on or off while it's running. Open the lake to a few counselors, see how many come back, and close it again without a deploy.
 

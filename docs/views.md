@@ -1,7 +1,7 @@
 # Views
 
 > [!WARNING]
-> This describes views as they should be. None of it is built yet.
+> Views aren't built yet. This page describes the plan.
 
 An app's URLs are a service that derives `djugular.Views`. Its views are a layer that does the work.
 

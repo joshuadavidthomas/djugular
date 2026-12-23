@@ -1,7 +1,7 @@
 # The admin
 
 > [!WARNING]
-> This describes morgue as it should be. None of it is built yet.
+> morgue isn't built yet. This page describes the plan.
 
 morgue is the admin: a site for the people who run yours. It's staff only, every row has a drawer, and you go there to pull one out and look at it. It reads your models and gives staff pages to find, add, change and delete rows.
 

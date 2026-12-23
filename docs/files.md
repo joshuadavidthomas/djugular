@@ -1,7 +1,7 @@
 # Uploaded files
 
 > [!WARNING]
-> This describes uploads as they should be. None of it is built yet.
+> Uploads aren't built yet. This page describes the plan.
 
 A form that sends files needs `enctype`:
 

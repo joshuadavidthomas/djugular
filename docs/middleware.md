@@ -1,7 +1,7 @@
 # Middleware
 
 > [!WARNING]
-> This describes middleware as it should be. None of it is built yet.
+> Middleware isn't built yet. This page describes the plan.
 
 `djugular.Middleware()` is Django's standard middleware in Django's order: security, sessions, common, CSRF, authentication, messages and clickjacking. Put it in `main`, after your URLs, and you have all of it. Its options are in [settings](project.md#settings).
 

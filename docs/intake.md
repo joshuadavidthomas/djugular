@@ -1,7 +1,7 @@
 # Forms
 
 > [!WARNING]
-> This describes intake as it should be. None of it is built yet.
+> intake isn't built yet. This page describes the plan.
 
 intake is forms. A form is a struct with the fields a person fills in. intake shows it, checks what comes back, and gives you the struct when it's right.
 

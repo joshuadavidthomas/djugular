@@ -1,7 +1,7 @@
 # Debug toolbar
 
 > [!WARNING]
-> This describes vitals as it should be. None of it is built yet.
+> vitals isn't built yet. This page describes the plan.
 
 vitals is a toolbar down the side of each page, with what the page did to get there. Check it while the page is alive. If a view fails, [the autopsy](views.md#stop-early) shows the same things, up to the moment it stopped.
 

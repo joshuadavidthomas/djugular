@@ -1,7 +1,7 @@
 # Models and queries
 
 > [!WARNING]
-> This describes hemorm as it should be. None of it is built yet.
+> hemorm isn't built yet. This page describes the plan.
 
 hemorm is the ORM. A struct is a table, a query is built a step at a time, and the compiler checks both.
 

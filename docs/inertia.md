@@ -1,7 +1,7 @@
 # React, Vue and Svelte pages
 
 > [!WARNING]
-> This describes Inertia support as it should be. None of it is built yet.
+> Inertia support isn't built yet. This page describes the plan.
 
 [Inertia](https://laravel.com/inertia/docs) lets a view answer with a React, Vue or Svelte component instead of a template. You keep djugular's URLs, views, forms and logins. You don't write an API, or a second set of routes in JavaScript.
 

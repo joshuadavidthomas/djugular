@@ -1,7 +1,7 @@
 # Project
 
 > [!WARNING]
-> This describes projects as they should be. None of it is built yet.
+> Projects, settings and commands aren't built yet. This page describes the plan.
 
 A djugular project is a Blood program. Its `main` says what to use, and hands over to `djugular.manage()`:
 

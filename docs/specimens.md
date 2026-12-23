@@ -1,7 +1,7 @@
 # Sample rows
 
 > [!WARNING]
-> This describes specimens as they should be. None of it is built yet.
+> Specimens aren't built yet. This page describes the plan.
 
 A specimen is a made-up row, for a test that needs one and doesn't care what's in it. Every model has them, by number:
 

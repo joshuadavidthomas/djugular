@@ -1,7 +1,7 @@
 # Testing
 
 > [!WARNING]
-> This describes testing as it should be. None of it is built yet.
+> The testing tools aren't built yet. This page describes the plan.
 
 Tests are Blood tests, run with `blood test`. There's no test database to set up: provide `hemorm.Memory`, and each test has its own.
 

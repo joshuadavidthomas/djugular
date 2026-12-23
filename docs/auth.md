@@ -1,7 +1,7 @@
 # Users, sessions and permissions
 
 > [!WARNING]
-> This describes users and sessions as they should be. None of it is built yet.
+> Users, sessions and permissions aren't built yet. This page describes the plan.
 
 > [!CAUTION]
 > Password hashing will use Blood's Argon2, and signing will use its other cryptography. Blood says neither has been audited and not to use them in production.

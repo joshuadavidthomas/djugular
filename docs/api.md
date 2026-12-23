@@ -1,7 +1,7 @@
 # JSON APIs
 
 > [!WARNING]
-> This describes JSON APIs as they should be. None of it is built yet.
+> JSON APIs aren't built yet. This page describes the plan.
 
 Some of the people asking about Camp Redwater are programs. A view for them takes a struct and gives one back, and djugular does the JSON.
 

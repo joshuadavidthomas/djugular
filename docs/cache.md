@@ -1,7 +1,7 @@
 # Caching
 
 > [!WARNING]
-> This describes caching as it should be. None of it is built yet.
+> Caching isn't built yet. This page describes the plan.
 
 Keep the answer to something slow:
 

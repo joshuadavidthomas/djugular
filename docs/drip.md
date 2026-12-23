@@ -1,7 +1,7 @@
 # Background tasks
 
 > [!WARNING]
-> This describes drip as it should be. None of it is built yet.
+> drip isn't built yet. This page describes the plan.
 
 drip is background tasks. A task is work to do after the response, such as sending mail, and drip gets through them a little at a time.
 

@@ -1,7 +1,7 @@
 # Email
 
 > [!WARNING]
-> This describes email as it should be. None of it is built yet.
+> Email isn't built yet. This page describes the plan.
 
 ```blood
 fn welcome(user: djugular.auth.User) needs { djugular.mail.Mailer } fails { djugular.Error } {
