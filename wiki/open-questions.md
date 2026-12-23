@@ -56,6 +56,8 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **A form field its model doesn't have:** whether `check` reports it. → [intake](parts/intake.md#open)
 - **What a new project starts with:** templates or React. Proposed: templates. → [Inertia](parts/inertia.md#open)
 - **Login pages as components.** Proposed: templates, and a guide to replacing them. → [Inertia](parts/inertia.md#open)
+- **Every message for a field, through Inertia.** Proposed: only the first, until somebody needs more. → [Inertia](parts/inertia.md#open)
+- **Formset errors through Inertia:** dj-inertiajs's names, once intake has formsets. → [Inertia](parts/inertia.md#open)
 - **Uploads through Inertia,** which wait for multipart in Blood's `http`. → [Inertia](parts/inertia.md#open)
 - **Names in TypeScript.** Proposed: the same as in Blood. → [Inertia](parts/inertia.md#open)
 - **Formsets:** only for the admin, or for everyone. → [intake](parts/intake.md#open)
