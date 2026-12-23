@@ -4,7 +4,15 @@ Migrations, as Josh named and described it ([source](../sources/2026-12-23-josh-
 
 ## In the framework today
 
-Nothing is built yet. [docs/bloodline.md](../../docs/bloodline.md) drafts the API.
+Built, and [the docs](../../docs/bloodline.md) describe it. It's in [src/bloodline/](../../src/bloodline).
+
+- **It compares tables, not operations.** [schema.blood](../../src/bloodline/schema.blood) works out the tables before and after an operation and writes the SQL between them, so undoing is the same code with the two swapped.
+- **It shares hemorm's table code,** so migrations and `hemorm.create_tables` make the same tables. Indexes and keys have names of their own, so a later migration knows what to rename or drop.
+- **All the changes go in one list first,** in an order that works for every app, and the list is cut into migrations. An app gets a second one only when two apps would need each other.
+- **SQLite remakes a table** for most changes, as Django does. Unlike Django, it turns foreign keys off only for a migration that does that, so a `DELETE` in a `RunSql` cascades. Afterwards it looks for keys that point nowhere.
+- **The main test** takes a set of models through seven versions and back, on SQLite and PostgreSQL. After each step the tables have to match ones made fresh from the models, and the rows have to still be there.
+
+Not built: squashing, `--fake-initial`, a lock against two servers migrating at once, and more than one `unique_together` on a model, which hemorm doesn't have either. A default, a label or a list of choices that changes doesn't make a migration.
 
 ## In Django
 
@@ -22,6 +30,8 @@ Both [Laravel for Rust](../raw/2026-12-22-laravel-rust.md#migrations) and [Arter
 
 ## Open
 
-- **Reversing:** support it as Django does, or only go forward as Blood and both ports do? Proposed in the docs: both ways.
-- **What a migration file is:** Blood code, SQL, or a data file the tool reads? Proposed in the docs: a Blood file holding a list of Django's operations, with `RunSql` and no `RunPython`.
-- **Listing the models:** by hand, or by a tool that reads the source? Proposed in the docs: by hand, in `djugular.App`.
+- **Two servers that migrate at once:** each could apply the same migration. PostgreSQL has locks for this. Django doesn't use one either.
+- **Writing the `migrations` folder of somebody else's app:** if a package's models and migrations don't match, `makemigrations` would write in your project. Should it only touch apps with source here?
+- **Reversing:** support it as Django does, or only go forward as Blood and both ports do? Built both ways.
+- **What a migration file is:** Blood code, SQL, or a data file the tool reads? Built as a Blood file holding a list of Django's operations, with `RunSql` and no `RunPython`.
+- **Listing the models:** by hand, or by a tool that reads the source? Built by hand, in `djugular.App`.

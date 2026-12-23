@@ -24,7 +24,7 @@ Josh agreed to start here ([source](sources/2026-12-23-josh-port-shape.md)). The
 - [ ] Pin Blood's version.
 - [x] Start the tests with [39 saved cases](testing-against-django.md#after-the-move-to-jinja). Josh [agreed to these](sources/2026-12-23-josh-no-python.md), and to no Python in the project.
 - [x] Save cases [from Django's own template tests](testing-against-django.md#how-much-can-be-saved), by [running Django outside the project](testing-against-django.md#how-it-works).
-- [ ] As each real package is built, check the docs' examples against it and delete [its stub](../src/stubs/README.md). Done for templatelet and hemorm, and for the parts of djugular that are built.
+- [ ] As each real package is built, check the docs' examples against it and delete [its stub](../src/stubs/README.md). Done for templatelet, hemorm and bloodline, and for the parts of djugular that are built.
 - [x] Lexer and parser: text, `{{ }}`, `{% %}`, `{# #}`, and syntax errors with a line number.
 - [x] The [value type](parts/templatelet.md#what-blood-changes), variable lookups, autoescaping and the first few filters.
 - [x] `if`, `for`, `with` and `comment`.
@@ -65,9 +65,20 @@ Josh put it before Inertia ([source](sources/2026-12-23-josh-http-next.md)):
 - [ ] Dates, decimals, JSON and UUIDs, once the docs say [what they are in Blood](parts/hemorm.md#open).
 - [ ] Check it against [Django's own results](testing-against-django.md).
 
+## Then: bloodline
+
+Josh put it next ([source](sources/2026-12-23-josh-bloodline-next.md)):
+
+- [x] The operations, what each does to the models, and what undoes it.
+- [x] Their SQL, for SQLite and PostgreSQL.
+- [x] `makemigrations`, with its questions, `--merge` and `--empty`.
+- [x] `migrate`, forward and back, `showmigrations` and `sqlmigrate`.
+- [x] [The example site](../src/camp) has migrations, one of them for data.
+- [ ] A lock, so two servers can't migrate at once.
+
 ## Later
 
-bloodline, intake, users and Inertia, in an order Josh hasn't set. Then drip, vitals and specimens.
+intake, users and Inertia, in an order Josh hasn't set. Then drip, vitals and specimens.
 
 After Django's own parts, [the packages everybody installs](packages.md#first), then [the next ones](packages.md#next), and eventually [a CMS](packages.md#a-cms). Josh hasn't set an order.
 
@@ -76,4 +87,4 @@ After Django's own parts, [the packages everybody installs](packages.md#first), 
 ## Open
 
 - **What the first version holds,** besides leaving out the admin.
-- **What follows hemorm?** Proposed: bloodline, because without migrations nobody can change a table that has rows in it.
+- **What follows bloodline?** Proposed: intake, with CSRF. Users need login forms, and nothing should take a `POST` without it.

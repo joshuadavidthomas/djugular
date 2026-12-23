@@ -1,0 +1,79 @@
+namespace bloodline
+
+/// Every migration, each after the ones it depends on.
+struct Graph { all: Vec<Migration> }
+
+fn Graph.at(g: Graph, app: str, name: str) -> Option<u64> {
+    for i in 0..g.all.len() { if g.all[i].app == app && g.all[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn graph(apps: Vec<App>) -> Graph fails { Error } {
+    let given = Graph { all: [] }
+    for a in apps {
+        for m in a.migrations {
+            if m.app != a.name { fail stop("${m.title()} is in the migrations of ${a.name}") }
+            if given.at(m.app, m.name).is_some() { fail stop("there are two migrations called ${m.title()}") }
+            given.all.push(m.clone())
+        }
+    }
+    let sorted: Vec<u64> = []
+    for i in 0..given.all.len() { visit(given, i, mut sorted, [])? }
+    Graph { all: [given.all[i].clone() for i in sorted] }
+}
+
+priv fn visit(g: Graph, at: u64, mut sorted: Vec<u64>, path: Vec<u64>) fails { Error } {
+    if sorted.contains(at) { return }
+    if path.contains(at) { fail stop("these migrations each need another to go first: ${std.text.join([g.all[i].title() for i in path], ", ")}") }
+    let further = path.clone()
+    further.push(at)
+    for d in g.all[at].dependencies { visit(g, g.at(d.0, d.1) ?? fail stop("${g.all[at].title()} needs ${d.0}.${d.1}, which isn't there. Is ${d.0} in your settings' `apps`?"), mut sorted, further)? }
+    sorted.push(at)
+}
+
+/// The migrations of an app that none of its others depend on.
+fn Graph.leaves(g: Graph, app: str) -> Vec<str> {
+    let needed: Vec<str> = []
+    for m in g.all { if m.app == app { for d in m.dependencies { if d.0 == app { needed.push(d.1.clone()) } } } }
+    [m.name.clone() for m in g.all if m.app == app && !needed.contains(m.name)]
+}
+
+/// Stops if two migrations could each be an app's last.
+fn Graph.check_leaves(g: Graph, apps: Vec<App>) fails { Error } {
+    for a in apps {
+        let ends = g.leaves(a.name)
+        if ends.len() > 1 { fail stop("${std.text.join(ends, " and ")} in ${a.name} both come last. Run `makemigrations --merge`") }
+    }
+}
+
+/// The migration whose name starts with `start`.
+fn Graph.named(g: Graph, app: str, start: str) -> u64 fails { Error } {
+    if g.at(app, start) is .Some(exact) { return exact }
+    let found: Vec<u64> = []
+    for i in 0..g.all.len() { if g.all[i].app == app && g.all[i].name.starts_with(start) { found.push(i) } }
+    if found.is_empty() { fail stop("$app has no migration that starts with $start") }
+    if found.len() > 1 { fail stop("$app has more than one migration that starts with $start: ${std.text.join([g.all[i].name.clone() for i in found], ", ")}") }
+    found[0]
+}
+
+/// This migration and everything it needs, in order.
+fn Graph.up_to(g: Graph, at: u64) -> Vec<u64> {
+    let want: Vec<u64> = [at]
+    // They're sorted, so what a migration needs is always before it.
+    for back in 0..at + 1 {
+        let i = at - back
+        if !want.contains(i) { continue }
+        for d in g.all[i].dependencies { if g.at(d.0, d.1) is .Some(n) { if !want.contains(n) { want.push(n) } } }
+    }
+    [i for i in 0..g.all.len() if want.contains(i)]
+}
+
+/// These migrations and everything that needs one of them, in order.
+fn Graph.and_after(g: Graph, start: Vec<u64>) -> Vec<u64> {
+    let want = start.clone()
+    for i in 0..g.all.len() {
+        if want.contains(i) { continue }
+        for d in g.all[i].dependencies { if g.at(d.0, d.1) is .Some(n) { if want.contains(n) && !want.contains(i) { want.push(i) } } }
+    }
+    [i for i in 0..g.all.len() if want.contains(i)]
+}

@@ -1,0 +1,121 @@
+namespace bloodline
+
+// Writes a migration as the Blood file it's kept in.
+
+/// Text as Blood writes it.
+priv fn lit(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        match c {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            '$' => out.push("$$")
+            _ => out.push(std.text.from_scalar(c))
+        }
+    }
+    "$out\""
+}
+
+priv fn texts(all: Vec<str>) -> str { "[${std.text.join([lit(t) for t in all], ", ")}]" }
+
+priv fn maybe(text: Option<str>) -> str { match text { .Some(t) => ".Some(${lit(t)})", .None => ".None" } }
+
+priv fn kind_source(k: Kind) -> str {
+    match k {
+        .Char { max_length } => ".Char { max_length: $max_length }"
+        .ForeignKey { to, on_delete } => ".ForeignKey { to: ${lit(to)}, on_delete: .${delete_name(on_delete)} }"
+        .ManyToMany { to } => ".ManyToMany { to: ${lit(to)} }"
+        .BigAuto => ".BigAuto"
+        .BigInt => ".BigInt"
+        .Integer => ".Integer"
+        .SmallInt => ".SmallInt"
+        .Float => ".Float"
+        .Text => ".Text"
+        .Bool => ".Bool"
+        .DateTime => ".DateTime"
+    }
+}
+
+priv fn column_source(f: Column) -> str {
+    let out = ".{ name: ${lit(f.name)}, kind: ${kind_source(f.kind)}"
+    if f.null { out.push(", null: true") }
+    if f.unique { out.push(", unique: true") }
+    if f.index { out.push(", index: true") }
+    if f.default.is_some() { out.push(", default: ${maybe(f.default)}") }
+    if !f.column.is_empty() { out.push(", column: ${lit(f.column)}") }
+    "$out }"
+}
+
+priv fn operation_source(op: Operation) -> str {
+    let pad = "            "
+    match op {
+        .CreateModel { name, fields, table } => {
+            let out = ".CreateModel {\n$pad    name: ${lit(name)}\n$pad    fields: [\n"
+            for f in fields { out.push("$pad        ${column_source(f)}\n") }
+            out.push("$pad    ]\n")
+            if !table.is_empty() { out.push("$pad    table: ${lit(table)}\n") }
+            "$out$pad}"
+        }
+        .DeleteModel { name } => ".DeleteModel { name: ${lit(name)} }"
+        .RenameModel { from, to } => ".RenameModel { from: ${lit(from)}, to: ${lit(to)} }"
+        .AlterTable { model, table } => ".AlterTable { model: ${lit(model)}, table: ${lit(table)} }"
+        .AddField { model, field } => ".AddField { model: ${lit(model)}, field: ${column_source(field)} }"
+        .RemoveField { model, name } => ".RemoveField { model: ${lit(model)}, name: ${lit(name)} }"
+        .AlterField { model, field } => ".AlterField { model: ${lit(model)}, field: ${column_source(field)} }"
+        .RenameField { model, from, to } => ".RenameField { model: ${lit(model)}, from: ${lit(from)}, to: ${lit(to)} }"
+        .AddIndex { model, name, fields } => ".AddIndex { model: ${lit(model)}, name: ${lit(name)}, fields: ${texts(fields)} }"
+        .RemoveIndex { model, name } => ".RemoveIndex { model: ${lit(model)}, name: ${lit(name)} }"
+        .AddConstraint { model, name, fields } => ".AddConstraint { model: ${lit(model)}, name: ${lit(name)}, fields: ${texts(fields)} }"
+        .RemoveConstraint { model, name } => ".RemoveConstraint { model: ${lit(model)}, name: ${lit(name)} }"
+        .RunSql { sql, reverse } => ".RunSql { sql: ${lit(sql)}, reverse: ${maybe(reverse)} }"
+    }
+}
+
+fn source(m: Migration) -> str {
+    let needs = std.text.join(["(${lit(d.0)}, ${lit(d.1)})" for d in m.dependencies], ", ")
+    let out = "namespace ${m.app}.migrations\n\npub fn m${m.name}() -> bloodline.Migration {\n    bloodline.Migration {\n        app: ${lit(m.app)}\n        name: ${lit(m.name)}\n"
+    if !needs.is_empty() { out.push("        dependencies: [$needs]\n") }
+    out.push("        operations: [")
+    if !m.operations.is_empty() { out.push("\n") }
+    for op in m.operations { out.push("            ${operation_source(op)}\n") }
+    out.push(if m.operations.is_empty() { "]\n    }\n}\n" } else { "        ]\n    }\n}\n" })
+    out
+}
+
+/// The file that lists them. `names` are the functions, such as `m0001_initial`.
+fn list_source(app: str, names: Vec<str>) -> str {
+    let calls = if names.is_empty() { "" } else { "\n${std.text.join(["        $n()\n" for n in names], "")}    " }
+    "namespace $app.migrations\n\n// `makemigrations` keeps this up to date.\npub fn all() -> Vec<bloodline.Migration> {\n    [$calls]\n}\n"
+}
+
+/// Where an app keeps its migrations.
+fn folder_of(a: App) -> str needs { std.sys.Fs } {
+    if !a.folder.is_empty() { return "${a.folder.strip_suffix("/") ?? a.folder.clone()}/migrations" }
+    let inside: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(a.name)
+    if inside.is_some() { "${a.name}/migrations" } else { "migrations" }
+}
+
+/// Saves a migration, and lists it with the others. Says where it went.
+fn save(a: App, m: Migration) -> str needs { std.sys.Fs } fails { Error } {
+    let folder = folder_of(a)
+    let path = "$folder/m${m.name}.blood"
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        if std.sys.Fs.exists(path)? { fail stop("$path is already there. Does ${a.name} list its `migrations`?") }
+        std.sys.write_text(path, source(m))?
+        let names: Vec<str> = []
+        for f in std.sys.Fs.list(folder)? {
+            let stem = f.name.strip_suffix(".blood") ?? continue
+            if stem.len() > 1 && stem.starts_with("m") && stem.byte(1) >= '0' && stem.byte(1) <= '9' { names.push(stem) }
+        }
+        names.sort()
+        std.sys.write_text("$folder/all.blood", list_source(a.name, names))?
+    } catch {
+        Error.Stopped { message } => fail stop(message)
+        std.sys.IoError { kind, .. } => fail stop("couldn't write in $folder: $kind")
+    }
+    path
+}

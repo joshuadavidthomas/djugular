@@ -1,7 +1,7 @@
 # Models and queries
 
 > [!WARNING]
-> hemorm works, on SQLite and PostgreSQL. [Migrations](bloodline.md), [forms](intake.md) and [the admin](morgue.md) aren't built, and neither are [users](auth.md), which some examples here use. Until there are migrations, create your tables with `hemorm.create_tables`, [as in a test](#connect-to-a-database).
+> hemorm works, on SQLite and PostgreSQL. [Forms](intake.md) and [the admin](morgue.md) aren't built, and neither are [users](auth.md), which some examples here use.
 
 hemorm is the ORM. A struct is a table, a query is built a step at a time, and the compiler checks both.
 

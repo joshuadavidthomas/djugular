@@ -301,7 +301,15 @@ layer Urls: Site needs { djugular.Project } {
 }
 ```
 
-This is your root `urls.py`. Each function gives one app's views the request they're answering.
+Give the app somewhere to keep its [migrations](bloodline.md), in `migrations/all.blood`. `makemigrations` fills it in:
+
+```blood
+namespace camp.migrations
+
+pub fn all() -> Vec<bloodline.Migration> { [] }
+```
+
+`Urls` is your root `urls.py`. Each function gives one app's views the request they're answering.
 
 Then the settings, and `main`:
 

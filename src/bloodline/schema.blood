@@ -1,0 +1,314 @@
+namespace bloodline
+
+// The SQL for one operation. It compares the tables before and after, so each kind of operation doesn't need its own.
+
+/// A table, and the names that stay the same when it's renamed.
+struct Table { key: str, info: hemorm.ModelInfo, indexes: Vec<Marked> }
+/// An index, marked with what it's for.
+struct Marked { mark: str, index: hemorm.Index }
+
+/// What a model looks like to hemorm.
+fn State.described(s: State, m: ModelState) -> hemorm.ModelInfo fails { Error } {
+    let fields: Vec<hemorm.FieldInfo> = []
+    for f in m.fields { fields.push(s.field_info(m, f)?) }
+    hemorm.ModelInfo { name: m.name.clone(), table: m.table_name(), fields }
+}
+
+fn State.field_info(s: State, m: ModelState, f: Column) -> hemorm.FieldInfo fails { Error } {
+    let options = hemorm.FieldOptions { unique: f.unique, index: f.index }
+    if f.kind is .Char { max_length } { options.max_length = max_length }
+    if f.kind is .ForeignKey { on_delete, .. } { options.on_delete = delete_name(on_delete) }
+    let out = hemorm.FieldInfo { name: f.name.clone(), column: f.column_name(), kind: kind_name(f.kind), optional: f.null, options }
+    let target = match f.kind { .ForeignKey { to, .. } | .ManyToMany { to } => to.clone(), _ => return out }
+    let other = s.models[s.find(target) ?? fail stop("${m.key()}.${f.name} points at $target, which no migration has created yet")].clone()
+    out.to = other.table_name()
+    if f.kind is .ManyToMany { .. } {
+        let (near, far) = (std.text.lower(m.name), std.text.lower(other.name))
+        let same = near == far
+        out.link = hemorm.Link.new("${m.table_name()}_${f.name}", if same { "from_${near}_id" } else { "${near}_id" }, if same { "to_${far}_id" } else { "${far}_id" })
+    }
+    out
+}
+
+priv fn kind_name(k: Kind) -> str {
+    match k {
+        .BigAuto | .BigInt => "i64"
+        .Integer => "i32"
+        .SmallInt => "i16"
+        .Float => "f64"
+        .Char { .. } | .Text => "str"
+        .Bool => "bool"
+        .DateTime => "timestamp"
+        .ForeignKey { .. } => "key"
+        .ManyToMany { .. } => "many"
+    }
+}
+
+priv fn delete_name(d: OnDelete) -> str { match d { .Cascade => "Cascade", .Protect => "Protect", .Restrict => "Restrict", .SetNull => "SetNull", .DoNothing => "DoNothing" } }
+
+fn State.tables(s: State) -> Vec<Table> fails { Error } {
+    let all: Vec<Table> = []
+    for m in s.models {
+        for t in hemorm.tables_of(s.described(m)?) {
+            let own = t.table == m.table_name()
+            let indexes = [Marked { mark: "${std.text.join([field_name(t, c) for c in i.columns], ",")} ${i.unique}", index: i.clone() } for i in hemorm.indexes_of(t)]
+            if own {
+                for n in m.uniques { indexes.push(marked(t, n, true)) }
+                for n in m.indexes { indexes.push(marked(t, n, false)) }
+            }
+            // `camp.Incident`, or `camp.Incident.weapons` for the table in the middle.
+            all.push(Table { key: "${m.app}.${t.name}", info: t.clone(), indexes })
+        }
+    }
+    all
+}
+
+priv fn marked(t: hemorm.ModelInfo, n: Named, unique: bool) -> Marked {
+    Marked { mark: "named ${n.name}", index: hemorm.Index { name: n.name.clone(), table: t.table.clone(), columns: [column_of(t, f) for f in n.fields], unique } }
+}
+
+priv fn field_name(t: hemorm.ModelInfo, column: str) -> str {
+    for f in t.fields { if f.column == column { return f.name.clone() } }
+    column.clone()
+}
+priv fn column_of(t: hemorm.ModelInfo, name: str) -> str {
+    for f in t.fields { if f.name == name { return f.column.clone() } }
+    name.clone()
+}
+
+/// What an operation calls a table afterwards.
+priv fn key_after(key: str, app: str, op: Operation) -> str {
+    match op {
+        .RenameModel { from, to } => if key == "$app.$from" { "$app.$to" } else if key.starts_with("$app.$from.") { "$app.$to.${key[app.len() + from.len() + 2..key.len()]}" } else { key.clone() }
+        .RenameField { model, from, to } => if key == "$app.$model.$from" { "$app.$model.$to" } else { key.clone() }
+        _ => key.clone()
+    }
+}
+
+/// What an operation calls a field afterwards.
+priv fn name_after(name: str, key: str, app: str, op: Operation) -> str {
+    if op is .RenameField { model, from, to } { if key == "$app.$model" && name == from { return to.clone() } }
+    name.clone()
+}
+
+/// The SQL that takes the tables from `before` to `after`.
+priv fn operation_sql(before: State, after: State, app: str, op: Operation, dialect: hemorm.Dialect) -> Vec<str> fails { Error } {
+    if op is .RunSql { sql, .. } { return statements(sql) }
+    let old = before.tables()?
+    let new = after.tables()?
+    let out: Vec<str> = []
+    let pairs: Vec<(u64, u64)> = []
+    let kept: Vec<u64> = []
+    let gone: Vec<u64> = []
+    for o in 0..old.len() {
+        let key = key_after(old[o].key, app, op)
+        let at: Option<u64> = .None
+        for n in 0..new.len() { if new[n].key == key { at = .Some(n) } }
+        match at { .Some(n) => { pairs.push((o, n)); kept.push(n) }, .None => gone.push(o) }
+    }
+    // Names first, so that everything after can use the new ones.
+    let moved: Vec<(str, str)> = []
+    for (o, n) in pairs {
+        let (a, b) = (old[o].info.table.clone(), new[n].info.table.clone())
+        if a != b { out.push("ALTER TABLE ${hemorm.quoted(a)} RENAME TO ${hemorm.quoted(b)}") }
+        moved.push((a, b))
+    }
+    let default: Option<str> = match op { .AddField { field, .. } | .AlterField { field, .. } => field.default.clone(), _ => .None }
+    for (o, n) in pairs { for sql in table_changes(old[o], new[n], moved, app, op, default, dialect)? { out.push(sql.clone()) } }
+    for n in 0..new.len() {
+        if kept.contains(n) { continue }
+        out.push(hemorm.table_sql(new[n].info, new[n].info.table, dialect))
+        for i in new[n].indexes { out.push(i.index.sql()) }
+    }
+    // The tables in the middle come after the model they belong to, so they go first.
+    for g in 0..gone.len() {
+        let name = hemorm.quoted(old[gone[gone.len() - 1 - g]].info.table)
+        out.push(match dialect { .Sqlite => "DROP TABLE $name", .Postgres => "DROP TABLE $name CASCADE" })
+    }
+    out
+}
+
+priv fn table_after(table: str, moved: Vec<(str, str)>) -> str {
+    for m in moved { if m.0 == table { return m.1.clone() } }
+    table.clone()
+}
+
+priv fn table_changes(old: Table, new: Table, moved: Vec<(str, str)>, app: str, op: Operation, default: Option<str>, dialect: hemorm.Dialect) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let table = hemorm.quoted(new.info.table)
+    // For each new column, the old one it was.
+    let was: Vec<Option<u64>> = []
+    for f in new.info.fields {
+        let at: Option<u64> = .None
+        for i in 0..old.info.fields.len() { if name_after(old.info.fields[i].name, old.key, app, op) == f.name { at = .Some(i) } }
+        was.push(at)
+    }
+    let removed: Vec<u64> = []
+    for i in 0..old.info.fields.len() { if !was.contains(.Some(i)) { removed.push(i) } }
+    let altered: Vec<u64> = []
+    let added: Vec<u64> = []
+    for n in 0..new.info.fields.len() {
+        match was[n] {
+            .Some(o) => if !alike(old.info.fields[o], new.info.fields[n], moved, dialect) { altered.push(n) }
+            .None => added.push(n)
+        }
+    }
+
+    if dialect == .Sqlite {
+        let hard = !removed.is_empty() || !altered.is_empty()
+        for n in added { if !new.info.fields[n].optional || default.is_some() { hard = true } }
+        if hard { return rebuilt(old, new, was, default)? }
+    }
+
+    // An index has to go before its column does.
+    for i in old.indexes { if index_marked(new.indexes, mark_after(i.mark, old.key, app, op)) is .None { out.push("DROP INDEX ${hemorm.quoted(i.index.name)}") } }
+    for n in 0..new.info.fields.len() {
+        let .Some(o) = was[n] else { continue }
+        let (a, b) = (old.info.fields[o].clone(), new.info.fields[n].clone())
+        if a.column != b.column { out.push("ALTER TABLE $table RENAME COLUMN ${hemorm.quoted(a.column)} TO ${hemorm.quoted(b.column)}") }
+        let (x, y) = (hemorm.key_name(old.info.table, a.column), hemorm.key_name(new.info.table, b.column))
+        if dialect == .Postgres && a.kind == "key" && x != y { out.push("ALTER TABLE $table RENAME CONSTRAINT ${hemorm.quoted(x)} TO ${hemorm.quoted(y)}") }
+    }
+    for n in added {
+        let f = new.info.fields[n].clone()
+        let sql = "ALTER TABLE $table ADD COLUMN ${hemorm.column_sql(new.info.table, f, dialect)}"
+        match default {
+            .Some(d) => {
+                out.push("$sql DEFAULT ${literal(d, f, dialect)?}")
+                out.push("ALTER TABLE $table ALTER COLUMN ${hemorm.quoted(f.column)} DROP DEFAULT")
+            }
+            .None => out.push(sql)
+        }
+    }
+    for n in altered { if was[n] is .Some(o) { for sql in postgres_alter(old.info.fields[o], new.info.fields[n], new.info.table, moved, default)? { out.push(sql.clone()) } } }
+    for r in removed { out.push("ALTER TABLE $table DROP COLUMN ${hemorm.quoted(old.info.fields[r].column)}") }
+    for i in new.indexes {
+        let before: Option<u64> = .None
+        for o in 0..old.indexes.len() { if mark_after(old.indexes[o].mark, old.key, app, op) == i.mark { before = .Some(o) } }
+        let .Some(o) = before else { out.push(i.index.sql()); continue }
+        let name = old.indexes[o].index.name.clone()
+        if name == i.index.name { continue }
+        if dialect == .Postgres { out.push("ALTER INDEX ${hemorm.quoted(name)} RENAME TO ${hemorm.quoted(i.index.name)}") } else {
+            out.push("DROP INDEX ${hemorm.quoted(name)}")
+            out.push(i.index.sql())
+        }
+    }
+    out
+}
+
+priv fn index_marked(all: Vec<Marked>, mark: str) -> Option<u64> {
+    for i in 0..all.len() { if all[i].mark == mark { return .Some(i) } }
+    .None
+}
+
+/// The mark, with a renamed field's new name.
+priv fn mark_after(mark: str, key: str, app: str, op: Operation) -> str {
+    if mark.starts_with("named ") { return mark.clone() }
+    let space = mark.find(" ") ?? return mark.clone()
+    let names = mark[0..space].clone()
+    "${std.text.join([name_after(n, key, app, op) for n in names.split(",")], ",")}${mark[space..mark.len()]}"
+}
+
+/// Whether two columns differ in nothing but their names and indexes.
+priv fn alike(a: hemorm.FieldInfo, b: hemorm.FieldInfo, moved: Vec<(str, str)>, dialect: hemorm.Dialect) -> bool {
+    a.optional == b.optional && hemorm.column_type(a, dialect) == hemorm.column_type(b, dialect) && (a.kind == "key") == (b.kind == "key") && table_after(a.to, moved) == b.to && hemorm.on_delete_sql(a) == hemorm.on_delete_sql(b)
+}
+
+/// SQLite can't change a column, so the table is made again and the rows are copied over. This is what Django does.
+priv fn rebuilt(old: Table, new: Table, was: Vec<Option<u64>>, default: Option<str>) -> Vec<str> fails { Error } {
+    let name = "new__${new.info.table}"
+    let into: Vec<str> = []
+    let from: Vec<str> = []
+    for n in 0..new.info.fields.len() {
+        let f = new.info.fields[n].clone()
+        into.push(hemorm.quoted(f.column))
+        // Only a new field, or one that can't be empty any more, needs the default.
+        let filling = match was[n] { .Some(o) => old.info.fields[o].optional && !f.optional, .None => true }
+        let given: Option<str> = if filling && default is .Some(d) { .Some(literal(d, f, .Sqlite)?) } else { .None }
+        from.push(match was[n] {
+            .Some(o) => {
+                let column = hemorm.quoted(old.info.fields[o].column)
+                match given { .Some(d) => "COALESCE($column, $d)", .None => column }
+            }
+            .None => given ?? "NULL"
+        })
+    }
+    let table = hemorm.quoted(new.info.table)
+    let out: Vec<str> = [
+        hemorm.table_sql(new.info, name, .Sqlite)
+        "INSERT INTO ${hemorm.quoted(name)} (${std.text.join(into, ", ")}) SELECT ${std.text.join(from, ", ")} FROM $table"
+        "DROP TABLE $table"
+        "ALTER TABLE ${hemorm.quoted(name)} RENAME TO $table"
+    ]
+    for i in new.indexes { out.push(i.index.sql()) }
+    out
+}
+
+priv fn postgres_alter(a: hemorm.FieldInfo, b: hemorm.FieldInfo, table: str, moved: Vec<(str, str)>, default: Option<str>) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let (t, c) = (hemorm.quoted(table), hemorm.quoted(b.column))
+    let name = hemorm.quoted(hemorm.key_name(table, b.column))
+    let new_key = (a.kind == "key") != (b.kind == "key") || table_after(a.to, moved) != b.to || hemorm.on_delete_sql(a) != hemorm.on_delete_sql(b)
+    if new_key && a.kind == "key" { out.push("ALTER TABLE $t DROP CONSTRAINT $name") }
+    let kind = hemorm.column_type(b, .Postgres)
+    if hemorm.column_type(a, .Postgres) != kind { out.push("ALTER TABLE $t ALTER COLUMN $c TYPE $kind USING $c::$kind") }
+    if a.optional && !b.optional {
+        if default is .Some(d) { out.push("UPDATE $t SET $c = ${literal(d, b, .Postgres)?} WHERE $c IS NULL") }
+        out.push("ALTER TABLE $t ALTER COLUMN $c SET NOT NULL")
+    }
+    if !a.optional && b.optional { out.push("ALTER TABLE $t ALTER COLUMN $c DROP NOT NULL") }
+    if new_key && b.kind == "key" { out.push("ALTER TABLE $t ADD CONSTRAINT $name FOREIGN KEY ($c) REFERENCES ${hemorm.quoted(b.to)} (\"id\")${hemorm.on_delete_sql(b)}") }
+    out
+}
+
+/// A default as SQL.
+priv fn literal(text: str, f: hemorm.FieldInfo, dialect: hemorm.Dialect) -> str fails { Error } {
+    match f.kind {
+        "i64" | "i32" | "i16" | "key" => { let n: Option<i64> = try std.num.parse_i64(text); "${n ?? fail stop("`$text` isn't a whole number, for ${f.name}")}" }
+        "f64" => { let n: Option<f64> = try std.num.parse_f64(text); "${n ?? fail stop("`$text` isn't a number, for ${f.name}")}" }
+        "bool" => match text {
+            "true" => if dialect == .Sqlite { "1" } else { "true" }
+            "false" => if dialect == .Sqlite { "0" } else { "false" }
+            _ => fail stop("`$text` isn't true or false, for ${f.name}")
+        }
+        "timestamp" if text == "now" => "CURRENT_TIMESTAMP"
+        _ => "'${text.replace("'", "''")}'"
+    }
+}
+
+/// SQL somebody wrote, one statement at a time. A semicolon in quotes or a comment doesn't end one.
+priv fn statements(sql: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if b == '\'' || b == '"' {
+            i += 1
+            while i < sql.len() && sql.byte(i) != b { i += 1 }
+        } else if b == '-' && i + 1 < sql.len() && sql.byte(i + 1) == '-' {
+            while i < sql.len() && sql.byte(i) != '\n' { i += 1 }
+        } else if b == '$' && dollar_tag(sql, i) is .Some(tag) {
+            // PostgreSQL's `$$ .. $$`, for the body of a function.
+            i = (sql.find_from(tag, i + tag.len()) ?? sql.len()) + tag.len() - 1
+        } else if b == ';' {
+            add_statement(mut out, sql[from..i])
+            from = i + 1
+        }
+        i += 1
+    }
+    if from < sql.len() { add_statement(mut out, sql[from..sql.len()]) }
+    out
+}
+
+priv fn add_statement(mut out: Vec<str>, text: str) { let t = text.trim(); if !t.is_empty() { out.push(t) } }
+
+/// `$$` or `$name$`, if one starts here.
+priv fn dollar_tag(sql: str, at: u64) -> Option<str> {
+    let end = at + 1
+    while end < sql.len() && (std.text.is_ascii_alnum(sql.byte(end)) || sql.byte(end) == '_') { end += 1 }
+    if end >= sql.len() || sql.byte(end) != '$' { return .None }
+    // `$1$` can't be one.
+    if end > at + 1 && sql.byte(at + 1) >= '0' && sql.byte(at + 1) <= '9' { return .None }
+    .Some(sql[at..end + 1].clone())
+}

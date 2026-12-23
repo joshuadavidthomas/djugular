@@ -12,7 +12,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **What the first version holds,** besides leaving out the admin. → [Roadmap](roadmap.md#open)
 - **Which Django:** the version to follow. Proposed: 6.1.4 now, 6.2 LTS in April 2027. → [What djugular is](what-djugular-is.md#open)
 - **Why Blood:** what made it the choice. → [What djugular is](what-djugular-is.md#open)
-- **What follows hemorm:** bloodline, intake, users or Inertia. → [Roadmap](roadmap.md#open)
+- **What follows bloodline:** intake, users or Inertia. → [Roadmap](roadmap.md#open)
 - **Which Blood version to pin,** and how often to move. → [Blood](blood.md#open)
 
 ## Packages
@@ -46,9 +46,11 @@ Everything unanswered across the project, and every contradiction, by area, with
 
 ## bloodline
 
-- **Reversing:** both ways, or only forward. Proposed: both ways. → [bloodline](parts/bloodline.md#open)
-- **What a migration file is:** Blood, SQL or data. Proposed: Blood. → [bloodline](parts/bloodline.md#open)
-- **Listing the models:** by hand, or by a tool. Proposed: by hand. → [bloodline](parts/bloodline.md#open)
+- **Two servers that migrate at once.** → [bloodline](parts/bloodline.md#open)
+- **Somebody else's app:** whether `makemigrations` should write for one. → [bloodline](parts/bloodline.md#open)
+- **Reversing:** both ways, or only forward. Built both ways. → [bloodline](parts/bloodline.md#open)
+- **What a migration file is:** Blood, SQL or data. Built as Blood. → [bloodline](parts/bloodline.md#open)
+- **Listing the models:** by hand, or by a tool. Built by hand. → [bloodline](parts/bloodline.md#open)
 
 ## The other parts
 

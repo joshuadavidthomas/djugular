@@ -1,0 +1,186 @@
+namespace bloodline
+
+// The models as the migrations so far leave them.
+
+struct State { models: Vec<ModelState> = [] }
+
+@derive(Eq, Show)
+struct ModelState {
+    app: str
+    name: str
+    /// Empty for the usual name.
+    table: str = ""
+    fields: Vec<Column> = []
+    uniques: Vec<Named> = []
+    indexes: Vec<Named> = []
+}
+
+/// An index or a constraint, over some fields.
+@derive(Eq, Show)
+struct Named { name: str, fields: Vec<str> }
+
+/// `camp.Incident`
+fn ModelState.key(m: ModelState) -> str { "${m.app}.${m.name}" }
+
+fn ModelState.table_name(m: ModelState) -> str { if m.table.is_empty() { usual_table(m.app, m.name) } else { m.table.clone() } }
+
+priv fn usual_table(app: str, model: str) -> str { std.text.lower("${app}_$model") }
+
+fn Column.column_name(f: Column) -> str {
+    if !f.column.is_empty() { return f.column.clone() }
+    if f.kind is .ForeignKey { .. } { "${f.name}_id" } else { f.name.clone() }
+}
+
+fn State.find(s: State, key: str) -> Option<u64> {
+    for i in 0..s.models.len() { if s.models[i].key() == key { return .Some(i) } }
+    .None
+}
+
+fn State.model(s: State, app: str, name: str) -> u64 fails { Error } { s.find("$app.$name") ?? fail stop("there's no model called $app.$name at this point") }
+
+priv fn field_at(m: ModelState, name: str) -> Option<u64> {
+    for i in 0..m.fields.len() { if m.fields[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn need_field(m: ModelState, name: str) -> u64 fails { Error } { field_at(m, name) ?? fail stop("${m.key()} has no field called $name at this point") }
+
+priv fn named_at(all: Vec<Named>, name: str) -> Option<u64> {
+    for i in 0..all.len() { if all[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The items, without the one at `at`.
+priv fn without<T: std.Clone>(all: Vec<T>, at: u64) -> Vec<T> { [all[i].clone() for i in 0..all.len() if i != at] }
+
+/// Does to the models what an operation says.
+fn State.apply(mut s: State, app: str, op: Operation) fails { Error } {
+    match op {
+        .CreateModel { name, fields, table } => {
+            if s.find("$app.$name").is_some() { fail stop("there's already a model called $app.$name") }
+            s.models.push(ModelState { app: app.clone(), name: name.clone(), table: table.clone(), fields: fields.clone() })
+        }
+        .DeleteModel { name } => { let at = s.model(app, name)?; s.models = without(s.models, at) }
+        .RenameModel { from, to } => {
+            let at = s.model(app, from)?
+            if s.find("$app.$to").is_some() { fail stop("there's already a model called $app.$to") }
+            s.models[at].name = to.clone()
+            for i in 0..s.models.len() { for f in 0..s.models[i].fields.len() { s.models[i].fields[f].kind = pointed(s.models[i].fields[f].kind, "$app.$from", "$app.$to") } }
+        }
+        .AlterTable { model, table } => { let at = s.model(app, model)?; s.models[at].table = table.clone() }
+        .AddField { model, field } => {
+            let at = s.model(app, model)?
+            if field_at(s.models[at], field.name).is_some() { fail stop("$app.$model already has a field called ${field.name}") }
+            s.models[at].fields.push(field.clone())
+        }
+        .RemoveField { model, name } => {
+            let at = s.model(app, model)?
+            let f = need_field(s.models[at], name)?
+            for n in s.models[at].uniques { if n.fields.contains(name) { fail stop("take the constraint ${n.name} off $app.$model before you remove $name") } }
+            for n in s.models[at].indexes { if n.fields.contains(name) { fail stop("take the index ${n.name} off $app.$model before you remove $name") } }
+            s.models[at].fields = without(s.models[at].fields, f)
+        }
+        .AlterField { model, field } => {
+            let at = s.model(app, model)?
+            let f = need_field(s.models[at], field.name)?
+            let was_many = s.models[at].fields[f].kind is .ManyToMany { .. }
+            let is_many = field.kind is .ManyToMany { .. }
+            if was_many || is_many { fail stop("a many-to-many field can't be altered. Remove ${field.name} and add it again") }
+            s.models[at].fields[f] = field.clone()
+        }
+        .RenameField { model, from, to } => {
+            let at = s.model(app, model)?
+            let f = need_field(s.models[at], from)?
+            if field_at(s.models[at], to).is_some() { fail stop("$app.$model already has a field called $to") }
+            s.models[at].fields[f].name = to.clone()
+            s.models[at].uniques = [Named { name: n.name.clone(), fields: [if x == from { to.clone() } else { x.clone() } for x in n.fields] } for n in s.models[at].uniques]
+            s.models[at].indexes = [Named { name: n.name.clone(), fields: [if x == from { to.clone() } else { x.clone() } for x in n.fields] } for n in s.models[at].indexes]
+        }
+        .AddIndex { model, name, fields } => {
+            let at = s.model(app, model)?
+            for f in fields { let _ = need_field(s.models[at], f)? }
+            s.models[at].indexes.push(Named { name: name.clone(), fields: fields.clone() })
+        }
+        .RemoveIndex { model, name } => {
+            let at = s.model(app, model)?
+            s.models[at].indexes = without(s.models[at].indexes, named_at(s.models[at].indexes, name) ?? fail stop("$app.$model has no index called $name"))
+        }
+        .AddConstraint { model, name, fields } => {
+            let at = s.model(app, model)?
+            for f in fields { let _ = need_field(s.models[at], f)? }
+            s.models[at].uniques.push(Named { name: name.clone(), fields: fields.clone() })
+        }
+        .RemoveConstraint { model, name } => {
+            let at = s.model(app, model)?
+            s.models[at].uniques = without(s.models[at].uniques, named_at(s.models[at].uniques, name) ?? fail stop("$app.$model has no constraint called $name"))
+        }
+        .RunSql { .. } => ()
+    }
+}
+
+/// The same kind, pointing at `to` if it pointed at `from`.
+priv fn pointed(k: Kind, from: str, to: str) -> Kind {
+    match k {
+        .ForeignKey { to: was, on_delete } if was == from => .ForeignKey { to: to.clone(), on_delete }
+        .ManyToMany { to: was } if was == from => .ManyToMany { to: to.clone() }
+        _ => k.clone()
+    }
+}
+
+/// What undoes an operation, given the models before it. `None` when nothing can.
+fn State.undo(s: State, app: str, op: Operation) -> Option<Operation> fails { Error } {
+    let back: Operation = match op {
+        .CreateModel { name, .. } => .DeleteModel { name: name.clone() }
+        .DeleteModel { name } => { let m = s.models[s.model(app, name)?].clone(); .CreateModel { name: m.name, fields: m.fields, table: m.table } }
+        .RenameModel { from, to } => .RenameModel { from: to.clone(), to: from.clone() }
+        .AlterTable { model, .. } => .AlterTable { model: model.clone(), table: s.models[s.model(app, model)?].table.clone() }
+        .AddField { model, field } => .RemoveField { model: model.clone(), name: field.name.clone() }
+        .RemoveField { model, name } => {
+            let m = s.models[s.model(app, model)?].clone()
+            .AddField { model: model.clone(), field: filled(m.fields[need_field(m, name)?]) }
+        }
+        .AlterField { model, field } => {
+            let m = s.models[s.model(app, model)?].clone()
+            .AlterField { model: model.clone(), field: filled(m.fields[need_field(m, field.name)?]) }
+        }
+        .RenameField { model, from, to } => .RenameField { model: model.clone(), from: to.clone(), to: from.clone() }
+        .AddIndex { model, name, .. } => .RemoveIndex { model: model.clone(), name: name.clone() }
+        .RemoveIndex { model, name } => {
+            let all = s.models[s.model(app, model)?].indexes.clone()
+            .AddIndex { model: model.clone(), name: name.clone(), fields: all[named_at(all, name) ?? return .None].fields.clone() }
+        }
+        .AddConstraint { model, name, .. } => .RemoveConstraint { model: model.clone(), name: name.clone() }
+        .RemoveConstraint { model, name } => {
+            let all = s.models[s.model(app, model)?].uniques.clone()
+            .AddConstraint { model: model.clone(), name: name.clone(), fields: all[named_at(all, name) ?? return .None].fields.clone() }
+        }
+        .RunSql { sql, reverse } => .RunSql { sql: (reverse ?? return .None).clone(), reverse: .Some(sql.clone()) }
+    }
+    .Some(back)
+}
+
+/// A field that comes back needs something in every row. What was there is gone.
+priv fn filled(f: Column) -> Column {
+    let f = f.clone()
+    if !f.null && f.default is .None {
+        f.default = match f.kind {
+            .BigInt | .Integer | .SmallInt | .Float => .Some("0")
+            .Char { .. } | .Text => .Some("")
+            .Bool => .Some("false")
+            .DateTime => .Some("now")
+            _ => .None
+        }
+    }
+    f
+}
+
+/// The models after these migrations, in this order.
+priv fn replay(migrations: Vec<Migration>) -> State fails { Error } {
+    let s = State {}
+    for m in migrations { for op in m.operations { step(mut s, m, op)? } }
+    s
+}
+
+priv fn step(mut s: State, m: Migration, op: Operation) fails { Error } {
+    try { s.apply(m.app, op)? } catch { Error.Stopped { message } => fail stop("${m.title()}: $message") }
+}

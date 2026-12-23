@@ -1,7 +1,7 @@
 # Project
 
 > [!WARNING]
-> What works: `djugular.manage()` with `runserver`, an app's `name`, `models` and `library`, databases, and the settings `apps`, `urls`, `secret_key`, `debug`, `allowed_hosts`, `static_url`, `static_dirs` and `x_frame_options`. Static files are only served with `debug` on. The rest isn't built. [The example site](../src/camp/main.blood) has a `main` that runs.
+> What works: `djugular.manage()` with `runserver` and the [migration commands](bloodline.md), an app's `name`, `models`, `migrations`, `folder` and `library`, databases, and the settings `apps`, `urls`, `secret_key`, `debug`, `allowed_hosts`, `static_url`, `static_dirs` and `x_frame_options`. Static files are only served with `debug` on. The rest isn't built. [The example site](../src/camp/main.blood) has a `main` that runs.
 
 A djugular project is a Blood program. Its `main` says what to use, and hands over to `djugular.manage()`:
 
@@ -108,7 +108,7 @@ pub fn app() -> djugular.App {
 }
 ```
 
-It can also have a `library` of [template filters and functions](templatelet.md#add-a-filter-a-function-or-a-test), and `pages` for [Inertia](inertia.md). Its views are [mounted](views.md#mount-an-app) in the project's URLs. Each app's name goes in front of its tables, so it has to be unique.
+It can also have a `library` of [template filters and functions](templatelet.md#add-a-filter-a-function-or-a-test), and `pages` for [Inertia](inertia.md). Its views are [mounted](views.md#mount-an-app) in the project's URLs. Each app's name goes in front of its tables, so it has to be unique. Its [migrations](bloodline.md#set-it-up) need one file before you start.
 
 ## Commands
 

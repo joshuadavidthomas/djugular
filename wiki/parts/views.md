@@ -8,7 +8,7 @@ Enough to serve a page, in [src/djugular/](../../src/djugular). [src/camp/](../.
 
 - **[Views](../../docs/views.md):** the request, `render`, `redirect`, `json`, errors, mounts, names such as `camp:detail`, and htmx.
 - **[Middleware](../../docs/middleware.md):** allowed hosts, static files while `debug` is on, the missing slash, error pages and three security headers.
-- **[Projects](../../docs/project.md):** the settings those need, `Shared`, and `runserver`.
+- **[Projects](../../docs/project.md):** the settings those need, `Shared`, `runserver`, and [bloodline's commands](bloodline.md).
 - **With a database:** `get_object_or_404`, `paginate`, and pages for hemorm's errors.
 
 Not built: CSRF, sessions, users, `collectstatic`, and the other commands. Without CSRF, a site shouldn't take a real `POST`.

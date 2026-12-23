@@ -1,0 +1,332 @@
+namespace bloodline
+
+// Works out what changed: compares the models as the migrations leave them with the models in the code.
+
+/// One thing to do, in one app.
+struct Change {
+    app: str
+    operation: Operation
+    /// Models that a field stops pointing at. They can't go before this.
+    lost: Vec<str> = []
+}
+
+/// The models in the code, as a state.
+priv fn desired(apps: Vec<App>) -> State fails { Error } {
+    let keys: Vec<(str, str)> = []
+    for a in apps { for m in a.models { keys.push((m.table.clone(), "${a.name}.${m.name}")) } }
+    let s = State {}
+    for a in apps {
+        for m in a.models {
+            if s.find("${a.name}.${m.name}").is_some() { fail stop("${a.name} lists ${m.name} twice") }
+            let fields: Vec<Column> = []
+            for f in m.fields { fields.push(column_from(a.name, m, f, keys)?) }
+            let uniques: Vec<Named> = []
+            if !m.unique_together.is_empty() {
+                let names = [field_name(m, c) for c in m.unique_together]
+                uniques.push(Named { name: hemorm.Index.new(m.table, m.unique_together, true).name, fields: names })
+            }
+            s.models.push(ModelState { app: a.name.clone(), name: m.name.clone(), table: if m.table == usual_table(a.name, m.name) { "" } else { m.table.clone() }, fields, uniques })
+        }
+    }
+    s
+}
+
+priv fn column_from(app: str, m: hemorm.ModelInfo, f: hemorm.FieldInfo, keys: Vec<(str, str)>) -> Column fails { Error } {
+    let to = ""
+    if f.kind == "key" || f.kind == "many" {
+        for k in keys { if k.0 == f.to { to = k.1.clone() } }
+        if to.is_empty() { fail stop("$app.${m.name}.${f.name} points at the table ${f.to}, but no app lists its model. Add it to the app's `models`") }
+    }
+    let kind: Kind = match f.kind {
+        "i64" => if f.column == "id" { .BigAuto } else { .BigInt }
+        "i32" => .Integer
+        "i16" => .SmallInt
+        "f64" => .Float
+        "bool" => .Bool
+        "timestamp" => .DateTime
+        "key" => .ForeignKey { to, on_delete: match f.options.on_delete { "Protect" => .Protect, "Restrict" => .Restrict, "SetNull" => .SetNull, "DoNothing" => .DoNothing, _ => .Cascade } }
+        "many" => .ManyToMany { to }
+        _ => if f.options.max_length > 0 { .Char { max_length: f.options.max_length } } else { .Text }
+    }
+    let c = Column { name: f.name.clone(), kind, null: f.optional, unique: f.options.unique, index: f.options.index, default: if f.column == "id" { .None } else { f.default.clone() } }
+    if f.kind != "many" && c.column_name() != f.column { c.column = f.column.clone() }
+    c
+}
+
+/// The app and model a field points at.
+priv fn target_of(f: Column) -> Option<str> { match f.kind { .ForeignKey { to, .. } | .ManyToMany { to } => .Some(to.clone()), _ => .None } }
+
+/// Whether two fields are the same, apart from the default, which only matters when a field is added.
+priv fn same_field(a: Column, b: Column) -> bool { a.name == b.name && a.column == b.column && same_shape(a, b) }
+priv fn same_shape(a: Column, b: Column) -> bool { a.kind == b.kind && a.null == b.null && a.unique == b.unique && a.index == b.index }
+
+/// Records an operation, and does it to the models so far.
+priv fn note(mut now: State, mut log: Vec<Change>, app: str, op: Operation) fails { Error } {
+    let before: Vec<Column> = match op {
+        .DeleteModel { name } => now.models[now.model(app, name)?].fields.clone()
+        .RemoveField { model, name } => { let m = now.models[now.model(app, model)?].clone(); [m.fields[need_field(m, name)?].clone()].to_vec() }
+        .AlterField { model, field } => { let m = now.models[now.model(app, model)?].clone(); [m.fields[need_field(m, field.name)?].clone()].to_vec() }
+        _ => []
+    }
+    let lost: Vec<str> = []
+    for f in before { if target_of(f) is .Some(to) { lost.push(to) } }
+    now.apply(app, op)?
+    log.push(Change { app: app.clone(), operation: op.clone(), lost })
+}
+
+priv fn models_of(s: State, app: str) -> Vec<ModelState> { [m.clone() for m in s.models if m.app == app] }
+
+/// The new migrations. Empty when nothing changed.
+fn changes(apps: Vec<App>, only: Vec<str>, name: str, asking: Asking) -> Vec<Migration> needs { std.sys.Stdio } fails { Error } {
+    let g = graph(apps)?
+    g.check_leaves(apps)?
+    let now = replay(g.all)?
+    let want = desired(apps)?
+    let names = [a.name.clone() for a in apps if only.is_empty() || only.contains(a.name)]
+    // Everything goes in one list, in an order that works, whichever app it's for.
+    let log: Vec<Change> = []
+    for a in names { rename_models(mut now, want, mut log, a, asking)? }
+    create_models(mut now, want, mut log, names)?
+    for a in names { change_models(mut now, want, mut log, a, asking)? }
+    delete_models(mut now, want, mut log, names)?
+    split(g, log, name)
+}
+
+priv fn rename_models(mut now: State, want: State, mut log: Vec<Change>, app: str, asking: Asking) needs { std.sys.Stdio } fails { Error } {
+    let was = models_of(now, app)
+    let new = models_of(want, app)
+    let taken: Vec<str> = []
+    for n in new {
+        if now.find(n.key()).is_some() { continue }
+        for o in was {
+            if want.find(o.key()).is_some() || taken.contains(o.name) { continue }
+            let alike = o.fields.len() == n.fields.len()
+            for f in n.fields { match field_at(o, f.name) { .Some(at) => if !same_shape(o.fields[at], f) { alike = false }, .None => alike = false } }
+            if !alike || !agree("Did you rename the model ${o.key()} to ${n.name}?", asking)? { continue }
+            taken.push(o.name.clone())
+            note(mut now, mut log, app, .RenameModel { from: o.name.clone(), to: n.name.clone() })?
+            break
+        }
+    }
+}
+
+/// New models, each after the ones it points at.
+priv fn create_models(mut now: State, want: State, mut log: Vec<Change>, names: Vec<str>) fails { Error } {
+    let new = [m.clone() for m in want.models if names.contains(m.app) && now.find(m.key()) is .None]
+    let circular: Vec<(str, str, Column)> = []
+    for m in new { create(mut now, m, new, [], mut log, mut circular)? }
+    for c in circular { note(mut now, mut log, c.0, .AddField { model: c.1.clone(), field: c.2.clone() })? }
+    for m in new { for u in m.uniques { note(mut now, mut log, m.app, .AddConstraint { model: m.name.clone(), name: u.name.clone(), fields: u.fields.clone() })? } }
+}
+
+priv fn create(mut now: State, m: ModelState, new: Vec<ModelState>, path: Vec<str>, mut log: Vec<Change>, mut circular: Vec<(str, str, Column)>) fails { Error } {
+    if now.find(m.key()).is_some() { return }
+    let further = path.clone()
+    further.push(m.key())
+    let fields: Vec<Column> = []
+    for f in m.fields {
+        let field = f.clone()
+        field.default = .None
+        if target_of(f) is .Some(to) {
+            // Models that point at each other can't both come second, so one gets its field afterwards.
+            if path.contains(to) { circular.push((m.app.clone(), m.name.clone(), field)); continue }
+            for other in new { if other.key() == to && to != m.key() { create(mut now, other, new, further, mut log, mut circular)? } }
+        }
+        fields.push(field)
+    }
+    note(mut now, mut log, m.app, .CreateModel { name: m.name.clone(), fields, table: m.table.clone() })?
+}
+
+priv fn change_models(mut now: State, want: State, mut log: Vec<Change>, app: str, asking: Asking) needs { std.sys.Stdio } fails { Error } {
+    for n in models_of(want, app) {
+        let at = now.model(app, n.name)?
+        if now.models[at].table != n.table { note(mut now, mut log, app, .AlterTable { model: n.name.clone(), table: n.table.clone() })? }
+        rename_fields(mut now, n, mut log, app, asking)?
+        for u in now.models[at].clone().uniques { if !covers(n.uniques, u.fields) { note(mut now, mut log, app, .RemoveConstraint { model: n.name.clone(), name: u.name.clone() })? } }
+        for f in now.models[at].clone().fields {
+            let gone = match field_at(n, f.name) { .Some(i) => many_differs(f, n.fields[i]), .None => true }
+            if gone { note(mut now, mut log, app, .RemoveField { model: n.name.clone(), name: f.name.clone() })? }
+        }
+        for f in n.fields {
+            let field = f.clone()
+            match field_at(now.models[at], f.name) {
+                .Some(i) => {
+                    let was = now.models[at].fields[i].clone()
+                    if same_field(was, f) { continue }
+                    if was.null && !f.null { field.default = needed(app, n.name, f, asking)? } else { field.default = .None }
+                    note(mut now, mut log, app, .AlterField { model: n.name.clone(), field })?
+                }
+                .None => {
+                    if !f.null && !(f.kind is .ManyToMany { .. }) { field.default = needed(app, n.name, f, asking)? }
+                    note(mut now, mut log, app, .AddField { model: n.name.clone(), field })?
+                }
+            }
+        }
+        for u in n.uniques { if !covers(now.models[at].uniques, u.fields) { note(mut now, mut log, app, .AddConstraint { model: n.name.clone(), name: u.name.clone(), fields: u.fields.clone() })? } }
+    }
+}
+
+/// A many-to-many field that changed is another table, so it's removed and added.
+priv fn many_differs(a: Column, b: Column) -> bool { (a.kind is .ManyToMany { .. } || b.kind is .ManyToMany { .. }) && a.kind != b.kind }
+
+priv fn covers(all: Vec<Named>, fields: Vec<str>) -> bool {
+    for n in all { if n.fields == fields { return true } }
+    false
+}
+
+priv fn rename_fields(mut now: State, n: ModelState, mut log: Vec<Change>, app: str, asking: Asking) needs { std.sys.Stdio } fails { Error } {
+    let at = now.model(app, n.name)?
+    for f in n.fields {
+        if field_at(now.models[at], f.name).is_some() { continue }
+        for o in now.models[at].clone().fields {
+            if field_at(n, o.name).is_some() || !same_shape(o, f) { continue }
+            if !agree("Did you rename ${n.key()}.${o.name} to ${f.name}?", asking)? { continue }
+            note(mut now, mut log, app, .RenameField { model: n.name.clone(), from: o.name.clone(), to: f.name.clone() })?
+            break
+        }
+    }
+}
+
+/// Models that aren't in the code any more. The ones that point at others go first.
+priv fn delete_models(mut now: State, want: State, mut log: Vec<Change>, names: Vec<str>) fails { Error } {
+    while true {
+        let left = [m.clone() for m in now.models if names.contains(m.app) && want.find(m.key()) is .None]
+        if left.is_empty() { return }
+        let free = [m.clone() for m in left if pointers_to(now, m.key()).is_empty()]
+        for m in free { note(mut now, mut log, m.app, .DeleteModel { name: m.name.clone() })? }
+        if !free.is_empty() { continue }
+        // They point at each other, so one of them lets go first.
+        let (key, field) = pointers_to(now, left[0].key())[0].clone()
+        let owner = now.models[now.find(key) ?? 0].clone()
+        if !names.contains(owner.app) || want.find(key).is_some() { fail stop("$key.$field points at ${left[0].key()}, which is gone. Make migrations for ${owner.app} too") }
+        for u in owner.uniques { if u.fields.contains(field) { note(mut now, mut log, owner.app, .RemoveConstraint { model: owner.name.clone(), name: u.name.clone() })? } }
+        for x in owner.indexes { if x.fields.contains(field) { note(mut now, mut log, owner.app, .RemoveIndex { model: owner.name.clone(), name: x.name.clone() })? } }
+        note(mut now, mut log, owner.app, .RemoveField { model: owner.name.clone(), name: field })?
+    }
+}
+
+/// The fields of other models that point at one.
+priv fn pointers_to(s: State, key: str) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    for m in s.models { if m.key() != key { for f in m.fields { if target_of(f) == .Some(key.clone()) { found.push((m.key(), f.name.clone())) } } } }
+    found
+}
+
+// ── Cutting it into migrations ──────────────────────────────────────────────
+
+/// A migration that's being put together.
+struct Draft {
+    app: str
+    operations: Vec<Operation> = []
+    /// The other new ones it needs.
+    needs: Vec<u64> = []
+    /// Apps whose last migration it needs.
+    leans: Vec<str> = []
+}
+
+priv fn app_of(key: str) -> str { key[0..key.find(".") ?? key.len()].clone() }
+
+/// The fields an operation adds or changes.
+priv fn fields_in(op: Operation) -> Vec<Column> { match op { .CreateModel { fields, .. } => fields.clone(), .AddField { field, .. } | .AlterField { field, .. } => [field.clone()].to_vec(), _ => [] } }
+
+/// Whether one draft needs another, straight away or through others.
+priv fn depends(drafts: Vec<Draft>, at: u64, on: u64) -> bool {
+    if at == on { return true }
+    for n in drafts[at].needs { if depends(drafts, n, on) { return true } }
+    false
+}
+
+/// Gives each app one migration, or another when two apps' would need each other.
+priv fn split(g: Graph, log: Vec<Change>, name: str) -> Vec<Migration> {
+    let drafts: Vec<Draft> = []
+    // Which draft made a model, and which ones stopped pointing at it.
+    let made: Vec<(str, u64)> = []
+    let let_go: Vec<(str, u64)> = []
+    for c in log {
+        let wants: Vec<u64> = []
+        let leans: Vec<str> = []
+        for f in fields_in(c.operation) {
+            let to = target_of(f) ?? continue
+            let by: Option<u64> = .None
+            for m in made { if m.0 == to { by = .Some(m.1) } }
+            match by { .Some(d) => wants.push(d), .None => if app_of(to) != c.app { leans.push(app_of(to)) } }
+        }
+        if c.operation is .DeleteModel { name: gone } { for l in let_go { if l.0 == "${c.app}.$gone" { wants.push(l.1) } } }
+
+        let mine: Option<u64> = .None
+        for i in 0..drafts.len() { if drafts[i].app == c.app { mine = .Some(i) } }
+        let clash = false
+        if mine is .Some(i) { for w in wants { if w != i && depends(drafts, w, i) { clash = true } } }
+        if clash || mine is .None {
+            let d = Draft { app: c.app.clone() }
+            if mine is .Some(i) { d.needs.push(i) }
+            drafts.push(d)
+            mine = .Some(drafts.len() - 1)
+        }
+        let at = mine ?? 0
+        for w in wants { if w != at && !drafts[at].needs.contains(w) { drafts[at].needs.push(w) } }
+        for l in leans { if !drafts[at].leans.contains(l) { drafts[at].leans.push(l.clone()) } }
+        drafts[at].operations.push(c.operation.clone())
+        match c.operation { .CreateModel { name: new, .. } | .RenameModel { to: new, .. } => made.push(("${c.app}.$new", at)), _ => () }
+        for l in c.lost { let_go.push((l.clone(), at)) }
+    }
+
+    let names: Vec<str> = []
+    for i in 0..drafts.len() {
+        let earlier: u64 = 0
+        for j in 0..i { if drafts[j].app == drafts[i].app { earlier += 1 } }
+        let n = next_number(g, drafts[i].app) + earlier
+        names.push("${padded(n)}_${if !name.is_empty() { name.clone() } else if n == 1 { "initial" } else { suggested(drafts[i].operations) }}")
+    }
+    let all: Vec<Migration> = []
+    for i in 0..drafts.len() {
+        let d = drafts[i].clone()
+        let m = Migration { app: d.app.clone(), name: names[i].clone(), operations: d.operations }
+        let first = true
+        for j in 0..i { if drafts[j].app == d.app { first = false } }
+        if first { for l in g.leaves(d.app) { m.dependencies.push((d.app.clone(), l.clone())) } }
+        for a in d.leans { for l in g.leaves(a) { m.dependencies.push((a.clone(), l.clone())) } }
+        for n in d.needs { m.dependencies.push((drafts[n].app.clone(), names[n].clone())) }
+        all.push(m)
+    }
+    all
+}
+
+fn next_number(g: Graph, app: str) -> u64 {
+    let most: u64 = 0
+    for m in g.all {
+        if m.app != app { continue }
+        let digits: Option<u64> = try std.num.parse_u64(m.name[0..m.name.find("_") ?? m.name.len()])
+        if digits is .Some(n) { if n > most { most = n } }
+    }
+    most + 1
+}
+
+fn padded(n: u64) -> str {
+    let out = "$n"
+    while out.len() < 4 { out = "0$out" }
+    out
+}
+
+/// A name from what the migration does, such as `incident_screams_and_more`.
+priv fn suggested(ops: Vec<Operation>) -> str {
+    let out = ""
+    for i in 0..ops.len() {
+        let part = std.text.lower(match ops[i] {
+            .CreateModel { name, .. } => name.clone()
+            .DeleteModel { name } => "delete_$name"
+            .RenameModel { from, to } => "rename_${from}_$to"
+            .AlterTable { model, .. } => "alter_${model}_table"
+            .AddField { model, field } => "${model}_${field.name}"
+            .RemoveField { model, name } => "remove_${model}_$name"
+            .AlterField { model, field } => "alter_${model}_${field.name}"
+            .RenameField { from, model, to } => "rename_${from}_${model}_$to"
+            .AddIndex { name, .. } | .AddConstraint { name, .. } => name.clone()
+            .RemoveIndex { name, .. } | .RemoveConstraint { name, .. } => "remove_$name"
+            .RunSql { .. } => "sql"
+        })
+        if i > 0 && out.len() + part.len() + 1 > 52 { return "${out}_and_more" }
+        out = if i == 0 { part } else { "${out}_$part" }
+    }
+    out
+}

@@ -1,7 +1,7 @@
 # Testing
 
 > [!WARNING]
-> You can [test a view](#test-a-view) with `djugular.testing.get` and `djugular.testing.post`. For the whole site, use Blood's `http.call`, as [the example site](../src/camp/site_tests.blood) does. `hemorm.Memory` and `create_tables` work too. The client, users and specimens aren't built, and neither is what else you can provide.
+> You can [test a view](#test-a-view) with `djugular.testing.get` and `djugular.testing.post`. For the whole site, use Blood's `http.call`, as [the example site](../src/camp/site_tests.blood) does. `hemorm.Memory`, `create_tables` and `run_migrations` work too. The client, users and specimens aren't built, and neither is what else you can provide.
 
 Tests are Blood tests, run with `blood test`. There's no test database to set up: provide `hemorm.Memory`, and each test has its own.
 
@@ -28,6 +28,8 @@ test "an incident needs a title" {
     }
 }
 ```
+
+`create_tables` makes the tables straight from your models. It doesn't run your migrations, so it's quick. If a test needs the rows that your migrations add, use `djugular.testing.run_migrations()?`.
 
 ## Test the whole site
 

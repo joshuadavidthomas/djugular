@@ -1,0 +1,60 @@
+namespace bloodline
+
+/// What to do about a question: ask it, stop at one that needs an answer, or go on as if there was one.
+@derive(Copy, Eq, Show)
+enum Asking { Ask, Stop, GoOn }
+
+fn say(text: str) needs { std.sys.Stdio } { let _: Option<()> = try std.sys.Stdio.write_out("$text\n") }
+
+/// One line from the terminal. Nothing when there's nobody there.
+priv fn read_line() -> Option<str> needs { std.sys.Stdio } {
+    let line: Vec<u8> = []
+    while true {
+        let one = std.bytes.Bytes.new()
+        let got: u64 = std.sys.Stdio.read_in_max(mut one, 1) ?? 0
+        if got == 0 { if line.is_empty() { return .None }; break }
+        if one.view_of()[0] == '\n' { break }
+        line.push(one.view_of()[0])
+    }
+    .Some(std.text.from_utf8_lossy(line).trim())
+}
+
+/// A yes or no question. No answer is a no.
+fn agree(question: str, asking: Asking) -> bool needs { std.sys.Stdio } fails { Error } {
+    if asking != .Ask { return false }
+    let _: Option<()> = try std.sys.Stdio.write_out("$question [y/N] ")
+    let answer = std.text.lower(read_line() ?? "")
+    answer == "y" || answer == "yes"
+}
+
+/// What rows that are already there get in a field that can't be empty.
+fn needed(app: str, model: str, f: Column, asking: Asking) -> Option<str> needs { std.sys.Stdio } fails { Error } {
+    if f.default.is_some() { return f.default.clone() }
+    let what = "$app.$model.${f.name}"
+    let help = "Give the field a default, or make it an Option"
+    if asking == .GoOn { return .None }
+    if asking == .Stop { fail stop("$what can't be empty, so the rows you already have need a value for it. $help") }
+    say("$what can't be empty, so the rows you already have need a value for it.")
+    while true {
+        let kind = match f.kind { .ForeignKey { to, .. } => "The id of a $to", .DateTime => "A date and time in UTC, or `now`", .Bool => "true or false", .BigInt | .Integer | .SmallInt | .Float => "A number", _ => "Some text" }
+        let _: Option<()> = try std.sys.Stdio.write_out("$kind, or nothing to stop: ")
+        let answer = read_line() ?? ""
+        if answer.is_empty() { fail stop("nothing was changed. $help") }
+        if fits(answer, f) { return .Some(answer) }
+        say("`$answer` doesn't fit.")
+    }
+    .None
+}
+
+priv fn fits(text: str, f: Column) -> bool {
+    match f.kind {
+        .BigInt | .ForeignKey { .. } => { let n: Option<i64> = try std.num.parse_i64(text); n.is_some() }
+        .Integer => { let n: Option<i32> = try std.num.parse_i32(text); n.is_some() }
+        .SmallInt => { let n: Option<i16> = try std.num.parse_i16(text); n.is_some() }
+        .Float => { let n: Option<f64> = try std.num.parse_f64(text); n.is_some() }
+        .Bool => text == "true" || text == "false"
+        .DateTime => text == "now" || hemorm.FromText.from_text<std.time.Timestamp>(text).is_some()
+        .Char { max_length } => text.char_count() <= max_length
+        _ => true
+    }
+}

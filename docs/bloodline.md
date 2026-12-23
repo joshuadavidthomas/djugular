@@ -1,13 +1,21 @@
 # bloodline
 
 > [!WARNING]
-> bloodline isn't built yet. This page describes the plan.
+> bloodline works, on SQLite and PostgreSQL. The page's examples use [users](auth.md), which aren't built.
 
 bloodline is migrations. Change a model, and it works out what changed, writes a migration, and applies it.
 
-## List your models
+## Set it up
 
-bloodline compares your models with your migrations, so an app lists both:
+Migrations go in your app's `migrations` folder. Start it with one file, `migrations/all.blood`:
+
+```blood
+namespace camp.migrations
+
+pub fn all() -> Vec<bloodline.Migration> { [] }
+```
+
+Then have your app list its models and its migrations:
 
 ```blood
 pub fn app() -> djugular.App {
@@ -19,7 +27,9 @@ pub fn app() -> djugular.App {
 }
 ```
 
-`makemigrations` keeps `camp.migrations.all()` up to date. You keep `models` up to date, and `makemigrations` warns you when a foreign key points at a model that isn't listed.
+`makemigrations` keeps `all` up to date. You keep `models` up to date. If a foreign key points at a model that isn't in any app's list, `makemigrations` stops and says so.
+
+It looks for the `migrations` folder in a folder with the app's name, and otherwise in the one you run it from. If yours is somewhere else, give the app a `folder`, such as `folder: "src/camp"`.
 
 ## Make and apply migrations
 
@@ -27,11 +37,28 @@ pub fn app() -> djugular.App {
 |---|---|
 | `blood run -- makemigrations` | Writes a migration for whatever changed |
 | `blood run -- migrate` | Applies the ones that haven't run |
-| `blood run -- migrate camp 0001` | Goes to that migration, forward or back |
+| `blood run -- migrate camp 0001` | Goes to that migration, forward or back. `zero` undoes them all |
 | `blood run -- showmigrations` | Lists them, and which have run |
-| `blood run -- sqlmigrate camp 0001` | Prints a migration's SQL |
+| `blood run -- sqlmigrate camp 0001` | Prints a migration's SQL, without running it |
 
-They take the options Django's do, such as `makemigrations --check` in CI and `makemigrations --merge` when two branches each added one. When bloodline can't tell a rename from a removal, it asks.
+These options work as in Django:
+
+| Command | Options |
+|---|---|
+| `makemigrations` | App names, `--check`, `--dry-run`, `--empty`, `--merge`, `--name`, `--noinput` |
+| `migrate` | `--fake`, `--plan` |
+| `sqlmigrate` | `--backwards` |
+
+`makemigrations` asks when it can't tell:
+
+- **Was it renamed?** When one field goes and another of the same type appears, it asks whether they're the same field.
+- **What goes in the rows you already have?** A new field that can't be empty needs a value for them. It uses the field's default, and asks if there isn't one.
+
+With `--noinput` it doesn't ask. A rename becomes a removal and an addition, and a field with no value to use stops it.
+
+Only what changes a table makes a migration. A new default, label or choice doesn't.
+
+Each migration runs in a transaction. If any of it fails, none of it is kept, and the ones before it stay.
 
 ## Read a migration
 
@@ -66,9 +93,18 @@ pub fn m0001_initial() -> bloodline.Migration {
 }
 ```
 
-The operations are Django's: `CreateModel`, `DeleteModel`, `RenameModel`, `AddField`, `RemoveField`, `AlterField`, `RenameField`, `AddIndex`, `RemoveIndex`, `AddConstraint`, `RemoveConstraint` and `RunSql`.
+The operations are Django's:
 
-A migration that needs another to run first names it:
+| For | Operations |
+|---|---|
+| Models | `CreateModel`, `DeleteModel`, `RenameModel`, `AlterTable` |
+| Fields | `AddField`, `RemoveField`, `AlterField`, `RenameField` |
+| Indexes, and fields that are unique as a set | `AddIndex`, `RemoveIndex`, `AddConstraint`, `RemoveConstraint` |
+| Anything else | `RunSql` |
+
+You can edit a migration before you apply it. An `AddIndex` you write yourself is kept, though a model has nowhere to mention it.
+
+A migration that needs another to run first names it. `default` is what the rows you already have get:
 
 ```blood
 pub fn m0002_incident_screams() -> bloodline.Migration {
@@ -85,7 +121,7 @@ pub fn m0002_incident_screams() -> bloodline.Migration {
 
 ## Change data
 
-Use `RunSql`, with the SQL that undoes it if there is any:
+Run `makemigrations camp --empty`, and use `RunSql`. Give it the SQL that undoes it, if there is any:
 
 ```blood
 pub fn m0003_reset_screams() -> bloodline.Migration {
@@ -100,8 +136,16 @@ pub fn m0003_reset_screams() -> bloodline.Migration {
 }
 ```
 
+Keep it in a migration of its own. SQLite can't change most things about a column, so bloodline makes the table again, and foreign keys are off while it does. Rows you delete in the same migration wouldn't take the ones that point at them. If that leaves a row pointing at nothing, the migration fails and nothing is kept.
+
 There's no `RunPython`. A migration is plain data, and Blood data can't hold a function that uses the database.
 
 ## Go back
 
-`migrate camp 0001` undoes everything after `0001`, newest first. An operation that can't be undone, such as `RunSql` without `reverse`, stops it before anything changes.
+`migrate camp 0001` undoes everything after `0001`, newest first, in other apps too if they depend on it. An operation that can't be undone, such as `RunSql` without `reverse`, stops it before anything changes.
+
+Undoing a `RemoveField` brings back the field, but not what was in it.
+
+## When two branches add one each
+
+Both migrations come after the same one, and bloodline doesn't know which goes first. `migrate` stops and says so. Run `makemigrations --merge`, which writes a migration that comes after both. Check first that they don't change the same thing.

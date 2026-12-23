@@ -1,0 +1,308 @@
+namespace bloodline
+
+/// One row for each migration that has run.
+@derive(hemorm.Model)
+@hemorm.Model(table: "djugular_migrations", ordering: "id")
+pub struct Applied {
+    id: i64 = 0
+    app: str
+    name: str
+    @hemorm.Model(auto_now_add: true) applied: Option<std.time.Timestamp> = .None
+}
+
+// ── The command line ────────────────────────────────────────────────────────
+
+/// What was typed after a command.
+struct Options { words: Vec<str> = [], flags: Vec<str> = [], name: str = "" }
+
+priv fn options(command: str, args: Vec<str>, known: Vec<str>) -> Options fails { Error } {
+    let o = Options {}
+    let naming = false
+    for a in args {
+        if naming { o.name = a.clone(); naming = false; continue }
+        if !a.starts_with("-") { o.words.push(a.clone()); continue }
+        if known.contains("--name") && (a == "--name" || a == "-n") { naming = true; continue }
+        if known.contains("--name") && a.starts_with("--name=") { o.name = a[7..a.len()].clone(); continue }
+        if !known.contains(a) { fail stop("$command has no option called $a. It has ${std.text.join(known, ", ")}") }
+        o.flags.push(a.clone())
+    }
+    if naming { fail stop("--name needs a name after it") }
+    o
+}
+
+priv fn Options.has(o: Options, flag: str) -> bool { o.flags.contains(flag) }
+
+priv fn need_app(apps: Vec<App>, name: str) -> App fails { Error } {
+    for a in apps { if a.name == name { return a.clone() } }
+    fail stop("there's no app called $name. There's ${std.text.join([a.name.clone() for a in apps], ", ")}")
+}
+
+/// Whether bloodline has a command by this name.
+pub fn has_command(name: str) -> bool { name == "makemigrations" || name == "migrate" || name == "showmigrations" || name == "sqlmigrate" }
+
+/// Runs one of the commands.
+pub fn command(name: str, args: Vec<str>, apps: Vec<App>) needs { hemorm.Db, std.sys.Fs, std.sys.Stdio } fails { Error, hemorm.Error } {
+    match name {
+        "makemigrations" => make(args, apps)?
+        "migrate" => migrate(args, apps)?
+        "showmigrations" => show(args, apps)?
+        "sqlmigrate" => print_sql(args, apps)?
+        _ => fail stop("bloodline has no command called $name")
+    }
+}
+
+// ── makemigrations ──────────────────────────────────────────────────────────
+
+priv fn make(args: Vec<str>, apps: Vec<App>) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let o = options("makemigrations", args, ["--check", "--dry-run", "--empty", "--merge", "--name", "--noinput"])?
+    for w in o.words { let _ = need_app(apps, w)? }
+    let name = tidy(o.name)
+    let made = if o.has("--merge") { merges(apps, name)? } else if o.has("--empty") { empties(apps, o.words, name)? } else { changes(apps, o.words, name, if o.has("--check") { .GoOn } else if o.has("--noinput") { .Stop } else { .Ask })? }
+    if made.is_empty() { say(if o.has("--merge") { "Nothing to merge." } else { "Nothing has changed." }); return }
+    for m in made {
+        let a = need_app(apps, m.app)?
+        if o.has("--check") || o.has("--dry-run") { say("Would write ${folder_of(a)}/m${m.name}.blood") } else {
+            say(save(a, m)?)
+            if a.migrations.is_empty() && m.name.starts_with("0001") && a.models.is_empty() { say("  ${a.name} has no models.") }
+        }
+        for op in m.operations { say("  ${told(op)}") }
+        if o.has("--dry-run") && !o.has("--check") { say(source(m)) }
+    }
+    if o.has("--check") { fail stop("the models have changed since the last migration") }
+}
+
+/// What a name can be: small letters, numbers and `_`.
+priv fn tidy(name: str) -> str { std.text.join([if c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') { std.text.from_scalar(c) } else { "_" } for c in std.text.lower(name).chars()], "") }
+
+priv fn empties(apps: Vec<App>, only: Vec<str>, name: str) -> Vec<Migration> fails { Error } {
+    if only.is_empty() { fail stop("say which app, as in `makemigrations camp --empty`") }
+    let g = graph(apps)?
+    g.check_leaves(apps)?
+    [Migration { app: a.clone(), name: "${padded(next_number(g, a))}_${if name.is_empty() { "custom" } else { name.clone() }}", dependencies: [(a.clone(), l.clone()) for l in g.leaves(a)] } for a in only]
+}
+
+priv fn merges(apps: Vec<App>, name: str) -> Vec<Migration> fails { Error } {
+    let g = graph(apps)?
+    let made: Vec<Migration> = []
+    for a in apps {
+        let ends = g.leaves(a.name)
+        if ends.len() < 2 { continue }
+        made.push(Migration { app: a.name.clone(), name: "${padded(next_number(g, a.name))}_${if name.is_empty() { "merge" } else { name.clone() }}", dependencies: [(a.name.clone(), e.clone()) for e in ends] })
+    }
+    made
+}
+
+/// An operation, in words.
+priv fn told(op: Operation) -> str {
+    match op {
+        .CreateModel { name, .. } => "Create the model $name"
+        .DeleteModel { name } => "Delete the model $name"
+        .RenameModel { from, to } => "Rename the model $from to $to"
+        .AlterTable { model, table } => if table.is_empty() { "Give $model's table its usual name" } else { "Call $model's table $table" }
+        .AddField { model, field } => "Add ${field.name} to $model"
+        .RemoveField { model, name } => "Remove $name from $model"
+        .AlterField { model, field } => "Change ${field.name} on $model"
+        .RenameField { model, from, to } => "Rename $from on $model to $to"
+        .AddIndex { model, name, .. } => "Add the index $name to $model"
+        .RemoveIndex { model, name } => "Remove the index $name from $model"
+        .AddConstraint { model, name, .. } => "Add the constraint $name to $model"
+        .RemoveConstraint { model, name } => "Remove the constraint $name from $model"
+        .RunSql { .. } => "Run SQL"
+    }
+}
+
+// ── migrate ─────────────────────────────────────────────────────────────────
+
+/// Which of the migrations have run.
+priv fn already(g: Graph) -> Vec<bool> needs { hemorm.Db } fails { hemorm.Error } {
+    if !hemorm.table_names()?.contains("djugular_migrations") { return [false for _ in g.all] }
+    let rows = Applied.objects().all()?
+    let done: Vec<bool> = []
+    for m in g.all {
+        let found = false
+        for r in rows { if r.app == m.app && r.name == m.name { found = true } }
+        done.push(found)
+    }
+    done
+}
+
+/// How many migrations haven't run.
+pub fn waiting(apps: Vec<App>) -> u64 needs { hemorm.Db } fails { Error, hemorm.Error } {
+    let g = graph(apps)?
+    let n: u64 = 0
+    for d in already(g)? { if !d { n += 1 } }
+    n
+}
+
+/// Brings the database up to date, without saying anything. For a test, or a program that sets itself up.
+pub fn migrate_all(apps: Vec<App>) needs { hemorm.Db } fails { Error, hemorm.Error } {
+    let g = graph(apps)?
+    g.check_leaves(apps)?
+    let done = already(g)?
+    for i in 0..g.all.len() { if !done[i] { forward(g, mut done, i, false)? } }
+}
+
+priv fn migrate(args: Vec<str>, apps: Vec<App>) needs { hemorm.Db, std.sys.Stdio } fails { Error, hemorm.Error } {
+    let o = options("migrate", args, ["--fake", "--plan"])?
+    if o.words.len() > 2 { fail stop("migrate takes an app and a migration, such as `migrate camp 0001`") }
+    let g = graph(apps)?
+    let done = already(g)?
+    for i in 0..g.all.len() {
+        if !done[i] { continue }
+        for d in g.all[i].dependencies { if g.at(d.0, d.1) is .Some(n) { if !done[n] { fail stop("${g.all[i].title()} has run, but ${g.all[n].title()}, which it needs, hasn't") } } }
+    }
+    let up: Vec<u64> = []
+    let down: Vec<u64> = []
+    if o.words.is_empty() {
+        g.check_leaves(apps)?
+        up = [i for i in 0..g.all.len() if !done[i]]
+    } else {
+        let a = need_app(apps, o.words[0])?
+        if o.words.len() == 1 {
+            g.check_leaves([a.clone()])?
+            for l in g.leaves(a.name) { up = [i for i in g.up_to(g.named(a.name, l)?) if !done[i]] }
+        } else if o.words[1] == "zero" {
+            down = [i for i in g.and_after([i for i in 0..g.all.len() if g.all[i].app == a.name]) if done[i]]
+        } else {
+            let to = g.named(a.name, o.words[1])?
+            let after = [i for i in 0..g.all.len() if i != to && g.all[i].app == a.name && g.up_to(i).contains(to)]
+            down = [i for i in g.and_after(after) if done[i]]
+            if down.is_empty() { up = [i for i in g.up_to(to) if !done[i]] }
+        }
+    }
+    if up.is_empty() && down.is_empty() { say("Nothing to do."); return }
+    down.reverse()
+    // Look at all of it before changing any of it.
+    let ready = done.clone()
+    for i in down { ready[i] = false; let _ = back_steps(g, ready, i)? }
+
+    let fake = o.has("--fake")
+    if o.has("--plan") {
+        for i in down { say("Undo ${g.all[i].title()}") }
+        for i in up { say(g.all[i].title()); for op in g.all[i].operations { say("  ${told(op)}") } }
+        return
+    }
+    for i in down { say("Undoing ${g.all[i].title()}"); backward(g, mut done, i, fake)? }
+    for i in up { say("Applying ${g.all[i].title()}"); forward(g, mut done, i, fake)? }
+    say(if fake { "Done, without touching any tables." } else { "Done." })
+}
+
+/// The models after the migrations that have run.
+priv fn state_with(g: Graph, done: Vec<bool>) -> State fails { Error } { replay([g.all[i].clone() for i in 0..g.all.len() if done[i]])? }
+
+/// The SQL for a whole migration, from the models before it.
+priv fn migration_sql(before: State, m: Migration, dialect: hemorm.Dialect) -> Vec<str> fails { Error } {
+    let now = before.clone()
+    let out: Vec<str> = []
+    for op in m.operations {
+        let was = now.clone()
+        step(mut now, m, op)?
+        for sql in operation_sql(was, now, m.app, op, dialect)? { out.push(sql.clone()) }
+    }
+    out
+}
+
+/// What undoes a migration, last operation first. `done` is what stays.
+priv fn back_steps(g: Graph, done: Vec<bool>, at: u64) -> Vec<Operation> fails { Error } {
+    let m = g.all[at].clone()
+    let now = state_with(g, done)?
+    let steps: Vec<Operation> = []
+    for op in m.operations {
+        steps.push(now.undo(m.app, op)? ?? fail stop("${m.title()} can't be undone, because it has a `RunSql` with no `reverse`. Nothing was changed"))
+        step(mut now, m, op)?
+    }
+    steps.reverse()
+    steps
+}
+
+priv fn forward(g: Graph, mut done: Vec<bool>, at: u64, fake: bool) needs { hemorm.Db } fails { Error, hemorm.Error } {
+    let m = g.all[at].clone()
+    let before = state_with(g, done)?
+    let kind = hemorm.dialect()?
+    let sql = if fake { [] } else { migration_sql(before, m, kind)? }
+    done[at] = true
+    let after = state_with(g, done)?
+    run(m, sql, after, kind, true)?
+}
+
+priv fn backward(g: Graph, mut done: Vec<bool>, at: u64, fake: bool) needs { hemorm.Db } fails { Error, hemorm.Error } {
+    let m = g.all[at].clone()
+    let now = state_with(g, done)?
+    done[at] = false
+    let kind = hemorm.dialect()?
+    let undo = Migration { app: m.app.clone(), name: m.name.clone(), operations: back_steps(g, done, at)? }
+    let sql = if fake { [] } else { migration_sql(now, undo, kind)? }
+    run(m, sql, state_with(g, done)?, kind, false)?
+}
+
+/// Runs a migration's SQL and writes down that it did, or neither.
+priv fn run(m: Migration, sql: Vec<str>, after: State, kind: hemorm.Dialect, applied: bool) needs { hemorm.Db } fails { Error, hemorm.Error } {
+    if !hemorm.table_names()?.contains("djugular_migrations") { hemorm.create_tables([Applied.model()])? }
+    // Making a table again would delete the rows that point at it. Otherwise foreign keys stay on, so that a `DELETE` in a
+    // `RunSql` cascades. SQLite only listens to this outside of a transaction.
+    let remade = false
+    for s in sql { if s.starts_with("DROP TABLE") { remade = true } }
+    if kind == .Sqlite && remade { let _ = hemorm.execute("PRAGMA foreign_keys = OFF", [])? }
+    defer { if kind == .Sqlite && remade { let _: Option<u64> = try hemorm.execute("PRAGMA foreign_keys = ON", []) } }
+    try {
+        hemorm.atomic(|| {
+            for s in sql { let _ = hemorm.execute(s, [])? }
+            if kind == .Sqlite && !sql.is_empty() { check_keys(after, m.app)? }
+            if applied { let _ = Applied.objects().create(Applied { app: m.app.clone(), name: m.name.clone() })? } else {
+                let _ = Applied.objects().filter { a => a.app.eq(m.app).and(a.name.eq(m.name)) }.delete()?
+            }
+        })?
+    } catch {
+        hemorm.Error.DatabaseError { message } | hemorm.Error.IntegrityError { message } => fail stop("${m.title()} failed, and nothing it did was kept: $message")
+        e => fail e
+    }
+}
+
+/// With foreign keys off, SQLite doesn't mind one that points nowhere. We do.
+priv fn check_keys(after: State, app: str) needs { hemorm.Db } fails { hemorm.Error } {
+    let tables = try { after.tables()? } catch { Error.Stopped { message } => fail hemorm.Error.DatabaseError { message } }
+    for t in tables {
+        if !t.key.starts_with("$app.") { continue }
+        for f in t.info.fields {
+            if f.kind != "key" { continue }
+            let c = hemorm.quoted(f.column)
+            let lost = hemorm.raw_rows("SELECT $c FROM ${hemorm.quoted(t.info.table)} WHERE $c IS NOT NULL AND $c NOT IN (SELECT \"id\" FROM ${hemorm.quoted(f.to)}) LIMIT 1", [])?
+            if !lost.is_empty() { fail hemorm.Error.IntegrityError { message: "a row of ${t.info.table} has a value in ${f.column} that isn't the id of any row in ${f.to}" } }
+        }
+    }
+}
+
+// ── showmigrations and sqlmigrate ───────────────────────────────────────────
+
+priv fn show(args: Vec<str>, apps: Vec<App>) needs { hemorm.Db, std.sys.Stdio } fails { Error, hemorm.Error } {
+    let o = options("showmigrations", args, [])?
+    for w in o.words { let _ = need_app(apps, w)? }
+    let g = graph(apps)?
+    let done = already(g)?
+    for a in apps {
+        if !o.words.is_empty() && !o.words.contains(a.name) { continue }
+        say(a.name)
+        if a.migrations.is_empty() { say(" (no migrations)") }
+        for i in 0..g.all.len() { if g.all[i].app == a.name { say(" [${if done[i] { "X" } else { " " }}] ${g.all[i].name}") } }
+    }
+}
+
+priv fn print_sql(args: Vec<str>, apps: Vec<App>) needs { hemorm.Db, std.sys.Stdio } fails { Error, hemorm.Error } {
+    let o = options("sqlmigrate", args, ["--backwards"])?
+    if o.words.len() != 2 { fail stop("sqlmigrate takes an app and a migration, such as `sqlmigrate camp 0001`") }
+    let a = need_app(apps, o.words[0])?
+    let g = graph(apps)?
+    let at = g.named(a.name, o.words[1])?
+    let upto = g.up_to(at)
+    let before = [i != at && upto.contains(i) for i in 0..g.all.len()]
+    let kind = hemorm.dialect()?
+    let m = g.all[at].clone()
+    let sql = if o.has("--backwards") {
+        let with = before.clone()
+        with[at] = true
+        migration_sql(state_with(g, with)?, Migration { app: m.app.clone(), name: m.name.clone(), operations: back_steps(g, before, at)? }, kind)?
+    } else { migration_sql(state_with(g, before)?, m, kind)? }
+    say("BEGIN;")
+    for s in sql { say("$s;") }
+    say("COMMIT;")
+}
