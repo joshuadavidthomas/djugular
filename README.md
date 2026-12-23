@@ -83,19 +83,19 @@ pub layer IncidentViews: Incidents needs { djugular.Web } {
 }
 ```
 
-Templates are Django's:
+Templates are [Jinja](https://jinja.palletsprojects.com/en/stable/templates/), with the filters you'd miss from Django:
 
 ```html
 {% extends "base.html" %}
 
 {% block content %}
   <h1>{{ incident.title }}</h1>
-  <p>Reported by {{ incident.reporter.username }}. Explained {{ incident.explained_at|date:"j F Y" }}.</p>
+  <p>Reported by {{ incident.reporter.username }}. Explained {{ incident.explained_at|date("j F Y") }}.</p>
   {{ incident.report|linebreaks }}
 {% endblock %}
 ```
 
-And so are the commands:
+The commands are Django's:
 
 ```sh
 blood run -- makemigrations
@@ -110,7 +110,7 @@ blood run -- runserver
 
 - **[hemorm](docs/hemorm.md)**, the ORM: models and queries, checked when you compile.
 - **[bloodline](docs/bloodline.md)**, migrations: change a model, and it writes the migration.
-- **[templatelet](docs/templatelet.md)**, templates: Django's template language.
+- **[templatelet](docs/templatelet.md)**, templates: Jinja, without the Python.
 - **[intake](docs/intake.md)**, forms: made from a struct, with errors people can fix.
 - **[Views](docs/views.md)** and **[middleware](docs/middleware.md)**, on Blood's own HTTP server.
 - **[JSON APIs](docs/api.md)**: a struct in, a struct out, and every mistake pointed out at once.

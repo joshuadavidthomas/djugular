@@ -80,7 +80,7 @@ pub layer WaiverViews: Waiver needs { djugular.Web, djugular.mail.Mailer } {
 
 ```html
 <form method="post">
-  {% csrf_token %}
+  {{ csrf_input }}
   {{ form }}
   <button>Sign</button>
 </form>

@@ -75,13 +75,13 @@ Every template now has `{{ missing }}`, the login page and the admin included. I
 
 ## CSRF
 
-It works as in Django. Put the tag in every form that posts to your site:
+It works as in Django. Put `csrf_input` in every form that posts to your site:
 
 ```html
-<form method="post">{% csrf_token %} ... </form>
+<form method="post">{{ csrf_input }} ... </form>
 ```
 
-A `POST`, `PUT`, `PATCH` or `DELETE` without the right token is a 403. From JavaScript, send the token in an `X-CSRFToken` header. [Inertia](inertia.md#forms) sends it by itself.
+A `POST`, `PUT`, `PATCH` or `DELETE` without the right token is a 403. From JavaScript, send the token in an `X-CSRFToken` header. It's `{{ csrf_token }}` in a template. [Inertia](inertia.md#forms) sends it by itself.
 
 For something like a webhook, which can't send a token, name the path in `csrf_exempt` in the settings, and check the sender another way.
 

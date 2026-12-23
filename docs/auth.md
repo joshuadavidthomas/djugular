@@ -29,7 +29,7 @@ fn my_reports() -> Vec<Incident> needs { djugular.Web } fails { djugular.Error, 
 In a template, `user` is always there:
 
 ```html
-{% if user.is_authenticated %}Hello, {{ user.username }}{% else %}<a href="{% url "accounts:login" %}">Log in</a>{% endif %}
+{% if user.is_authenticated %}Hello, {{ user.username }}{% else %}<a href="{{ url("accounts:login") }}">Log in</a>{% endif %}
 ```
 
 ## Login pages

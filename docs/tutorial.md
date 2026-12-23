@@ -228,7 +228,7 @@ More in [views](views.md).
 
 {% block content %}
   <form method="post">
-    {% csrf_token %}
+    {{ csrf_input }}
     {{ form }}
     <button>File report</button>
   </form>
@@ -242,9 +242,9 @@ More in [views](views.md).
 
 {% block content %}
   {% for incident in incidents %}
-    <h2><a href="{% url "camp:detail" incident.id %}">{{ incident.title }}</a></h2>
+    <h2><a href="{{ url("camp:detail", incident.id) }}">{{ incident.title }}</a></h2>
     <p>Reported by {{ incident.reporter.username }}</p>
-  {% empty %}
+  {% else %}
     <p>Nothing has happened here.</p>
   {% endfor %}
 
@@ -252,7 +252,7 @@ More in [views](views.md).
 {% endblock %}
 ```
 
-`base.html` can use `user` and `messages`, which every template gets. More in [templates](templatelet.md).
+A `for` loop's `else` is for when there's nothing to loop over. `base.html` can use `user` and `messages`, which every template gets. More in [templates](templatelet.md).
 
 ## Put it together
 

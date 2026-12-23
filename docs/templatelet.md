@@ -1,14 +1,9 @@
 # templatelet
 
 > [!WARNING]
-> Only part of templatelet is built. So far it has:
->
-> - **Tags:** `autoescape`, `block`, `comment`, `extends`, `for`, `if`, `include`, `load`, `verbatim` and `with`
-> - **Filters:** `default`, `default_if_none`, `escape`, `join`, `length`, `lower`, `safe` and `upper`
->
-> Your own filters and tags work too. Any other built-in is a syntax error for now, and templates are read again on every render, even with `debug` off.
+> templatelet doesn't read Jinja yet. What's built so far reads Django's template language instead, and only some of its tags and filters. The Blood on this page compiles, and the templates are the plan.
 
-templatelet is Django's template language. The syntax, tags and filters are the same, so Django's guides to [the language](https://docs.djangoproject.com/en/6.1/ref/templates/language/) and its [built-in tags and filters](https://docs.djangoproject.com/en/6.1/ref/templates/builtins/) apply here too. This page covers what's different: how you give a template its values, and how you add your own filters and tags.
+templatelet is [Jinja](https://jinja.palletsprojects.com/en/stable/templates/), written in Blood. Jinja's guide to writing templates applies here too, apart from [what depends on Python](#differences-from-jinja). This page covers the rest: how you give a template its values, what djugular adds, and how you add your own.
 
 In a view, use [`djugular.render`](views.md#answer-it). It does what this page describes and gives you a response.
 
@@ -49,7 +44,64 @@ A field can be a `bool`, a number, a `str`, a `std.time.Timestamp`, a [model](he
 
 A template never runs a query. `{{ incident.reporter.username }}` works when the view loaded the reporter with [`select_related`](hemorm.md#follow-a-foreign-key), and is an error when it didn't. `{{ incident.reporter_id }}` always works.
 
-Values are escaped, as in Django. For HTML you trust, use the `safe` filter in the template or a `templatelet.Safe` field in the struct.
+Values are escaped in every template, as in Django. For HTML you trust, use the `safe` filter in the template or a `templatelet.Safe` field in the struct.
+
+## Reuse a template
+
+Put what every page shares in `base.html`, with a block for each part that changes:
+
+```html
+<title>{% block title %}Camp Redwater{% endblock %}</title>
+<main>{% block content %}{% endblock %}</main>
+```
+
+A page extends it and fills the blocks in. `super()` is what the block held before:
+
+```html
+{% extends "base.html" %}
+{% block title %}{{ title }} | {{ super() }}{% endblock %}
+{% block content %}<h1>{{ title }}</h1>{% endblock %}
+```
+
+For a piece you repeat, write a macro, and import it where you need it:
+
+```html
+{% macro toe_tag(name, cause="unknown") %}
+  <dl><dt>{{ name }}</dt><dd>{{ cause }}</dd></dl>
+{% endmacro %}
+```
+
+```html
+{% from "camp/macros.html" import toe_tag %}
+{{ toe_tag(reporter.name, cause="canoe paddle") }}
+```
+
+`{% include %}` works too. To render one block by itself, add `#` and its name to the template's: `"camp/index.html#noticeboard"`. That's how you [answer htmx](views.md#answer-htmx).
+
+## What djugular adds
+
+In a djugular project, every template also has:
+
+| | |
+|---|---|
+| `url("camp:detail", incident.id)` | [The address of a view](views.md#link-to-a-view) |
+| `static("camp/style.css")` | [The address of a static file](project.md#static-files) |
+| `csrf_input`, `csrf_token` | [The hidden field every form needs](middleware.md#csrf), and the token alone |
+| `user`, `messages` | [Who's logged in](auth.md), and [what to tell them](auth.md#messages) |
+| `vite_asset("frontend/app.tsx")` | [Scripts and styles built by Vite](project.md#build-scripts-and-styles-with-vite) |
+| `_("Missing")` and `{% trans %}` | [Translation](i18n.md) |
+| `{% cache "noticeboard", 300 %}` | [Part of a page, kept for later](cache.md) |
+
+These filters come from Django, because Jinja has none like them:
+
+| For | Filters |
+|---|---|
+| Dates | `date`, `time`, `timesince`, `timeuntil` |
+| Text | `linebreaks`, `linebreaksbr`, `slugify`, `truncatewords` |
+| Numbers | `floatformat`, `pluralize` |
+| Everything else | `yesno`, `json_script` |
+
+They do what [Django's guide](https://docs.djangoproject.com/en/6.1/ref/templates/builtins/#built-in-filter-reference) says, but take their arguments in parentheses: `{{ incident.explained_at|date("j F Y") }}`.
 
 ## Say where templates live
 
@@ -61,13 +113,13 @@ provide { templatelet.Dir("templates") } {
 }
 ```
 
-For more control, use the options Django's `Engine` takes:
+For more control, use `Engine`:
 
 ```blood
 let options = templatelet.Options {
     dirs: ["templates", "vendor/templates"]
-    libraries: [("camp_extras", camp_extras())]
-    string_if_invalid: "MISSING"
+    libraries: [camp_extras()]
+    strict: true
     debug: true
 }
 provide { templatelet.Engine(options) } {
@@ -75,52 +127,52 @@ provide { templatelet.Engine(options) } {
 }
 ```
 
-With `debug` on, templates are read again on every render, so you see your edits. With it off, each one is parsed once.
+- **`dirs`** are searched in order.
+- **`libraries`** hold [your own filters, functions and tests](#add-a-filter-a-function-or-a-test).
+- **`strict`** makes [a missing variable](#handle-errors) an error.
+- **`debug`** reads templates again on every render, so you see your edits. With it off, each one is parsed once.
 
-## Write a filter
+## Add a filter, a function or a test
 
-A filter is a function that takes the value and the optional argument:
+Each is a Blood function. A filter takes the value and its arguments, a function takes only arguments, and a test answers yes or no:
 
 ```blood
-/// `{{ name|scream:"?" }}`
-fn scream(value: templatelet.Value, arg: Option<templatelet.Value>) -> templatelet.Value {
-    let end = match arg {
-        .Some(a) => a.to_text()
+/// `{{ name|scream }}` or `{{ name|scream(end="?") }}`
+fn scream(value: templatelet.Value, args: templatelet.Args) -> templatelet.Value {
+    let end = match args.get(0, "end") {
+        .Some(e) => e.to_text()
         .None => "!"
     }
     .Str { value: "${value.to_text()}$end" }
 }
 
+/// `{{ greeting(user.username) }}`
+fn greeting(args: templatelet.Args) -> templatelet.Value {
+    let name = args.get(0, "name") ?? .Str { value: "you" }
+    .Str { value: "Hello, ${name.to_text()}. We found your flashlight." }
+}
+
+/// `{% if counselor.name is missing %}`
+fn missing(value: templatelet.Value, _args: templatelet.Args) -> bool {
+    value.to_text() == "Robin"
+}
+
 pub fn camp_extras() -> templatelet.Library {
     let library = templatelet.Library.new()
-    library.filter("scream", scream)
-    library.simple_tag("greeting", greeting)
+    library.add_filter("scream", scream)
+    library.add_function("greeting", greeting)
+    library.add_test("missing", missing)
     library
 }
 ```
 
-In a djugular project, give the library to your app instead of `libraries`: put `library: camp_extras()` in [`djugular.App`](project.md#apps), and it's loaded by the app's name.
+`args.get(0, "end")` finds an argument by its place or by its name, so both `scream("?")` and `scream(end="?")` work.
 
-Load it in a template:
+In a djugular project, put `library: camp_extras()` in [`djugular.App`](project.md#apps) instead of using `libraries`. Every template can use what's in it, with nothing to load. One with the same name as a built-in replaces it.
 
-```html
-{% load camp_extras %}
-{{ name|scream }}
-```
+What a filter or a function returns is escaped unless it's `.Safe`.
 
-## Write a tag
-
-A simple tag takes its arguments as values, and its result is escaped unless it is `.Safe`:
-
-```blood
-/// `{% greeting user.name %}`
-fn greeting(args: Vec<templatelet.Value>) -> templatelet.Value {
-    let name = args.get(0) ?? .Str { value: "you" }
-    .Str { value: "Hello, ${name.to_text()}. We found your flashlight." }
-}
-```
-
-Filters and tags can't use the database, the clock or anything else a function has to declare with `needs`. Get those values in the view and pass them in.
+None of them can use the database, the clock or anything else a function has to declare with `needs`. Get those values in the view and pass them in.
 
 ## Handle errors
 
@@ -135,7 +187,7 @@ let html = try { incident_page()? } catch {
 }
 ```
 
-A variable that isn't there usually isn't an error. As in Django, it renders as `string_if_invalid`, which is empty unless you change it. It is an error as the argument of a filter: `{{ title|default:fallback }}` needs a `fallback`.
+A variable that isn't there renders as nothing, as in Jinja. Asking for something inside it, such as `{{ gone.name }}`, is an error. With `strict` on, so is the variable itself, unless you say what to use instead with `{{ gone|default("nobody") }}` or check it with `{% if gone is defined %}`.
 
 ## Test a template
 
@@ -149,11 +201,35 @@ test "names are escaped" {
 }
 ```
 
-## Differences from Django
+## Differences from Jinja
 
-- **Templates don't call methods.** `{{ user.get_full_name }}` looks for a field with that name. Work the value out first and put it in the struct.
+- **Values are always escaped.** Jinja leaves that off until you turn it on.
+- **No Python methods.** `{{ name.upper() }}` is `{{ name|upper }}`, and `counselors.items()` is `counselors|items`. Your own structs' methods can't be called either: work the value out first and put it in the struct.
+- **No `%` formatting,** as in `{{ "%s screams" % count }}`. Use `~` to join text: `{{ count ~ " screams" }}`.
+- **Macros take only the arguments they name.** There's no `varargs` or `kwargs`.
 - **An unloaded row is an error,** not a query you didn't mean to make.
-- **No `stringformat` or `pprint`.** Both are about how Python prints things.
 - **Lists and maps print like JSON,** not like Python: `["a", 1]`, not `['a', 1]`.
-- **Some characters change case differently.** `{{ "ß"|upper }}` is `ß` here and `SS` in Django.
-- **Templates can include each other 100 deep.** Django stops when Python does.
+- **No extensions.** Add functions instead.
+
+## Coming from Django's templates
+
+Inheritance, `include`, `if`, `for` and `{{ incident.title }}` look the same. This doesn't:
+
+| Django | Jinja |
+|---|---|
+| `{{ day\|date:"j F Y" }}` | `{{ day\|date("j F Y") }}` |
+| `{% url "camp:detail" incident.id %}` | `{{ url("camp:detail", incident.id) }}` |
+| `{% static "camp/style.css" %}` | `{{ static("camp/style.css") }}` |
+| `{% csrf_token %}` | `{{ csrf_input }}` |
+| `{% load camp_extras %}` | Nothing. It's there already |
+| `{% for %} .. {% empty %}` | `{% for %} .. {% else %}` |
+| `{{ explanation\|default:"unexplained" }}` | `{{ explanation\|default("unexplained", true) }}` |
+| `{{ forloop.counter }}` | `{{ loop.index }}` |
+| `{% cycle "odd" "even" %}` | `{{ loop.cycle("odd", "even") }}` |
+| `{{ block.super }}` | `{{ super() }}` |
+| `{{ weapons.0 }}` | `{{ weapons[0] }}` |
+| `{% partialdef noticeboard inline %}` | `{% block noticeboard %}` |
+| `{% comment %}` | `{# .. #}`, over as many lines as you like |
+| `{% verbatim %}` | `{% raw %}` |
+
+Jinja also has what Django leaves out on purpose: `{% set %}`, macros, arithmetic, and calling a function with arguments.

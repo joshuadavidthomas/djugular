@@ -123,10 +123,10 @@ fn after_saving(incident: Incident) -> http.Response {
 }
 ```
 
-`prefix` is where the app is mounted. Leave it out for an app at `/`. In a template, use Django's tag and leave the prefix to djugular:
+`prefix` is where the app is mounted. Leave it out for an app at `/`. In a template, use `url` and leave the prefix to djugular:
 
 ```html
-<a href="{% url "camp:detail" incident.id %}">{{ incident.title }}</a>
+<a href="{{ url("camp:detail", incident.id) }}">{{ incident.title }}</a>
 ```
 
 ## Mount an app
@@ -149,7 +149,7 @@ layer Urls: Site needs { djugular.Project } {
 }
 ```
 
-The name of the function, `camp`, is the name `{% url %}` uses.
+The name of the function, `camp`, is the name `url` uses.
 
 ## Split into pages
 
@@ -157,15 +157,15 @@ The name of the function, `camp`, is the name `{% url %}` uses.
 
 ## Answer htmx
 
-[htmx](https://htmx.org) asks for a piece of a page instead of the whole thing. Mark the piece with Django's `{% partialdef %}`:
+[htmx](https://htmx.org) asks for a piece of a page instead of the whole thing. Any `{% block %}` can be that piece:
 
 ```html
-{% partialdef noticeboard inline %}
+{% block noticeboard %}
 <ul>{% for incident in incidents %}<li>{{ incident.title }}</li>{% endfor %}</ul>
-{% endpartialdef %}
+{% endblock %}
 ```
 
-Then answer with that piece, by adding `#` and its name:
+Answer with only that block by adding `#` and its name:
 
 ```blood
 fn noticeboard(page: IndexPage) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {

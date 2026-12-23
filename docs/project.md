@@ -108,7 +108,7 @@ pub fn app() -> djugular.App {
 }
 ```
 
-It can also have a `library` of [template filters and tags](templatelet.md#write-a-filter), and `pages` for [Inertia](inertia.md). Its views are [mounted](views.md#mount-an-app) in the project's URLs. Each app's name goes in front of its tables, so it has to be unique.
+It can also have a `library` of [template filters and functions](templatelet.md#add-a-filter-a-function-or-a-test), and `pages` for [Inertia](inertia.md). Its views are [mounted](views.md#mount-an-app) in the project's URLs. Each app's name goes in front of its tables, so it has to be unique.
 
 ## Commands
 
@@ -144,40 +144,38 @@ There's no `shell`, because Blood has no prompt to type code into. Write a comma
 
 ## Static files
 
-Put CSS, scripts and images in `static/`, and link to them with Django's tag:
+Put CSS, scripts and images in `static/`, and link to them with `static`:
 
 ```html
-{% load static %}
-<link rel="stylesheet" href="{% static "camp/style.css" %}">
+<link rel="stylesheet" href="{{ static("camp/style.css") }}">
 ```
 
 With `debug` on, djugular serves them from where they are. For your real site, `collectstatic` copies them all to `static_root`, the admin's included, and djugular serves them from there. You don't need another web server for them.
 
-`collectstatic` also puts a hash of the file in its name, such as `style.55e7cbb9ba48.css`, and makes a compressed copy. `{% static %}` knows the new name. Because a file with that name never changes, browsers are told to keep it for good.
+`collectstatic` also puts a hash of the file in its name, such as `style.55e7cbb9ba48.css`, and makes a compressed copy. `static` knows the new name. Because a file with that name never changes, browsers are told to keep it for good.
 
 To use a CDN, set `static_url` to its address and have it fetch from your site.
 
 ## Build scripts and styles with Vite
 
-Plain files in `static/` need no building. For TypeScript, React or Tailwind, use [Vite](https://vite.dev), and load what it builds with the same tags as django-vite:
+Plain files in `static/` need no building. For TypeScript, React or Tailwind, use [Vite](https://vite.dev), and load what it builds with functions named after django-vite's tags:
 
 ```html
-{% load vite %}
-{% vite_react_refresh %}
-{% vite_asset "frontend/app.tsx" %}
+{{ vite_react_refresh() }}
+{{ vite_asset("frontend/app.tsx") }}
 ```
 
-| Tag | What it writes |
+| Function | What it writes |
 |---|---|
-| `{% vite_asset "frontend/app.tsx" %}` | The script, and the styles it imports |
-| `{% vite_asset_url "frontend/lake.jpg" %}` | Only the address, for a file one of your scripts imports |
-| `{% vite_react_refresh %}` | What React needs to update as you save. Leave it out if you don't use React |
+| `vite_asset("frontend/app.tsx")` | The script, and the styles it imports |
+| `vite_asset_url("frontend/lake.jpg")` | Only the address, for a file one of your scripts imports |
+| `vite_react_refresh()` | What React needs to update as you save. Leave it out if you don't use React |
 
-With `debug` on, they point at `vite_server`, Vite's own server, which you start with `npx vite`. Otherwise they point at what `npx vite build` put in `vite_build`, and djugular reads the names from Vite's `manifest.json` when it starts. There's no `{% vite_hmr_client %}`, because `vite_asset` includes it.
+With `debug` on, they point at `vite_server`, Vite's own server, which you start with `npx vite`. Otherwise they point at what `npx vite build` put in `vite_build`, and djugular reads the names from Vite's `manifest.json` when it starts. There's no `vite_hmr_client`, because `vite_asset` includes it.
 
 Build before you run `collectstatic`. Vite has already put a hash in each name, so `collectstatic` leaves those names alone.
 
-If you have [a policy](middleware.md#content-security-policy) with `'nonce'`, the tags use it.
+If you have [a policy](middleware.md#content-security-policy) with `'nonce'`, these use it.
 
 [Inertia](inertia.md#set-it-up) has a `vite.config.ts` to start from. It works without Inertia too, if you take out the plugin.
 

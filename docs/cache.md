@@ -23,11 +23,10 @@ fn forget() needs { djugular.cache.Cache } fails { djugular.Error } {
 }
 ```
 
-In a template, keep part of a page with Django's tag:
+In a template, keep part of a page with `{% cache %}`. Give it a name, how many seconds to keep it, and anything else that should have a copy of its own:
 
 ```html
-{% load cache %}
-{% cache 300 noticeboard user.id %} ... {% endcache %}
+{% cache "noticeboard", 300, user.id %} ... {% endcache %}
 ```
 
 ## Say where to keep it

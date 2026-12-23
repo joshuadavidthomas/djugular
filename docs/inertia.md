@@ -101,17 +101,16 @@ createInertiaApp()
 `templates/app.html` is the layout, the page around every page:
 
 ```html
-{% load vite inertia %}
 <!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8">
-    {% vite_react_refresh %}
-    {% vite_asset "frontend/app.tsx" %}
-    {% inertia_head %}
+    {{ vite_react_refresh() }}
+    {{ vite_asset("frontend/app.tsx") }}
+    {{ inertia_head() }}
   </head>
   <body>
-    {% inertia_body %}
+    {{ inertia_body() }}
   </body>
 </html>
 ```
@@ -165,7 +164,7 @@ fn kiosk(incident: Incident) -> http.Response needs { djugular.Web, djugular.Ine
 
 A layout is an ordinary template. It has `page`, so `<title>{{ page.props.incident.title }}</title>` works, and whatever you [give every template](middleware.md#give-every-template-a-value). To give it something the browser shouldn't get, add `layout_data: [templatelet.entry("name", value)]`. `render` also takes a `status`.
 
-If your scripts look for an element that isn't called `app`, name it with `{% inertia_body id="camp" %}`.
+If your scripts look for an element that isn't called `app`, name it with `{{ inertia_body(id="camp") }}`.
 
 ## Run it
 
@@ -176,7 +175,7 @@ blood run -- runserver
 npx vite
 ```
 
-With `debug` on, `{% vite_asset %}` loads your scripts from Vite, so a change shows up as soon as you save. For your real site, run `npx vite build` before [`collectstatic`](project.md#static-files). See [Vite](project.md#build-scripts-and-styles-with-vite) for the rest.
+With `debug` on, `vite_asset` loads your scripts from Vite, so a change shows up as soon as you save. For your real site, run `npx vite build` before [`collectstatic`](project.md#static-files). See [Vite](project.md#build-scripts-and-styles-with-vite) for the rest.
 
 ## TypeScript
 

@@ -7,7 +7,7 @@ A form that sends files needs `enctype`:
 
 ```html
 <form method="post" enctype="multipart/form-data">
-  {% csrf_token %}
+  {{ csrf_input }}
   <input type="file" name="photo">
   <button>Upload</button>
 </form>
