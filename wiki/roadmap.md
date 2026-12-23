@@ -11,6 +11,7 @@ Josh wants the API right in the README and docs before any code ([source](source
 - [x] Move the README and tutorial to [the summer camp](what-djugular-is.md#theme).
 - [x] Move the other pages, and make all of them [darker](sources/2026-12-23-josh-dark-and-intake.md).
 - [x] Draft [the first packages](packages.md#first): [JSON APIs](../docs/api.md), [feature flags](../docs/flags.md), `.env` files, CORS, static files, social login, cloud storage, schedules and htmx.
+- [x] Draft [Inertia](../docs/inertia.md) and [Vite](../docs/project.md#build-scripts-and-styles-with-vite), which Josh [asked for](sources/2026-12-23-josh-inertia.md).
 - [x] Name the admin [morgue](../docs/morgue.md) and background tasks [drip](../docs/drip.md), and draft [vitals](../docs/vitals.md) and [specimens](../docs/specimens.md).
 - [ ] Josh reviews the API.
 

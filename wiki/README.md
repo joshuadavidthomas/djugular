@@ -10,11 +10,11 @@ The [Roadmap](roadmap.md) tracks what to build next. Everything else holds decis
 - [Roadmap](roadmap.md): what to build next: Josh's review of the docs, and the rest of templatelet.
 - [Testing against Django](testing-against-django.md): how saved results from real Django check the port.
 - [Blood](blood.md): what the language gives djugular, and what works differently from Python.
-- [Other ports](other-ports.md): Laravel Blood, Laravel for Rust, Artery and Django Rusty Templates, and what each chose.
+- [Other ports](other-ports.md): Laravel Blood, Laravel for Rust and Go, Artery and Django Rusty Templates, and what each chose.
 - [Packages](packages.md): the third-party packages everybody installs, which of them djugular brings in first and next, and a CMS.
 - [Open questions](open-questions.md): everything unanswered and every contradiction, across all areas.
 - [Sources](sources/README.md): one page per ingested source, saying what it holds and what it fed.
 
 ## Areas
 
-- [Parts](parts/README.md): hemorm, templatelet, bloodline and intake, one page each, then views, morgue, vitals and specimens.
+- [Parts](parts/README.md): hemorm, templatelet, bloodline and intake, one page each, then views, Inertia, morgue, vitals and specimens.

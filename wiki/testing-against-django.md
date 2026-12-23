@@ -26,7 +26,7 @@ Nothing similar has been measured for the ORM or migrations. The natural things 
 
 ## Who else does this
 
-- **[Laravel for Rust](other-ports.md#laravel-for-rust)** has 4,472 validation cases captured from PHP Laravel, committed to its repository, and [a page of deliberate differences](raw/2026-12-22-laravel-rust.md#tests-against-php-laravel).
+- **[Laravel for Rust](other-ports.md#laravel-for-rust-and-go)** has 4,472 validation cases captured from PHP Laravel, committed to its repository, and [a page of deliberate differences](raw/2026-12-22-laravel-rust.md#tests-against-php-laravel).
 - **[Django Rusty Templates](other-ports.md#django-rusty-templates)** renders each template with both engines in the same test. That works because it runs inside Python; djugular doesn't.
 - **[Its agentic fork](other-ports.md#django-rusty-templates-agentic)** also has [39 cases saved as JSON](raw/2026-12-21-django-rusty-templates-agentic.md#saved-cases), which a script checks against Django and its Python-free core has to match. They pass with Django 6.1.4, and templatelet uses them.
 

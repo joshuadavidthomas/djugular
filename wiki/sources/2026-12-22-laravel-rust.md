@@ -8,7 +8,7 @@ Laravel's official Rust framework, the nearest thing to read while Laravel Blood
 ## What came out of it
 
 - **Saved results from the original framework, used as tests.** [Testing against Django](../testing-against-django.md#who-else-does-this)
-- **Typed columns, no lazy loading, forward-only migrations, Jinja instead of Blade.** [Laravel for Rust](../other-ports.md#laravel-for-rust)
+- **Typed columns, no lazy loading, forward-only migrations, Jinja instead of Blade.** [Laravel for Rust](../other-ports.md#laravel-for-rust-and-go)
 
 ## What Josh decided
 

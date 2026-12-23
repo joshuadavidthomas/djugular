@@ -38,6 +38,7 @@ Things most sites need, that djugular has no answer for. Josh [agreed to these](
 | **[Social login](../docs/auth.md#log-in-with-another-site), email confirmation and two-factor** | django-allauth, django-otp | Second favorite in 2026 | Large, and it adds to [cryptography nobody has audited](blood.md#before-relying-on-it) |
 | **[Cloud storage](../docs/files.md#keep-them-in-the-cloud)** | django-storages | 32% serve static files from cloud storage and a CDN | Medium. Blood has no S3 client, so djugular writes one |
 | **[Tasks on a schedule](../docs/drip.md#run-one-on-a-schedule)** | django-celery-beat | Most sites end up with something to run every night | Small, on top of drip. Blood's `schedule` reads cron expressions |
+| **[Inertia](../docs/inertia.md), and [Vite](../docs/project.md#build-scripts-and-styles-with-vite)** | inertia-django, django-vite | [Josh wants it](sources/2026-12-23-josh-inertia.md), as in Laravel's Rust and Go frameworks | Medium. [Artery has the protocol in Blood](parts/inertia.md#in-other-ports). Vite, SSR and the types are ours to write |
 | **[htmx](../docs/views.md#answer-htmx)** | django-htmx | From 5% to 34% of people in five years | Small, once templatelet has partials |
 
 CORS, flags, schedules and htmx are small, and none of them has to wait for the others. JSON APIs matter most, and need the checking first.
@@ -65,7 +66,7 @@ An agent's proposals, in no order. Each is something people add to most sites th
 | **History** | django-simple-history, django-reversion | Every version of a row, who changed it, and a way back. A CMS needs it, and so does anybody who's asked who changed this |
 | **Search** | django-haystack, `django.contrib.postgres.search` | Full-text search on Postgres and SQLite, through one API |
 | **A better admin** | django-unfold, django-import-export, django-hijack | Not an add-on: morgue looks good from the start, imports and exports CSV, and lets staff see the site as somebody else, on the record |
-| **Pages that update themselves** | channels | WebSockets and server-sent events are in Blood's `http`. A view that sends a partial whenever a row changes would go well with htmx |
+| **Pages that update themselves** | channels | WebSockets and server-sent events are in Blood's `http`. A view that sends a partial whenever a row changes would go well with htmx, and Inertia's [live props](parts/inertia.md#next) need it |
 | **Permissions on one row** | django-guardian, django-rules | "The person who reported it can edit it". Mostly [a rule around the database](parts/hemorm.md#what-replaces-inheritance) already. What's left is granting it to somebody in the admin |
 | **Slowing down guesses** | django-axes, django-ratelimit | On for the login page from the start. Blood has `ratelimit` |
 | **Watching a live site** | django-health-check, django-prometheus, Sentry's SDK | A health page, metrics, traces, and errors grouped in the admin. vitals, for a site that's running. Blood has `metrics` and `otel` |
@@ -98,7 +99,7 @@ Only what fixes Python, such as type stubs.
 
 ## Licenses
 
-Every package named under "First" is BSD, MIT or [in the public domain](raw/2026-12-23-django-package-use.md#licenses), pydantic included. So is Wagtail, which is BSD. The licenses under "Next" that aren't in that list need checking before anything is copied. A port that copies text, templates or test cases has to keep the package's copyright notice, as [LICENSE-django](../LICENSE-django) does for Django.
+Every package named under "First" is BSD, MIT or [in the public domain](raw/2026-12-23-django-package-use.md#licenses), pydantic included, except django-vite, which is Apache-2.0. Only its tag names are used. So is Wagtail, which is BSD. The licenses under "Next" that aren't in that list need checking before anything is copied. A port that copies text, templates or test cases has to keep the package's copyright notice, as [LICENSE-django](../LICENSE-django) does for Django.
 
 ## Open
 
