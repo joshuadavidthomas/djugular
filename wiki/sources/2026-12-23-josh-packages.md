@@ -5,4 +5,4 @@
 
 ## What Josh decided
 
-- **djugular takes in the third-party packages "everyone always uses anyway",** as the [Plain framework](2026-12-23-plain-framework.md) did. Which ones, and in what order, is open. [Packages](../packages.md)
+- **djugular takes in the third-party packages "everyone always uses anyway",** as the [Plain framework](2026-12-23-plain-framework.md) did. Josh picked [the first ones](2026-12-23-josh-packages-picked.md) later that day. [Packages](../packages.md)

@@ -17,9 +17,10 @@ Everything unanswered across the project, and every contradiction, by area, with
 
 ## Packages
 
-- **Which packages to bring in,** and in what order. Proposed: JSON APIs matter most, and CORS, schedules and htmx are small. → [Packages](packages.md#open)
+- **The order of [the first group](packages.md#first),** and whether the first version has any of it. Proposed: serialization, then JSON APIs, with CORS, schedules and htmx whenever, because they're small. → [Packages](packages.md#open)
 - **In the box, or beside it.** → [Packages](packages.md#open)
-- **A name for JSON APIs.** → [Packages](packages.md#open)
+- **Where checking lives:** in intake, or in a part of its own that forms and APIs share. Proposed: its own. → [Packages](packages.md#open)
+- **A name for JSON APIs,** and for the checking if it's a part of its own. → [Packages](packages.md#open)
 - **CSP is missing from the docs,** and Django has it built in since 6.0. → [Packages](packages.md#open)
 
 ## templatelet

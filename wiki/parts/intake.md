@@ -17,5 +17,6 @@ An agent's proposals, from [two models' advice](../sources/2026-12-23-model-advi
 
 ## Open
 
+- **Sharing its checks with JSON APIs:** lengths, ranges and kinds of text are the same for both. Proposed: [a part of their own](../packages.md#serialization-and-checking) that intake uses.
 - **A name in the form that isn't in the model:** nothing connects the two structs until the program runs. Should `check` report it?
 - **Formsets:** the admin needs rows of forms for its inlines, and the docs don't offer them to anyone else.

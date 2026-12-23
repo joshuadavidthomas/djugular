@@ -1,6 +1,6 @@
 # Packages
 
-Django packages that nearly everybody installs, and so should come with djugular. Josh asked for [the list](sources/2026-12-23-josh-packages.md). What's on it, and the order, are an agent's proposals. Usage figures are from [two surveys and PyPI](raw/2026-12-23-django-package-use.md).
+Django packages that nearly everybody installs, and so should come with djugular. Josh asked for [the list](sources/2026-12-23-josh-packages.md) and agreed to [what comes first](sources/2026-12-23-josh-packages-picked.md). The rest is an agent's proposals. Usage figures are from [two surveys and PyPI](raw/2026-12-23-django-package-use.md).
 
 ## How Plain got there
 
@@ -16,20 +16,21 @@ By something in djugular's docs, or by Blood:
 |---|---|
 | django-debug-toolbar, django-silk | [vitals](parts/vitals.md) |
 | factory_boy, model-bakery | [specimens](parts/specimens.md) |
-| Celery, django-tasks, for queueing | [drip](../docs/drip.md), though not [on a schedule](#proposed-first) |
+| Celery, django-tasks, for queueing | [drip](../docs/drip.md), though not [on a schedule](#first) |
 | django-redis | [`djugular.cache.Redis`](../docs/cache.md) |
 | dj-database-url, django-environ | `hemorm.Postgres(url)` and [`djugular.env`](../docs/project.md) |
 | django-template-partials | `{% partialdef %}`, one of [Django's own tags](parts/templatelet.md) since 6.0 |
 | pytest-django | `blood test`, with [`djugular.testing`](../docs/testing.md) |
 | django-stubs | The compiler |
 
-## Proposed first
+## First
 
-Things most sites need, that djugular has no answer for:
+Things most sites need, that djugular has no answer for. Josh [agreed to these](sources/2026-12-23-josh-packages-picked.md) and added serialization. The reasons and the sizes are the agent's:
 
 | What | Packages | Why | What it takes |
 |---|---|---|---|
-| **JSON APIs** | djangorestframework, django-ninja, drf-spectacular, django-filter | The favorite package in both surveys. 73% build APIs with REST framework and 17% with Ninja | The biggest of these. Closer to Ninja: a struct for what comes in and one for what goes out, like [intake](parts/intake.md). Blood's `http` can already write an OpenAPI document |
+| **JSON APIs** | djangorestframework, django-ninja, drf-spectacular, django-filter | The favorite package in both surveys. 73% build APIs with REST framework and 17% with Ninja | The biggest of these. Closer to Ninja: a struct for what comes in and one for what goes out, like [intake](parts/intake.md). Blood's `http` can write an OpenAPI document of the routes, but [not of what goes in and out](raw/2026-12-23-serialization-probe.md#blood-0019) |
+| **Serialization and checking** | pydantic, and REST framework's serializers | Josh's addition. JSON APIs stand on it, and settings, webhooks and other services' answers need it too | Medium. [More below](#serialization-and-checking) |
 | **CORS** | django-cors-headers | First, at 52%, when people were asked what belongs in Django | Small. A few settings, and Blood's `http` does the rest |
 | **Serving static files** | whitenoise | 28% wanted it in Django, and 31% use it in production | Small to medium. The docs send people to nginx or a CDN, which is odd for a program that's otherwise one file |
 | **Social login, email confirmation and two-factor** | django-allauth, django-otp | Second favorite in 2026 | Large, and it adds to [cryptography nobody has audited](blood.md#before-relying-on-it) |
@@ -37,7 +38,19 @@ Things most sites need, that djugular has no answer for:
 | **Tasks on a schedule** | django-celery-beat | Most sites end up with something to run every night, and drip only runs what a view queues | Small, on top of drip. Blood has a `schedule` package |
 | **htmx** | django-htmx | From 5% to 34% of people in five years | Small: `djugular.Request.htmx()`, and rendering one partial of a template |
 
-CORS, schedules and htmx are small, and none of them has to wait for the others. JSON APIs matter most.
+CORS, schedules and htmx are small, and none of them has to wait for the others. JSON APIs matter most, and need serialization first.
+
+### Serialization and checking
+
+Blood does the first half: `@derive(std.Json)` turns a struct into JSON and back, and checks the types. Three things are missing next to pydantic ([both compared](raw/2026-12-23-serialization-probe.md)):
+
+- **Rules on a field,** such as a length, a range or an email address.
+- **Every error at once, each with its place.** Blood stops at the first, and calls it `number` where `bed.number` was wrong. An API has to tell people everything that's wrong with what they sent.
+- **A schema,** so the OpenAPI document can say what a body looks like.
+
+intake's docs already have the first two for forms: `max_length`, `kind: .Email`, and errors by field. An agent proposes one set of rules under both, so a length means the same in a form and in an API, and only the way in differs: a posted form or JSON. On the way out, a struct lists the fields to show, as a form's struct lists the ones to fill in. A new field on a model is then never published by accident.
+
+Django's own serializers are something else. They move rows between databases, for `dumpdata` and `loaddata`, and Django's docs say not to use them for an API.
 
 ## Maybe later
 
@@ -57,11 +70,12 @@ Common, but not something everybody needs:
 
 ## Licenses
 
-Every package named under "Proposed first" is BSD, MIT or [in the public domain](raw/2026-12-23-django-package-use.md#licenses). A port that copies text, templates or test cases has to keep the package's copyright notice, as [LICENSE-django](../LICENSE-django) does for Django.
+Every package named under "First" is BSD, MIT or [in the public domain](raw/2026-12-23-django-package-use.md#licenses), pydantic included. A port that copies text, templates or test cases has to keep the package's copyright notice, as [LICENSE-django](../LICENSE-django) does for Django.
 
 ## Open
 
-- **Which ones, and in what order.** The first version may not need any.
+- **In what order,** and whether the first version has any of them.
+- **Where the checking lives:** in intake, with APIs using it, or in a part of its own that intake uses too. Proposed: a part of its own, because reading JSON shouldn't bring in forms and their HTML.
 - **In the box, or beside it:** part of djugular, or packages of their own that djugular's makers keep up, as Plain does.
-- **Names:** JSON APIs are big enough for one. [The test](what-djugular-is.md#open) is whether it describes the job.
+- **Names:** JSON APIs are big enough for one, and so is the checking if it's a part of its own. [The test](what-djugular-is.md#open) is whether it describes the job.
 - **CSP isn't a package any more.** Django 6.0 has it built in, and [the middleware docs](../docs/middleware.md#security-headers) don't mention it. That's a gap in the port itself.
