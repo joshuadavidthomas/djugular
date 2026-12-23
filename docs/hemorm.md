@@ -74,7 +74,7 @@ These go above the struct, and do the job of Django's `class Meta`:
 | `table` | The table's name |
 | `unique_together` | Fields that are unique as a set, such as `"reporter,slug"` |
 | `plural` | The model's name for more than one |
-| `hooks` | Run [`before_save`](#tidy-a-row-before-its-saved) |
+| `hooks` | Run [`before_save`](#before-a-row-is-saved) |
 
 A name that isn't one of the model's fields doesn't compile.
 
@@ -138,9 +138,9 @@ let (weapon, created) = Weapon.objects()
     .get_or_create(Weapon { name: "rope" })?
 ```
 
-### Tidy a row before it's saved
+### Before a row is saved
 
-With `hooks: true`, hemorm calls your `before_save` each time it saves a row, whether that's from `create`, `save` or the admin:
+With `hooks: true`, hemorm calls your `before_save` each time it saves a row, whether that's from `create`, `save` or the admin. It can tidy the row, or refuse it:
 
 ```blood
 @derive(hemorm.Model)
@@ -148,14 +148,19 @@ With `hooks: true`, hemorm calls your `before_save` each time it saves a row, wh
 pub struct Cabin { id: i64 = 0, name: str, slug: str = "" }
 
 impl hemorm.Hooks for Cabin {
-    fn before_save(mut row: Self) {
+    fn before_save(mut row: Self) fails { hemorm.Error } {
         row.name = row.name.trim().clone()
+        if row.name.is_empty() { fail hemorm.Error.Refused { message: "A cabin needs a name." } }
         if row.slug.is_empty() { row.slug = row.name.lower().replace(" ", "-") }
     }
 }
 ```
 
-It can change the row and nothing else. For anything that needs the database, mail or the person asking, [put a layer around the database](#rules-for-every-query).
+A new row's `id` is still 0. If `before_save` refuses one row of a `bulk_create`, none are saved. It doesn't run for [`update`](#change-many-rows), which never loads the rows.
+
+To tell somebody what they typed wrong, use [a form](intake.md). This is for what has to be true however the row got here.
+
+`before_save` only has the row. There's no `after_save`, because what you'd do there needs the database, a queue or mail, and that's a job for [a layer](#do-something-after-a-save).
 
 ## Query
 
@@ -388,23 +393,46 @@ Around the admin, it's what `get_queryset` does in Django. `Refused` is a 403.
 
 ### Do something after a save
 
+Run the query, then look at the answer. `created` gives you the rows it added, with their ids:
+
 ```blood
 pub layer Alarm(): hemorm.Db needs { hemorm.Db, djugular.drip.Queue } {
     fn run(query: hemorm.Query) -> hemorm.Answer fails { hemorm.Error } {
-        let answer = hemorm.Db.run(query)?
-        if query.is_for(Incident.model()) && query.kind == .Insert {
-            let _ = try djugular.drip.enqueue(Task.BuryTheRest)
-        }
-        answer
+        if !query.is_for(Incident.model()) || query.kind != .Insert { return hemorm.Db.run(query)? }
+        hemorm.atomic(|| {
+            let answer = hemorm.Db.run(query)?
+            let filed: Vec<Incident> = answer.created()?
+            for incident in filed {
+                try { djugular.drip.enqueue(Task.SoundTheAlarm { incident_id: incident.id })? } catch {
+                    _ => fail hemorm.Error.DatabaseError { message: "couldn't queue the alarm" }
+                }
+            }
+            answer
+        })?
     }
 }
 ```
 
-Your views don't change, because they still only need `hemorm.Db`. Only `main` knows what else happens.
+`atomic` saves the incident and queues the alarm, or does neither. Your views don't change, because they still only need `hemorm.Db`. Only `main` knows what else happens.
 
-**Queue a task,** rather than sending mail from the layer. If the transaction fails, the row is gone and so is the task, but mail can't be taken back.
+`answer.saved()?` also gives you the rows that `save` changed. Neither includes the rows of an [`update`](#change-many-rows), which the database changes without sending back.
 
-To see the rows a query is about to change, call `hemorm.matching(query)?` before you run it. A layer's own queries go to the layers inside it, so it never calls itself.
+**Queue a task,** rather than sending mail from the layer. A save isn't final until the whole transaction is. If that fails later, the row and the task both go, but mail can't be taken back.
+
+A layer's own queries go to the layers inside it, so it never sets itself off.
+
+### Coming from Django's signals
+
+| Django | djugular |
+|---|---|
+| `pre_save`, or overriding `save()` | [`before_save`](#before-a-row-is-saved) for the row itself. In a layer, `query.new_rows()?` before you run the query |
+| `post_save` with `created=True` | `answer.created()?` in a layer |
+| `post_save` | `answer.saved()?` in a layer |
+| `pre_delete`, `post_delete` | `hemorm.matching(query)?` in a layer, before you run the query. Keep the rows if you need them afterwards |
+| `m2m_changed` | Nothing yet |
+| `transaction.on_commit` | Queue [a task](drip.md) inside the transaction |
+
+Unlike signals, `created` includes the rows of a `bulk_create`.
 
 ## Write SQL
 

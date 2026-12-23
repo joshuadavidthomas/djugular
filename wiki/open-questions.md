@@ -34,6 +34,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 
 ## hemorm
 
+- **`m2m_changed`:** how a layer could tell which rows a many-to-many change was about. → [hemorm](parts/hemorm.md#open)
 - **A forgotten rule:** an app mounted without its row layer shows everything. → [hemorm](parts/hemorm.md#open)
 - **What row layers cost** on a busy page. → [hemorm](parts/hemorm.md#open)
 - **More than one connection,** and who a transaction belongs to then. → [hemorm](parts/hemorm.md#open)

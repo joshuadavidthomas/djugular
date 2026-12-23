@@ -36,10 +36,13 @@ Django models get their behavior from `models.Model`, mixins and abstract classe
 |---|---|
 | Methods every model has | The derive |
 | Shared fields | [A struct you include](../../docs/hemorm.md#share-fields-between-models), with its fields in the same table |
-| Tidying a row before it's saved | [`before_save`](../../docs/hemorm.md#tidy-a-row-before-its-saved), which can only change the row |
+| Tidying a row before it's saved, or refusing it | [`before_save`](../../docs/hemorm.md#before-a-row-is-saved), which only has the row |
+| Doing something after a save | [A layer](../../docs/hemorm.md#do-something-after-a-save) that reads `answer.created()` or `answer.saved()` |
 | Anything that needs the database, mail or who's asking | [A layer around `hemorm.Db`](../../docs/hemorm.md#rules-for-every-query) |
 
-The last one asks things of hemorm:
+**There's no `after_save`.** Josh [agreed to the split](../sources/2026-12-23-josh-save-hooks.md): what a model's hook can do ends where a service begins, because [a trait's function can't use one](../blood.md#what-works-differently-from-python), and everything people do after a save needs one.
+
+Layers ask things of hemorm:
 
 - **Everything goes through one function,** `run(query)`. With one for reads and another for writes, a rule could cover one and miss the other.
 - **A query stays data until the innermost layer,** so that layers can read it and add to it. The layers of Blood's own `sql` see only finished SQL.
@@ -54,6 +57,7 @@ The last one asks things of hemorm:
 
 ## Open
 
+- **`m2m_changed`:** a layer sees a many-to-many change, but nothing tells it which two rows it was about.
 - **A rule that was forgotten:** an app mounted without its layer shows everything, and nothing complains. Could `check` list which apps have which rules, or could a model say it needs one?
 - **What rules cost:** nobody has measured a stack of layers on a busy page.
 - **More than one connection,** for a program with several tasks. Who a transaction belongs to has to be settled first.

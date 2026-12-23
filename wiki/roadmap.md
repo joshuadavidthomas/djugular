@@ -59,6 +59,7 @@ Josh put it before Inertia ([source](sources/2026-12-23-josh-http-next.md)):
 - [x] The derive: fields, options, included structs, choices and hooks.
 - [x] Queries, relations, transactions and layers, on SQLite and in memory.
 - [x] PostgreSQL.
+- [x] `before_save` that can refuse, and `created` and `saved` for layers.
 - [x] `get_object_or_404`, `paginate`, and models in templates.
 - [x] Move [the example site](../src/camp) onto a database.
 - [ ] Dates, decimals, JSON and UUIDs, once the docs say [what they are in Blood](parts/hemorm.md#open).

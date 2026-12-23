@@ -37,7 +37,12 @@ pub struct Rumor {
     weight: f64 = 0.5
     @Model(include: true) stamps: Stamps = Stamps {}
 }
-impl Hooks for Rumor { fn before_save(mut row: Self) { row.text = row.text.trim().clone() } }
+impl Hooks for Rumor {
+    fn before_save(mut row: Self) fails { Error } {
+        row.text = row.text.trim().clone()
+        if row.text.is_empty() { fail Error.Refused { message: "nobody said anything" } }
+    }
+}
 
 fn tables() needs { Db } fails { Error } { create_tables([Counselor.model(), Weapon.model(), Incident.model(), Rumor.model()])? }
 
@@ -321,6 +326,61 @@ fn a_layer_hides_rows_wherever_they_re_used() needs { Db } fails { Error } {
 }
 test "a layer hides rows wherever they're used" { provide { Memory } { a_layer_hides_rows_wherever_they_re_used()? } }
 
+fn refused() needs { Db } fails { Error } {
+    tables()?
+    let why = try { let _ = Rumor.objects().create(Rumor { text: "  " })?; "" } catch { Error.Refused { message } => message, e => fail e }
+    same(why, "nobody said anything")
+    let kept = Rumor.objects().create(Rumor { text: "x" })?
+    kept.text = " "
+    let again = try { kept.save()?; "" } catch { Error.Refused { message } => message, e => fail e }
+    same(again, "nobody said anything")
+    // One bad row stops them all.
+    let many = try { let _ = Rumor.objects().bulk_create([Rumor { text: "y" }, Rumor { text: "" }])?; "" } catch { Error.Refused { message } => message, e => fail e }
+    same(many, "nobody said anything")
+    let left = std.text.join(Rumor.objects().values_list { r => r.text }?, ",")
+    same(left, "x")
+}
+test "a hook refuses a row" { provide { Memory } { refused()? } }
+
+/// Writes down each rumor that's saved, as a weapon, and refuses one about `jason`.
+layer Overheard(): Db needs { Db } {
+    fn run(query: Query) -> Answer fails { Error } {
+        if !query.is_for(Rumor.model()) || query.kind == .Select { return Db.run(query)? }
+        atomic(|| {
+            let answer = Db.run(query)?
+            let made: Vec<Rumor> = answer.created()?
+            let saved: Vec<Rumor> = answer.saved()?
+            let others: Vec<Counselor> = answer.saved()?
+            for r in saved {
+                let _ = Weapon.objects().create(Weapon { name: "${r.id} ${r.text} ${made.len()}/${saved.len()}/${others.len()}" })?
+                if r.text == "jason" { fail Error.Refused { message: "don't say it" } }
+            }
+            answer
+        })?
+    }
+}
+
+fn heard() needs { Db } fails { Error } {
+    tables()?
+    provide { Overheard() } {
+        let first = Rumor.objects().create(Rumor { text: " a " })?
+        first.text = "b"
+        first.save()?
+        let _ = Rumor.objects().bulk_create([Rumor { text: "c" }, Rumor { text: "d" }])?
+        // The rows that `update` changes don't come back, and neither do the ones that go.
+        let _ = Rumor.objects().filter { r => r.text.eq("c") }.update { r => [r.weight.set(1.0)] }?
+        let _ = Rumor.objects().filter { r => r.text.eq("c") }.delete()?
+        // What the layer refuses takes the row, and what the layer did, with it.
+        let why = try { let _ = Rumor.objects().create(Rumor { text: "jason" })?; "" } catch { Error.Refused { message } => message, e => fail e }
+        same(why, "don't say it")
+        let log = std.text.join(Weapon.objects().order_by { w => [w.id.asc()] }.values_list { w => w.name }?, ",")
+        same(log, "1 a 1/1/0,1 b 0/1/0,2 c 2/2/0,3 d 2/2/0")
+        let left = std.text.join(Rumor.objects().order_by { r => [r.id.asc()] }.values_list { r => r.text }?, ",")
+        same(left, "b,d")
+    }
+}
+test "a layer does something after a save" { provide { Memory } { heard()? } }
+
 /// Hides one weapon, and every incident without a scream.
 layer Hushed(): Db needs { Db } {
     fn run(query: Query) -> Answer fails { Error } {
@@ -440,6 +500,10 @@ test "PostgreSQL agrees" {
         provide { Postgres(url) } {
             fresh()?
             try { a_row_comes_back_as_it_went_in()? } catch { e => assert "a_row_comes_back_as_it_went_in: $e" == "" }
+            fresh()?
+            try { refused()? } catch { e => assert "refused: $e" == "" }
+            fresh()?
+            try { heard()? } catch { e => assert "heard: $e" == "" }
             fresh()?
             try { reaches()? } catch { e => assert "reaches: $e" == "" }
             fresh()?
