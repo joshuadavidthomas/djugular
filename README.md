@@ -4,7 +4,7 @@ An arteries included web framework written in [Blood](https://blood-lang.org).
 
 ## License
 
-djugluar is licensed under the MIT License. See the [LICENSE](./LICENSE) file for more information.
+djugular is licensed under the MIT License. See the [LICENSE](./LICENSE) file for more information.
 
 ---
 
