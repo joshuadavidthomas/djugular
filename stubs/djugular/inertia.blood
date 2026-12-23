@@ -1,0 +1,211 @@
+namespace djugular
+
+pub bundle Inertia = { djugular.inertia.Config.Empty, djugular.inertia.NoShared }
+
+namespace djugular.inertia
+
+pub struct Settings { pub layout: str, pub version: Option<str> = .None, pub encrypt_history: bool = false, pub ssr: Option<str> = .None }
+pub service Setup { fn layout() -> str; fn version() -> str }
+pub layer Config(move settings: Settings): Setup { fn layout() -> str { settings.layout.clone() } fn version() -> str { settings.version.clone() ?? "1.0" } }
+pub layer Config.Empty: Setup { fn layout() -> str { "" } fn version() -> str { "" } }
+/// Props every page gets. Like context processors, a later layer can add to the one before it.
+pub service Shared default NoShared { fn props(request: djugular.Incoming) -> Vec<Sent> fails { hemorm.Error } }
+pub layer NoShared: Shared { fn props(_request: djugular.Incoming) -> Vec<Sent> fails { hemorm.Error } { [] } }
+
+pub struct PageAttrs {
+    // on the page
+    pub component: str = "", pub shared: bool = false, pub encrypt_history: bool = false
+    // when a prop is sent
+    pub optional: bool = false, pub defer: bool = false, pub always: bool = false, pub group: str = "", pub rescue: bool = false
+    // how it joins what the browser has
+    pub merge: bool = false, pub prepend: bool = false, pub deep_merge: bool = false, pub at: str = "", pub match_on: str = ""
+    // how long the browser keeps it
+    pub once: bool = false, pub key: str = "", pub expires_in: i64 = 0
+}
+/// A prop that's worked out only when it's sent.
+pub struct Prop<T> { priv value: Option<T> = .None }
+/// Knows whether the browser wants one prop of one page.
+pub struct Loader<T> { priv component: str, priv name: str, priv when: str }
+/// One prop as JSON, or nothing if it isn't being sent.
+pub struct Sent { pub name: str, pub json: Option<str> }
+pub struct PageInfo { pub component: str, pub typescript: str }
+
+@deriver(derive_page, attrs: PageAttrs, outputs: ["default", "struct {T}.Props", "fn {T}.props", "fn {T}.page"], uses: [Loader, loader, now, later, PageInfo])
+pub trait Page { fn component() -> str
+ fn sent(p: Self) -> Vec<Sent> }
+
+pub fn loader<T>(component: str, name: str, when: str) -> Loader<T> { Loader { component: component.clone(), name: name.clone(), when: when.clone() } }
+pub fn now<T: std.Json>(name: str, value: T) -> Sent { Sent { name: name.clone(), json: .Some(std.json.encode(value)) } }
+pub fn later<T: std.Json>(name: str, prop: Prop<T>) -> Sent { Sent { name: name.clone(), json: match prop.value { .Some(value) => .Some(std.json.encode(value)), .None => .None } } }
+
+/// What Inertia says about a request, for `djugular.Request.inertia()`.
+pub struct Details {
+    pub version: Option<str>, pub partial_component: Option<str>, pub partial_data: Option<Vec<str>>, pub partial_except: Option<Vec<str>>
+    pub reset: Vec<str>, pub except_once_props: Vec<str>, pub merge_intent: str, pub prefetch: bool
+}
+/// Whether this asks for some of a page's props.
+pub fn Details.is_partial(d: Details, page: PageInfo) -> bool { d.partial_component == .Some(page.component.clone()) }
+
+pub struct LoadOptions { pub fresh: bool = false }
+/// Runs `make` only if this prop is being sent.
+pub fn Loader.load<T>(l: Loader<T>, make: || -> T fails E, options: LoadOptions = LoadOptions {}) -> Prop<T> needs { djugular.Request } fails E {
+    if !wanted(l.component, l.name, l.when) && !options.fresh { return Prop {} }
+    Prop { value: .Some(make()?) }
+}
+priv fn wanted(component: str, name: str, when: str) -> bool needs { djugular.Request } {
+    if djugular.Request.header("X-Inertia-Partial-Component") != .Some(component.clone()) { return when != "optional" && when != "defer" }
+    if listed(djugular.Request.header("X-Inertia-Partial-Except") ?? "", name) { return false }
+    match djugular.Request.header("X-Inertia-Partial-Data") { .Some(only) => listed(only, name), .None => true }
+}
+priv fn listed(names: str, name: str) -> bool { for n in names.split(",") { if n.trim() == name { return true } }; false }
+
+pub struct RenderOptions { pub layout: str = "", pub layout_data: Vec<templatelet.Entry> = [], pub status: u16 = 200, pub encrypt_history: Option<bool> = .None }
+pub fn render<P: Page>(page: P, options: RenderOptions = RenderOptions {}) -> http.Response needs { djugular.Web, djugular.Inertia } fails { djugular.Error, hemorm.Error } {
+    let props = Shared.props(djugular.Incoming {})?
+    for p in Page.sent(page) { props.push(p.clone()) }
+    let fields = ["\"${p.name}\":${p.json ?? "null"}" for p in props if p.json is .Some(_)]
+    http.Response.text(options.status, "{\"component\":\"${Page.component<P>()}\",\"props\":{${std.text.join(fields, ",")}}}").with_header("X-Layout", "${Setup.layout()} ${Setup.version()}")
+}
+pub fn props<P: Page>(page: P) -> Vec<Sent> { Page.sent(page) }
+
+/// Sends a form's errors with the next page.
+pub fn set_errors<T>(form: intake.Bound<T>) needs { djugular.Request } fails { hemorm.Error } { djugular.session.set("errors", "${form.errors().len()}")? }
+/// Makes the browser forget the pages it kept, once the next page shows.
+pub fn clear_history() needs { djugular.Request } fails { hemorm.Error } { djugular.session.set("history", "clear")? }
+pub fn location(url: str) -> http.Response needs { djugular.Request } { if djugular.Request.inertia() is .None { djugular.redirect(url) } else { http.Response.status(409).with_header("X-Inertia-Location", url) } }
+
+/// A page of rows that `<InfiniteScroll>` adds to.
+@derive(std.Json)
+pub struct Scroll<T> { pub data: Vec<T>, pub current_page: u64, pub next_page: Option<u64> = .None }
+@inline
+pub fn scroll<M, T>(page: djugular.Page<M>, show: |M| -> T) -> Scroll<T> { Scroll { data: [show(m) for m in page.object_list], current_page: page.number } }
+
+/// Shows errors as a page of your own.
+pub layer ErrorPage(component: str): http.App needs { http.App, djugular.Inertia } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { http.App.handle(mut req).with_header("X-Error-Page", "$component ${Setup.layout()}") }
+}
+
+priv fn method(name: str, return_type: std.meta.Ty, body: std.meta.Expr) -> std.meta.Item {
+    std.meta.Item.Fn { name: name.clone(), params: [], return_type, needs: [], overflow: .Default, body }
+}
+@budget(max_steps: 1000000)
+pub fn derive_page(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { page_plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+priv fn path_of(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    if s.types[ty.id] is .Named { def, .. } {
+        let info = std.meta.def_info(s, def)
+        return if info.generic_path != "" { info.generic_path.clone() } else { info.path.clone() }
+    }
+    ""
+}
+priv fn arguments(s: std.meta.Schema, ty: std.meta.Ty) -> Vec<std.meta.Ty> {
+    match s.types[ty.id] { .Named { def, args } => if args.len() > 0 { args.clone() } else { std.meta.def_info(s, def).type_args.clone() }, _ => [] }
+}
+/// `T` for a `Vec<T>`.
+priv fn inside(s: std.meta.Schema, ty: std.meta.Ty) -> std.meta.Ty { let args = arguments(s, ty); if args.len() == 1 { args[0] } else { ty } }
+/// The TypeScript for a type. `params` is what stands for `T` inside a `Scroll<T>`.
+priv fn typescript(s: std.meta.Schema, ty: std.meta.Ty, params: Vec<std.meta.Ty>, field: str) -> str fails { std.meta.Refused } {
+    match s.types[ty.id] {
+        .Str => "string"
+        .Bool => "boolean"
+        .Scalar { .. } => "number"
+        .Param { index } if index.to_u64() < params.len() => typescript(s, params[index.to_u64()], [], field)?
+        .Named { def, .. } => {
+            let path = path_of(s, ty)
+            if path == "std.Option" { return "${typescript(s, inside(s, ty), params, field)?} | null" }
+            if path == "std.Vec" { return "Array<${typescript(s, inside(s, ty), params, field)?}>" }
+            match std.meta.def_info(s, def).shape {
+                .Struct { fields, .. } => {
+                    let parts: Vec<str> = []
+                    let inner = arguments(s, ty)
+                    for f in fields { parts.push("${f.name}: ${typescript(s, f.ty, inner, f.name)?}") }
+                    "{ ${std.text.join(parts, "; ")} }"
+                }
+                .Enum { variants, .. } => std.text.join(["'${v.name}'" for v in variants], " | ")
+                _ => fail std.meta.Refused { field: field.clone(), reason: "a page can't send a `$path`" }
+            }
+        }
+        _ => fail std.meta.Refused { field: field.clone(), reason: "a page can't send this" }
+    }
+}
+/// Refuses options that would do nothing, and says when a prop is sent.
+priv fn check_options(s: std.meta.Schema, f: std.meta.Field, is_prop: bool) -> str fails { std.meta.Refused } {
+    let a = f.attrs
+    let optional = std.meta.attr_bool(a, "optional")?
+    let defer_ = std.meta.attr_bool(a, "defer")?
+    let always = std.meta.attr_bool(a, "always")?
+    let once = std.meta.attr_bool(a, "once")?
+    let merge = std.meta.attr_bool(a, "merge")?
+    let prepend = std.meta.attr_bool(a, "prepend")?
+    let deep = std.meta.attr_bool(a, "deep_merge")?
+    let ty = if is_prop { inside(s, f.ty) } else { f.ty }
+    let scrolls = path_of(s, ty) == "djugular.inertia.Scroll"
+    let wrong = if (optional && defer_) || (optional && always) || (defer_ && always) { "use only one of `optional`, `defer` and `always`" }
+        else if !is_prop && (optional || defer_ || once) { "`optional`, `defer` and `once` need a `djugular.inertia.Prop<..>`" }
+        else if !defer_ && std.meta.has_attr(a, "group")? { "`group` needs `defer: true`" }
+        else if !defer_ && std.meta.attr_bool(a, "rescue")? { "`rescue` needs `defer: true`" }
+        else if merge && prepend { "use only one of `merge` and `prepend`" }
+        else if deep && (merge || prepend) { "`deep_merge` can't be used with `merge` or `prepend`" }
+        else if scrolls && (prepend || deep) { "a `Scroll` can't be used with `prepend` or `deep_merge`" }
+        else if std.meta.has_attr(a, "at")? && !merge && !prepend { "`at` needs `merge: true` or `prepend: true`" }
+        else if std.meta.has_attr(a, "match_on")? && !merge && !prepend && !deep && !scrolls { "`match_on` needs `merge`, `prepend`, `deep_merge` or a `Scroll`" }
+        else if !once && (std.meta.has_attr(a, "key")? || std.meta.has_attr(a, "expires_in")?) { "`key` and `expires_in` need `once: true`" }
+        else { "" }
+    if wrong != "" { fail std.meta.Refused { field: f.name.clone(), reason: wrong } }
+    if optional { "optional" } else if defer_ { "defer" } else if always { "always" } else { "" }
+}
+priv fn page_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields: Vec<std.meta.Field> = match info.shape {
+        .Struct { fields, .. } => fields
+        _ => fail std.meta.Refused { field: "", reason: "derive djugular.inertia.Page on a struct" }
+    }
+    let on_page = std.meta.def_attrs(s, s.target)
+    let component = std.meta.attr_str(on_page, "component", "")?
+    if component == "" && !std.meta.attr_bool(on_page, "shared")? { fail std.meta.Refused { field: "", reason: "a page needs `@djugular.inertia.Page(component: \"..\")`" } }
+    let loader_def = std.meta.declared_use(s, "djugular.inertia.Loader")?
+    let loader_fn = std.meta.declared_use(s, "djugular.inertia.loader")?
+    let now_fn = std.meta.declared_use(s, "djugular.inertia.now")?
+    let later_fn = std.meta.declared_use(s, "djugular.inertia.later")?
+    let info_def = std.meta.declared_use(s, "djugular.inertia.PageInfo")?
+    let b = std.meta.builder(s)
+    let me = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+    let handles = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 0 })
+    let handles_def = std.meta.emitted_def(0)
+    let info_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: info_def, args: [] })
+    let page = std.meta.param(mut b, 0)
+    let loaders: Vec<std.meta.StructField> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    let sent: Vec<std.meta.Expr> = []
+    let types: Vec<str> = []
+    for f in fields {
+        let name = f.name
+        let is_prop = path_of(s, f.ty) == "djugular.inertia.Prop"
+        let when = check_options(s, f, is_prop)?
+        if is_prop {
+            let inner = inside(s, f.ty)
+            loaders.push(std.meta.StructField { name: name.clone(), ty: std.meta.push_ty(mut b, std.meta.TyNode.Named { def: loader_def, args: [inner] }) })
+            inits.push(std.meta.FieldInit { name: name.clone(), value: quote { $(loader_fn)::<$(inner)>($component, $name, $when) } })
+            sent.push(quote { $(later_fn)::<$(inner)>($name, $page.$(f.name)) })
+            let mark = if when == "optional" || when == "defer" { "?" } else { "" }
+            types.push("  $name$mark: ${typescript(s, inner, [], name)?}")
+        } else {
+            sent.push(quote { $(now_fn)::<$(f.ty)>($name, $page.$(f.name)) })
+            types.push("  $name: ${typescript(s, f.ty, [], name)?}")
+        }
+    }
+    let target = info.name
+    let types = "export type $target = {\n${std.text.join(types, "\n")}\n}\n"
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Struct { name: "$target.Props", fields: loaders }
+        method("$target.props", handles, quote { $handles_def { ..$inits } })
+        method("$target.page", info_ty, quote { $(info_def) { component: $component, typescript: $types } })
+        std.meta.Item.Impl { trait_def: s.trait_def, self_type: me, fns: [
+            std.meta.ImplFn { name: "component", overflow: .Default, body: quote { $component } }
+            std.meta.ImplFn { name: "sent", overflow: .Default, body: quote { [..$sent] } }
+        ] }
+    ]
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}

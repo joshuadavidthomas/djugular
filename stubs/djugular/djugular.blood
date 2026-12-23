@@ -3,12 +3,13 @@ namespace djugular
 pub enum Error { NotFound, PermissionDenied, BadRequest, Answered { response: http.Response }, Broken { message: str } }
 
 // ── Settings ────────────────────────────────────────────────────────────────
-pub struct App { pub name: str, pub models: Vec<hemorm.ModelInfo> = [], pub migrations: Vec<bloodline.Migration> = [], pub admin: Vec<djugular.morgue.ModelAdmin> = [], pub library: Option<templatelet.Library> = .None, pub schedule: Vec<djugular.drip.Scheduled> = [] }
+pub struct App { pub name: str, pub models: Vec<hemorm.ModelInfo> = [], pub migrations: Vec<bloodline.Migration> = [], pub admin: Vec<djugular.morgue.ModelAdmin> = [], pub library: Option<templatelet.Library> = .None, pub schedule: Vec<djugular.drip.Scheduled> = [], pub pages: Vec<djugular.inertia.PageInfo> = [] }
 pub struct Settings {
     pub apps: Vec<App>, pub urls: http.ApiContract, pub secret_key: str
     pub debug: bool = false, pub allowed_hosts: Vec<str> = []
     pub static_url: str = "/static/", pub static_dirs: Vec<str> = ["static"], pub static_root: str = "staticfiles"
     pub media_url: str = "/media/"
+    pub vite_server: str = "http://localhost:5173", pub vite_build: str = "static/build"
     pub login_url: str = "/accounts/login/", pub login_redirect_url: str = "/"
     pub session_cookie_age: u64 = 1209600, pub x_frame_options: str = "DENY", pub ssl_redirect: bool = false, pub hsts_seconds: u64 = 0
     pub time_zone: str = "UTC", pub language: str = "en", pub languages: Vec<str> = ["en"], pub locale_dirs: Vec<str> = ["locale"]
@@ -33,10 +34,11 @@ pub fn derive_marker(s: std.meta.Schema) -> std.meta.DerivePlan {
     std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
 }
 /// What a program's `main` needs from the machine.
-pub bundle Host = { std.sys.Host, NoShared, djugular.drip.NoTasks }
+pub bundle Host = { std.sys.Host, NoShared, djugular.inertia.NoShared, djugular.drip.NoTasks }
 
 // ── Request ─────────────────────────────────────────────────────────────────
-pub struct Incoming { pub method: http.Method = http.Method.Get, pub path: str = "/", pub query: Vec<(str, str)> = [], pub post: Vec<(str, str)> = [], pub session: Option<str> = .None }
+pub struct Incoming { pub method: http.Method = http.Method.Get, pub path: str = "/", pub query: Vec<(str, str)> = [], pub post: Vec<(str, str)> = [], pub headers: Vec<(str, str)> = [], pub session: Option<str> = .None }
+pub fn Incoming.user(r: Incoming) -> Option<djugular.auth.User> needs { hemorm.Db } fails { hemorm.Error } { let _ = hemorm.ask("user")?; match r.session { .Some(name) => .Some(djugular.auth.User { id: 1, username: name.clone() }), .None => .None } }
 pub fn incoming<T>(r: http.At<T>) -> Incoming { let _ = r.route_id(); Incoming {} }
 pub struct Htmx { pub target: str, pub trigger: str, pub current_url: str, pub boosted: bool }
 pub service Request {
@@ -48,6 +50,7 @@ pub service Request {
     fn header(name: str) -> Option<str>
     fn cookie(name: str) -> Option<str>
     fn htmx() -> Option<Htmx>
+    fn inertia() -> Option<djugular.inertia.Details>
     fn file(name: str) -> Option<djugular.files.Upload>
     fn session_get(key: str) -> Option<str> fails { hemorm.Error }
     fn session_set(key: str, value: str) fails { hemorm.Error }
@@ -58,9 +61,10 @@ pub layer Request.Of(move r: Incoming): Request needs { hemorm.Db } {
     fn get(_name: str) -> Option<str> { .None }
     fn get_all(_name: str) -> Vec<str> { [] }
     fn post() -> Vec<(str, str)> { r.post.clone() }
-    fn header(_name: str) -> Option<str> { .None }
+    fn header(name: str) -> Option<str> { for h in r.headers { if h.0 == name { return .Some(h.1.clone()) } }; .None }
     fn cookie(_name: str) -> Option<str> { .None }
     fn htmx() -> Option<Htmx> { .None }
+    fn inertia() -> Option<djugular.inertia.Details> { .None }
     fn file(_name: str) -> Option<djugular.files.Upload> { .None }
     fn session_get(key: str) -> Option<str> fails { hemorm.Error } { let _ = hemorm.ask(key)?; if key == "user" { r.session.clone() } else { .None } }
     fn session_set(key: str, value: str) fails { hemorm.Error } { let _ = hemorm.ask("$key $value")? }
@@ -74,6 +78,7 @@ pub layer Request.Empty: Request {
     fn header(_name: str) -> Option<str> { .None }
     fn cookie(_name: str) -> Option<str> { .None }
     fn htmx() -> Option<Htmx> { .None }
+    fn inertia() -> Option<djugular.inertia.Details> { .None }
     fn file(_name: str) -> Option<djugular.files.Upload> { .None }
     fn session_get(_key: str) -> Option<str> fails { hemorm.Error } { .None }
     fn session_set(_key: str, _value: str) fails { hemorm.Error } { () }
@@ -92,7 +97,8 @@ pub fn render<C: templatelet.Context>(name: str, context: C) -> http.Response ne
     let html = try { templatelet.render(name, context)? } catch { _ => fail Error.Broken { message: "template" } }
     http.Response.text(200, html).with_content_type("text/html; charset=utf-8")
 }
-pub fn redirect(to: str) -> http.Response { http.Response.status(302).with_header("Location", to) }
+pub struct RedirectOptions { pub preserve_fragment: bool = false }
+pub fn redirect(to: str, options: RedirectOptions = RedirectOptions {}) -> http.Response { let _ = options.preserve_fragment; http.Response.status(302).with_header("Location", to) }
 pub fn json<T: std.Json>(value: T) -> http.Response { http.Response.text(200, std.json.encode(value)).with_content_type("application/json") }
 pub fn get_object_or_404<M: hemorm.Model, F>(q: hemorm.QuerySet<M, F>) -> M needs { hemorm.Db } fails { Error, hemorm.Error } {
     try { q.get()? } catch { hemorm.Error.DoesNotExist => fail Error.NotFound, _ => ? }
@@ -295,8 +301,34 @@ namespace djugular.testing
 pub fn get(path: str) -> djugular.Incoming { djugular.Incoming { path: path.clone() } }
 pub fn post(path: str, data: [(str, str)]) -> djugular.Incoming { djugular.Incoming { method: .Post, path: path.clone(), post: [(d.0.clone(), d.1.clone()) for d in data] } }
 pub fn djugular.Incoming.as_user(move r: djugular.Incoming, user: djugular.auth.User) -> djugular.Incoming { r.session = .Some(user.username.clone()); r }
+/// A visit from a page that's already up, instead of a first load.
+pub fn djugular.Incoming.inertia(move r: djugular.Incoming) -> djugular.Incoming { r.headers.push(("X-Inertia", "true")); r }
+/// Asks for some of a page's props, as `router.reload({ only: [..] })` does.
+pub fn djugular.Incoming.only(move r: djugular.Incoming, page: djugular.inertia.PageInfo, props: [str]) -> djugular.Incoming {
+    r.headers.push(("X-Inertia", "true"))
+    r.headers.push(("X-Inertia-Partial-Component", page.component.clone()))
+    r.headers.push(("X-Inertia-Partial-Data", std.text.join([p.clone() for p in props], ",")))
+    r
+}
+/// What an Inertia page was given. `data` is everything that was sent.
+pub struct InertiaPage { pub component: str, pub props: std.json.Value, pub url: str, pub version: str, pub data: std.json.Value }
+pub fn inertia(response: http.Response) -> InertiaPage fails { djugular.Error } {
+    let text = if response.body is .Text(t) { t.clone() } else { "" }
+    let data = try { std.json.Value.parse(text)? } catch { _ => fail djugular.Error.Broken { message: "that isn't an Inertia page" } }
+    InertiaPage { component: text_of(data, "component"), props: data.get("props") ?? std.json.Value.Null, url: text_of(data, "url"), version: text_of(data, "version"), data: data.clone() }
+}
+priv fn text_of(data: std.json.Value, name: str) -> str { (data.get(name) ?? std.json.Value.Null).as_str() ?? "" }
+/// A prop, or a part of one: `incident.title`.
+pub fn InertiaPage.prop(p: InertiaPage, path: str) -> Option<std.json.Value> {
+    let at = p.props.clone()
+    for name in path.split(".") { at = at.get_view(name)?.to_owned() }
+    .Some(at)
+}
+pub fn InertiaPage.text(p: InertiaPage, path: str) -> str { match p.prop(path) { .Some(v) => v.as_str() ?? v.encode(), .None => "" } }
 pub struct Client { priv user: Option<str> = .None }
 pub fn client() -> Client { Client {} }
+/// A client whose requests come from an Inertia page that is already up.
+pub fn inertia_client() -> Client { Client {} }
 pub fn Client.login(mut c: Client, user: djugular.auth.User) { c.user = .Some(user.username.clone()) }
 pub fn Client.get(c: Client, path: str) -> http.Response needs { http.App } { let _ = c.user is .None; http.call(.Get, path) }
 pub fn Client.post(c: Client, path: str, data: [(str, str)]) -> http.Response needs { http.App } { let _ = c.user is .None && data.len > 0; http.call(.Post, path) }

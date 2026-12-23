@@ -76,6 +76,8 @@ fn answers(move incident: Incident) -> Vec<http.Response> needs { djugular.Web }
 }
 ```
 
+For React, Vue or Svelte, `djugular.inertia.render` answers with [a component](inertia.md) instead of a template.
+
 `render` also gives the template `user`, `messages`, the CSRF token, and [anything your project adds](middleware.md#give-every-template-a-value).
 
 ## Stop early

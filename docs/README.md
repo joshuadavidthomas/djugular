@@ -13,6 +13,7 @@ New here? Start with [the tutorial](tutorial.md), and bring a flashlight. The ex
 - [Views](views.md): URLs, requests and responses
 - [JSON APIs](api.md)
 - [Templates](templatelet.md), with templatelet
+- [React, Vue and Svelte pages](inertia.md), with Inertia
 - [Forms](intake.md), with intake
 - [Testing](testing.md), and [sample rows](specimens.md), with specimens
 - [Debug toolbar](vitals.md), with vitals
@@ -52,6 +53,8 @@ Most of what you know carries over. This is what looks different, and why.
 | `request.user` | `djugular.auth.user()?` | It can query, so it's a call. |
 | `@login_required` | `djugular.auth.login_required()?` | Blood has no decorators. |
 | `render(request, "incident.html", {"incident": incident})` | `djugular.render("incident.html", IncidentDetail { incident })?` | Blood can't look up a field by name while running, so a template's context is a struct. |
+| [dj-inertiajs](https://github.com/joshuadavidthomas/dj-inertiajs)'s `render(request, "Incidents/Show", {..})` | `djugular.inertia.render(ShowIncident { .. })?` | The props are a struct, so TypeScript can know them too. |
+| Its `Prop(load, defer=True)` | `defer: true` on the field, and `.load(\|\| { .. })` in the view | Blood can't keep a function in a struct. Options that don't go together don't compile. |
 | `class IncidentForm(ModelForm)` | `@derive(intake.Form) struct IncidentForm` | |
 | `form.is_valid()` and `form.cleaned_data["title"]` | `match form.clean()` and `data.title` | You can't read the data without checking the form. |
 | `admin.site.register(Incident, IncidentAdmin)` | A `djugular.morgue.ModelAdmin` in the app's `admin` list | |

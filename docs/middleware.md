@@ -81,7 +81,7 @@ It works as in Django. Put the tag in every form that posts to your site:
 <form method="post">{% csrf_token %} ... </form>
 ```
 
-A `POST`, `PUT`, `PATCH` or `DELETE` without the right token is a 403. From JavaScript, send the token in an `X-CSRFToken` header.
+A `POST`, `PUT`, `PATCH` or `DELETE` without the right token is a 403. From JavaScript, send the token in an `X-CSRFToken` header. [Inertia](inertia.md#forms) sends it by itself.
 
 For something like a webhook, which can't send a token, name the path in `csrf_exempt` in the settings, and check the sender another way.
 

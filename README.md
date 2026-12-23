@@ -108,6 +108,7 @@ blood run -- runserver
 - **[intake](docs/intake.md)**, forms: made from a struct, with errors people can fix.
 - **[Views](docs/views.md)** and **[middleware](docs/middleware.md)**, on Blood's own HTTP server.
 - **[JSON APIs](docs/api.md)**: a struct in, a struct out, and every mistake pointed out at once.
+- **[React, Vue and Svelte](docs/inertia.md)**, through Inertia: a component where the template was, and no API to write.
 - **[Users, sessions and permissions](docs/auth.md)**, with login pages.
 - **[morgue](docs/morgue.md)**, the admin: built from your models, and staff only.
 - **[drip](docs/drip.md)**, background tasks: a little at a time, after the response.

@@ -56,6 +56,8 @@ test "strangers are sent to log in" {
 
 `client.login(user)` skips the login page. The client sends a CSRF token for you.
 
+For a React, Vue or Svelte page, [`djugular.testing.inertia`](inertia.md#test-it) reads its props.
+
 ## Fill the database
 
 When a test needs a row and doesn't care what's in it, use [a specimen](specimens.md):

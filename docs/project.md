@@ -70,6 +70,7 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `debug` | `false` | Show [the autopsy](views.md#stop-early) when a view fails, read templates again on every request, and serve static files |
 | `allowed_hosts` | `[]` | The names your site answers to |
 | `static_url`, `static_dirs`, `static_root` | `/static/`, `["static"]`, `staticfiles` | See [static files](#static-files) |
+| `vite_server`, `vite_build` | `http://localhost:5173`, `static/build` | See [Vite](#build-scripts-and-styles-with-vite) |
 | `login_url`, `login_redirect_url` | `/accounts/login/`, `/` | |
 | `session_cookie_age` | `1209600` | Two weeks, in seconds |
 | `x_frame_options`, `ssl_redirect`, `hsts_seconds` | `DENY`, `false`, `0` | See [security headers](middleware.md#security-headers) |
@@ -107,7 +108,7 @@ pub fn app() -> djugular.App {
 }
 ```
 
-It can also have a `library` of [template filters and tags](templatelet.md#write-a-filter). Its views are [mounted](views.md#mount-an-app) in the project's URLs. Each app's name goes in front of its tables, so it has to be unique.
+It can also have a `library` of [template filters and tags](templatelet.md#write-a-filter), and `pages` for [Inertia](inertia.md). Its views are [mounted](views.md#mount-an-app) in the project's URLs. Each app's name goes in front of its tables, so it has to be unique.
 
 ## Commands
 
@@ -122,6 +123,7 @@ It can also have a `library` of [template filters and tags](templatelet.md#write
 | `runworker` | Runs [background tasks](drip.md), and queues the ones on a schedule |
 | `flag` | Turns [a feature flag](flags.md) on or off |
 | `clearsessions` | Removes old sessions |
+| `typescript` | Writes [types for Inertia's pages](inertia.md#typescript) |
 | `makemessages`, `compilemessages` | See [translation](i18n.md) |
 | `sendtestemail` | Checks that [mail](email.md) works |
 
@@ -155,12 +157,36 @@ With `debug` on, djugular serves them from where they are. For your real site, `
 
 To use a CDN, set `static_url` to its address and have it fetch from your site.
 
+## Build scripts and styles with Vite
+
+Plain files in `static/` need no building. For TypeScript, React or Tailwind, use [Vite](https://vite.dev), and load what it builds with the same tags as django-vite:
+
+```html
+{% load vite %}
+{% vite_react_refresh %}
+{% vite_asset "frontend/app.tsx" %}
+```
+
+| Tag | What it writes |
+|---|---|
+| `{% vite_asset "frontend/app.tsx" %}` | The script, and the styles it imports |
+| `{% vite_asset_url "frontend/lake.jpg" %}` | Only the address, for a file one of your scripts imports |
+| `{% vite_react_refresh %}` | What React needs to update as you save. Leave it out if you don't use React |
+
+With `debug` on, they point at `vite_server`, Vite's own server, which you start with `npx vite`. Otherwise they point at what `npx vite build` put in `vite_build`, and djugular reads the names from Vite's `manifest.json` when it starts. There's no `{% vite_hmr_client %}`, because `vite_asset` includes it.
+
+Build before you run `collectstatic`. Vite has already put a hash in each name, so `collectstatic` leaves those names alone.
+
+If you have [a policy](middleware.md#content-security-policy) with `'nonce'`, the tags use it.
+
+[Inertia](inertia.md#set-it-up) has a `vite.config.ts` to start from. It works without Inertia too, if you take out the plugin.
+
 ## Deploy
 
 ```sh
 blood build camp.main -o camp-site
 ./camp-site migrate
-./camp-site collectstatic
+./camp-site collectstatic   # after `npx vite build`, if you use Vite
 ./camp-site runserver 8000
 ```
 
