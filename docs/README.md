@@ -19,13 +19,13 @@ New here? Start with [the tutorial](tutorial.md), and bring a flashlight. The ex
 
 - [Middleware](middleware.md), with CSRF and security headers
 - [Users, sessions and permissions](auth.md)
-- [The admin](admin.md)
+- [The admin](morgue.md), with morgue
 
 **When you need them**
 
 - [Email](email.md)
 - [Caching](cache.md)
-- [Background tasks](tasks.md)
+- [Background tasks](drip.md), with drip
 - [Uploaded files](files.md)
 - [Translation](i18n.md)
 - [Feeds and sitemaps](feeds.md)
@@ -49,7 +49,7 @@ Most of what you know carries over. This is what looks different, and why.
 | `render(request, "incident.html", {"incident": incident})` | `djugular.render("incident.html", IncidentDetail { incident })?` | Blood can't look up a field by name while running, so a template's context is a struct. |
 | `class IncidentForm(ModelForm)` | `@derive(intake.Form) struct IncidentForm` | |
 | `form.is_valid()` and `form.cleaned_data["title"]` | `match form.clean()` and `data.title` | You can't read the data without checking the form. |
-| `admin.site.register(Incident, IncidentAdmin)` | A `djugular.admin.ModelAdmin` in the app's `admin` list | |
+| `admin.site.register(Incident, IncidentAdmin)` | A `djugular.morgue.ModelAdmin` in the app's `admin` list | |
 | `settings.py` | A function that returns `djugular.Settings` | |
 | `DATABASES`, `EMAIL_BACKEND`, `CACHES` | `provide { hemorm.Sqlite(..), djugular.mail.Smtp(..) }` | In a test, provide something else. |
 | `python manage.py migrate` | `blood run -- migrate` | Your program is its own `manage.py`. |
@@ -57,7 +57,7 @@ Most of what you know carries over. This is what looks different, and why.
 
 ## Not included
 
-- **Signals.** Blood can't keep a list of functions that use the database. Call the function yourself where you save the row, or [queue a task](tasks.md).
+- **Signals.** Blood can't keep a list of functions that use the database. Call the function yourself where you save the row, or [queue a task](drip.md).
 - **Class-based views.** Blood has no inheritance. Write a function and call it from each view that needs it.
 - **`RunPython` in migrations.** See [changing data](bloodline.md#change-data).
 - **MySQL and Oracle.** Blood has no driver for either.

@@ -290,7 +290,7 @@ test "the first night is quiet" {
 
 ## Look at a model while running
 
-`Incident.model()` describes the model: its name, and each field's name, type, label and options. Migrations, forms and [the admin](admin.md) are built on it, and yours can be too:
+`Incident.model()` describes the model: its name, and each field's name, type, label and options. Migrations, forms and [the admin](morgue.md) are built on it, and yours can be too:
 
 ```blood
 let names = [f.name.clone() for f in Incident.model().fields]

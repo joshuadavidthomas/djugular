@@ -1,16 +1,18 @@
 # The admin
 
 > [!WARNING]
-> This describes the admin as it should be. None of it is built yet.
+> This describes morgue as it should be. None of it is built yet.
 
-The admin is a site for the people who run yours. It reads your models and gives staff pages to find, add, change and delete rows.
+morgue is the admin: a site for the people who run yours. It's staff only, every row has a drawer, and you go there to pull one out and look at it. It reads your models and gives staff pages to find, add, change and delete rows.
+
+Only the package is called morgue. Its options have the names they have in Django, and the site itself still says "admin".
 
 ## Turn it on
 
 [The tutorial](tutorial.md#put-it-together) shows this in place:
 
-1. Add `djugular.admin.app()` and `djugular.auth.app()` to `apps` in your settings.
-2. Mount `djugular.admin.Admin` at `/admin`.
+1. Add `djugular.morgue.app()` and `djugular.auth.app()` to `apps` in your settings.
+2. Mount `djugular.morgue.Admin` at `/admin`.
 3. Run `migrate` and `createsuperuser`.
 
 Only users with `is_staff` can log in, and each sees only what their [permissions](auth.md#permissions) allow.
@@ -35,9 +37,9 @@ pub fn app() -> djugular.App {
 `Weapon` gets pages that work with no more than that. `Incident` has more to answer for:
 
 ```blood
-pub fn incident_admin() -> djugular.admin.ModelAdmin {
+pub fn incident_admin() -> djugular.morgue.ModelAdmin {
     let i = Incident.fields()
-    djugular.admin.ModelAdmin {
+    djugular.morgue.ModelAdmin {
         model: Incident.model()
         list_display: [i.title.name(), i.reporter.name(), i.status.name(), "words"]
         list_filter: [i.status.name(), i.explained_at.name()]
@@ -47,8 +49,8 @@ pub fn incident_admin() -> djugular.admin.ModelAdmin {
         autocomplete_fields: [i.reporter.name(), i.weapons.name()]
         columns: [.{ name: "words", show: word_count }]
         actions: [
-            djugular.admin.action("Blame raccoons", [i.status.set(.Explained)])
-            djugular.admin.action("Forget the screams", [i.screams.set(0)])
+            djugular.morgue.action("Blame raccoons", [i.status.set(.Explained)])
+            djugular.morgue.action("Forget the screams", [i.screams.set(0)])
         ]
     }
 }
@@ -89,8 +91,8 @@ An action changes the rows that are ticked. You describe the change, as you woul
 For something that isn't a change to the rows, such as sending mail, write a [view](views.md) and link to it:
 
 ```blood
-pub fn witness_admin() -> djugular.admin.ModelAdmin {
-    djugular.admin.ModelAdmin {
+pub fn witness_admin() -> djugular.morgue.ModelAdmin {
+    djugular.morgue.ModelAdmin {
         model: Witness.model()
         links: [("Write to the next of kin", "/next-of-kin/")]
     }
@@ -113,9 +115,9 @@ Every field with `editable` on is in the form, with the label, help text and inp
 ### Edit related rows on the same page
 
 ```blood
-pub fn incident_with_witnesses() -> djugular.admin.ModelAdmin {
+pub fn incident_with_witnesses() -> djugular.morgue.ModelAdmin {
     let w = Witness.fields()
-    djugular.admin.ModelAdmin {
+    djugular.morgue.ModelAdmin {
         model: Incident.model()
         added_by: .Some(Incident.fields().reporter.name())
         inlines: [

@@ -1,9 +1,11 @@
 # Background tasks
 
 > [!WARNING]
-> This describes tasks as they should be. None of it is built yet.
+> This describes drip as it should be. None of it is built yet.
 
-A task is work to do after the response, such as sending mail. List your tasks in an enum:
+drip is background tasks. A task is work to do after the response, such as sending mail, and drip gets through them a little at a time.
+
+List your tasks in an enum:
 
 ```blood
 @derive(std.Json)
@@ -16,17 +18,17 @@ pub enum Task {
 Queue one from a view:
 
 ```blood
-fn after_sign_up(user: djugular.auth.User) needs { djugular.tasks.Queue } fails { djugular.Error } {
-    djugular.tasks.enqueue(Task.Welcome { user_id: user.id })?
+fn after_sign_up(user: djugular.auth.User) needs { djugular.drip.Queue } fails { djugular.Error } {
+    djugular.drip.enqueue(Task.Welcome { user_id: user.id })?
 }
 ```
 
 Then say what each one does:
 
 ```blood
-pub layer CampTasks: djugular.tasks.Runner needs { hemorm.Db, djugular.mail.Mailer } {
+pub layer CampTasks: djugular.drip.Runner needs { hemorm.Db, djugular.mail.Mailer } {
     fn run(task: str) -> () fails { djugular.Error, hemorm.Error } {
-        let next: Task = djugular.tasks.read(task)?
+        let next: Task = djugular.drip.read(task)?
         match next {
             .Welcome { user_id } => {
                 let user = djugular.auth.User.objects().filter { u => u.id.eq(user_id) }.get()?
@@ -50,7 +52,7 @@ Provide `CampTasks` and a queue in `main`:
 
 | Provide | What happens |
 |---|---|
-| `djugular.tasks.Database` | Tasks wait in your database until `blood run -- runworker` runs them |
-| `djugular.tasks.Immediate` | They run right away, while you work on your site and in tests |
+| `djugular.drip.Database` | Tasks wait in your database until `blood run -- runworker` runs them |
+| `djugular.drip.Immediate` | They run right away, while you work on your site and in tests |
 
 Queue a task inside `hemorm.atomic`, and it's queued only if the transaction is saved. A task that fails is tried again, so write each one so that running it twice does no harm.

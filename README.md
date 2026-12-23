@@ -28,9 +28,9 @@ pub struct Incident {
 A few lines put it in the admin:
 
 ```blood
-pub fn incident_admin() -> djugular.admin.ModelAdmin {
+pub fn incident_admin() -> djugular.morgue.ModelAdmin {
     let i = Incident.fields()
-    djugular.admin.ModelAdmin {
+    djugular.morgue.ModelAdmin {
         model: Incident.model()
         list_display: [i.title.name(), i.reporter.name(), i.explained_at.name()]
         search_fields: [i.title.name(), i.report.name()]
@@ -108,8 +108,9 @@ blood run -- runserver
 - **[intake](docs/intake.md)**, forms: made from a struct, with errors people can fix.
 - **[Views](docs/views.md)** and **[middleware](docs/middleware.md)**, on Blood's own HTTP server.
 - **[Users, sessions and permissions](docs/auth.md)**, with login pages.
-- **[The admin](docs/admin.md)**, built from your models.
-- [Email](docs/email.md), [caching](docs/cache.md), [background tasks](docs/tasks.md), [uploads](docs/files.md), [translation](docs/i18n.md), and [feeds and sitemaps](docs/feeds.md).
+- **[morgue](docs/morgue.md)**, the admin: built from your models, and staff only.
+- **[drip](docs/drip.md)**, background tasks: a little at a time, after the response.
+- [Email](docs/email.md), [caching](docs/cache.md), [uploads](docs/files.md), [translation](docs/i18n.md), and [feeds and sitemaps](docs/feeds.md).
 
 Start with [the docs](docs/README.md), or go straight to [coming from Django](docs/README.md#coming-from-django).
 

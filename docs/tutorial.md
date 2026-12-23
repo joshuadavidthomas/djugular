@@ -69,21 +69,21 @@ In `admin.blood`:
 ```blood
 namespace camp
 
-pub fn incident_admin() -> djugular.admin.ModelAdmin {
+pub fn incident_admin() -> djugular.morgue.ModelAdmin {
     let i = Incident.fields()
-    djugular.admin.ModelAdmin {
+    djugular.morgue.ModelAdmin {
         model: Incident.model()
         list_display: [i.title.name(), i.reporter.name(), i.status.name()]
         list_filter: [i.status.name()]
         search_fields: [i.title.name(), i.report.name()]
-        actions: [djugular.admin.action("Blame raccoons", [i.status.set(.Explained)])]
+        actions: [djugular.morgue.action("Blame raccoons", [i.status.set(.Explained)])]
     }
 }
 ```
 
 Management can now pick any number of incidents and explain them all at once.
 
-`i.title.name()` is just `"title"`, except that a typo doesn't compile. More in [the admin](admin.md).
+`i.title.name()` is just `"title"`, except that a typo doesn't compile. More in [the admin](morgue.md).
 
 ## Describe the form
 
@@ -277,7 +277,7 @@ pub service Site {
     @http.mount(path: "/accounts")
     fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response
     @http.mount(path: "/admin")
-    fn admin(mut r: http.At<djugular.admin.Admin.Routes>) -> http.Response
+    fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
 layer Urls: Site needs { djugular.Project } {
@@ -293,9 +293,9 @@ layer Urls: Site needs { djugular.Project } {
         }
     }
 
-    fn admin(mut r: http.At<djugular.admin.Admin.Routes>) -> http.Response {
-        provide { djugular.Request.Of(djugular.incoming(r)), djugular.admin.AdminViews } {
-            djugular.finish(djugular.admin.Admin.handle(mut r))
+    fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
+        provide { djugular.Request.Of(djugular.incoming(r)), djugular.morgue.AdminViews } {
+            djugular.finish(djugular.morgue.Admin.handle(mut r))
         }
     }
 }
@@ -308,7 +308,7 @@ Then the settings, and `main`:
 ```blood
 pub fn settings(secret_key: str) -> djugular.Settings {
     djugular.Settings {
-        apps: [djugular.auth.app(), djugular.admin.app(), app()]
+        apps: [djugular.auth.app(), djugular.morgue.app(), app()]
         urls: Site.contract()
         secret_key: secret_key.clone()
         debug: true

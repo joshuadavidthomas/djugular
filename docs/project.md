@@ -9,7 +9,7 @@ A djugular project is a Blood program. Its `main` says what to use, and hands ov
 pub fn main() needs { djugular.Host } fails { djugular.Error } {
     let debug = djugular.env("DEBUG") ?? "0"
     let settings = djugular.Settings {
-        apps: [djugular.auth.app(), djugular.admin.app(), app()]
+        apps: [djugular.auth.app(), djugular.morgue.app(), app()]
         urls: Site.contract()
         secret_key: djugular.env("SECRET_KEY")?
         debug: debug == "1"
@@ -57,7 +57,7 @@ What Django puts in settings as a class name, you provide:
 | `TEMPLATES` | `templatelet.Dir(..)`, `templatelet.Engine(..)`, `templatelet.Memory(..)` |
 | `EMAIL_BACKEND` | `djugular.mail.Smtp(..)`, `.Console`, `.Memory` |
 | `CACHES` | `djugular.cache.Memory`, `.Database`, `.Redis(..)` |
-| `TASKS` | `djugular.tasks.Database`, `.Immediate` |
+| `TASKS` | `djugular.drip.Database`, `.Immediate` |
 | `STORAGES` | `djugular.files.Dir(..)`, `.Memory` |
 
 If a view needs one and `main` doesn't provide it, the program doesn't compile.
@@ -89,7 +89,7 @@ It can also have a `library` of [template filters and tags](templatelet.md#write
 | `check`, `check --deploy` | Looks for mistakes, and for settings that aren't safe in public |
 | `collectstatic` | See [static files](#static-files) |
 | `dumpdata`, `loaddata`, `flush` | Save rows as JSON, load them, or delete them all |
-| `runworker` | Runs [background tasks](tasks.md) |
+| `runworker` | Runs [background tasks](drip.md) |
 | `clearsessions` | Removes old sessions |
 | `makemessages`, `compilemessages` | See [translation](i18n.md) |
 | `sendtestemail` | Checks that [mail](email.md) works |

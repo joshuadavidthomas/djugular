@@ -33,4 +33,4 @@ Provide one of these in `main`:
 | `djugular.mail.Console` | It's printed, while you work on your site |
 | `djugular.mail.Memory` | It's kept, for [a test](testing.md#test-what-a-view-does-elsewhere) to look at |
 
-Sending is slow. In a view, [queue a task](tasks.md) that sends it.
+Sending is slow. In a view, [queue a task](drip.md) that sends it.

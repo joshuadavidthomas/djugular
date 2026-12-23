@@ -64,7 +64,7 @@ Provide something that remembers instead of acting:
 |---|---|
 | `djugular.mail.Memory` | `djugular.mail.outbox()` |
 | `djugular.cache.Memory` | `djugular.cache.get(..)?` |
-| `djugular.tasks.Immediate` | What the task did. It runs right away |
+| `djugular.drip.Immediate` | What the task did. It runs right away |
 | `djugular.files.Memory` | The name you got back |
 
 ```blood
