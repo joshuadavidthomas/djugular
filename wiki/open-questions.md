@@ -34,6 +34,8 @@ Everything unanswered across the project, and every contradiction, by area, with
 
 ## hemorm
 
+- **A forgotten rule:** an app mounted without its row layer shows everything. → [hemorm](parts/hemorm.md#open)
+- **What row layers cost** on a busy page. → [hemorm](parts/hemorm.md#open)
 - **On Blood's `sql` package or not.** → [hemorm](parts/hemorm.md#open)
 - **Lookup style:** typed columns, or closer to `title__contains`. Proposed: typed columns with Django's names. → [hemorm](parts/hemorm.md#open)
 - **Lazy relations:** an error, or a query. Proposed: a query you ask for. → [hemorm](parts/hemorm.md#open)
@@ -53,7 +55,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **Asking Blood for a default error status,** which could replace most of `djugular.Views`. → [Views](parts/views.md#open)
 - **A form field its model doesn't have:** whether `check` reports it. → [intake](parts/intake.md#open)
 - **Formsets:** only for the admin, or for everyone. → [intake](parts/intake.md#open)
-- **An admin without functions:** whether it's enough, with no way to limit rows by who is asking. → [morgue](parts/morgue.md#open)
+- **An admin without functions:** whether it's enough, now that a rule can limit rows by who is asking. → [morgue](parts/morgue.md#open)
 - **The admin's templates and CSS:** reuse Django's or not. → [morgue](parts/morgue.md#open)
 - **How vitals hears about a query,** and whether Blood can say which line ran it. → [vitals](parts/vitals.md#open)
 - **Counting queries in a test.** → [vitals](parts/vitals.md#open)

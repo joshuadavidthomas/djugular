@@ -58,7 +58,7 @@ Josh named the first three ([Josh, 2026-12-23](raw/2026-12-23-josh-porting-djang
 
 Wherever a name comes up in the docs, the plain word comes with it, as in "hemorm, the ORM". That's why a name doesn't have to be something people would search for.
 
-The docs cover the rest of Django under plain names: [views](parts/views.md), users and permissions, middleware, email, caching, uploads, translation, feeds, and the commands. They leave out signals, class-based views, `RunPython`, MySQL, Oracle, GeoDjango and a few small `contrib` apps, [each with a reason](../docs/README.md#not-included) or because few sites use them.
+The docs cover the rest of Django under plain names: [views](parts/views.md), users and permissions, middleware, email, caching, uploads, translation, feeds, and the commands. Signals became [layers around the database](parts/hemorm.md#what-replaces-inheritance). The docs leave out class-based views, `RunPython`, MySQL, Oracle, GeoDjango and a few small `contrib` apps, [each with a reason](../docs/README.md#not-included) or because few sites use them.
 
 ## Open
 

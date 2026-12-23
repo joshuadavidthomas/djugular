@@ -23,7 +23,9 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-
 - **Layers keep their order only when written with parentheses.** The last listed is outermost. *Tested.*
 - **A layer can't change its own values,** so state that changes needs something like a `Mutex`. *Tested.*
 - **A `priv` method can only be called in its own file,** while a `priv` function works across its package. *Tested.*
-- **Traits have no associated types.**
+- **Traits have no associated types,** and one can't extend another. Default methods work. *Tested.*
+- **No inheritance, and no taking in another struct's fields.** A derive can read a nested struct's fields, but it can't add one to the struct it's on, or write a service. Services can't be generic. [What hemorm does instead](parts/hemorm.md#what-replaces-inheritance). *Tested.*
+- **A layer can wrap the service it provides,** as `super()` would, and Blood's own `sql` does. One that needs something which itself needs that service has to go in a `provide` inside the first. *Tested.*
 - **Only the package that owns an error can say its HTTP status,** and a service that derives `http.Api` needs a status for every error it declares. [`djugular.Views`](parts/views.md#direction) gets around it. *Tested.*
 - **Trait objects are doubtful.** The parser accepts `dyn Trait`, but the docs don't explain it and Blood's own packages don't use it.
 - **A derive sees one type and what it refers to,** not every type in the program. Something has to list a project's models.

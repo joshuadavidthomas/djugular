@@ -66,7 +66,7 @@ An agent's proposals, in no order. Each is something people add to most sites th
 | **Search** | django-haystack, `django.contrib.postgres.search` | Full-text search on Postgres and SQLite, through one API |
 | **A better admin** | django-unfold, django-import-export, django-hijack | Not an add-on: morgue looks good from the start, imports and exports CSV, and lets staff see the site as somebody else, on the record |
 | **Pages that update themselves** | channels | WebSockets and server-sent events are in Blood's `http`. A view that sends a partial whenever a row changes would go well with htmx |
-| **Permissions on one row** | django-guardian, django-rules | "The person who reported it can edit it", checked where the row is loaded |
+| **Permissions on one row** | django-guardian, django-rules | "The person who reported it can edit it". Mostly [a rule around the database](parts/hemorm.md#what-replaces-inheritance) already. What's left is granting it to somebody in the admin |
 | **Slowing down guesses** | django-axes, django-ratelimit | On for the login page from the start. Blood has `ratelimit` |
 | **Watching a live site** | django-health-check, django-prometheus, Sentry's SDK | A health page, metrics, traces, and errors grouped in the admin. vitals, for a site that's running. Blood has `metrics` and `otel` |
 | **Mail services** | django-anymail | Send through their APIs, and hear about bounces |
