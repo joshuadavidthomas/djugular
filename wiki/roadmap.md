@@ -14,7 +14,7 @@ Josh wants the API right in the README and docs before any code ([source](source
 
 Josh agreed to start here ([source](sources/2026-12-23-josh-port-shape.md)). The steps are an agent's proposal:
 
-- [ ] Settle where [Django's license](what-djugular-is.md#open) goes. The next steps copy templates out of Django's tests.
+- [x] Settle where [Django's license](what-djugular-is.md#license) goes. The next steps copy templates out of Django's tests.
 - [ ] Pin Blood's version, and set up the project so `blood test` runs.
 - [ ] Write the script that [saves results from Django](testing-against-django.md#proposed-setup).
 - [ ] Check the docs' examples against the real packages in the tests, replacing [the stubs](raw/2026-12-23-blood-api-probes-2.md#how-the-docs-were-checked).

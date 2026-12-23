@@ -24,6 +24,10 @@ After the first drafts, Josh agreed to these for the rest ([source](sources/2026
 
 Everything else in the docs is an agent's proposal that Josh hasn't reviewed.
 
+## License
+
+djugular is MIT. Anything copied or adapted from Django, such as a template saved from its tests, stays under Django's BSD 3-Clause License, which asks for its copyright notice to be kept ([license](raw/2026-12-02-django-6.1.4.md#license)). That's what [LICENSE-django](../LICENSE-django) is for. Josh agreed to it on 2026-12-23. A file copied from Django should say so at the top.
+
 ## Parts
 
 Josh named three ([Josh, 2026-12-23](raw/2026-12-23-josh-porting-django.md#josh)). Josh said what bloodline is, and agreed to a proposal that calls templatelet the template language. hemorm's meaning is read from its name.
@@ -43,4 +47,3 @@ The docs cover the rest of Django under plain names: [views](parts/views.md), [f
 - **Unaudited cryptography:** logins, sessions and CSRF [rest on it](blood.md#before-relying-on-it). Does djugular ship them with a warning, as the docs do now, or wait?
 - **Which Django:** which version is the port written against, and does it follow later releases? Proposed: save results from 6.1.4, the newest release on 2026-12-23, and move to 6.2 LTS, due in April 2027 and supported until April 2030 ([Django's supported versions](raw/2026-12-02-django-6.1.4.md#supported-versions)).
 - **Why Blood:** what does Blood give a web framework that made it the choice?
-- **Django's license:** Django is BSD 3-Clause, which requires copies and modified versions of its source to keep its copyright notice and license text ([license](raw/2026-12-02-django-6.1.4.md#license)). djugular's [LICENSE](../LICENSE) is MIT and has only Josh's copyright. This comes up with the first saved test case, since the templates in Django's tests are Django's source too. Proposed: add Django's license to the repository as its own file, and say in the README which files come from Django.

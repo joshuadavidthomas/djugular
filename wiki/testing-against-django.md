@@ -28,6 +28,4 @@ Nothing similar has been measured for the ORM or migrations. The natural things 
 - **Error cases** compare that an error happens and where, not Django's wording or exception class.
 - **Differences on purpose are listed** in the part's page with a reason. A case that fails and isn't on the list is a bug.
 
-## Open
-
-- **License:** saved cases copy templates from Django's tests, so they need [Django's notice](what-djugular-is.md#open).
+Saved cases copy templates from Django's tests, so they're under [Django's license](what-djugular-is.md#license).

@@ -113,6 +113,8 @@ Start with [the docs](docs/README.md), or go straight to [coming from Django](do
 
 djugular is licensed under the MIT License. See the [LICENSE](./LICENSE) file for more information.
 
+Anything copied or adapted from Django is under Django's BSD 3-Clause License, in [LICENSE-django](./LICENSE-django).
+
 ---
 
 djugular is not associated with the Django Software Foundation.

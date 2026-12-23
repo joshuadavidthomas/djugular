@@ -25,4 +25,4 @@ An agent's proposals:
 ## Open
 
 - **Is an admin without functions enough?** Limiting rows by who is asking (`get_queryset`) and per-row permissions have no answer in the docs.
-- **Django's templates and CSS:** reusing them keeps the look, and brings in [Django's license](../what-djugular-is.md#open).
+- **Django's templates and CSS:** reusing them keeps the look, and brings in [Django's license](../what-djugular-is.md#license).
