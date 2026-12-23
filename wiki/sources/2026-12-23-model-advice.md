@@ -8,7 +8,7 @@ Two models' separate answers to the same brief, on what djugular's drafts were m
 ## Where they agreed
 
 - Leave the admin out of the first version, but have models describe themselves at runtime from the start, or forms and the admin will force a rewrite. [The admin](../parts/admin.md)
-- Forms get their own derive, which keeps what was typed and what was wrong. [Forms](../parts/forms.md)
+- Forms get their own derive, which keeps what was typed and what was wrong. [Forms](../parts/intake.md)
 - Django's standard middleware ships as one unit in a fixed order, because Blood ignores the order of bare layer names. [Views](../parts/views.md#what-blood-changes)
 
 ## Where they differed

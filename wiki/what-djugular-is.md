@@ -33,8 +33,9 @@ Josh wants the docs to play on Blood's name, "within reason" ([source](sources/2
 - **The examples are a summer camp from a slasher film,** Camp Redwater. Counselors log incidents, and management explains them away.
 - **No vampires.**
 - **The page `debug` shows is the autopsy.**
+- **Dark is fine,** as far as [Kit Langton's videos](raw/2026-12-23-josh-dark-and-intake.md#what-the-agent-saw-in-the-videos) for Blood go ([source](sources/2026-12-23-josh-dark-and-intake.md)).
 
-Proposed, and followed so far: comedy rather than gore, and nothing happens to the campers. Jokes stay in examples, sample data and intros, and out of function names, settings, error messages, warnings and security advice. Each sentence works for someone who misses the joke. Camp Redwater, the incident log and "Blame raccoons" are an agent's inventions that Josh hasn't reviewed.
+Proposed, and followed so far: say terrible things in the voice of camp paperwork, and leave the gore to the reader. The counselors go missing and the campers, who are children, don't. Jokes stay in examples, sample data and intros, and out of function names, settings, error messages, warnings and security advice. Each sentence works for someone who misses the joke. Camp Redwater, Robin, the waiver, the body count and "Blame raccoons" are an agent's inventions. Josh has read the tutorial's, but not the ones on the other pages.
 
 ## License
 
@@ -42,19 +43,20 @@ djugular is MIT. Anything copied or adapted from Django, such as a template save
 
 ## Parts
 
-Josh named three ([Josh, 2026-12-23](raw/2026-12-23-josh-porting-django.md#josh)). Josh said what bloodline is, and agreed to a proposal that calls templatelet the template language. hemorm's meaning is read from its name.
+Josh named the first three ([Josh, 2026-12-23](raw/2026-12-23-josh-porting-django.md#josh)). Josh said what bloodline is, and agreed to a proposal that calls templatelet the template language. hemorm's meaning is read from its name. An agent proposed intake, as in the form you fill in at a hospital, and [Josh agreed](sources/2026-12-23-josh-dark-and-intake.md).
 
 | Part | Django counterpart |
 |---|---|
 | [hemorm](parts/hemorm.md) | The ORM (`django.db.models`) |
 | [templatelet](parts/templatelet.md) | The template engine (`django.template`) |
 | [bloodline](parts/bloodline.md) | Migrations (`django.db.migrations`) |
+| [intake](parts/intake.md) | Forms (`django.forms`) |
 
-The docs cover the rest of Django under plain names: [views](parts/views.md), [forms](parts/forms.md), [the admin](parts/admin.md), users and permissions, middleware, email, caching, background tasks, uploads, translation, feeds, and the commands. They leave out signals, class-based views, `RunPython`, MySQL, Oracle, GeoDjango and a few small `contrib` apps, [each with a reason](../docs/README.md#not-included) or because few sites use them.
+The docs cover the rest of Django under plain names: [views](parts/views.md), [the admin](parts/admin.md), users and permissions, middleware, email, caching, background tasks, uploads, translation, feeds, and the commands. They leave out signals, class-based views, `RunPython`, MySQL, Oracle, GeoDjango and a few small `contrib` apps, [each with a reason](../docs/README.md#not-included) or because few sites use them.
 
 ## Open
 
-- **Names:** hemorm, templatelet and bloodline have names of their own. Does forms get one? It's the only other separate package. Proposed: `intake`, which Josh [wants to workshop](raw/2026-12-23-josh-horror-theme.md#josh-1). Proposed for the admin and the rest: plain names, because people search for them.
+- **Names for the admin and the rest:** proposed: plain ones, because people search for them. Only the parts that are packages of their own have names.
 - **Another bloodline:** a [Blood program](https://github.com/evalexpr/bloodline) that replays Git history has the same name. Proposed: keep ours.
 - **The user model:** the docs have one fixed `djugular.auth.User`, with anything more in a model of your own. Django lets a project replace it, and starting without that is hard to undo.
 - **Unaudited cryptography:** logins, sessions and CSRF [rest on it](blood.md#before-relying-on-it). Does djugular ship them with a warning, as the docs do now, or wait?

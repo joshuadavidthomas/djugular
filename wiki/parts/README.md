@@ -6,5 +6,5 @@ The parts of djugular, and the piece of Django each one ports.
 - [hemorm](hemorm.md): the ORM.
 - [bloodline](bloodline.md): migrations.
 - [Views](views.md): URLs, the request, middleware and sessions.
-- [Forms](forms.md): forms, on their own and for a model.
+- [intake](intake.md): forms, on their own and for a model.
 - [The admin](admin.md): what it needs, and what it can't do in Blood.

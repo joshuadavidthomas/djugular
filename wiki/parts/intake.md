@@ -1,18 +1,18 @@
-# Forms
+# intake
 
-Django's `forms` and `ModelForm`.
+Forms: Django's `forms` and `ModelForm`.
 
 ## In the framework today
 
-Nothing is built yet. [docs/forms.md](../../docs/forms.md) drafts the API.
+Nothing is built yet. [docs/intake.md](../../docs/intake.md) drafts the API.
 
 ## What Blood changes
 
 An agent's proposals, from [two models' advice](../sources/2026-12-23-model-advice.md):
 
-- **Its own derive.** Blood's form parsing [answers 400](../raw/2026-12-23-advice-astra.md#3-forms-and-validation) before a view runs, so a form couldn't be shown again with its errors. `forms.Form` reads the raw values instead.
+- **Its own derive.** Blood's form parsing [answers 400](../raw/2026-12-23-advice-astra.md#3-forms-and-validation) before a view runs, so a form couldn't be shown again with its errors. `intake.Form` reads the raw values instead.
 - **`clean` gives the struct or nothing.** Django lets you read `cleaned_data` without calling `is_valid`; here you can't.
-- **A form for a model is a separate struct.** `.model(Post.model())` fills in labels and limits from fields with the same names. Fields are written twice, but a new field on the model is never open to the public by accident, and the names are checked when it compiles.
+- **A form for a model is a separate struct.** `.model(Incident.model())` fills in labels and limits from fields with the same names. Fields are written twice, but a new field on the model is never open to the public by accident, and the names are checked when it compiles.
 - **Checks that use the database** go in a block passed to `clean_with`, because a trait's function can't use a service.
 
 ## Open

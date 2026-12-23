@@ -9,7 +9,7 @@ Josh asked what the first docs were missing, had two models advise, and agreed t
 
 - **Docs for the whole framework,** in [docs/](../../docs/README.md). The API details beyond the decisions below are an agent's. [Roadmap](../roadmap.md)
 - **What the port includes.** [What djugular is](../what-djugular-is.md#parts)
-- **Pages on the new parts:** [views](../parts/views.md), [forms](../parts/forms.md) and [the admin](../parts/admin.md).
+- **Pages on the new parts:** [views](../parts/views.md), [forms](../parts/intake.md) and [the admin](../parts/admin.md).
 
 ## What Josh decided
 

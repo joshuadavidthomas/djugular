@@ -12,6 +12,6 @@ Josh wants the docs to play on Blood's name, and picked what the examples are ab
 - **No vampires.** "i don't want it vampire themed"
 - **The debug error page is the autopsy.** "love debug -> autopsy"
 
-## Still open
+## Settled later
 
-- **A name for forms.** Josh said `intake` "could be good" and wants to workshop it. [What djugular is](../what-djugular-is.md#open)
+- **A name for forms.** Josh said `intake` "could be good" and wanted to workshop it, then [agreed to it](2026-12-23-josh-dark-and-intake.md).

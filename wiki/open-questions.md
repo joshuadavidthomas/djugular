@@ -5,7 +5,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 ## The port
 
 - **The API in the drafted docs:** Josh [agreed to the main choices](sources/2026-12-23-josh-whole-framework.md#what-josh-decided) and hasn't reviewed the rest. → [Roadmap](roadmap.md)
-- **Names:** what to call forms. Proposed: `intake`, with plain names for the admin and the others. → [What djugular is](what-djugular-is.md#open)
+- **Names for the admin and the rest:** proposed: plain ones. → [What djugular is](what-djugular-is.md#open)
 - **Another bloodline:** another Blood project has the name. Proposed: keep ours. → [What djugular is](what-djugular-is.md#open)
 - **The user model:** fixed, or one a project can replace. Proposed in the docs: fixed. → [What djugular is](what-djugular-is.md#open)
 - **Unaudited cryptography:** ship logins with a warning, or wait. Proposed in the docs: a warning. → [What djugular is](what-djugular-is.md#open)
@@ -42,7 +42,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **A shorter mount:** whether a derive could write the four lines each app needs. → [Views](parts/views.md#open)
 - **Where a session lives** during a request: in memory, or written on each change. → [Views](parts/views.md#open)
 - **Asking Blood for a default error status,** which could replace most of `djugular.Views`. → [Views](parts/views.md#open)
-- **A form field its model doesn't have:** whether `check` reports it. → [Forms](parts/forms.md#open)
-- **Formsets:** only for the admin, or for everyone. → [Forms](parts/forms.md#open)
+- **A form field its model doesn't have:** whether `check` reports it. → [intake](parts/intake.md#open)
+- **Formsets:** only for the admin, or for everyone. → [intake](parts/intake.md#open)
 - **An admin without functions:** whether it's enough, with no way to limit rows by who is asking. → [The admin](parts/admin.md#open)
 - **The admin's templates and CSS:** reuse Django's or not. → [The admin](parts/admin.md#open)
