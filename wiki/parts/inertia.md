@@ -8,7 +8,7 @@ Nothing is built yet. [React, Vue and Svelte pages](../../docs/inertia.md) and [
 
 ## Direction
 
-Josh [wants it built in](../sources/2026-12-23-josh-inertia.md), as it is in Laravel's Rust and Go frameworks, and [pointed to dj-inertiajs](../sources/2026-12-23-josh-dj-inertiajs.md) for the API. The rest is an agent's draft:
+Josh [wants it built in](../sources/2026-12-23-josh-inertia.md), as it is in Laravel's Rust and Go frameworks, and [pointed to dj-inertiajs](../sources/2026-12-23-josh-dj-inertiajs.md) for the API. A new project [starts with templates](../sources/2026-12-23-josh-inertia-choices.md), where both Laravel ports start with React. Proposed: make Inertia one command away, once there's a command to start a project. The rest is an agent's draft:
 
 - **A page is a struct,** and its component is named above it. Both Laravel ports take a loose list of props first and a struct second. Here there's only the struct, as with a template's context.
 - **A page can't send a model.** Its fields have to be JSON, and models aren't, so nothing reaches the browser unless somebody wrote it down. inertia-django sends every editable field except `password`.
@@ -31,7 +31,7 @@ Josh's package [follows Django where inertia-django follows Laravel](../raw/2026
 | `set_errors(form)` and an ordinary redirect, with `__all__` | |
 | Shared props that work like context processors | Layers, since a list can't hold functions that use the database |
 | `Request.inertia()`, next to `Request.htmx()` | An `Option`, because Blood has no truthy objects |
-| `preserve_fragment` on `redirect`, `encrypt_history` on the page, `clear_history` | Logging out clears the history without being asked. Proposed: it's the case the option is for, and it's easy to forget |
+| `preserve_fragment` on `redirect`, `encrypt_history` on the page, `clear_history` | Logging out clears the history without being asked, which [Josh agreed to](../sources/2026-12-23-josh-inertia-choices.md) |
 | `component`, `props`, `url`, `version` and `data` in tests | `djugular.testing.inertia(response)`, since `http.Response` is Blood's |
 
 Left out: class-based views, the `@inertia` decorator, and changing a response before it's rendered, which Blood has no equivalent of; `JSON_ENCODER`, because a type says how it becomes JSON; and `FORM_ERRORS`.
@@ -63,7 +63,6 @@ Not in the docs yet:
 
 - **Every message for a field.** dj-inertiajs can send them all with `FORM_ERRORS`. The docs send the first. Proposed: leave it until somebody needs it.
 - **Errors in formsets,** once intake [has them](intake.md#open). dj-inertiajs uses `sports.1.name`.
-- **What a new project starts with:** templates, or React as both Laravel ports do. Proposed: templates, with Inertia one command away once there's a command to start a project.
 - **Django's login pages as components,** or only as templates. The docs say nothing. Proposed: templates, and a guide to replacing them.
 - **Uploads.** Inertia sends files as multipart, which [Blood's `http` doesn't read](../blood.md#what-it-gives-djugular). The same is true of ordinary forms.
 - **Names in TypeScript.** `explained_at` stays as it is, where JavaScript would have `explainedAt`. Proposed: leave them alone.
