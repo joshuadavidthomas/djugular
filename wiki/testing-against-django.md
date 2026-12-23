@@ -4,11 +4,11 @@ djugular is tested against saved results from real Django, which Josh agreed to 
 
 ## In the framework today
 
-templatelet has [506 cases as JSON](../src/templatelet/cases/README.md), and `blood test` compares them all:
+templatelet has [512 cases as JSON](../src/templatelet/cases/README.md), and `blood test` compares them all:
 
 - **212 from MiniJinja's own tests.** 17 of them expect something else than MiniJinja gives, and each says why.
 - **198 from [Django's own template tests](raw/2026-12-23-django-template-suite-cases.md),** for the 12 filters that come from Django, rewritten in Jinja. One differs on purpose.
-- **96 that an agent wrote,** and ran through Jinja 3.1.6.
+- **102 that an agent wrote,** and ran through Jinja 3.1.6.
 
 ## After the move to Jinja
 

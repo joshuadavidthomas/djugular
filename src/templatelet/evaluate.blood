@@ -180,7 +180,8 @@ priv fn attribute(run: Run, t: Template, at: u64, v: Value, name: str) -> Value 
                 for e in run.spaces[id] { if e.key == name { return e.value.clone() } }
                 .None
             }
-            .Function => .None
+            .Cycler if name == "current" => .Some(run.turns[id].items[run.turns[id].next].clone())
+            .Cycler | .Function | .Joiner => .None
         }
         _ => .None
     }
@@ -294,7 +295,10 @@ priv fn eval_call(mut run: Run, t: Template, at: u64, caller: Option<Value>) -> 
                 if n == "self" && find(run, "self").is_none() { return capture_block(mut run, .Some(name.clone()))? }
             }
             let v = eval(mut run, t, of)?
-            if v is .Handle { kind, id, .. } { if kind == .Loop { return call_loop(mut run, id, name, args)? } }
+            if v is .Handle { kind, id, .. } {
+                if kind == .Loop { return call_loop(mut run, id, name, args)? }
+                if kind == .Cycler { return call_cycler(mut run, id, name, args)? }
+            }
             let f = attribute(run, t, what, v, name)?
             if f is .Undefined { .. } { fail problem("${kind_of(v)} has no method named $name") }
             call(mut run, f, args)?
@@ -324,10 +328,30 @@ priv fn call(mut run: Run, f: Value, args: Args) -> Value needs { Templates } fa
                 check_macro_call(run, id, args)?
                 return call_macro(mut run, id, args)?
             }
-            .Namespace => {}
+            .Joiner => {
+                check_args("joiner", args, 0, [])?
+                return take_turn(mut run, id, false)
+            }
+            .Cycler | .Namespace => {}
         }
     }
     fail problem("${kind_of(f)} can't be called")
+}
+
+/// `next()` and `reset()`.
+priv fn call_cycler(mut run: Run, id: u64, name: str, args: Args) -> Value fails { Problem } {
+    if name != "next" && name != "reset" { fail problem("cycler has no method named $name") }
+    check_args(name, args, 0, [])?
+    if name == "next" { return take_turn(mut run, id, true) }
+    run.turns[id].next = 0
+    .Null
+}
+
+/// Gives the next item and moves on, back to the first after the last when it goes `around`.
+priv fn take_turn(mut run: Run, id: u64, around: bool) -> Value {
+    let at = run.turns[id].next
+    if at + 1 < run.turns[id].items.len() { run.turns[id].next = at + 1 } else if around { run.turns[id].next = 0 }
+    run.turns[id].items[at].clone()
 }
 
 priv fn check_macro_call(run: Run, id: u64, args: Args) fails { Problem } {
@@ -350,6 +374,18 @@ priv fn call_function(mut run: Run, name: str, args: Args) -> Value needs { Temp
             for n in given.named { put(mut entries, n.key, n.value.clone()) }
             .Map { entries }
         }
+        "cycler" => {
+            if !args.named.is_empty() { fail problem("cycler takes no arguments by name") }
+            if args.list.is_empty() { fail problem("at least one value required") }
+            run.turns.push(Turns { items: args.list.clone(), next: 0 })
+            .Handle { kind: .Cycler, id: run.turns.len() - 1, name: "cycler" }
+        }
+        "joiner" => {
+            check_args(name, args, 1, ["sep"])?
+            run.turns.push(Turns { items: [text(""), args.get(0, "sep") ?? text(", ")], next: 0 })
+            .Handle { kind: .Joiner, id: run.turns.len() - 1, name: "joiner" }
+        }
+        "lipsum" => lipsum(given)?
         "namespace" => {
             let names: Vec<Entry> = []
             if !args.list.is_empty() {

@@ -13,10 +13,12 @@ pub service Templates {
     fn strict() -> bool
     /// The time, for `timesince` and `timeuntil`.
     fn now() -> std.time.Timestamp
+    /// Where `random` and `lipsum` start from. A different number each time, except in tests.
+    fn seed() -> u64
 }
 
-/// Templates from a list of names and sources, for tests. It's always the first of January 2026 in them, so `timesince`
-/// gives the same answer every day.
+/// Templates from a list of names and sources, for tests. It's always the first of January 2026 in them, and
+/// `random` always picks the same, so a test gives the same answer every day.
 pub layer Memory(move files: Vec<(str, str)>): Templates {
     fn load(name: str) -> Shared<Template> fails { Error } {
         for f in files { if f.0 == name { return Shared.new(parse(name, f.1)?) } }
@@ -28,6 +30,7 @@ pub layer Memory(move files: Vec<(str, str)>): Templates {
     fn run_test(name: str, value: Value, args: Args) -> bool { false }
     fn strict() -> bool { false }
     fn now() -> std.time.Timestamp { std.time.Timestamp { ns: NEW_YEAR } }
+    fn seed() -> u64 { 0 }
 }
 
 priv const NEW_YEAR: i64 = 1_767_225_600_000_000_000
@@ -41,10 +44,11 @@ pub layer Empty: Templates {
     fn run_test(name: str, value: Value, args: Args) -> bool { false }
     fn strict() -> bool { false }
     fn now() -> std.time.Timestamp { std.time.Timestamp { ns: NEW_YEAR } }
+    fn seed() -> u64 { 0 }
 }
 
 /// Templates from the files in a folder. Each is read and parsed once.
-pub layer Dir(dir: str): Templates needs { std.sys.Fs, std.sys.Clock } {
+pub layer Dir(dir: str): Templates needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let store: Shared<Mutex<Store>> = Shared.new_mutex(new_store())
     defer release_store(move store)
     fn load(name: str) -> Shared<Template> fails { Error } { load_once(store, [dir.clone()], name)? }
@@ -54,6 +58,7 @@ pub layer Dir(dir: str): Templates needs { std.sys.Fs, std.sys.Clock } {
     fn run_test(name: str, value: Value, args: Args) -> bool { false }
     fn strict() -> bool { false }
     fn now() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn seed() -> u64 { any_number() }
 }
 
 pub struct Options {
@@ -67,7 +72,7 @@ pub struct Options {
     pub debug: bool = false
 }
 
-pub layer Engine(move options: Options): Templates needs { std.sys.Fs, std.sys.Clock } {
+pub layer Engine(move options: Options): Templates needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let store: Shared<Mutex<Store>> = Shared.new_mutex(new_store())
     defer release_store(move store)
     fn load(name: str) -> Shared<Template> fails { Error } {
@@ -86,6 +91,16 @@ pub layer Engine(move options: Options): Templates needs { std.sys.Fs, std.sys.C
     }
     fn strict() -> bool { options.strict }
     fn now() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn seed() -> u64 { any_number() }
+}
+
+/// Not for secrets: when the system has no random bytes to give, it's the time.
+priv fn any_number() -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let bytes: Option<Vec<u8>> = try std.sys.Random.bytes(8)
+    let from = bytes ?? return std.rand.splitmix_mix(std.sys.Clock.wall().ns.to_u64())
+    let n: u64 = 0
+    for b in from { n = (n << 8) | b.to_u64() }
+    n
 }
 
 /// The last library with something by that name.

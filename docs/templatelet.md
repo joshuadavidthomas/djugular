@@ -201,7 +201,7 @@ test "names are escaped" {
 }
 ```
 
-In `Memory` it's always midnight on 1 January 2026, so `timesince` and `timeuntil` give the same answer every time.
+In `Memory` it's always midnight on 1 January 2026, and `random` and `lipsum` always make the same choices. So `timesince` and the others give the same answer every time.
 
 ## Differences from Jinja
 
@@ -212,10 +212,9 @@ In `Memory` it's always midnight on 1 January 2026, so `timesince` and `timeunti
 - **An unloaded row is an error,** not a query you didn't mean to make.
 - **The keys of a map are text.** `{1: "canoe"}` and `{"1": "canoe"}` are the same map.
 - **Whole numbers have a limit,** a little over 9 quintillion. Going past it is an error.
-- **No `random` filter.** Pick in the view.
 - **No extensions.** Add functions instead.
 
-Where Jinja and [MiniJinja](https://docs.rs/minijinja/latest/minijinja/), its author's version for Rust, disagree, templatelet does what MiniJinja does.
+Where Jinja and [MiniJinja](https://docs.rs/minijinja/latest/minijinja/), its author's version for Rust, disagree, templatelet does what MiniJinja does. The exception is `lipsum`, which makes HTML paragraphs unless you say `html=false`, as in Jinja.
 
 ## Coming from Django's templates
 

@@ -7,3 +7,17 @@ It asked too whether to move `main` and push, and whether listing djugular on aw
 ## Josh
 
 > yes, move main and push, then build the engine
+
+Later in the same session, the engine was built without Jinja's `random` filter, because MiniJinja keeps it in `minijinja-contrib`:
+
+> why not random?
+
+> well i would say let's stick to minijinja but.. we aren't going to have a contrib are we? maybe we should? or maybe it's too early?
+
+The agent said it's too early, and proposed following MiniJinja for behavior but not for how it splits its packages. It proposed adding `random`, `cycler` and `joiner`, and skipping `lipsum`.
+
+> yes, add those three, then move main and push
+
+> wait, why skip lipsum?
+
+The agent had no good reason, so it added that too.
