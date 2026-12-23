@@ -1,0 +1,53 @@
+namespace djugular
+
+/// The only row the query finds. A 404 if there isn't one.
+pub fn get_object_or_404<M: hemorm.Model, F>(q: hemorm.QuerySet<M, F>) -> M needs { hemorm.Db } fails { Error, hemorm.Error } {
+    try { q.get()? } catch {
+        hemorm.Error.DoesNotExist => fail Error.NotFound
+        e => fail e
+    }
+}
+
+/// One page of rows.
+pub struct Page<M> { pub object_list: Vec<M>, pub number: u64, pub num_pages: u64, pub count: u64, pub per_page: u64 }
+
+pub fn Page.has_next<M>(p: Page<M>) -> bool { p.number < p.num_pages }
+pub fn Page.has_previous<M>(p: Page<M>) -> bool { p.number > 1 }
+
+/// The page that `?page=` asks for. As with Django's `get_page`, anything that isn't a number is the first page, and a
+/// number that's too high is the last.
+pub fn paginate<M: hemorm.Model, F>(move q: hemorm.QuerySet<M, F>, per_page: u64) -> Page<M> needs { Web } fails { hemorm.Error } {
+    let each = if per_page == 0 { 1 } else { per_page }
+    let count = q.count()?
+    // An empty list still has one page.
+    let num_pages = if count == 0 { 1 } else { (count + each - 1) / each }
+    let asked: Option<u64> = try std.num.parse_u64(Request.get("page") ?? "1")
+    let number = match asked {
+        .Some(n) => if n == 0 || n > num_pages { num_pages } else { n }
+        .None => 1
+    }
+    Page { object_list: q.offset((number - 1) * each).limit(each).all()?, number, num_pages, count, per_page: each }
+}
+
+/// Django's `page_obj`: a list with names of its own.
+impl<M: templatelet.Context> templatelet.Context for Page<M> {
+    fn to_value(c: Self) -> templatelet.Value {
+        let rows: Vec<templatelet.Value> = [templatelet.Context.to_value(m) for m in c.object_list]
+        let before = (c.number - 1) * c.per_page
+        let paginator: templatelet.Value = .Map { entries: [templatelet.entry("num_pages", c.num_pages), templatelet.entry("count", c.count), templatelet.entry("per_page", c.per_page)] }
+        let entries: Vec<templatelet.Entry> = [
+            templatelet.entry("number", c.number)
+            templatelet.entry("has_next", c.has_next())
+            templatelet.entry("has_previous", c.has_previous())
+            templatelet.entry("has_other_pages", c.num_pages > 1)
+            templatelet.entry("start_index", if rows.is_empty() { 0 } else { before + 1 })
+            templatelet.entry("end_index", before + rows.len())
+            templatelet.entry("paginator", paginator)
+            templatelet.entry("object_list", templatelet.Value.List { items: rows.clone() })
+        ]
+        // As in Django, asking for a page that isn't there is an error.
+        if c.has_next() { entries.push(templatelet.entry("next_page_number", c.number + 1)) }
+        if c.has_previous() { entries.push(templatelet.entry("previous_page_number", c.number - 1)) }
+        .Named { items: rows, entries }
+    }
+}

@@ -1,0 +1,129 @@
+namespace hemorm
+
+
+/// An open database, once something has asked for it, and how many transactions are open.
+priv linear struct Store { open: Vec<bsqlite.Database>, depth: u64 }
+
+priv fn new_store() -> Store { Store { open: Vec.new_linear<bsqlite.Database>(), depth: 0 } }
+
+priv fn close_store(move store: std.sync.Shared<std.sync.Mutex<Store>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move store, |move s| {
+        let Store { open, .. } = move s
+        for d in move open { bsqlite.Database.close(move d) }
+    })
+}
+priv fn close_memory(move store: std.sync.Shared<std.sync.Mutex<Store>>) { provide { std.sys.Fs.Empty } { close_store(move store) } }
+
+/// A SQLite file. It's created if it isn't there, when something first asks for it.
+pub layer Sqlite(path: str): Db needs { std.sys.Fs, std.sys.Clock } {
+    let store: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex(new_store())
+    defer close_store(move store)
+    fn run(query: Query) -> Answer fails { Error } { run_sqlite(store, .Some(path.clone()), query, std.time.Timestamp { ns: std.time.wall_ns() })? }
+}
+
+/// Noon on 23 December 2026.
+priv const TEST_TIME: i64 = 1798027200000000000
+
+/// An empty SQLite database in memory, for tests. Its clock doesn't move, so a test sees the same time on every run.
+pub layer Memory: Db {
+    let store: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex(new_store())
+    defer close_memory(move store)
+    fn run(query: Query) -> Answer fails { Error } { provide { std.sys.Fs.Empty } { run_sqlite(store, .None, query, std.time.Timestamp { ns: TEST_TIME })? } }
+}
+
+priv fn run_sqlite(store: std.sync.Shared<std.sync.Mutex<Store>>, path: Option<str>, query: Query, now: std.time.Timestamp) -> Answer needs { std.sys.Fs } fails { Error } {
+    std.sync.Shared.with_mutex(store, |mut s| {
+        if s.open.is_empty_linear() { s.open.push_linear(open_sqlite(path)?) }
+        // For `CURRENT_TIMESTAMP`. Otherwise its clock stands still.
+        bsqlite.Database.set_clock_wall_ns(mut s.open[0], now.ns)
+        answer(mut s, query, now)?
+    })
+}
+
+priv fn open_sqlite(path: Option<str>) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
+    let shown = path ?? "memory"
+    let db = try { match path { .Some(p) => bsqlite.Database.open_rw(p)?, .None => bsqlite.Database.open_memory_rw()? } } catch { e => fail Error.DatabaseError { message: "couldn't open $shown: $e" } }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(5))
+    let setup = if path.is_some() { "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON" } else { "PRAGMA foreign_keys = ON" }
+    let _ = try { db.exec(setup)? } catch { e => fail Error.DatabaseError { message: "couldn't set up $shown: $e" } }
+    move db
+}
+
+priv fn answer(mut s: Store, query: Query, now: std.time.Timestamp) -> Answer needs { std.sys.Fs } fails { Error } {
+    match query.other {
+        .Nothing => ask(mut s.open[0], write(query, .Sqlite, now), query.table)?
+        .Raw { sql, params } => ask(mut s.open[0], Statement { sql: sql.clone(), params: params.clone(), reads: gives_rows(sql) }, "")?
+        .Create { models } => {
+            for m in models { for one in create_statements(m, .Sqlite) { let _ = ask(mut s.open[0], one, m.table)? } }
+            Answer {}
+        }
+        .Begin | .Commit | .Rollback => {
+            let steps = transaction_step(query.other, s.depth, .Sqlite)?
+            // A rollback is over even if it fails.
+            if query.other is .Rollback { s.depth -= 1 }
+            for sql in steps { let _ = ask(mut s.open[0], Statement { sql: sql.clone() }, "")? }
+            if query.other is .Begin { s.depth += 1 }
+            if query.other is .Commit { s.depth -= 1 }
+            Answer {}
+        }
+    }
+}
+
+/// Whether SQL written by hand answers with rows.
+priv fn gives_rows(sql: str) -> bool {
+    let low = std.text.lower(sql.trim())
+    low.starts_with("select") || low.starts_with("with") || low.starts_with("values") || low.contains("returning")
+}
+
+priv fn ask(mut db: bsqlite.Database, s: Statement, table: str) -> Answer needs { std.sys.Fs } fails { Error } {
+    let params = [to_sqlite(v) for v in s.params]
+    try {
+        if !s.reads {
+            let changed = db.exec_params(s.sql, params)?
+            Answer { changed: if changed < 0 { 0 } else { changed.to_u64() } }
+        } else {
+            let low = std.text.lower(s.sql[0..std.num.min(s.sql.len(), 6)])
+            let changes = low == "insert" || low == "update" || low == "delete"
+            let found = if changes { db.returning_params(s.sql, params)? } else { db.query_params(s.sql, params)? }
+            let rows: Vec<Vec<Val>> = []
+            for r in found.rows { rows.push([from_sqlite(v) for v in r.vals]) }
+            Answer { changed: rows.len(), columns: [c.name.clone() for c in found.columns], rows }
+        }
+    } catch {
+        bsqlite.Error.Constraint => fail Error.IntegrityError { message: broken(db.last_constraint_kind(), table) }
+        bsqlite.Error.Busy => fail Error.DatabaseError { message: "the database is locked" }
+        bsqlite.Error.NotFound => fail Error.DatabaseError { message: "there's no such table or column: ${s.sql}" }
+        e => fail Error.DatabaseError { message: "$e: ${s.sql}" }
+    }
+}
+
+priv fn broken(kind: Option<bsqlite.ConstraintKind>, table: str) -> str {
+    let place = if table.is_empty() { "" } else { " in $table" }
+    match kind {
+        .Some(.Unique) | .Some(.PrimaryKey) | .Some(.RowId) => "there's already a row like that$place"
+        .Some(.ForeignKey) => "a foreign key$place points at a row that isn't there, or a row that's still needed would go"
+        .Some(.NotNull) => "a value is missing$place"
+        _ => "the database refused a value$place"
+    }
+}
+
+priv fn to_sqlite(v: Val) -> bsqlite.OwnedVal {
+    match v {
+        .Null | .Now => .Null
+        .Bool { value } => bsqlite.OwnedVal.bool(value)
+        .Int { value } => .Int(value)
+        .Float { value } => .Real(value)
+        .Text { value } => bsqlite.OwnedVal.text(value)
+        .Time { value } => bsqlite.OwnedVal.text(time_text(value))
+    }
+}
+
+priv fn from_sqlite(v: bsqlite.OwnedVal) -> Val {
+    match v {
+        .Null => .Null
+        .Int(i) => .Int { value: i }
+        .Real(f) => .Float { value: f }
+        .Text(b) | .Blob(b) => .Text { value: std.text.from_utf8_lossy(b) }
+    }
+}

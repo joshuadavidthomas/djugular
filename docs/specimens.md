@@ -1,7 +1,7 @@
 # Sample rows
 
 > [!WARNING]
-> Specimens aren't built yet. This page describes the plan.
+> `Incident.specimen(1)` works. `djugular.specimens.create` isn't built yet, and neither are users.
 
 A specimen is a made-up row, for a test that needs one and doesn't care what's in it. Every model has them, by number:
 

@@ -4,7 +4,7 @@ djugular is a port of Django to [Blood](blood.md). In Josh's words: "we're porti
 
 ## In the framework today
 
-[templatelet](parts/templatelet.md#in-the-framework-today), and [enough of views, middleware and projects](parts/views.md#in-the-framework-today) to serve a page. The [README](../README.md) and [docs/](../docs/README.md) describe the whole of it as it should be.
+[templatelet](parts/templatelet.md#in-the-framework-today), [hemorm](parts/hemorm.md#in-the-framework-today), and [enough of views, middleware and projects](parts/views.md#in-the-framework-today) to serve a page. The [README](../README.md) and [docs/](../docs/README.md) describe the whole of it as it should be.
 
 ## Direction
 

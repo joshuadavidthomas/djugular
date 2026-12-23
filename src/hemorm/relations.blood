@@ -1,0 +1,104 @@
+namespace hemorm
+
+/// Points at a row of another model.
+pub struct ForeignKey<T> { pub id: i64, priv loaded: Vec<T> = [] }
+
+/// A key to the row with this id.
+pub fn key<T>(id: i64) -> ForeignKey<T> { ForeignKey { id } }
+
+/// The row on the other side. It's a query, unless `select_related` loaded it.
+pub fn ForeignKey.get<T: Model + std.Clone>(k: ForeignKey<T>) -> T needs { Db } fails { Error } {
+    if !k.loaded.is_empty() { return k.loaded[0].clone() }
+    let q = select<T>()
+    q.wheres.push(.Compare { column: "id", how: "=", value: .Int { value: k.id } })
+    let found: Vec<T> = rows_of(Db.run(q)?)?
+    if found.is_empty() { fail Error.DoesNotExist }
+    found[0].clone()
+}
+
+/// The other side of a many-to-many relation.
+pub struct ManyToMany<T> { priv owner: i64 = 0, priv link: Link = Link {}, priv loaded: Option<Vec<T>> = .None }
+
+/// What a new row has.
+pub fn many<T>() -> ManyToMany<T> { ManyToMany {} }
+/// For the derive.
+pub fn many_of<T>(owner: i64, table: str, near: str, far: str) -> ManyToMany<T> { ManyToMany { owner, link: Link { table: table.clone(), near: near.clone(), far: far.clone() } } }
+
+priv fn saved_owner<T>(m: ManyToMany<T>) -> Val fails { Error } {
+    if m.owner == 0 { fail Error.DatabaseError { message: "save the row before you use its many-to-many field" } }
+    .Int { value: m.owner }
+}
+
+/// The rows. It's a query, unless `prefetch_related` loaded them.
+pub fn ManyToMany.all<T: Model + std.Clone>(m: ManyToMany<T>) -> Vec<T> needs { Db } fails { Error } {
+    if m.loaded is .Some(rows) { return rows.clone() }
+    let q = select<T>()
+    q.via = .Some(Via { link: m.link.clone(), owners: [saved_owner(m)?] })
+    let found: Vec<T> = []
+    // The first column is the row it belongs to.
+    for r in Db.run(q)?.rows { found.push(Model.from_row<T>(r[1..r.len()].to_vec())?) }
+    found
+}
+
+pub fn ManyToMany.add<T: Model>(mut m: ManyToMany<T>, row: T) needs { Db } fails { Error } {
+    let owner = saved_owner(m)?
+    m.loaded = .None
+    let _ = Db.run(Query { kind: .Insert, table: m.link.table.clone(), columns: [m.link.near.clone(), m.link.far.clone()], rows: [[owner, .Int { value: Model.id_of(row) }]], lenient: true })?
+}
+
+pub fn ManyToMany.remove<T: Model>(mut m: ManyToMany<T>, row: T) needs { Db } fails { Error } {
+    let owner = saved_owner(m)?
+    m.loaded = .None
+    unlink(m.link, owner, .Compare { column: m.link.far.clone(), how: "=", value: .Int { value: Model.id_of(row) } })?
+}
+
+/// Leaves only these rows.
+pub fn ManyToMany.set<T: Model>(mut m: ManyToMany<T>, rows: [T]) needs { Db } fails { Error } {
+    let owner = saved_owner(m)?
+    m.loaded = .None
+    atomic(|| {
+        unlink(m.link, owner, .Not { of: [.OneOf { column: m.link.far.clone(), values: [Val.Int { value: Model.id_of(r) } for r in rows] }] })?
+        if !rows.is_empty() {
+            let _ = Db.run(Query { kind: .Insert, table: m.link.table.clone(), columns: [m.link.near.clone(), m.link.far.clone()], rows: [[owner.clone(), Val.Int { value: Model.id_of(r) }] for r in rows], lenient: true })?
+        }
+    })?
+}
+
+priv fn unlink(link: Link, owner: Val, which: Cond) needs { Db } fails { Error } {
+    let _ = Db.run(Query { kind: .Delete, table: link.table.clone(), wheres: [.Compare { column: link.near.clone(), how: "=", value: owner.clone() }, which.clone()] })?
+}
+
+/// A field that can hold rows that were loaded ahead of time.
+pub trait Loads { fn load(mut v: Self, rows: Vec<Vec<Val>>) fails { Error } }
+impl<T: Model> Loads for ForeignKey<T> {
+    fn load(mut v: Self, rows: Vec<Vec<Val>>) fails { Error } {
+        let found: Vec<T> = []
+        for r in rows { found.push(Model.from_row<T>(r)?) }
+        v.loaded = found
+    }
+}
+impl<T: Model> Loads for ManyToMany<T> {
+    fn load(mut v: Self, rows: Vec<Vec<Val>>) fails { Error } {
+        let found: Vec<T> = []
+        for r in rows { found.push(Model.from_row<T>(r)?) }
+        v.loaded = .Some(found)
+    }
+}
+impl<T: Loads + std.Clone> Loads for Option<T> {
+    fn load(mut v: Self, rows: Vec<Vec<Val>>) fails { Error } {
+        if v is .Some(inner) {
+            let filled = inner.clone()
+            Loads.load(mut filled, rows)?
+            v = .Some(filled)
+        }
+    }
+}
+pub fn load<V: Loads>(mut v: V, rows: Vec<Vec<Val>>) fails { Error } { Loads.load(mut v, rows)? }
+
+// A template can't run a query, so a row that isn't loaded is an error there.
+impl<T: templatelet.Context> templatelet.Context for ForeignKey<T> {
+    fn to_value(c: Self) -> templatelet.Value { if c.loaded.is_empty() { .Undefined { name: "a row that select_related didn't load" } } else { templatelet.Context.to_value(c.loaded[0]) } }
+}
+impl<T: templatelet.Context> templatelet.Context for ManyToMany<T> {
+    fn to_value(c: Self) -> templatelet.Value { match c.loaded { .Some(rows) => templatelet.Context.to_value(rows), .None => .Undefined { name: "a list that prefetch_related didn't load" } } }
+}

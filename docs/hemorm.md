@@ -1,7 +1,7 @@
 # Models and queries
 
 > [!WARNING]
-> hemorm isn't built yet. This page describes the plan.
+> hemorm works, on SQLite and PostgreSQL. [Migrations](bloodline.md), [forms](intake.md) and [the admin](morgue.md) aren't built, and neither are [users](auth.md), which some examples here use. Until there are migrations, create your tables with `hemorm.create_tables`, [as in a test](#connect-to-a-database).
 
 hemorm is the ORM. A struct is a table, a query is built a step at a time, and the compiler checks both.
 
@@ -32,7 +32,7 @@ pub struct Incident {
 }
 ```
 
-`id` is the primary key, and `0` means the row isn't saved yet. The table is named after the app and the model, so `Incident` in `camp` is `camp_incident`. A field with a default can be left out when you make one.
+`id` is the primary key, and `0` means the row isn't saved yet. The table is named after the app and the model, so `Incident` in `camp` is `camp_incident`. The app is the last part of the model's namespace. A field with a default can be left out when you make one.
 
 When you add or change a model, [make a migration](bloodline.md).
 
@@ -57,7 +57,7 @@ For one-to-one, use a `ForeignKey` with `unique: true`.
 | Option | What it does |
 |---|---|
 | `max_length`, `unique`, `index`, `column` | As in Django. `column` is `db_column` |
-| `on_delete` | Required on a `ForeignKey`: `.Cascade`, `.Protect`, `.Restrict`, `.SetNull` or `.DoNothing` |
+| `on_delete` | Required on a `ForeignKey`: `.Cascade`, `.Protect`, `.Restrict`, `.SetNull` or `.DoNothing`. The database does it, so [a layer](#rules-for-every-query) doesn't see the rows that go along |
 | `kind` | `.Email`, `.Url`, `.Slug`, `.Image` or `.File`. Forms and the admin check the value and pick an input |
 | `auto_now`, `auto_now_add` | Set the time on every save, or on the first |
 | `include` | Add [another struct's fields](#share-fields-between-models) to this model |
@@ -85,8 +85,8 @@ In Django you'd write an abstract model or a mixin. Here you put the fields in a
 ```blood
 @derive(hemorm.Mixin)
 pub struct Stamps {
-    @hemorm.Mixin(auto_now_add: true) created_at: Option<std.time.Timestamp> = .None
-    @hemorm.Mixin(auto_now: true) updated_at: Option<std.time.Timestamp> = .None
+    @hemorm.Model(auto_now_add: true) created_at: Option<std.time.Timestamp> = .None
+    @hemorm.Model(auto_now: true) updated_at: Option<std.time.Timestamp> = .None
 }
 
 pub fn Stamps.was_edited(s: Stamps) -> bool { s.created_at != s.updated_at }
@@ -103,7 +103,7 @@ fn latest() -> Option<Rumor> needs { hemorm.Db } fails { hemorm.Error } {
 }
 ```
 
-`created_at` and `updated_at` are columns of the table like any other. Queries, templates, forms and the admin use those names. Only in Blood do you go through the struct: `rumor.stamps.created_at`, and `rumor.stamps.was_edited()`.
+The options are still written `@hemorm.Model(..)`. `created_at` and `updated_at` are columns of the table like any other. Queries, templates, forms and the admin use those names. Only in Blood do you go through the struct: `rumor.stamps.created_at`, and `rumor.stamps.was_edited()`.
 
 Include as many as you like. Two fields with the same name don't compile, so there's no order to remember.
 
@@ -127,7 +127,7 @@ incident.save()?
 incident.delete()?
 ```
 
-`create` gives you the saved row, with its `id`. `robin.key()` is a foreign key to Robin. If you only have an id, use `hemorm.key(id)`.
+`create` gives you the saved row, with its `id`. `robin.key()` is a foreign key to Robin. If you only have an id, use `hemorm.key(id)`. If somebody else has deleted the row, `save` fails with `DoesNotExist`.
 
 Saving doesn't check `max_length` and the like. As in Django, that's the job of [a form](intake.md).
 
@@ -178,11 +178,11 @@ Nothing runs until you ask for a result:
 | Every row | `all()?` |
 | The first or last row, if there is one | `first()?`, `last()?` |
 | Exactly one row | `get()?` |
-| One column | `values_list { i => i.title }?` |
+| One column, if every row has it | `values_list { i => i.title }?` |
 | How many | `count()?` |
 | Whether there are any | `exists()?` |
 
-**Conditions** are methods on a field, named after Django's lookups: `eq`, `gt`, `gte`, `lt`, `lte`, `in_list`, `contains`, `icontains`, `startswith`, `is_null` and `is_not_null`. Combine them with `and`, `or` and `not`. On an `Option<T>` field they take a plain `T`.
+**Conditions** are methods on a field, named after Django's lookups: `eq`, `gt`, `gte`, `lt`, `lte`, `in_list`, `contains`, `icontains`, `startswith`, `is_null` and `is_not_null`. Combine them with `and`, `or` and `not`. On an `Option<T>` field they take a plain `T`. `contains` and `startswith` care about capitals, on SQLite too.
 
 A field knows its model and its type. These don't compile:
 
@@ -190,6 +190,8 @@ A field knows its model and its type. These don't compile:
 Incident.objects().filter { i => i.titel.eq("Blood") }    // no such field
 Incident.objects().filter { i => i.screams.eq("ten") }    // screams is a number
 ```
+
+**Each step uses up the query it's called on.** To take one query two ways, `.clone()` it first.
 
 **In an `if`,** give the query a name first. Blood doesn't allow a block in a condition:
 
@@ -287,6 +289,8 @@ let _ = Incident.objects().filter { i => i.id.eq(1) }.update { i => [i.screams.a
 let buried = Incident.objects().filter { i => i.status.eq(.Unexplained) }.delete()?
 ```
 
+For an `Option` field, `i.explained_at.clear()` sets it back to `.None`.
+
 `add` happens in the database, like Django's `F("screams") + 1`, so two screams at once both count.
 
 ## Transactions
@@ -298,7 +302,7 @@ hemorm.atomic(|| {
 })?
 ```
 
-If anything in the block fails, none of it is saved. To lock rows until the end of the block, use `select_for_update()`.
+If anything in the block fails, none of it is saved. One `atomic` inside another can fail by itself. To lock rows until the end of the block, use `select_for_update()`.
 
 ## Rules for every query
 
@@ -365,7 +369,7 @@ pub layer OwnSightings(): hemorm.Db needs { hemorm.Db, djugular.Request } {
         if user.is_superuser { return hemorm.Db.run(query)? }
 
         if query.is_for(Sighting.model()) && query.kind == .Insert {
-            let added: Vec<Sighting> = query.new_rows()
+            let added: Vec<Sighting> = query.new_rows()?
             for sighting in added {
                 if sighting.reporter.id != user.id { fail hemorm.Error.Refused { message: "That isn't your name." } }
             }
@@ -412,6 +416,8 @@ let incidents: Vec<Incident> = hemorm.raw(
 )?
 ```
 
+The answer needs every one of the model's columns. For SQL that doesn't answer with rows, `hemorm.execute(sql, values)?` says how many it changed.
+
 ## Handle errors
 
 Queries fail with a `hemorm.Error`:
@@ -434,6 +440,8 @@ Any function that queries says `needs { hemorm.Db }`. Provide it once, in `main`
 | `hemorm.Sqlite("camp.db")` | A SQLite file |
 | `hemorm.Postgres("postgres://localhost/camp")` | PostgreSQL |
 | `hemorm.Memory` | An empty SQLite database in memory, for tests |
+
+It connects the first time something asks for a row, and keeps one connection. In `hemorm.Memory` it's always noon on 23 December 2026, so a test sees the same `auto_now` on every run.
 
 ```blood
 fn loud_nights() -> u64 needs { hemorm.Db } fails { hemorm.Error } {

@@ -1,0 +1,132 @@
+namespace hemorm
+
+/// The connection, once something has asked for it, and how many transactions are open.
+priv linear struct PgStore { open: Vec<pg.Conn>, depth: u64 }
+
+priv fn new_pg_store() -> PgStore { PgStore { open: Vec.new_linear<pg.Conn>(), depth: 0 } }
+
+priv fn close_pg_store(move store: std.sync.Shared<std.sync.Mutex<PgStore>>) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.release_mutex_with(move store, |move s| {
+        let PgStore { open, .. } = move s
+        for c in move open { pg.Conn.close(move c) }
+    })
+}
+
+/// A PostgreSQL database, such as `postgres://localhost/camp`. It connects when something first asks for it.
+pub layer Postgres(url: str): Db needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let store: std.sync.Shared<std.sync.Mutex<PgStore>> = std.sync.Shared.new_mutex(new_pg_store())
+    defer close_pg_store(move store)
+    fn run(query: Query) -> Answer fails { Error } { run_postgres(store, url, query, std.time.Timestamp { ns: std.time.wall_ns() })? }
+}
+
+priv fn run_postgres(store: std.sync.Shared<std.sync.Mutex<PgStore>>, url: str, query: Query, now: std.time.Timestamp) -> Answer needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    std.sync.Shared.with_mutex(store, |mut s| {
+        // A lost connection takes its transaction with it, so only what comes after can have a new one.
+        if s.depth == 0 && !s.open.is_empty_linear() { if pg.Conn.is_closed(s.open[0]) { drop_connection(mut s) } }
+        if s.open.is_empty_linear() { s.open.push_linear(connect(url)?) }
+        pg_answer(mut s, query, now)?
+    })
+}
+
+priv fn drop_connection(mut s: PgStore) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut s.open, Vec.new_linear<pg.Conn>())
+    for c in move old { pg.Conn.close(move c) }
+}
+
+priv fn connect(url: str) -> pg.Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let c = try { pg.connect(pg.Config.from_url(url)?)? } catch { e => fail Error.DatabaseError { message: "couldn't connect to PostgreSQL: ${pg_message(e)}" } }
+    errdefer pg.Conn.close(move c)
+    let _ = pg_ask(mut c, Statement { sql: "SET TIME ZONE 'UTC'" })?
+    move c
+}
+
+priv fn pg_answer(mut s: PgStore, query: Query, now: std.time.Timestamp) -> Answer needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    match query.other {
+        .Nothing => pg_ask(mut s.open[0], write(query, .Postgres, now))?
+        .Raw { sql, params } => pg_ask(mut s.open[0], Statement { sql: numbered(sql), params: params.clone() })?
+        .Create { models } => {
+            for m in models { for one in create_statements(m, .Postgres) { let _ = pg_ask(mut s.open[0], one)? } }
+            Answer {}
+        }
+        .Begin | .Commit | .Rollback => {
+            let steps = transaction_step(query.other, s.depth, .Postgres)?
+            // A rollback is over even if it fails.
+            if query.other is .Rollback { s.depth -= 1 }
+            for sql in steps { let _ = pg_ask(mut s.open[0], Statement { sql: sql.clone() })? }
+            if query.other is .Begin { s.depth += 1 }
+            if query.other is .Commit { s.depth -= 1 }
+            Answer {}
+        }
+    }
+}
+
+priv fn pg_ask(mut c: pg.Conn, s: Statement) -> Answer needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let params = [to_pg(v) for v in s.params]
+    let found = try { c.query(s.sql, params, std.hash.wyhash(s.sql, 0), pg.PrepareMode.Auto)? } catch {
+        pg.Error.Server(e) => {
+            let text = if e.detail.is_empty() { e.message.clone() } else { "${e.message}. ${e.detail}" }
+            if e.is_unique() || e.is_foreign_key() || e.is_not_null() || e.is_check() { fail Error.IntegrityError { message: text } }
+            fail Error.DatabaseError { message: "$text: ${s.sql}" }
+        }
+        e => fail Error.DatabaseError { message: pg_message(e) }
+    }
+    let rows: Vec<Vec<Val>> = []
+    for r in found.rows {
+        let row: Vec<Val> = []
+        for i in 0..r.len() { row.push(match r[i] { .Some(b) => from_pg(found.fields[i].type_oid, std.text.from_utf8_lossy(b))?, .None => .Null }) }
+        rows.push(row)
+    }
+    Answer { changed: if found.rows_affected < 0 { 0 } else { found.rows_affected.to_u64() }, columns: [f.name.clone() for f in found.fields], rows }
+}
+
+priv fn pg_message(e: pg.Error) -> str {
+    match e {
+        .Server(s) => s.message.clone()
+        .Config(m) | .Io(m) | .Protocol(m) | .Auth(m) | .Tls(m) | .Codec(m) | .Unsupported(m) => m.clone()
+        .Closed => "the connection is closed"
+    }
+}
+
+/// A value as text. PostgreSQL works out its type from where it's used.
+priv fn to_pg(v: Val) -> pg.Param {
+    let text: Option<str> = match v {
+        .Null | .Now => .None
+        .Bool { value } => .Some(if value { "true" } else { "false" })
+        .Int { value } => .Some("$value")
+        .Float { value } => .Some("$value")
+        .Text { value } => .Some(value.clone())
+        .Time { value } => .Some("${time_text(value)}+00")
+    }
+    match text { .Some(t) => pg.Param.text(t), .None => pg.Param.null() }
+}
+
+priv fn from_pg(oid: u32, text: str) -> Val fails { Error } {
+    let v: Option<Val> = match oid {
+        16 => .Some(.Bool { value: text == "t" })
+        20 | 21 | 23 => { let n: Option<i64> = try std.num.parse_i64(text); match n { .Some(value) => .Some(.Int { value }), .None => .None } }
+        700 | 701 | 1700 => { let n: Option<f64> = try std.num.parse_f64(text); match n { .Some(value) => .Some(.Float { value }), .None => .None } }
+        1114 | 1184 => match read_time(text) { .Some(value) => .Some(.Time { value }), .None => .None }
+        _ => .Some(.Text { value: text.clone() })
+    }
+    v ?? fail Error.DatabaseError { message: "PostgreSQL sent a value that can't be read: $text" }
+}
+
+/// Turns each `?` into `$1`, `$2` and so on, except inside quotes.
+priv fn numbered(sql: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    let quote: u8 = 0
+    let from: u64 = 0
+    for i in 0..sql.len() {
+        let b = sql.byte(i)
+        if quote != 0 { if b == quote { quote = 0 }; continue }
+        if b == '\'' || b == '"' { quote = b; continue }
+        if b != '?' { continue }
+        n += 1
+        out.push(sql[from..i])
+        out.push("$$$n")
+        from = i + 1
+    }
+    out.push(sql[from..sql.len()])
+    out
+}

@@ -12,7 +12,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **What the first version holds,** besides leaving out the admin. → [Roadmap](roadmap.md#open)
 - **Which Django:** the version to follow. Proposed: 6.1.4 now, 6.2 LTS in April 2027. → [What djugular is](what-djugular-is.md#open)
 - **Why Blood:** what made it the choice. → [What djugular is](what-djugular-is.md#open)
-- **What follows serving a page:** Inertia or hemorm. → [Roadmap](roadmap.md#open)
+- **What follows hemorm:** bloodline, intake, users or Inertia. → [Roadmap](roadmap.md#open)
 - **Which Blood version to pin,** and how often to move. → [Blood](blood.md#open)
 
 ## Packages
@@ -36,7 +36,8 @@ Everything unanswered across the project, and every contradiction, by area, with
 
 - **A forgotten rule:** an app mounted without its row layer shows everything. → [hemorm](parts/hemorm.md#open)
 - **What row layers cost** on a busy page. → [hemorm](parts/hemorm.md#open)
-- **On Blood's `sql` package or not.** → [hemorm](parts/hemorm.md#open)
+- **More than one connection,** and who a transaction belongs to then. → [hemorm](parts/hemorm.md#open)
+- **The compiler bug around blocks:** whether to report it to Blood. → [hemorm](parts/hemorm.md#open)
 - **Lookup style:** typed columns, or closer to `title__contains`. Proposed: typed columns with Django's names. → [hemorm](parts/hemorm.md#open)
 - **Lazy relations:** an error, or a query. Proposed: a query you ask for. → [hemorm](parts/hemorm.md#open)
 - **Where the shared value type lives:** in templatelet, or a package of its own. → [hemorm](parts/hemorm.md#open)
@@ -53,7 +54,6 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **A shorter mount:** whether a derive could write the four lines each app needs. → [Views](parts/views.md#open)
 - **Where a session lives** during a request: in memory, or written on each change. → [Views](parts/views.md#open)
 - **Asking Blood for a default error status,** which could replace part of `djugular.Views`. → [Views](parts/views.md#open)
-- **A session in a `Mutex`:** a probe says yes, and views inside a mount say no. → [Views](parts/views.md#tensions)
 - **A form field its model doesn't have:** whether `check` reports it. → [intake](parts/intake.md#open)
 - **Login pages as components.** Proposed: templates, and a guide to replacing them. → [Inertia](parts/inertia.md#open)
 - **Every message for a field, through Inertia.** Proposed: only the first, until somebody needs more. → [Inertia](parts/inertia.md#open)

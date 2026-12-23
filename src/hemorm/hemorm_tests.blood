@@ -1,0 +1,491 @@
+namespace hemorm
+
+@derive(Eq, Show, Choices)
+pub enum Status { Unexplained, Explained }
+
+@derive(Model)
+@Model(display: "username", ordering: "username")
+pub struct Counselor { id: i64 = 0, @Model(max_length: 50, unique: true) username: str, is_active: bool = true }
+
+@derive(Model)
+pub struct Weapon { id: i64 = 0, name: str }
+
+@derive(Model)
+@Model(ordering: "-screams,title", unique_together: "reporter,title")
+pub struct Incident {
+    id: i64 = 0
+    @Model(max_length: 200) title: str
+    status: Status = .Unexplained
+    screams: i64 = 0
+    explained_at: Option<std.time.Timestamp> = .None
+    weapons: ManyToMany<Weapon> = many()
+    @Model(on_delete: .Cascade) reporter: ForeignKey<Counselor>
+    @Model(on_delete: .SetNull) witness: Option<ForeignKey<Counselor>> = .None
+}
+
+@derive(Mixin)
+pub struct Stamps {
+    @Model(auto_now_add: true) created_at: Option<std.time.Timestamp> = .None
+    @Model(auto_now: true) updated_at: Option<std.time.Timestamp> = .None
+}
+
+@derive(Model)
+@Model(hooks: true, table: "gossip")
+pub struct Rumor {
+    id: i64 = 0
+    @Model(column: "words") text: str
+    weight: f64 = 0.5
+    @Model(include: true) stamps: Stamps = Stamps {}
+}
+impl Hooks for Rumor { fn before_save(mut row: Self) { row.text = row.text.trim().clone() } }
+
+fn tables() needs { Db } fails { Error } { create_tables([Counselor.model(), Weapon.model(), Incident.model(), Rumor.model()])? }
+
+/// Robin and Casey, and three incidents: `bell` 13, `Blood` 3 and `lights` 0 screams.
+fn camp() -> (Counselor, Counselor) needs { Db } fails { Error } {
+    tables()?
+    let robin = Counselor.objects().create(Counselor { username: "robin" })?
+    let casey = Counselor.objects().create(Counselor { username: "casey", is_active: false })?
+    let _ = Incident.objects().bulk_create([
+        Incident { title: "lights", reporter: casey.key() }
+        Incident { title: "Blood", reporter: robin.key(), screams: 3, witness: .Some(casey.key()) }
+        Incident { title: "bell", reporter: robin.key(), screams: 13, status: .Explained, explained_at: .Some(std.time.Timestamp { ns: 329702400123456000 }) }
+    ])?
+    (robin, casey)
+}
+
+fn titles(q: QuerySet<Incident, Incident.Fields>) -> str needs { Db } fails { Error } { std.text.join(q.values_list { i => i.title }?, ",") }
+
+fn a_row_comes_back_as_it_went_in() needs { Db } fails { Error } {
+    let (robin, _) = camp()?
+    assert robin.id == 1
+    let bell = Incident.objects().filter { i => i.title.eq("bell") }.get()?
+    assert bell.id == 3 && bell.screams == 13 && bell.status == .Explained && bell.reporter.id == 1 && bell.witness is .None
+    assert bell.explained_at == .Some(std.time.Timestamp { ns: 329702400123456000 })
+    let blood = Incident.objects().filter { i => i.title.eq("Blood") }.get()?
+    assert blood.witness is .Some(w) && w.id == 2
+    assert blood.explained_at is .None
+}
+test "a row comes back as it went in" { provide { Memory } { a_row_comes_back_as_it_went_in()? } }
+
+fn conditions() needs { Db } fails { Error } {
+    let (robin, _) = camp()?
+
+    assert titles(Incident.objects())? == "bell,Blood,lights"
+    assert titles(Incident.objects().filter { i => i.screams.gt(3) })? == "bell"
+    assert titles(Incident.objects().filter { i => i.screams.gte(3) })? == "bell,Blood"
+    assert titles(Incident.objects().filter { i => i.screams.lt(3) })? == "lights"
+    assert titles(Incident.objects().filter { i => i.screams.lte(3) })? == "Blood,lights"
+    assert titles(Incident.objects().filter { i => i.title.in_list(["bell", "lights", "x"]) })? == "bell,lights"
+    assert titles(Incident.objects().filter { i => i.title.in_list([]) })? == ""
+    assert titles(Incident.objects().filter { i => i.title.contains("b") })? == "bell"
+    assert titles(Incident.objects().filter { i => i.title.icontains("B") })? == "bell,Blood"
+    assert titles(Incident.objects().filter { i => i.title.icontains("%") })? == ""
+    assert titles(Incident.objects().filter { i => i.title.startswith("b") })? == "bell"
+    assert titles(Incident.objects().filter { i => i.explained_at.is_null() })? == "Blood,lights"
+    assert titles(Incident.objects().filter { i => i.explained_at.is_not_null() })? == "bell"
+    assert titles(Incident.objects().filter { i => i.status.eq(.Explained) })? == "bell"
+    assert titles(Incident.objects().filter { i => i.reporter.eq(robin.key()) })? == "bell,Blood"
+    assert titles(Incident.objects().filter { i => i.title.eq("bell").or(i.title.eq("lights")).and(i.screams.eq(0)) })? == "lights"
+    assert titles(Incident.objects().filter { i => i.screams.gte(3) }.exclude { i => i.status.eq(.Explained) })? == "Blood"
+    assert titles(Incident.objects().filter { i => i.title.eq("bell").not() })? == "Blood,lights"
+    assert titles(Incident.objects().filter { i => i.title.eq("it's \"quoted\"; DROP TABLE x") })? == ""
+}
+test "each condition" { provide { Memory } { conditions()? } }
+
+fn leaving_rows_out_keeps_the_ones_with_nothing_there() needs { Db } fails { Error } {
+    let (_, casey) = camp()?
+    assert titles(Incident.objects().exclude { i => i.witness.eq(casey.key()) })? == "bell,lights"
+    assert titles(Incident.objects().exclude { i => i.witness.has(Counselor.fields().username.eq("casey")) })? == "bell,lights"
+}
+test "leaving rows out keeps the ones with nothing there" { provide { Memory } { leaving_rows_out_keeps_the_ones_with_nothing_there()? } }
+
+fn by_title() -> QuerySet<Incident, Incident.Fields> { Incident.objects().order_by { i => [i.title.asc()] } }
+fn order_limit_and_offset() needs { Db } fails { Error } {
+    let _ = camp()?
+
+    assert titles(by_title())? == "Blood,bell,lights"
+    assert titles(Incident.objects().order_by { i => [i.title.desc()] })? == "lights,bell,Blood"
+    assert titles(by_title().limit(1))? == "Blood"
+    assert titles(by_title().offset(1))? == "bell,lights"
+    assert titles(by_title().offset(1).limit(1))? == "bell"
+    assert by_title().first()? is .Some(i) && i.title == "Blood"
+    assert by_title().last()? is .Some(i) && i.title == "lights"
+    assert Weapon.objects().first()? is .None
+    assert by_title().limit(2).count()? == 2
+    assert Incident.objects().count()? == 3
+    assert Incident.objects().exists()?
+    assert !Incident.objects().filter { i => i.screams.gt(99) }.exists()?
+    assert Incident.objects().order_by { i => [] }.distinct().values_list { i => i.reporter }?.len() == 2
+}
+test "order, limit and offset" { provide { Memory } { order_limit_and_offset()? } }
+
+fn get_wants_one_row() needs { Db } fails { Error } {
+    let _ = camp()?
+    let several = try { let _ = Incident.objects().get()?; "one" } catch { Error.MultipleObjectsReturned => "several", _ => "other" }
+    let none = try { let _ = Incident.objects().filter { i => i.id.eq(9) }.get()?; "one" } catch { Error.DoesNotExist => "none", _ => "other" }
+    assert several == "several" && none == "none"
+}
+test "get wants one row" { provide { Memory } { get_wants_one_row()? } }
+
+fn saving_and_deleting() needs { Db } fails { Error } {
+    let _ = camp()?
+    let i = Incident.objects().filter { i => i.title.eq("bell") }.get()?
+    i.title = "The bell"
+    i.explained_at = .None
+    i.save()?
+    let back = Incident.objects().filter { x => x.id.eq(i.id) }.get()?
+    assert back.title == "The bell" && back.explained_at is .None
+    i.delete()?
+    assert Incident.objects().count()? == 2
+    let gone = try { i.save()?; "saved" } catch { Error.DoesNotExist => "gone", _ => "other" }
+    assert gone == "gone"
+    // A row with an `id` of its own keeps it.
+    let w = Weapon.objects().create(Weapon { id: 40, name: "rope" })?
+    assert w.id == 40 && Weapon.objects().create(Weapon { name: "oar" })?.id != 40
+    let new = Weapon { name: "bell" }
+    new.save()?
+    assert Weapon.objects().filter { x => x.id.eq(new.id) }.get()?.name == "bell"
+}
+test "saving and deleting" { provide { Memory } { saving_and_deleting()? } }
+
+fn many_rows_at_once() needs { Db } fails { Error } {
+    let _ = camp()?
+    assert Incident.objects().filter { i => i.screams.lt(5) }.update { i => [i.screams.add(1), i.status.set(.Explained)] }? == 2
+    assert Incident.objects().values_list { i => i.screams }? == [13, 4, 1]
+    assert Incident.objects().update { i => [i.explained_at.clear()] }? == 3
+    assert Incident.objects().order_by { i => [i.title.asc()] }.limit(1).update { i => [i.screams.set(0)] }? == 1
+    assert Incident.objects().filter { i => i.title.eq("Blood") }.get()?.screams == 0
+    assert Incident.objects().filter { i => i.screams.gt(5) }.delete()? == 1
+    let lots: Vec<Weapon> = []
+    for n in 0..20000 { lots.push(Weapon { name: "arrow $n" }) }
+    let made = Weapon.objects().bulk_create(lots)?
+    assert Weapon.objects().count()? == 20000 && made[19999].id == 20000 && made[19999].name == "arrow 19999"
+}
+test "many rows at once" { provide { Memory } { many_rows_at_once()? } }
+
+fn get_or_create() needs { Db } fails { Error } {
+    tables()?
+    let (rope, created) = Weapon.objects().filter { w => w.name.eq("rope") }.get_or_create(Weapon { name: "rope" })?
+    let (again, twice) = Weapon.objects().filter { w => w.name.eq("rope") }.get_or_create(Weapon { name: "rope" })?
+    assert created && !twice && again.id == rope.id
+}
+test "a row that may be there already" { provide { Memory } { get_or_create()? } }
+
+fn adding_up() needs { Db } fails { Error } {
+    tables()?
+    let none: Option<i64> = Incident.objects().aggregate { i => i.screams.max() }?
+    assert none is .None
+    let robin = Counselor.objects().create(Counselor { username: "robin" })?
+    let _ = Counselor.objects().create(Counselor { username: "alex" })?
+    for n in [1i64, 2, 6] { let _ = Incident.objects().create(Incident { title: "$n", screams: n, reporter: robin.key() })? }
+    assert Incident.objects().aggregate { i => i.screams.max() }? == .Some(6)
+    assert Incident.objects().aggregate { i => i.screams.min() }? == .Some(1)
+    assert Incident.objects().aggregate { i => i.screams.sum() }? == .Some(9)
+    assert Incident.objects().aggregate { i => i.screams.avg() }? == .Some(3.0)
+    assert Incident.objects().order_by { i => [i.screams.asc()] }.limit(2).aggregate { i => i.screams.sum() }? == .Some(3)
+    assert Incident.objects().aggregate { i => i.title.max() }? == .Some("6")
+    let counts = ["${c.username} $n" for (c, n) in Counselor.objects().with_count(Incident.fields().reporter.count())?]
+    assert std.text.join(counts, ",") == "alex 0,robin 3"
+}
+test "adding up" { provide { Memory } { adding_up()? } }
+
+fn foreign_keys() needs { Db } fails { Error } {
+    let (robin, casey) = camp()?
+    let blood = Incident.objects().filter { i => i.title.eq("Blood") }.get()?
+    assert blood.reporter.get()?.username == "robin"
+    let named = Incident.objects().filter { i => i.reporter.has(Counselor.fields().username.eq("robin").and(Counselor.fields().is_active.eq(true))) }
+    assert titles(named)? == "bell,Blood"
+    // Loaded ahead, so they need no table at all.
+    let rows = Incident.objects().select_related { i => i.reporter }.select_related { i => i.witness }.all()?
+    casey.username = "someone else"
+    casey.save()?
+    assert rows[1].reporter.get()?.username == "robin"
+    assert rows[1].witness is .Some(w) && w.get()?.username == "casey"
+    assert rows[0].witness is .None && rows[2].reporter.get()?.username == "casey"
+    // Deleting somebody deletes their reports, and forgets them as a witness.
+    casey.delete()?
+    assert titles(Incident.objects())? == "bell,Blood"
+    assert Incident.objects().filter { i => i.title.eq("Blood") }.get()?.witness is .None
+    robin.delete()?
+    assert Incident.objects().count()? == 0
+}
+test "foreign keys" { provide { Memory } { foreign_keys()? } }
+
+fn many_to_many() needs { Db } fails { Error } {
+    let _ = camp()?
+    let made = Weapon.objects().bulk_create([Weapon { name: "machete" }, Weapon { name: "canoe paddle" }, Weapon { name: "rope" }])?
+    let bell = Incident.objects().filter { i => i.title.eq("bell") }.get()?
+    assert bell.weapons.all()?.is_empty()
+    bell.weapons.add(made[0])?
+    bell.weapons.add(made[0])?
+    bell.weapons.add(made[1])?
+    assert [w.name.clone() for w in bell.weapons.all()?] == ["machete", "canoe paddle"]
+    bell.weapons.remove(made[0])?
+    assert bell.weapons.all()?.len() == 1
+    bell.weapons.set([made[0].clone(), made[2].clone()])?
+    assert [w.name.clone() for w in bell.weapons.all()?] == ["machete", "rope"]
+    let lights = Incident.objects().filter { i => i.title.eq("lights") }.get()?
+    lights.weapons.set([made[2].clone()])?
+    assert titles(Incident.objects().filter { i => i.weapons.any(Weapon.fields().name.eq("rope")) })? == "bell,lights"
+    assert titles(Incident.objects().exclude { i => i.weapons.any(Weapon.fields().name.eq("rope")) })? == "Blood"
+    let rows = Incident.objects().prefetch_related { i => i.weapons }.all()?
+    let _ = Weapon.objects().delete()?
+    assert [r.weapons.all()?.len() for r in rows] == [2, 0, 1]
+    let unsaved = Incident { title: "new", reporter: key(1) }
+    assert (try unsaved.weapons.all()).ok() is .None
+}
+test "many to many" { provide { Memory } { many_to_many()? } }
+
+fn constraints() needs { Db } fails { Error } {
+    let (robin, _) = camp()?
+    let twice = try { let _ = Counselor.objects().create(Counselor { username: "robin" })?; "" } catch { Error.IntegrityError { message } => message, _ => "other" }
+    assert twice.contains("already")
+    let together = try { let _ = Incident.objects().create(Incident { title: "bell", reporter: robin.key() })?; "" } catch { Error.IntegrityError { .. } => "refused", _ => "other" }
+    assert together == "refused"
+    let nobody = try { let _ = Incident.objects().create(Incident { title: "x", reporter: key(99) })?; "" } catch { Error.IntegrityError { message } => message, _ => "other" }
+    assert nobody.contains("foreign key")
+}
+test "a constraint says no" { provide { Memory } { constraints()? } }
+
+fn a_transaction_is_all_or_nothing() needs { Db } fails { Error } {
+    tables()?
+    let kept = 0u64
+    atomic(|| {
+        let _ = Weapon.objects().create(Weapon { name: "rope" })?
+        kept = Weapon.objects().count()?
+    })?
+    assert kept == 1
+    let failed = try {
+        atomic(|| {
+            let _ = Weapon.objects().create(Weapon { name: "oar" })?
+            fail Error.Refused { message: "no" }
+        })?
+        false
+    } catch { Error.Refused { .. } => true, _ => false }
+    assert failed && Weapon.objects().count()? == 1
+    // One inside another fails alone.
+    atomic(|| {
+        let _ = Weapon.objects().create(Weapon { name: "bell" })?
+        let _ = try atomic(|| {
+            let _ = Weapon.objects().create(Weapon { name: "axe" })?
+            fail Error.Refused { message: "no" }
+        })
+        let _ = Weapon.objects().create(Weapon { name: "hook" })?
+    })?
+    assert Weapon.objects().values_list { w => w.name }? == ["rope", "bell", "hook"]
+}
+test "a transaction is all or nothing" { provide { Memory } { a_transaction_is_all_or_nothing()? } }
+
+fn hooks_included_fields_and_times_that_set_themselves() needs { Db } fails { Error } {
+    tables()?
+    assert Rumor.model().table == "gossip" && [f.column.clone() for f in Rumor.model().fields] == ["id", "words", "weight", "created_at", "updated_at"]
+    let r = Rumor.objects().create(Rumor { text: "  It's in the lake. " })?
+    assert r.text == "It's in the lake." && r.weight == 0.5
+    assert r.stamps.created_at is .Some(_)
+    r.stamps.created_at = .Some(std.time.Timestamp { ns: 0 })
+    r.text = "It's in cabin 4. "
+    r.save()?
+    let back = Rumor.objects().filter { x => x.created_at.lt(std.time.Timestamp { ns: 1000000 }) }.get()?
+    assert back.text == "It's in cabin 4." && back.stamps.updated_at == r.stamps.updated_at && back.stamps.created_at == .Some(std.time.Timestamp { ns: 0 })
+}
+test "hooks, included fields, and times that set themselves" { provide { Memory } { hooks_included_fields_and_times_that_set_themselves()? } }
+
+/// Shows only active counselors, and marks them instead of deleting them.
+layer Buried(): Db needs { Db } {
+    fn run(query: Query) -> Answer fails { Error } {
+        if query.everything { return Db.run(query)? }
+        let query = query.clone()
+        query.only(Counselor.fields().is_active.eq(true))
+        if query.is_for(Counselor.model()) && query.kind == .Delete { query.update_instead([Counselor.fields().is_active.set(false)]) }
+        Db.run(query)?
+    }
+}
+
+fn a_layer_hides_rows_wherever_they_re_used() needs { Db } fails { Error } {
+    let _ = camp()?
+    provide { Buried() } {
+        let names = Counselor.objects().values_list { c => c.username }?
+        assert names == ["robin"]
+        assert Counselor.objects().everything().count()? == 2
+        // Casey is hidden in a `has`, in a join, in a count, and by key.
+        assert titles(Incident.objects().filter { i => i.reporter.has(Counselor.fields().id.gt(0)) })? == "bell,Blood"
+        let rows = Incident.objects().select_related { i => i.reporter }.all()?
+        assert rows[0].reporter.get()?.username == "robin"
+        assert (try rows[2].reporter.get()).ok() is .None
+        assert Counselor.objects().update { c => [c.is_active.set(true)] }? == 1
+        assert Counselor.objects().filter { c => c.username.eq("robin") }.delete()? == 1
+        assert Counselor.objects().count()? == 0 && Counselor.objects().everything().count()? == 2
+    }
+    assert Incident.objects().count()? == 3
+}
+test "a layer hides rows wherever they're used" { provide { Memory } { a_layer_hides_rows_wherever_they_re_used()? } }
+
+/// Hides one weapon, and every incident without a scream.
+layer Hushed(): Db needs { Db } {
+    fn run(query: Query) -> Answer fails { Error } {
+        let query = query.clone()
+        query.only(Weapon.fields().name.eq("machete").not())
+        query.only(Incident.fields().screams.gt(0))
+        Db.run(query)?
+    }
+}
+
+test "a layer reaches many-to-many rows and counts" { provide { Memory } { reaches()? } }
+fn reaches() needs { Db } fails { Error } {
+    let (robin, casey) = camp()?
+    let made = Weapon.objects().bulk_create([Weapon { name: "machete" }, Weapon { name: "rope" }])?
+    let everything = Incident.objects().all()?
+    for i in mut everything { i.weapons.set(made)? }
+    provide { Hushed() } {
+        let rows = Incident.objects().prefetch_related { i => i.weapons }.all()?
+        let seen = std.text.join([std.text.join([w.name.clone() for w in r.weapons.all()?], "+") for r in rows], ",")
+        let asked = std.text.join([w.name.clone() for w in Incident.objects().limit(1).get()?.weapons.all()?], "+")
+        let by_machete = Incident.objects().filter { i => i.weapons.any(Weapon.fields().name.eq("machete")) }.count()?
+        let by_rope = Incident.objects().filter { i => i.weapons.any(Weapon.fields().name.eq("rope")) }.count()?
+        let counts = std.text.join(["${c.username} $n" for (c, n) in Counselor.objects().with_count(Incident.fields().reporter.count())?], ",")
+        let most = Incident.objects().aggregate { i => i.screams.min() }? ?? 0
+        let named = Incident.objects().values_list { i => i.title }?.len()
+        let any_quiet = Incident.objects().filter { i => i.screams.eq(0) }.exists()?
+        same("$seen|$asked|$by_machete|$by_rope|$counts|$most|$named|$any_quiet", "rope,rope|rope|0|2|casey 0,robin 2|3|2|false")
+        let loud = robin.id + casey.id
+        same("$loud", "3")
+    }
+}
+fn same(got: str, want: str) { assert got == want }
+
+/// Refuses to add a counselor called `jason`, and says how many rows a query is about to touch.
+layer Checked(): Db needs { Db } {
+    fn run(query: Query) -> Answer fails { Error } {
+        let added: Vec<Counselor> = query.new_rows()?
+        for c in added { if c.username == "jason" { fail Error.Refused { message: "not him" } } }
+        if query.is_for(Counselor.model()) && query.kind == .Delete {
+            let going: Vec<Counselor> = matching(query)?
+            if going.len() > 1 { fail Error.Refused { message: "that's ${going.len()} of them" } }
+        }
+        Db.run(query)?
+    }
+}
+
+fn a_layer_reads_what_a_query_is_about_to_do() needs { Db } fails { Error } {
+    let _ = camp()?
+    provide { Checked() } {
+        let jason = try { let _ = Counselor.objects().create(Counselor { username: "jason" })?; "" } catch { Error.Refused { message } => message, _ => "other" }
+        let all = try { let _ = Counselor.objects().delete()?; "" } catch { Error.Refused { message } => message, _ => "other" }
+        assert jason == "not him" && all == "that's 2 of them"
+        assert Counselor.objects().filter { c => c.username.eq("casey") }.delete()? == 1
+    }
+}
+test "a layer reads what a query is about to do" { provide { Memory } { a_layer_reads_what_a_query_is_about_to_do()? } }
+
+fn sql_written_by_hand() needs { Db } fails { Error } {
+    let _ = camp()?
+    let long: i64 = 3
+    let found: Vec<Incident> = raw("SELECT 1 AS extra, * FROM hemorm_incident WHERE screams > ? ORDER BY id", [value(long)])?
+    assert found.len() == 1 && found[0].title == "bell"
+    let missing: Result<Vec<Incident>, Error> = try raw("SELECT id FROM hemorm_incident", [])
+    assert missing is .Err(e) && "$e".contains("no column named title")
+    let wrong: Result<Vec<Incident>, Error> = try raw("SELEC", [])
+    assert wrong is .Err(e) && e is .DatabaseError { .. }
+}
+test "SQL written by hand" { provide { Memory } { sql_written_by_hand()? } }
+
+test "what a model says about itself" {
+    let m = Incident.model()
+    assert m.name == "Incident" && m.table == "hemorm_incident" && m.ordering == "-screams,title" && m.unique_together == ["reporter_id", "title"]
+    assert [f.kind.clone() for f in m.fields] == ["i64", "str", "choice", "i64", "timestamp", "many", "key", "key"]
+    assert m.fields[1].options.max_length == 200 && m.fields[2].choices == ["Unexplained", "Explained"]
+    assert m.fields[4].optional && m.fields[6].to == "hemorm_counselor" && m.fields[6].options.on_delete == "Cascade"
+    assert !Rumor.model().fields[3].options.editable && Rumor.model().fields[1].options.editable
+    assert m.fields[5].link == Link { table: "hemorm_incident_weapons", near: "incident_id", far: "weapon_id" }
+}
+
+test "a template can't run a query" {
+    provide { Memory, templatelet.Memory([("by.html", "{{ incident.title }} by {{ incident.reporter.username }}"), ("id.html", "{{ incident.reporter_id }} {{ incident.status }} {{ incident.witness }}")]) } {
+        let _ = camp()?
+        let loaded = Incident.objects().select_related { i => i.reporter }.first()? ?? fail Error.DoesNotExist
+        let bare = Incident.objects().first()? ?? fail Error.DoesNotExist
+        assert templatelet.render("by.html", Shown { incident: loaded })? == "bell by robin"
+        assert templatelet.render("id.html", Shown { incident: bare.clone() })? == "1 Explained None"
+        let why = try { templatelet.render("by.html", Shown { incident: bare })? } catch { e => templatelet.Error.message(e) }
+        assert why.contains("select_related")
+    }
+}
+@derive(templatelet.Context)
+struct Shown { incident: Incident }
+
+test "a file keeps its rows" {
+    provide { std.sys.Host } {
+        // A folder of its own, so that everything SQLite puts next to the file goes too.
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/hemorm-${std.time.wall_ns()}"
+        std.sys.Fs.create_dir(dir)?
+        defer { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
+        let path = "$dir/camp.db"
+        provide { Sqlite(path) } { let _ = camp()? }
+        provide { Sqlite(path) } {
+            assert titles(Incident.objects())? == "bell,Blood,lights"
+            let r = Rumor.objects().create(Rumor { text: "x" })?
+            assert r.stamps.created_at is .Some(at) && at.ns > 1780000000000000000
+        }
+    }
+}
+
+/// Runs the same checks on a real PostgreSQL, which has to have nothing in it worth keeping:
+///
+///     HEMORM_TEST_POSTGRES=postgres://postgres:postgres@localhost:5432/hemorm_test blood test src/hemorm
+test "PostgreSQL agrees" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("HEMORM_TEST_POSTGRES") ?? ""
+        if url.is_empty() { return }
+        provide { Postgres(url) } {
+            fresh()?
+            try { a_row_comes_back_as_it_went_in()? } catch { e => assert "a_row_comes_back_as_it_went_in: $e" == "" }
+            fresh()?
+            try { reaches()? } catch { e => assert "reaches: $e" == "" }
+            fresh()?
+            try { conditions()? } catch { e => assert "conditions: $e" == "" }
+            fresh()?
+            try { leaving_rows_out_keeps_the_ones_with_nothing_there()? } catch { e => assert "leaving_rows_out_keeps_the_ones_with_nothing_there: $e" == "" }
+            fresh()?
+            try { order_limit_and_offset()? } catch { e => assert "order_limit_and_offset: $e" == "" }
+            fresh()?
+            try { get_wants_one_row()? } catch { e => assert "get_wants_one_row: $e" == "" }
+            fresh()?
+            try { saving_and_deleting()? } catch { e => assert "saving_and_deleting: $e" == "" }
+            fresh()?
+            try { many_rows_at_once()? } catch { e => assert "many_rows_at_once: $e" == "" }
+            fresh()?
+            try { get_or_create()? } catch { e => assert "get_or_create: $e" == "" }
+            fresh()?
+            try { adding_up()? } catch { e => assert "adding_up: $e" == "" }
+            fresh()?
+            try { foreign_keys()? } catch { e => assert "foreign_keys: $e" == "" }
+            fresh()?
+            try { many_to_many()? } catch { e => assert "many_to_many: $e" == "" }
+            fresh()?
+            try { constraints()? } catch { e => assert "constraints: $e" == "" }
+            fresh()?
+            try { a_transaction_is_all_or_nothing()? } catch { e => assert "a_transaction_is_all_or_nothing: $e" == "" }
+            fresh()?
+            try { hooks_included_fields_and_times_that_set_themselves()? } catch { e => assert "hooks_included_fields_and_times_that_set_themselves: $e" == "" }
+            fresh()?
+            try { a_layer_hides_rows_wherever_they_re_used()? } catch { e => assert "a_layer_hides_rows_wherever_they_re_used: $e" == "" }
+            fresh()?
+            try { a_layer_reads_what_a_query_is_about_to_do()? } catch { e => assert "a_layer_reads_what_a_query_is_about_to_do: $e" == "" }
+            fresh()?
+            try { sql_written_by_hand()? } catch { e => assert "sql_written_by_hand: $e" == "" }
+        }
+    }
+}
+fn fresh() needs { Db } fails { Error } { for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = execute(sql, [])? } }
+
+struct Kept { found: Vec<str>, search: str }
+test "a value that a block uses can be given away afterwards" {
+    provide { Memory } {
+        let _ = camp()?
+        let search = "bell".clone()
+        let found = Incident.objects().filter { i => i.title.eq(search) }.exclude { i => i.title.eq(search.trim()).not() }.values_list { i => i.title }?
+        let kept = Kept { found, search }
+        assert kept.found == ["bell"] && kept.search == "bell"
+    }
+}

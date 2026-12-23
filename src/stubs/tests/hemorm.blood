@@ -4,8 +4,6 @@ pub enum Status { Draft, Published }
 @derive(hemorm.Model)
 pub struct User { id: i64 = 0, name: str }
 @derive(hemorm.Model)
-pub struct Tag { id: i64 = 0, name: str }
-@derive(hemorm.Model)
 @hemorm.Model(ordering: "-at", display: "title")
 pub struct Post {
     id: i64 = 0
@@ -13,62 +11,5 @@ pub struct Post {
     votes: i64 = 0
     status: Status = .Draft
     at: Option<std.time.Timestamp> = .None
-    tags: hemorm.ManyToMany<Tag> = hemorm.many()
     @hemorm.Model(on_delete: .Cascade) author: hemorm.ForeignKey<User>
-}
-@derive(hemorm.Model)
-pub struct Every { id: i64 = 0, name: str, size: i64, weight: f64, open: bool, at: std.time.Timestamp, maybe: Option<str>, status: Status, votes: i64 = 7, @hemorm.Model(on_delete: .Cascade) owner: hemorm.ForeignKey<User> }
-test "a specimen fills required fields and keeps defaults" {
-    let e = Every.specimen(3)
-    assert e.name == "name 3" && e.size == 3 && !e.open && e.maybe is .None && e.status == .Draft
-    assert e.votes == 7 && e.owner.id == 0
-    assert e.at.ns == 329702400000000000
-    let named = Every { name: "Ada", ..Every.specimen(3) }
-    assert named.name == "Ada" && named.size == 3
-}
-fn Post.published() -> hemorm.QuerySet<Post, Post.Fields> { Post.objects().filter { p => p.status.eq(.Published) } }
-test "fields" {
-    provide { hemorm.Memory } {
-        let ada = User.objects().create(User { name: "Ada" })?
-        let p = Post.objects().create(Post { title: "x", author: ada.key() })?
-        p.title = "y"
-        p.save()?
-        assert Post.published().filter { p => p.title.icontains("a").or(p.at.is_null()) }.order_by { p => [p.votes.desc()] }.count()? == 0
-        let _ = Post.objects().filter { p => p.author.has(User.fields().name.eq("Ada")) }.update { p => [p.votes.add(1), p.status.set(.Draft)] }?
-        for (user, n) in User.objects().with_count(Post.fields().author.count())? { assert n > 0 || user.id > 0 }
-        let most: Option<i64> = Post.objects().aggregate { p => p.votes.max() }?
-        assert most is .None
-        let v = templatelet.Context.to_value(p)
-        assert "$v".contains("title")
-    }
-}
-@derive(hemorm.Mixin)
-pub struct Stamps { made: i64 = 0, changed: i64 = 0 }
-@derive(hemorm.Model)
-@hemorm.Model(hooks: true)
-pub struct Note { id: i64 = 0, title: str, @hemorm.Model(include: true) stamps: Stamps = Stamps {} }
-impl hemorm.Hooks for Note { fn before_save(mut row: Self) { row.title = row.title.trim().clone(); row.stamps.changed = 5 } }
-test "included fields join the model's" {
-    assert std.text.join([f.name.clone() for f in Note.model().fields], ",") == "id,title,made,changed"
-    assert Note.fields().changed.name() == "changed"
-    let v = templatelet.Context.to_value(Note { title: "x", stamps: Stamps { made: 3 } })
-    assert v.get("made").to_text() == "3"
-}
-test "a row is tidied before it's saved" {
-    provide { hemorm.Memory } {
-        let note = Note.objects().filter { n => n.made.gte(1) }.create(Note { title: " x " })?
-        assert note.title == "x" && note.stamps.changed == 5
-        note.title = " y "
-        note.save()?
-        assert note.title == "y"
-    }
-}
-/// Lets only `n` rows through, by who's asking.
-layer Asked(): hemorm.Db needs { hemorm.Db, Who } { fn run(query: hemorm.Query) -> hemorm.Answer fails { hemorm.Error } { if Who.name() == "" { fail hemorm.Error.Refused { message: "who?" } }; hemorm.Db.run(query)? } }
-service Who { fn name() -> str }
-/// Like a request, this needs the database to say who's asking.
-layer Session(name: str): Who needs { hemorm.Db } { fn name() -> str { let n = User.objects().count() ?? 1; if n == 0 { name.clone() } else { "" } } }
-test "a rule inside the request, whose user is looked up outside the rule" {
-    provide { hemorm.Memory, Session("robin") } { provide { Asked() } { assert Note.objects().count()? == 0 } }
-    provide { hemorm.Memory, Session("") } { provide { Asked() } { assert (try Note.objects().count()).ok() is .None } }
 }

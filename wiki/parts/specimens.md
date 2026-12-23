@@ -4,7 +4,7 @@ Made-up rows for tests. Django leaves this to packages such as [factory_boy](htt
 
 ## In the framework today
 
-Nothing is built yet. [docs/specimens.md](../../docs/specimens.md) drafts it, and [hemorm's stub](../../src/stubs/hemorm/derive.blood) already makes a simple `specimen` for each model. Josh [agreed to the name and to having them](../sources/2026-12-23-josh-more-names.md#what-josh-decided); the rest is an agent's proposal.
+[hemorm's derive](../../src/hemorm/derive.blood) makes a simple `specimen` for each model. Saving one, and the rest of [docs/specimens.md](../../docs/specimens.md), isn't built. Josh [agreed to the name and to having them](../sources/2026-12-23-josh-more-names.md#what-josh-decided); the rest is an agent's proposal.
 
 ## What Blood changes
 

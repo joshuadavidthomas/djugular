@@ -1,0 +1,160 @@
+namespace hemorm
+
+/// A type that fits in one column.
+pub trait Column {
+    /// What migrations and forms call the type.
+    fn kind() -> str
+    fn to_val(v: Self) -> Val
+    fn from_val(v: Val) -> Self fails { Error }
+    /// The table that a foreign key points at.
+    fn points_at() -> str { "" }
+    fn is_optional() -> bool { false }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// A type that adds up.
+pub trait Number { fn zero() -> Self }
+impl Number for i16 { fn zero() -> Self { 0 } }
+impl Number for i32 { fn zero() -> Self { 0 } }
+impl Number for i64 { fn zero() -> Self { 0 } }
+impl Number for f64 { fn zero() -> Self { 0.0 } }
+
+priv fn unlike(kind: str, v: Val) -> Error { .DatabaseError { message: "expected $kind in a column, and found $v" } }
+
+impl Column for str {
+    fn kind() -> str { "str" }
+    fn to_val(v: Self) -> Val { .Text { value: v.clone() } }
+    fn from_val(v: Val) -> Self fails { Error } { if v is .Text { value } { value.clone() } else { fail unlike("text", v) } }
+}
+impl Column for i64 {
+    fn kind() -> str { "i64" }
+    fn to_val(v: Self) -> Val { .Int { value: v } }
+    fn from_val(v: Val) -> Self fails { Error } { if v is .Int { value } { value } else { fail unlike("a whole number", v) } }
+}
+impl Column for i32 {
+    fn kind() -> str { "i32" }
+    fn to_val(v: Self) -> Val { .Int { value: v.to_i64() } }
+    fn from_val(v: Val) -> Self fails { Error } {
+        let n = Column.from_val<i64>(v)?
+        if n < -2147483648 || n > 2147483647 { fail unlike("a number that fits in i32", v) }
+        n.to_i32()
+    }
+}
+impl Column for i16 {
+    fn kind() -> str { "i16" }
+    fn to_val(v: Self) -> Val { .Int { value: v.to_i64() } }
+    fn from_val(v: Val) -> Self fails { Error } {
+        let n = Column.from_val<i64>(v)?
+        if n < -32768 || n > 32767 { fail unlike("a number that fits in i16", v) }
+        n.to_i16()
+    }
+}
+impl Column for f64 {
+    fn kind() -> str { "f64" }
+    fn to_val(v: Self) -> Val { .Float { value: v } }
+    // SQLite gives back a whole number as an integer.
+    fn from_val(v: Val) -> Self fails { Error } { match v { .Float { value } => value, .Int { value } => value.to_f64(), _ => fail unlike("a number", v) } }
+}
+impl Column for bool {
+    fn kind() -> str { "bool" }
+    fn to_val(v: Self) -> Val { .Bool { value: v } }
+    // SQLite has no booleans.
+    fn from_val(v: Val) -> Self fails { Error } { match v { .Bool { value } => value, .Int { value } => value != 0, _ => fail unlike("true or false", v) } }
+}
+impl Column for std.time.Timestamp {
+    fn kind() -> str { "timestamp" }
+    fn to_val(v: Self) -> Val { .Time { value: v } }
+    fn from_val(v: Val) -> Self fails { Error } {
+        match v {
+            .Time { value } => value
+            .Text { value } => read_time(value) ?? fail unlike("a date and time", v)
+            _ => fail unlike("a date and time", v)
+        }
+    }
+}
+impl<T: Model> Column for ForeignKey<T> {
+    fn kind() -> str { "key" }
+    // 0 is a row that isn't saved, so it can't be pointed at.
+    fn to_val(v: Self) -> Val { .Int { value: v.id } }
+    fn from_val(v: Val) -> Self fails { Error } { ForeignKey { id: Column.from_val<i64>(v)? } }
+    fn points_at() -> str { Model.table<T>() }
+}
+impl<T: Column> Column for Option<T> {
+    fn kind() -> str { Column.kind<T>() }
+    fn to_val(v: Self) -> Val { match v { .Some(x) => Column.to_val(x), .None => .Null } }
+    fn from_val(v: Val) -> Self fails { Error } { if v is .Null { .None } else { .Some(Column.from_val<T>(v)?) } }
+    fn points_at() -> str { Column.points_at<T>() }
+    fn is_optional() -> bool { true }
+    fn choices() -> Vec<str> { Column.choices<T>() }
+}
+
+/// One column of a row, for the derive.
+pub fn cell<V: Column>(row: [Val], at: u64, name: str) -> V fails { Error } {
+    if at >= row.len() { fail Error.DatabaseError { message: "the row has no $name" } }
+    try { Column.from_val<V>(row[at])? } catch {
+        Error.DatabaseError { message } => fail Error.DatabaseError { message: "$name: $message" }
+        e => fail e
+    }
+}
+pub fn put<V: Column>(v: V) -> Val { Column.to_val(v) }
+
+/// `2026-12-23 20:32:38.123456`, as Django writes it for SQLite.
+priv fn time_text(t: std.time.Timestamp) -> str {
+    let micros = past_second(t) / 1000
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: t.ns - past_second(t) })
+    let out = "${whole[0..10]} ${whole[11..19]}"
+    if micros != 0 {
+        let digits = "$micros"
+        out.push(".")
+        for _ in digits.len()..6 { out.push("0") }
+        out.push(digits)
+    }
+    out
+}
+
+/// Reads a date and time in UTC, with or without a zone or seconds.
+priv fn read_time(text: str) -> Option<std.time.Timestamp> {
+    let t = text.trim().replace(" ", "T")
+    if t.len() == 10 { t.push("T00:00:00") }
+    if t.len() == 16 { t.push(":00") }
+    if t.len() < 19 { return .None }
+    let zone = t[19..t.len()].clone()
+    if !zone.contains("Z") && !zone.contains("+") && !zone.contains("-") { t.push("Z") }
+    // PostgreSQL writes `+00` for `+00:00`.
+    let short = zone.len() >= 3 && (zone[zone.len() - 3..zone.len()].starts_with("+") || zone[zone.len() - 3..zone.len()].starts_with("-"))
+    if short { t.push(":00") }
+    let found: Option<std.time.Timestamp> = try std.time.parse_rfc3339(t)
+    found
+}
+
+/// Reads a value typed into a form.
+pub trait FromText { fn from_text(text: str) -> Option<Self> }
+impl FromText for str { fn from_text(text: str) -> Option<Self> { .Some(text.clone()) } }
+impl FromText for i64 { fn from_text(text: str) -> Option<Self> { let n: Option<i64> = try std.num.parse_i64(text.trim()); n } }
+impl FromText for f64 { fn from_text(text: str) -> Option<Self> { let n: Option<f64> = try std.num.parse_f64(text.trim()); n } }
+// A checkbox sends `on`, or nothing at all.
+impl FromText for bool { fn from_text(text: str) -> Option<Self> { .Some(!(text == "" || text == "false" || text == "0")) } }
+impl FromText for std.time.Timestamp { fn from_text(text: str) -> Option<Self> { read_time(text) } }
+impl<T: FromText> FromText for Option<T> { fn from_text(text: str) -> Option<Self> { if text.trim().is_empty() { .Some(.None) } else { match FromText.from_text<T>(text) { .Some(v) => .Some(.Some(v)), .None => .None } } } }
+impl<T> FromText for ForeignKey<T> { fn from_text(text: str) -> Option<Self> { match FromText.from_text<i64>(text) { .Some(id) => .Some(ForeignKey { id }), .None => .None } } }
+
+/// What a specimen's required fields hold. A foreign key is left blank.
+pub trait Sample { fn sample(name: str, n: u64) -> Self }
+pub fn sample<V: Sample>(name: str, n: u64) -> V { Sample.sample<V>(name, n) }
+impl Sample for str { fn sample(name: str, n: u64) -> Self { "$name $n" } }
+impl Sample for i64 { fn sample(_name: str, n: u64) -> Self { n.to_i64() } }
+impl Sample for i32 { fn sample(_name: str, n: u64) -> Self { n.to_i32() } }
+impl Sample for i16 { fn sample(_name: str, n: u64) -> Self { n.to_i16() } }
+impl Sample for f64 { fn sample(_name: str, _n: u64) -> Self { 1.0 } }
+impl Sample for bool { fn sample(_name: str, _n: u64) -> Self { false } }
+/// Friday 13 June 1980, at midnight UTC.
+impl Sample for std.time.Timestamp { fn sample(_name: str, _n: u64) -> Self { std.time.Timestamp { ns: 329702400000000000 } } }
+impl<T> Sample for ForeignKey<T> { fn sample(_name: str, _n: u64) -> Self { ForeignKey { id: 0 } } }
+impl<T> Sample for ManyToMany<T> { fn sample(_name: str, _n: u64) -> Self { many() } }
+impl<T> Sample for Option<T> { fn sample(_name: str, _n: u64) -> Self { .None } }
+
+/// The nanoseconds since the last whole second, before 1970 too.
+priv fn past_second(t: std.time.Timestamp) -> i64 {
+    let left = t.ns % 1000000000
+    if left < 0 { left + 1000000000 } else { left }
+}

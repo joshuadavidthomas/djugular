@@ -24,7 +24,7 @@ Josh agreed to start here ([source](sources/2026-12-23-josh-port-shape.md)). The
 - [ ] Pin Blood's version.
 - [x] Start the tests with [39 saved cases](testing-against-django.md#after-the-move-to-jinja). Josh [agreed to these](sources/2026-12-23-josh-no-python.md), and to no Python in the project.
 - [x] Save cases [from Django's own template tests](testing-against-django.md#how-much-can-be-saved), by [running Django outside the project](testing-against-django.md#how-it-works).
-- [ ] As each real package is built, check the docs' examples against it and delete [its stub](../src/stubs/README.md). Done for templatelet, and for the parts of djugular that are built.
+- [ ] As each real package is built, check the docs' examples against it and delete [its stub](../src/stubs/README.md). Done for templatelet and hemorm, and for the parts of djugular that are built.
 - [x] Lexer and parser: text, `{{ }}`, `{% %}`, `{# #}`, and syntax errors with a line number.
 - [x] The [value type](parts/templatelet.md#what-blood-changes), variable lookups, autoescaping and the first few filters.
 - [x] `if`, `for`, `with` and `comment`.
@@ -52,9 +52,21 @@ Josh agreed to build enough HTTP for this before the ORM ([source](sources/2026-
 - [ ] CSRF, before any site takes a real `POST`.
 - [ ] `collectstatic`, and static files with `debug` off.
 
+## Then: hemorm
+
+Josh put it before Inertia ([source](sources/2026-12-23-josh-http-next.md)):
+
+- [x] The derive: fields, options, included structs, choices and hooks.
+- [x] Queries, relations, transactions and layers, on SQLite and in memory.
+- [x] PostgreSQL.
+- [x] `get_object_or_404`, `paginate`, and models in templates.
+- [x] Move [the example site](../src/camp) onto a database.
+- [ ] Dates, decimals, JSON and UUIDs, once the docs say [what they are in Blood](parts/hemorm.md#open).
+- [ ] Check it against [Django's own results](testing-against-django.md).
+
 ## Later
 
-hemorm, bloodline, intake and Inertia, in an order Josh hasn't set. Then drip, vitals and specimens. bloodline compares models, so it needs at least hemorm's model definitions.
+bloodline, intake, users and Inertia, in an order Josh hasn't set. Then drip, vitals and specimens.
 
 After Django's own parts, [the packages everybody installs](packages.md#first), then [the next ones](packages.md#next), and eventually [a CMS](packages.md#a-cms). Josh hasn't set an order.
 
@@ -63,4 +75,4 @@ After Django's own parts, [the packages everybody installs](packages.md#first), 
 ## Open
 
 - **What the first version holds,** besides leaving out the admin.
-- **What follows serving a page:** Inertia, which needs little more than views, or hemorm?
+- **What follows hemorm?** Proposed: bloodline, because without migrations nobody can change a table that has rows in it.

@@ -1,0 +1,166 @@
+namespace hemorm
+
+/// The database. Every query goes through `run`, so a layer around it sees them all.
+pub service Db { fn run(query: Query) -> Answer fails { Error } }
+
+@derive(Eq, Show)
+pub enum Error { DoesNotExist, MultipleObjectsReturned, IntegrityError { message: str }, DatabaseError { message: str }, Refused { message: str } }
+
+/// What a query found. `columns` has names only for SQL written by hand.
+pub struct Answer { priv rows: Vec<Vec<Val>> = [], priv columns: Vec<str> = [], priv changed: u64 = 0 }
+
+/// One value, on its way to or from the database.
+@derive(Eq, Show)
+pub enum Val {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Float { value: f64 }
+    Text { value: str }
+    Time { value: std.time.Timestamp }
+    /// The time when the query runs. Only the database layer knows it.
+    Now
+}
+
+/// `Other` is transactions, creating tables, and SQL written by hand.
+@derive(Copy, Eq, Show)
+pub enum QueryKind { Select, Insert, Update, Delete, Other }
+
+/// A query, as data. Layers can read it and add to it, and the innermost one makes it SQL.
+pub struct Query {
+    pub kind: QueryKind = QueryKind.Select
+    /// Whether the query asked to see rows that a layer usually hides.
+    pub everything: bool = false
+    priv table: str = ""
+    priv columns: Vec<str> = []
+    priv what: What = What.Rows
+    priv wheres: Vec<Cond> = []
+    priv orders: Vec<Sort> = []
+    priv limit: Option<u64> = .None
+    priv offset: u64 = 0
+    priv distinct: bool = false
+    priv lock: bool = false
+    priv joins: Vec<Join> = []
+    priv via: Option<Via> = .None
+    priv changes: Vec<Change> = []
+    priv rows: Vec<Vec<Val>> = []
+    /// Skip a row that's already there.
+    priv lenient: bool = false
+    priv rules: Vec<Rule> = []
+    priv other: Other = Other.Nothing
+}
+
+/// What a select gives back.
+priv enum What { Rows, Count, Exists, Column { name: str }, Worked { how: str, name: str, whole: bool }, WithCount { table: str, column: str } }
+
+priv enum Other { Nothing, Begin, Commit, Rollback, Raw { sql: str, params: Vec<Val> }, Create { models: Vec<ModelInfo> } }
+
+/// A condition. A list holds the ones inside, because an enum can't hold itself.
+priv enum Cond {
+    Compare { column: str, how: str, value: Val }
+    OneOf { column: str, values: Vec<Val> }
+    IsNull { column: str, yes: bool }
+    Like { column: str, how: Matching, text: str }
+    All { of: Vec<Cond> }
+    Any { of: Vec<Cond> }
+    Not { of: Vec<Cond> }
+    /// Across a foreign key.
+    Has { column: str, table: str, of: Vec<Cond> }
+    /// Across a many-to-many table.
+    Linked { link: Link, table: str, of: Vec<Cond> }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Matching { Contains, IContains, StartsWith }
+
+priv struct Sort { column: str, descending: bool }
+/// A foreign key to load along with the rows.
+priv struct Join { field: u64, column: str, table: str, columns: Vec<str> }
+/// The rows on the far side of a many-to-many table, for some rows on the near side.
+priv struct Via { link: Link, owners: Vec<Val> }
+priv struct Change { column: str, value: Val, add: bool = false }
+/// A condition for one table, wherever the query uses it.
+priv struct Rule { table: str, of: Cond }
+
+/// The table between two models, and its column for each side.
+@derive(Eq, Show)
+pub struct Link { priv table: str = "", priv near: str = "", priv far: str = "" }
+
+/// Whether this query reads or changes `model`.
+pub fn Query.is_for(q: Query, model: ModelInfo) -> bool { q.table == model.table }
+
+/// Adds a condition for one model, wherever the query uses it. It can't narrow an insert.
+pub fn Query.only<M: Model>(mut q: Query, by: Q<M>) { q.rules.push(Rule { table: Model.table<M>(), of: by.of.clone() }) }
+
+/// Changes the rows instead, such as to mark them as deleted.
+pub fn Query.update_instead<M: Model>(mut q: Query, sets: [Set<M>]) {
+    q.kind = .Update
+    q.changes = [s.change.clone() for s in sets]
+}
+
+/// The rows an insert is adding.
+pub fn Query.new_rows<M: Model>(q: Query) -> Vec<M> fails { Error } {
+    if q.kind != .Insert || q.table != Model.table<M>() { return [] }
+    let found: Vec<M> = []
+    for r in q.rows { found.push(Model.from_row<M>([if v is .Now { Val.Null } else { v.clone() } for v in r])?) }
+    found
+}
+
+/// The rows a query is about to touch, as they are now.
+pub fn matching<M: Model>(q: Query) -> Vec<M> needs { Db } fails { Error } {
+    if q.kind == .Insert || q.kind == .Other || q.table != Model.table<M>() { return [] }
+    let look = q.clone()
+    look.kind = .Select
+    look.what = .Rows
+    look.joins = []
+    look.columns = stored<M>()
+    rows_of(Db.run(look)?)?
+}
+
+priv fn rows_of<M: Model>(a: Answer) -> Vec<M> fails { Error } {
+    let found: Vec<M> = []
+    for r in a.rows { found.push(Model.from_row<M>(r)?) }
+    found
+}
+
+priv fn stored<M: Model>() -> Vec<str> { Model.stored<M>().split(",") }
+
+/// Runs SQL written by hand. Each `?` takes a value from `params`.
+pub fn raw<M: Model>(sql: str, params: [Val]) -> Vec<M> needs { Db } fails { Error } {
+    let a = Db.run(Query { kind: .Other, other: .Raw { sql: sql.clone(), params: params.to_vec() } })?
+    let places: Vec<u64> = []
+    for want in stored<M>() {
+        let at: Option<u64> = .None
+        for i in 0..a.columns.len() { if a.columns[i] == want { at = .Some(i) } }
+        places.push(at ?? fail Error.DatabaseError { message: "the query has no column named $want" })
+    }
+    let found: Vec<M> = []
+    for r in a.rows { found.push(Model.from_row<M>([r[p].clone() for p in places])?) }
+    found
+}
+
+/// Runs SQL that doesn't answer with rows, and says how many rows it changed.
+pub fn execute(sql: str, params: [Val]) -> u64 needs { Db } fails { Error } { Db.run(Query { kind: .Other, other: .Raw { sql: sql.clone(), params: params.to_vec() } })?.changed }
+
+/// A value for [[raw]] and [[execute]].
+pub fn value<V: Column>(v: V) -> Val { Column.to_val(v) }
+
+/// Creates the models' tables, in the order given.
+pub fn create_tables(models: [ModelInfo]) needs { Db } fails { Error } {
+    let _ = Db.run(Query { kind: .Other, other: .Create { models: models.to_vec() } })?
+}
+
+/// Saves everything `body` does, or none of it. One inside another can fail alone.
+@inline
+pub fn atomic<T>(body: || -> T fails E) -> T needs { Db } fails { Error, E } {
+    begin()?
+    let done = false
+    defer { if !done { rollback() } }
+    let out = body()?
+    commit()?
+    done = true
+    out
+}
+pub fn begin() needs { Db } fails { Error } { let _ = Db.run(Query { kind: .Other, other: .Begin })? }
+pub fn commit() needs { Db } fails { Error } { let _ = Db.run(Query { kind: .Other, other: .Commit })? }
+pub fn rollback() needs { Db } { let _: Option<Answer> = try Db.run(Query { kind: .Other, other: .Rollback }) }

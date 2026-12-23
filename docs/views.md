@@ -1,7 +1,7 @@
 # Views
 
 > [!WARNING]
-> Views, the request, templates, errors and links work. What needs a [database](hemorm.md), such as `get_object_or_404` and `paginate`, isn't built, and neither are logins, sessions, uploads and Inertia. Until they are, leave out `hemorm.Error`, as [the example site](../src/camp/views.blood) does.
+> Everything here works except logins, sessions, uploads and Inertia. `render` doesn't give templates `user`, `messages` or the CSRF token yet.
 
 An app's URLs are a service that derives `djugular.Views`. Its views are a layer that does the work.
 
@@ -174,4 +174,4 @@ fn noticeboard(page: IndexPage) -> http.Response needs { djugular.Web } fails { 
 }
 ```
 
-`djugular.Request.htmx()` also says what htmx sent: `target`, `trigger`, `current_url` and `boosted`. djugular adds `Vary: HX-Request` to every page, so a cache keeps the two apart.
+`djugular.Request.htmx()` also says what htmx sent: `target`, `trigger`, `current_url` and `boosted`. djugular adds `Vary: HX-Request` once you ask, so a cache keeps the two apart.

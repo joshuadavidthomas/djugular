@@ -1,0 +1,220 @@
+namespace hemorm
+
+/// A query that's built a step at a time. `F` has the model's fields.
+pub struct QuerySet<M, F> { priv f: F, priv query: Query, priv prefetches: Vec<Prefetch> = [] }
+
+/// A many-to-many field to load along with the rows.
+priv struct Prefetch { field: u64, link: Link, query: Query }
+
+priv fn select<M: Model>() -> Query { Query { table: Model.table<M>(), columns: stored<M>(), orders: default_order<M>() } }
+
+/// The model's `ordering`, such as `-explained_at,title`.
+priv fn default_order<M: Model>() -> Vec<Sort> {
+    let text = Model.ordering<M>()
+    if text.is_empty() { return [] }
+    [Sort { column: (part.strip_prefix("-") ?? part.clone()), descending: part.starts_with("-") } for part in text.split(",")]
+}
+
+// The methods that take a block are inline because of a bug in Blood 0.0.19. Without it, a value that a block uses can't be
+// given away afterwards: the program passes `blood check` and then refuses to build.
+
+pub fn objects<M: Model, F>(move f: F) -> QuerySet<M, F> { QuerySet { f, query: select<M>() } }
+
+@inline
+pub fn QuerySet.filter<M, F>(move q: QuerySet<M, F>, by: F -> Q<M>) -> QuerySet<M, F> { let c = by(q.f); q.query.wheres.push(c.of.clone()); q }
+@inline
+pub fn QuerySet.exclude<M, F>(move q: QuerySet<M, F>, by: F -> Q<M>) -> QuerySet<M, F> { let c = by(q.f); q.query.wheres.push(.Not { of: [c.of.clone()] }); q }
+/// Replaces the order the query had.
+@inline
+pub fn QuerySet.order_by<M, F>(move q: QuerySet<M, F>, by: F -> Vec<Order<M>>) -> QuerySet<M, F> { q.query.orders = [o.sort.clone() for o in by(q.f)]; q }
+pub fn QuerySet.limit<M, F>(move q: QuerySet<M, F>, n: u64) -> QuerySet<M, F> { q.query.limit = .Some(n); q }
+pub fn QuerySet.offset<M, F>(move q: QuerySet<M, F>, n: u64) -> QuerySet<M, F> { q.query.offset = n; q }
+/// Asks layers to show what they usually hide.
+pub fn QuerySet.everything<M, F>(move q: QuerySet<M, F>) -> QuerySet<M, F> { q.query.everything = true; q }
+pub fn QuerySet.distinct<M, F>(move q: QuerySet<M, F>) -> QuerySet<M, F> { q.query.distinct = true; q }
+/// Locks the rows until the transaction ends. SQLite locks the whole database instead.
+pub fn QuerySet.select_for_update<M, F>(move q: QuerySet<M, F>) -> QuerySet<M, F> { q.query.lock = true; q }
+
+/// Loads the row on the other side of a foreign key too, in the same query.
+@inline
+pub fn QuerySet.select_related<M: Model, F, T: Model>(move q: QuerySet<M, F>, by: F -> Field<M, ForeignKey<T>>) -> QuerySet<M, F> {
+    let f = by(q.f)
+    q.query.joins.push(Join { field: f.at, column: f.name(), table: Model.table<T>(), columns: stored<T>() })
+    q
+}
+
+/// Loads the rows of a many-to-many field too, in one more query.
+@inline
+pub fn QuerySet.prefetch_related<M: Model, F, T: Model>(move q: QuerySet<M, F>, by: F -> Field<M, ManyToMany<T>>) -> QuerySet<M, F> {
+    let f = by(q.f)
+    q.prefetches.push(Prefetch { field: f.at, link: link_of(f), query: select<T>() })
+    q
+}
+
+/// The rows, with what was asked for along with them. `last` is where the columns of extra answers start.
+priv fn read_rows<M: Model, F>(q: QuerySet<M, F>, query: Query) -> Vec<M> needs { Db } fails { Error } {
+    let rows: Vec<M> = []
+    for r in Db.run(query)?.rows { rows.push(joined(r, query)?) }
+    for p in q.prefetches {
+        if rows.is_empty() { break }
+        let look = p.query.clone()
+        look.everything = query.everything
+        look.via = .Some(Via { link: p.link.clone(), owners: [Val.Int { value: Model.id_of(r) } for r in rows] })
+        let found = Db.run(look)?.rows
+        for i in 0..rows.len() {
+            let id = Val.Int { value: Model.id_of(rows[i]) }
+            Model.fill(mut rows[i], p.field, [f[1..f.len()].to_vec() for f in found if f[0] == id])?
+        }
+    }
+    rows
+}
+
+/// One row, and the rows its foreign keys point at, which come after it.
+priv fn joined<M: Model>(r: Vec<Val>, query: Query) -> M fails { Error } {
+    let at = query.columns.len()
+    let row = Model.from_row<M>(r[0..at].to_vec())?
+    for j in query.joins {
+        let end = at + j.columns.len()
+        // Its id is empty when there's no such row, or a layer hides it.
+        if !(r[at] is .Null) { Model.fill(mut row, j.field, [r[at..end].to_vec()])? }
+        at = end
+    }
+    row
+}
+
+pub fn QuerySet.all<M: Model, F>(q: QuerySet<M, F>) -> Vec<M> needs { Db } fails { Error } { read_rows(q, q.query)? }
+
+pub fn QuerySet.first<M: Model, F>(q: QuerySet<M, F>) -> Option<M> needs { Db } fails { Error } { one_end(q, false)? }
+pub fn QuerySet.last<M: Model, F>(q: QuerySet<M, F>) -> Option<M> needs { Db } fails { Error } { one_end(q, true)? }
+
+/// Without an order, the first row is the one with the lowest id.
+priv fn one_end<M: Model, F>(q: QuerySet<M, F>, last: bool) -> Option<M> needs { Db } fails { Error } {
+    let query = q.query.clone()
+    if last && (query.limit.is_some() || query.offset > 0) { fail Error.DatabaseError { message: "`last` can't be used after `limit` or `offset`" } }
+    if query.orders.is_empty() { query.orders = [Sort { column: "id", descending: false }] }
+    if last { query.orders = [Sort { column: o.column.clone(), descending: !o.descending } for o in query.orders] }
+    if query.limit != .Some(0) { query.limit = .Some(1) }
+    let rows = read_rows(q, query)?
+    first_of(move rows)
+}
+
+/// The only row. None or several is an error.
+pub fn QuerySet.get<M: Model, F>(q: QuerySet<M, F>) -> M needs { Db } fails { Error } {
+    let query = q.query.clone()
+    if query.limit is .None { query.limit = .Some(2) }
+    let rows = read_rows(q, query)?
+    if rows.len() > 1 { fail Error.MultipleObjectsReturned }
+    first_of(move rows) ?? fail Error.DoesNotExist
+}
+
+priv fn asking<M, F>(q: QuerySet<M, F>, move what: What) -> Query {
+    let query = q.query.clone()
+    query.what = what
+    query.joins = []
+    query
+}
+
+/// The one value in an answer.
+priv fn only_value(a: Answer) -> Val { if a.rows.is_empty() || a.rows[0].is_empty() { .Null } else { a.rows[0][0].clone() } }
+
+pub fn QuerySet.count<M: Model, F>(q: QuerySet<M, F>) -> u64 needs { Db } fails { Error } { Column.from_val<i64>(only_value(Db.run(asking(q, .Count))?))?.to_u64() }
+pub fn QuerySet.exists<M: Model, F>(q: QuerySet<M, F>) -> bool needs { Db } fails { Error } { !Db.run(asking(q, .Exists))?.rows.is_empty() }
+
+/// One field of every row.
+@inline
+pub fn QuerySet.values_list<M: Model, F, V: Column>(q: QuerySet<M, F>, by: F -> Field<M, V>) -> Vec<V> needs { Db } fails { Error } {
+    let name = by(q.f).name()
+    let found: Vec<V> = []
+    for r in Db.run(asking(q, .Column { name: name.clone() }))?.rows {
+        if r[0] is .Null { fail Error.DatabaseError { message: "some rows have no $name. Leave them out with `is_not_null`" } }
+        found.push(Column.from_val<V>(r[0])?)
+    }
+    found
+}
+
+/// `None` when there are no rows.
+@inline
+pub fn QuerySet.aggregate<M: Model, F, V: Column>(q: QuerySet<M, F>, by: F -> Aggregate<M, V>) -> Option<V> needs { Db } fails { Error } {
+    let a = by(q.f)
+    Column.from_val<Option<V>>(only_value(Db.run(asking(q, .Worked { how: a.how.clone(), name: a.name.clone(), whole: a.whole }))?))?
+}
+
+/// Each row, and how many rows of another model point at it.
+pub fn QuerySet.with_count<M: Model, F>(q: QuerySet<M, F>, of: Related<M>) -> Vec<(M, u64)> needs { Db } fails { Error } {
+    let found: Vec<(M, u64)> = []
+    for r in Db.run(asking(q, .WithCount { table: of.table.clone(), column: of.column.clone() }))?.rows {
+        let end = r.len() - 1
+        found.push((Model.from_row<M>(r[0..end].to_vec())?, Column.from_val<i64>(r[end])?.to_u64()))
+    }
+    found
+}
+
+/// Changes every row at once, and says how many there were.
+@inline
+pub fn QuerySet.update<M: Model, F>(q: QuerySet<M, F>, by: F -> Vec<Set<M>>) -> u64 needs { Db } fails { Error } {
+    let changes = [s.change.clone() for s in by(q.f)]
+    if changes.is_empty() { return 0 }
+    let query = asking(q, .Rows)
+    query.kind = .Update
+    query.changes = changes
+    Db.run(query)?.changed
+}
+
+/// Deletes every row, and says how many there were. It doesn't count rows that went along with them.
+pub fn QuerySet.delete<M: Model, F>(q: QuerySet<M, F>) -> u64 needs { Db } fails { Error } {
+    let query = asking(q, .Rows)
+    query.kind = .Delete
+    Db.run(query)?.changed
+}
+
+/// Saves a new row, and gives it back with its `id`.
+pub fn QuerySet.create<M: Model, F>(_q: QuerySet<M, F>, move row: M) -> M needs { Db } fails { Error } {
+    insert(mut row)?
+    row
+}
+
+/// The row that matches the filters, or `row` if there isn't one. Says whether it was created.
+pub fn QuerySet.get_or_create<M: Model, F>(q: QuerySet<M, F>, move row: M) -> (M, bool) needs { Db } fails { Error } {
+    if existing(q)? is .Some(found) { return (found, false) }
+    let made: Result<(), Error> = try atomic(|| { insert(mut row)? })
+    match made {
+        .Ok(_) => (row, true)
+        // Somebody else may have just made it.
+        .Err(e) => if e is .IntegrityError { .. } { (existing(q)? ?? fail e, false) } else { fail e }
+    }
+}
+
+priv fn existing<M: Model, F>(q: QuerySet<M, F>) -> Option<M> needs { Db } fails { Error } {
+    try { .Some(q.get()?) } catch {
+        Error.DoesNotExist => .None
+        e => fail e
+    }
+}
+
+/// How many values fit in one query.
+priv const MOST_VALUES: u64 = 30000
+
+/// Saves many new rows in as few queries as it can.
+pub fn QuerySet.bulk_create<M: Model, F>(_q: QuerySet<M, F>, move rows: Vec<M>) -> Vec<M> needs { Db } fails { Error } {
+    if rows.is_empty() { return rows }
+    let columns = stored<M>()
+    let each = MOST_VALUES / columns.len()
+    for i in 0..rows.len() { Model.tidied(mut rows[i]) }
+    let vals = [Model.to_row(r, true) for r in rows]
+    atomic(|| {
+        let from: u64 = 0
+        while from < rows.len() {
+            let end = if from + each < rows.len() { from + each } else { rows.len() }
+            let a = Db.run(Query { kind: .Insert, table: Model.table<M>(), columns: columns.clone(), rows: vals[from..end].to_vec() })?
+            if a.rows.len() != end - from { fail Error.DatabaseError { message: "the database saved ${a.rows.len()} of ${end - from} rows" } }
+            for i in from..end { Model.saved(mut rows[i], a.rows[i - from])? }
+            from = end
+        }
+    })?
+    rows
+}
+
+priv fn first_of<M>(move rows: Vec<M>) -> Option<M> {
+    for r in move rows { return .Some(r) }
+    .None
+}

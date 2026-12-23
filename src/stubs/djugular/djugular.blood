@@ -13,13 +13,6 @@ pub fn derive_marker(s: std.meta.Schema) -> std.meta.DerivePlan {
     let items: Vec<std.meta.Item> = [std.meta.Item.Impl { trait_def: s.trait_def, self_type: me, fns: [std.meta.ImplFn { name: "count", overflow: .Default, body: n }] }]
     std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
 }
-pub fn get_object_or_404<M: hemorm.Model, F>(q: hemorm.QuerySet<M, F>) -> M needs { hemorm.Db } fails { Error, hemorm.Error } {
-    try { q.get()? } catch { hemorm.Error.DoesNotExist => fail Error.NotFound, _ => ? }
-}
-pub struct Page<M> { pub object_list: Vec<M>, pub number: u64, pub num_pages: u64 }
-impl<M: templatelet.Context> templatelet.Context for Page<M> { fn to_value(c: Self) -> templatelet.Value { templatelet.Context.to_value(c.object_list) } }
-pub fn paginate<M: hemorm.Model, F>(q: hemorm.QuerySet<M, F>, per_page: u64) -> Page<M> needs { Web } fails { hemorm.Error } { let _ = Request.get("page"); Page { object_list: q.all()?, number: 1, num_pages: per_page } }
-
 pub struct CorsOptions { pub origins: Vec<str>, pub paths: Vec<str> = ["/"], pub credentials: bool = false }
 pub layer Cors(move options: CorsOptions): http.App needs { http.App } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
@@ -28,8 +21,8 @@ pub layer Cors(move options: CorsOptions): http.App needs { http.App } {
 
 namespace djugular.session
 // Remembers only who `Incoming.as_user` said was asking.
-pub fn get(key: str) -> Option<str> needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { let _ = hemorm.ask(key)?; if key == "user" { djugular.Request.header("X-Stub-User") } else { .None } }
-pub fn set(key: str, value: str) needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { let _ = hemorm.ask("${djugular.Request.path()} $key $value")? }
+pub fn get(key: str) -> Option<str> needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { let _ = djugular.ask(key)?; if key == "user" { djugular.Request.header("X-Stub-User") } else { .None } }
+pub fn set(key: str, value: str) needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { let _ = djugular.ask("${djugular.Request.path()} $key $value")? }
 pub fn delete(key: str) needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { set(key, "")? }
 pub fn flush() needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { set("", "")? }
 
@@ -42,7 +35,7 @@ pub fn error(text: str) needs { djugular.Request, hemorm.Db } fails { hemorm.Err
 namespace djugular
 pub fn Request.file(name: str) -> Option<djugular.files.Upload> needs { Request } { let _ = Request.get(name); .None }
 pub fn Incoming.user(r: Incoming) -> Option<djugular.auth.User> needs { hemorm.Db } fails { hemorm.Error } {
-    let _ = hemorm.ask("user")?
+    let _ = djugular.ask("user")?
     for h in r.headers { if h.0 == "X-Stub-User" { return .Some(djugular.auth.User { id: 1, username: h.1.clone() }) } }
     .None
 }
@@ -78,12 +71,12 @@ pub fn permission_required(permission: str) -> User needs { djugular.Web } fails
     if !u.has_perm(permission)? { fail djugular.Error.PermissionDenied }
     u
 }
-pub fn User.has_perm(u: User, permission: str) -> bool needs { hemorm.Db } fails { hemorm.Error } { u.is_superuser || hemorm.ask(permission)? > 0 }
+pub fn User.has_perm(u: User, permission: str) -> bool needs { hemorm.Db } fails { hemorm.Error } { u.is_superuser || djugular.ask(permission)? > 0 }
 // Only the signatures matter. Nothing here hashes a password or checks a login.
 pub fn User.set_password(mut u: User, raw: str) needs { std.sys.Random } { u.password = raw.clone() }
 pub fn User.check_password(u: User, raw: str) -> bool { u.password == raw }
 pub fn create_user(username: str, email: str, password: str) -> User needs { hemorm.Db, std.sys.Random } fails { hemorm.Error } { let _ = password.len(); User.objects().create(User { username: username.clone(), email: email.clone() })? }
-pub fn authenticate(username: str, password: str) -> Option<User> needs { hemorm.Db } fails { hemorm.Error } { let _ = hemorm.ask("$username $password")?; .None }
+pub fn authenticate(username: str, password: str) -> Option<User> needs { hemorm.Db } fails { hemorm.Error } { let _ = djugular.ask("$username $password")?; .None }
 pub fn login(u: User) needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { djugular.session.set("user", u.username)? }
 pub fn logout() needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { djugular.session.flush()? }
 pub struct Provider { pub name: str, pub url: str, pub id: str, pub secret: str }
@@ -110,8 +103,8 @@ pub struct ModelAdmin {
 }
 pub struct Column { pub name: str, pub show: fn(templatelet.Value) -> templatelet.Value }
 pub struct Inline { pub model: hemorm.ModelInfo, pub key: str, pub fields: Vec<str> = [], pub extra: u64 = 3, pub stacked: bool = false }
-pub struct Action { priv name: str, priv sets: Vec<str> }
-pub fn action<M>(name: str, changes: [hemorm.Set<M>]) -> Action { Action { name: name.clone(), sets: [c.sql() for c in changes] } }
+pub struct Action { priv name: str, priv sets: u64 }
+pub fn action<M>(name: str, changes: [hemorm.Set<M>]) -> Action { Action { name: name.clone(), sets: changes.len() } }
 pub fn app() -> djugular.App { djugular.App { name: "admin" } }
 @derive(djugular.Views)
 pub service Admin { @http.get(path: "/") fn index() -> http.Response }
@@ -162,15 +155,15 @@ pub fn listing<M, T>(page: djugular.Page<M>, show: |M| -> T) -> Listing<T> { Lis
 pub fn login_required() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
     djugular.auth.user()? ?? fail djugular.Error.Answered { response: http.Response.status(401) }
 }
-pub fn create_token(user: djugular.auth.User, name: str) -> str needs { hemorm.Db, std.sys.Random } fails { hemorm.Error } { let _ = hemorm.ask(name)?; user.username.clone() }
+pub fn create_token(user: djugular.auth.User, name: str) -> str needs { hemorm.Db, std.sys.Random } fails { hemorm.Error } { let _ = djugular.ask(name)?; user.username.clone() }
 pub fn app() -> djugular.App { djugular.App { name: "api" } }
 
 namespace djugular.flags
 pub service Switches { fn on(flag: str) -> bool fails { hemorm.Error } }
-pub layer Database: Switches needs { hemorm.Db, djugular.Request } { fn on(flag: str) -> bool fails { hemorm.Error } { let _ = djugular.Request.path(); hemorm.ask(flag)? > 0 } }
+pub layer Database: Switches needs { hemorm.Db, djugular.Request } { fn on(flag: str) -> bool fails { hemorm.Error } { let _ = djugular.Request.path(); djugular.ask(flag)? > 0 } }
 pub layer On(move names: Vec<str>): Switches { fn on(flag: str) -> bool fails { hemorm.Error } { for n in names { if flag.ends_with(n) { return true } }; false } }
 pub fn is_on<F: hemorm.Choices + std.Show>(flag: F) -> bool needs { Switches } fails { hemorm.Error } { Switches.on("$flag")? }
-pub fn app<F: hemorm.Choices>() -> djugular.App { let _ = hemorm.Choices.count<F>(); djugular.App { name: "flags" } }
+pub fn app<F: hemorm.Choices>() -> djugular.App { let _ = hemorm.Choices.names<F>().len(); djugular.App { name: "flags" } }
 
 namespace djugular.vitals
 /// The debug toolbar. Passes everything through when `debug` is off.
@@ -181,7 +174,7 @@ pub layer Monitor(): http.App needs { http.App, djugular.Configuration } {
 
 namespace djugular.specimens
 /// Saves a specimen, and a specimen for each foreign key that was left blank.
-pub fn create<M: hemorm.Model>(move row: M) -> M needs { hemorm.Db } fails { hemorm.Error } { let _ = hemorm.ask(hemorm.Model.table<M>())?; row.set_id(1); row }
+pub fn create<M: hemorm.Model>(move row: M) -> M needs { hemorm.Db } fails { hemorm.Error } { hemorm.save(mut row)?; row }
 
 namespace djugular.files
 pub struct Upload { pub name: str, pub content_type: str, pub size: u64 }
@@ -237,4 +230,7 @@ pub fn inertia_client() -> Client { Client {} }
 pub fn Client.login(mut c: Client, user: djugular.auth.User) { c.user = .Some(user.username.clone()) }
 pub fn Client.get(c: Client, path: str) -> http.Response needs { http.App } { let _ = c.user is .None; http.call(.Get, path) }
 pub fn Client.post(c: Client, path: str, data: [(str, str)]) -> http.Response needs { http.App } { let _ = c.user is .None && data.len > 0; http.call(.Post, path) }
-pub fn create_tables() needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } { let _ = hemorm.ask("create")? }
+
+namespace djugular
+/// Stands in for a query that a part that isn't built would make.
+pub fn ask(what: str) -> u64 needs { hemorm.Db } fails { hemorm.Error } { hemorm.create_tables([])?; what.len() * 0 }

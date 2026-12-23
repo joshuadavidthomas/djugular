@@ -1,0 +1,69 @@
+namespace djugular
+
+@derive(hemorm.Model)
+@hemorm.Model(ordering: "name")
+pub struct Cabin { id: i64 = 0, @hemorm.Model(unique: true) name: str }
+
+@derive(Views)
+pub service Cabins {
+    @http.get(path: "/")
+    fn index() -> http.Response fails { Error, hemorm.Error }
+    @http.get(path: "/{id}/")
+    fn detail(id: i64) -> http.Response fails { Error, hemorm.Error }
+    @http.get(path: "/twice/")
+    fn twice() -> http.Response fails { Error, hemorm.Error }
+    @http.get(path: "/closed/")
+    fn closed() -> http.Response fails { Error, hemorm.Error }
+}
+
+@derive(templatelet.Context)
+struct CabinList { cabins: Page<Cabin> }
+
+layer CabinViews: Cabins needs { Web } {
+    fn index() -> http.Response fails { Error, hemorm.Error } { render("cabins.html", CabinList { cabins: paginate(Cabin.objects(), 2)? })? }
+    fn detail(id: i64) -> http.Response fails { Error, hemorm.Error } { http.Response.ok(get_object_or_404(Cabin.objects().filter { c => c.id.eq(id) })?.name.clone()) }
+    fn twice() -> http.Response fails { Error, hemorm.Error } { http.Response.ok(Cabin.objects().create(Cabin { name: "Heron" })?.name.clone()) }
+    fn closed() -> http.Response fails { Error, hemorm.Error } { fail hemorm.Error.Refused { message: "The lake is closed." } }
+}
+
+const CABINS: str = "{% for c in cabins %}{{ c.name }} {% endfor %}{{ cabins.number }}/{{ cabins.paginator.num_pages }} {{ cabins|length }} {{ cabins.start_index }}-{{ cabins.end_index }}{% if cabins.has_previous %} <{{ cabins.previous_page_number }}{% endif %}{% if cabins.has_next %} >{{ cabins.next_page_number }}{% endif %}"
+
+fn visit(target: str, debug: bool = true) -> http.Response needs { hemorm.Db } {
+    let settings = Settings { apps: [App { name: "cabins", models: [Cabin.model()] }], urls: Cabins.contract(), secret_key: "x", debug }
+    provide { Config(settings), templatelet.Memory([("cabins.html", CABINS)]), NoShared, Request.Of(djugular.testing.get(target)), CabinViews, Cabins.App } {
+        finish(http.call(.Get, target))
+    }
+}
+
+fn text(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes().to_vec()) }
+
+fn five_cabins() needs { hemorm.Db } fails { hemorm.Error } {
+    let settings = Settings { apps: [App { name: "cabins", models: [Cabin.model()] }], urls: Cabins.contract(), secret_key: "x" }
+    provide { Config(settings) } { djugular.testing.create_tables()? }
+    let _ = Cabin.objects().bulk_create([Cabin { name: n.clone() } for n in ["Heron", "Otter", "Pike", "Newt", "Toad"]])?
+}
+
+test "a page of rows" {
+    provide { std.sys.Host, hemorm.Memory } {
+        five_cabins()?
+        assert text(visit("/")) == "Heron Newt 1/3 2 1-2 >2"
+        assert text(visit("/?page=2")) == "Otter Pike 2/3 2 3-4 <1 >3"
+        assert text(visit("/?page=3")) == "Toad 3/3 1 5-5 <2"
+        for high in ["99", "0"] { assert text(visit("/?page=$high")).starts_with("Toad") }
+        for wrong in ["x", "", "-1", "1.5"] { assert text(visit("/?page=$wrong")).starts_with("Heron") }
+        let _ = Cabin.objects().delete()?
+        assert text(visit("/")) == "1/1 0 0-0"
+    }
+}
+
+test "a database error is a page" {
+    provide { std.sys.Host, hemorm.Memory } {
+        five_cabins()?
+        assert text(visit("/1/")) == "Heron" && visit("/9/").status == 404
+        let twice = visit("/twice/")
+        assert twice.status == 500 && text(twice).contains("already a row like that")
+        assert !text(visit("/twice/", false)).contains("already a row like that")
+        let closed = visit("/closed/")
+        assert closed.status == 403 && text(closed).contains("The lake is closed.")
+    }
+}

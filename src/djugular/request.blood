@@ -73,9 +73,24 @@ pub service Request {
     fn cookie(name: str) -> Option<str>
     /// All of it.
     fn incoming() -> Incoming
+    /// Notes that the answer depends on htmx, and says whether it was noted before.
+    fn varies(yes: bool) -> bool
+}
+
+// Blood builds a layer only when its setup is plain function calls.
+priv fn new_note() -> std.sync.Shared<std.sync.Mutex<bool>> { std.sync.Shared.new_mutex(false) }
+priv fn drop_note(move note: std.sync.Shared<std.sync.Mutex<bool>>) { std.sync.Shared.release_mutex(move note) }
+priv fn noted(note: std.sync.Shared<std.sync.Mutex<bool>>, yes: bool) -> bool {
+    std.sync.Shared.with_mutex(note) { mut seen =>
+        let before = seen
+        if yes { seen = true }
+        before
+    }
 }
 
 pub layer Request.Of(move r: Incoming): Request {
+    let note: std.sync.Shared<std.sync.Mutex<bool>> = new_note()
+    defer drop_note(move note)
     fn method() -> http.Method { r.method }
     fn path() -> str { r.path.clone() }
     fn get(name: str) -> Option<str> { last_of(r.query, name) }
@@ -84,6 +99,7 @@ pub layer Request.Of(move r: Incoming): Request {
     fn header(name: str) -> Option<str> { named(r.headers, name) }
     fn cookie(name: str) -> Option<str> { http.Cookie.get(named(r.headers, "Cookie") ?? "", name) }
     fn incoming() -> Incoming { r.clone() }
+    fn varies(yes: bool) -> bool { noted(note, yes) }
 }
 
 /// A visit to `/`, for code that runs outside of a request.
@@ -96,6 +112,7 @@ pub layer Request.Empty: Request {
     fn header(_name: str) -> Option<str> { .None }
     fn cookie(_name: str) -> Option<str> { .None }
     fn incoming() -> Incoming { Incoming {} }
+    fn varies(_yes: bool) -> bool { false }
 }
 
 /// What htmx says about a request.
@@ -103,6 +120,7 @@ pub struct Htmx { pub target: str, pub trigger: str, pub current_url: str, pub b
 
 /// `None` when htmx didn't send the request.
 pub fn Request.htmx() -> Option<Htmx> needs { Request } {
+    let _ = Request.varies(true)
     if Request.header("HX-Request") != .Some("true") { return .None }
     .Some(Htmx {
         target: Request.header("HX-Target") ?? ""

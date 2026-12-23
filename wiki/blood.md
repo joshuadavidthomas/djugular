@@ -5,6 +5,8 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-
 ## Before relying on it
 
 - It is early pre-alpha, with no backward compatibility before 1.0, and its ownership checker has known gaps.
+- **A program can pass `blood check` and then refuse to build,** with `BIR ownership rule UseUninit`. It happens when a block uses a value that's given away later, unless the function that takes the block is `@inline`. *Tested.*
+- **`blood test` sometimes hangs,** waiting to open a file in its cache, when several run at once. Running it again works.
 - Its cryptography and TLS are unaudited. Blood's own advice for a production server is to handle TLS in front of it with something like Caddy or nginx. Django's signing, sessions and password hashing would rest on the same cryptography. It does have Argon2 for passwords, marked as not for production.
 
 ## What it gives djugular
@@ -22,7 +24,9 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-
 - **A service is fixed where it's provided.** Code that's given its services in `main` doesn't see one that middleware swaps in later. To give views something for one request, provide the views inside that request. *Tested.*
 - **Layers keep their order only when written with parentheses.** The last listed is outermost. *Tested.*
 - **A layer can't change its own values,** so state that changes needs a `Mutex`: `let store: Shared<Mutex<Store>> = Shared.new_mutex(..)` in the layer, with a `defer` that releases it. *Tested.*
-- **A layer provided inside another layer's function can't hold a `Mutex` or an `Atomic`.** Blood refuses it with `unsupported construct: layer_step`. A request's layer is one of these. *Tested.*
+- **A layer's setup has to be plain calls to your own functions.** `let store = new_store()` works, and so does `defer close(move store)`. A block there, or `std.sync.Shared.new_mutex(0)` in some places, is refused with `unsupported construct: layer_step`. *Tested.*
+- **An `assert` can't be right inside a `provide` whose layer owns something,** such as a database, in a function that isn't a test. Give the value back and check it outside. *Tested.*
+- **A derive sees only its own attributes,** on other structs too. So the fields of an included struct say `@hemorm.Model(..)`. *Tested.*
 - **A layer in another package can't write a service's function that returns a `Shared<T>`.** It can pass it through with `..`. *Tested.*
 - **A function that provides a layer has to hold what the layer needs,** unless it's `main` or a test. *Tested.*
 - **A function can be named under a service,** such as `Request.htmx()`, and used by whoever holds it. *Tested.*

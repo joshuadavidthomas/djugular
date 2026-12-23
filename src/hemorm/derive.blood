@@ -1,0 +1,346 @@
+namespace hemorm
+
+@budget(max_steps: 4000000)
+pub fn derive_model(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { model_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn no(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+priv fn path_of(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    if s.types[ty.id] is .Named { def, .. } {
+        let info = std.meta.def_info(s, def)
+        return if info.generic_path != "" { info.generic_path.clone() } else { info.path.clone() }
+    }
+    ""
+}
+
+/// `T` for a `Thing<T>`.
+priv fn inside_of(s: std.meta.Schema, ty: std.meta.Ty) -> std.meta.Ty {
+    if s.types[ty.id] is .Named { def, args } {
+        if args.len() == 1 { return args[0] }
+        let info = std.meta.def_info(s, def)
+        if info.type_args.len() == 1 { return info.type_args[0] }
+    }
+    ty
+}
+
+/// `T` for an `Option<T>`, so a condition on a field that can be empty takes a plain value.
+priv fn unwrapped(s: std.meta.Schema, ty: std.meta.Ty) -> std.meta.Ty { if path_of(s, ty) == "std.Option" { inside_of(s, ty) } else { ty } }
+
+priv fn param_sig(name: str, ty: std.meta.Ty, convention: std.meta.Convention) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty, convention, attrs: [], refined: .None }
+}
+
+priv fn method(name: str, params: Vec<std.meta.ParamSig>, return_type: std.meta.Ty, body: std.meta.Expr) -> std.meta.Item {
+    .Fn { name: name.clone(), params: params.clone(), return_type, needs: [], overflow: .Default, body }
+}
+
+priv fn impl_fn(name: str, body: std.meta.Expr) -> std.meta.ImplFn { std.meta.ImplFn { name: name.clone(), overflow: .Default, body } }
+
+/// `camp_incident` for `camp.Incident`, and `auth_user` for `djugular.auth.User`.
+priv fn default_table(path: str) -> str {
+    let parts = path.split(".")
+    let name = snake(parts[parts.len() - 1])
+    if parts.len() < 2 { name } else { "${std.text.lower(parts[parts.len() - 2])}_$name" }
+}
+
+/// `NightWatch` is `nightwatch`, as in Django.
+priv fn snake(name: str) -> str { std.text.lower(name) }
+
+/// Where a field is: on the row, or in a struct that the row includes.
+priv struct Place { field: std.meta.Field, inside: str }
+
+priv fn places(s: std.meta.Schema, fields: Vec<std.meta.Field>) -> Vec<Place> fails { std.meta.Refused } {
+    let all: Vec<Place> = []
+    for f in fields {
+        if std.meta.attr_bool(f.attrs, "include")? {
+            // Its fields join the model's: in the table, in queries and in templates.
+            for g in mixin_fields(s, f)? { all.push(Place { field: g.clone(), inside: f.name.clone() }) }
+        } else {
+            all.push(Place { field: f.clone(), inside: "" })
+        }
+    }
+    for i in 0..all.len() { for j in 0..i { if all[i].field.name == all[j].field.name { fail no(all[i].field.name, "the model already has this field") } } }
+    all
+}
+
+priv fn mixin_fields(s: std.meta.Schema, f: std.meta.Field) -> Vec<std.meta.Field> fails { std.meta.Refused } {
+    if s.types[f.ty.id] is .Named { def, .. } {
+        if std.meta.def_info(s, def).shape is .Struct { fields, .. } { return fields.clone() }
+    }
+    fail no(f.name, "`include` is for a struct that derives hemorm.Mixin")
+}
+
+/// Turns a list of the model's fields, such as `-explained_at,title`, into columns.
+priv fn columns_for(text: str, option: str, names: Vec<str>, columns: Vec<str>) -> str fails { std.meta.Refused } {
+    if text.is_empty() { return "" }
+    let out: Vec<str> = []
+    for part in text.split(",") {
+        let name = part.trim()
+        let back = name.starts_with("-")
+        if back { name = name[1..name.len()].clone() }
+        let found = ""
+        for i in 0..names.len() { if names[i] == name { found = columns[i].clone() } }
+        if found.is_empty() { fail no("", "`$option` names `$name`, which isn't one of the model's columns") }
+        out.push(if back { "-$found" } else { found })
+    }
+    std.text.join(out, ",")
+}
+
+priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields: Vec<std.meta.Field> = match info.shape {
+        .Struct { fields, .. } => fields
+        _ => fail no("", "derive hemorm.Model on a struct")
+    }
+    let field_def = std.meta.declared_use(s, "hemorm.Field")?
+    let set_def = std.meta.declared_use(s, "hemorm.QuerySet")?
+    let info_def = std.meta.declared_use(s, "hemorm.ModelInfo")?
+    let options_def = std.meta.declared_use(s, "hemorm.FieldOptions")?
+    let now_fn = std.meta.declared_use(s, "hemorm.now")?
+    let key_def = std.meta.declared_use(s, "hemorm.ForeignKey")?
+    let field_fn = std.meta.declared_use(s, "hemorm.field")?
+    let objects_fn = std.meta.declared_use(s, "hemorm.objects")?
+    let field_info_fn = std.meta.declared_use(s, "hemorm.field_info")?
+    let many_info_fn = std.meta.declared_use(s, "hemorm.many_info")?
+    let many_fn = std.meta.declared_use(s, "hemorm.many_of")?
+    let save_fn = std.meta.declared_use(s, "hemorm.save")?
+    let delete_fn = std.meta.declared_use(s, "hemorm.delete")?
+    let key_fn = std.meta.declared_use(s, "hemorm.key")?
+    let sample_fn = std.meta.declared_use(s, "hemorm.sample")?
+    let tidy_fn = std.meta.declared_use(s, "hemorm.tidy")?
+    let cell_fn = std.meta.declared_use(s, "hemorm.cell")?
+    let put_fn = std.meta.declared_use(s, "hemorm.put")?
+    let load_fn = std.meta.declared_use(s, "hemorm.load")?
+    let context = std.meta.declared_use(s, "templatelet.Context")?
+    let value_def = std.meta.declared_use(s, "templatelet.Value")?
+    let entry_fn = std.meta.declared_use(s, "templatelet.entry")?
+
+    let b = std.meta.builder(s)
+    let me = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let handles = std.meta.push_ty(mut b, .Emitted { item: 0 })
+    let handles_def = std.meta.emitted_def(0)
+    let set_ty = std.meta.push_ty(mut b, .Named { def: set_def, args: [me, handles] })
+    let info_ty = std.meta.push_ty(mut b, .Named { def: info_def, args: [] })
+    let key_ty = std.meta.push_ty(mut b, .Named { def: key_def, args: [me] })
+    let number = std.meta.push_ty(mut b, .Scalar { kind: .U64 })
+    let whole = std.meta.push_ty(mut b, .Scalar { kind: .I64 })
+    let unit_ty = std.meta.push_ty(mut b, .Unit)
+    // What each function calls its arguments.
+    let first = std.meta.param(mut b, 0)
+    let second = std.meta.param(mut b, 1)
+    let third = std.meta.param(mut b, 2)
+
+    let target = info.name
+    let on_model = std.meta.def_attrs(s, s.target)
+    let table = std.meta.attr_str(on_model, "table", default_table(info.path))?
+    let near = "${snake(target)}_id"
+
+    let names: Vec<str> = []
+    let columns: Vec<str> = []
+    let stored: Vec<str> = []
+    let handle_fields: Vec<std.meta.StructField> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    let again: Vec<std.meta.FieldInit> = []
+    let infos: Vec<std.meta.Expr> = []
+    let entries: Vec<std.meta.Expr> = []
+    let puts: Vec<std.meta.Expr> = []
+    let takes: Vec<std.meta.Expr> = []
+    let fills: std.meta.Expr = quote { () }
+    let own: Vec<std.meta.FieldInit> = []
+    // The fields of each struct that's included.
+    let included: Vec<(str, Vec<std.meta.FieldInit>)> = []
+
+    for p in places(s, fields)? {
+        let f = p.field
+        let name = f.name
+        let at = names.len()
+        let inner = unwrapped(s, f.ty)
+        let kind = path_of(s, inner)
+        let is_key = kind == "hemorm.ForeignKey"
+        let is_many = kind == "hemorm.ManyToMany"
+        if is_key && !std.meta.has_attr(f.attrs, "on_delete")? { fail no(name, "a ForeignKey needs `on_delete`, such as `@hemorm.Model(on_delete: .Cascade)`") }
+        if is_many && inner.id != f.ty.id { fail no(name, "a ManyToMany can be empty already, so it doesn't go in an Option") }
+        let on_delete = std.meta.attr_variant(f.attrs, "on_delete")? ?? ""
+        if on_delete == "SetNull" && inner.id == f.ty.id { fail no(name, "`on_delete: .SetNull` needs an Option") }
+        let auto_now = std.meta.attr_bool(f.attrs, "auto_now")?
+        let auto_add = std.meta.attr_bool(f.attrs, "auto_now_add")?
+        if (auto_now || auto_add) && kind != "std.time.Timestamp" { fail no(name, "only a Timestamp can set itself") }
+        let column = std.meta.attr_str(f.attrs, "column", if is_key { "${name}_id" } else { name.clone() })?
+        if name == "id" && (column != "id" || !(s.types[f.ty.id] is .Scalar { kind: .I64 })) { fail no(name, "a model's `id` is `id: i64 = 0`") }
+        let here = if p.inside.is_empty() { quote { $first.$(name) } } else { quote { $first.$(p.inside).$(name) } }
+
+        let handle = std.meta.push_ty(mut b, .Named { def: field_def, args: [me, inner] })
+        handle_fields.push(std.meta.StructField { name: name.clone(), ty: handle })
+        inits.push(std.meta.FieldInit { name: name.clone(), value: quote { $(field_fn)::<$(me), $(inner)>($at) } })
+        again.push(std.meta.FieldInit { name: name.clone(), value: quote { $(field_fn)::<$(me), $(inner)>($at) } })
+        entries.push(quote { $(entry_fn)::<$(f.ty)>($name, $here) })
+        if is_key {
+            // Django's `reporter_id`, which never needs a query.
+            let id_name = "${name}_id"
+            if inner.id == f.ty.id { entries.push(quote { $(entry_fn)::<$(whole)>($id_name, $here.id) }) }
+        }
+
+        let max_length = std.meta.attr_int(f.attrs, "max_length", 0)?.to_u64()
+        let unique = std.meta.attr_bool(f.attrs, "unique")?
+        let index = std.meta.attr_bool(f.attrs, "index")?
+        let form_kind = std.meta.attr_variant(f.attrs, "kind")? ?? "Plain"
+        let label = std.meta.attr_str(f.attrs, "label", "")?
+        let help_text = std.meta.attr_str(f.attrs, "help_text", "")?
+        let blank = std.meta.attr_bool(f.attrs, "blank")?
+        let editable = !auto_now && !auto_add && (!std.meta.has_attr(f.attrs, "editable")? || std.meta.attr_bool(f.attrs, "editable")?)
+        let options = quote { $(options_def) { max_length: $max_length, unique: $unique, index: $index, on_delete: $on_delete, kind: $form_kind, label: $label, help_text: $help_text, blank: $blank, editable: $editable } }
+
+        names.push(name.clone())
+        let made = quote { () }
+        if is_many {
+            let far_ty = inside_of(s, inner)
+            let far_name = snake(last_part(path_of(s, far_ty)))
+            let link = "${table}_$name"
+            let far = if far_name == snake(target) { "to_${far_name}_id" } else { "${far_name}_id" }
+            let from = if far_name == snake(target) { "from_$near" } else { near.clone() }
+            columns.push(name.clone())
+            infos.push(quote { $(many_info_fn)::<$(far_ty)>($name, $link, $from, $far, $options) })
+            made = quote { $(many_fn)::<$(far_ty)>($(cell_fn)::<$(whole)>($first, 0u64, "id")?, $link, $from, $far) }
+            takes.push(quote { $here = $(many_fn)::<$(far_ty)>($first.id, $link, $from, $far) })
+        } else {
+            if stored.contains(column) { fail no(name, "another field already uses the column `$column`") }
+            let place = stored.len()
+            if name == "id" && place != 0 { fail no(name, "`id` comes first") }
+            columns.push(column.clone())
+            stored.push(column.clone())
+            infos.push(quote { $(field_info_fn)::<$(f.ty)>($name, $column, $options) })
+            let plain = quote { $(put_fn)::<$(f.ty)>($here) }
+            puts.push(if auto_now { quote { $(now_fn)() } } else if auto_add { quote { if $second { $(now_fn)() } else { $plain } } } else { plain })
+            made = quote { $(cell_fn)::<$(f.ty)>($first, $place, $name)? }
+            if name == "id" || auto_now || auto_add { takes.push(quote { $here = $(cell_fn)::<$(f.ty)>($second, $place, $name)? }) }
+        }
+        if is_key || is_many { fills = quote { if $second == $at { $(load_fn)::<$(f.ty)>(mut $here, $third)? } else { $fills } } }
+
+        if p.inside.is_empty() {
+            own.push(std.meta.FieldInit { name: name.clone(), value: made })
+        } else {
+            let known = false
+            for i in 0..included.len() { if included[i].0 == p.inside { included[i].1.push(std.meta.FieldInit { name: name.clone(), value: made }); known = true } }
+            if !known { included.push((p.inside.clone(), [std.meta.FieldInit { name: name.clone(), value: made }])) }
+        }
+    }
+    if names.is_empty() || !names.contains("id") { fail no("", "a model needs `id: i64 = 0`") }
+    for i in included {
+        for f in fields {
+            if f.name != i.0 { continue }
+            if s.types[f.ty.id] is .Named { def, .. } { own.push(std.meta.FieldInit { name: i.0.clone(), value: std.meta.quote_record(mut b, def, i.1) }) }
+        }
+    }
+
+    // A field with a default keeps it.
+    let samples: Vec<std.meta.FieldInit> = []
+    for f in fields { if f.default is .Required { let name = f.name; samples.push(std.meta.FieldInit { name: name.clone(), value: quote { $(sample_fn)::<$(f.ty)>($name, $first) } }) } }
+
+    let ordering = columns_for(std.meta.attr_str(on_model, "ordering", "")?, "ordering", names, columns)?
+    let together = columns_for(std.meta.attr_str(on_model, "unique_together", "")?, "unique_together", names, columns)?
+    let display = std.meta.attr_str(on_model, "display", "")?
+    let _ = columns_for(display, "display", names, columns)?
+    let plural = std.meta.attr_str(on_model, "plural", "")?
+    let sets: Vec<std.meta.Expr> = []
+    if !together.is_empty() { for c in together.split(",") { sets.push(quote { $c }) } }
+    let all_columns = std.text.join(columns, ",")
+    let stored_columns = std.text.join(stored, ",")
+    let hooks = std.meta.attr_bool(on_model, "hooks")?
+    let about = quote { $(info_def) { name: $target, table: $table, fields: [..$infos], ordering: $ordering, display: $display, plural: $plural, unique_together: [..$sets] } }
+    let items: Vec<std.meta.Item> = [
+        .Struct { name: "$target.Fields", fields: handle_fields }
+        method("$target.fields", [], handles, quote { $handles_def { ..$inits } })
+        method("$target.objects", [], set_ty, quote { $(objects_fn)::<$(me), $(handles)>($handles_def { ..$again }) })
+        method("$target.model", [], info_ty, std.meta.trait_call_typed(mut b, s.trait_def, "info", [me], []))
+        method("$target.save", [param_sig("row", me, .Inout)], unit_ty, quote { $(save_fn)::<$(me)>(mut $first)? })
+        method("$target.delete", [param_sig("row", me, .Read)], unit_ty, quote { $(delete_fn)::<$(me)>($first)? })
+        method("$target.key", [param_sig("row", me, .Read)], key_ty, quote { $(key_fn)::<$(me)>($first.id) })
+        method("$target.specimen", [param_sig("n", number, .Read)], me, quote { $(s.target) { ..$samples } })
+        .Impl { trait_def: context, self_type: me, fns: [impl_fn("to_value", quote { $(value_def).Map { entries: [..$entries] } })] }
+        .Impl { trait_def: s.trait_def, self_type: me, fns: [
+            impl_fn("table", quote { $table })
+            impl_fn("columns", quote { $all_columns })
+            impl_fn("stored", quote { $stored_columns })
+            impl_fn("ordering", quote { $ordering })
+            impl_fn("info", about)
+            impl_fn("id_of", quote { $first.id })
+            impl_fn("to_row", quote { [..$puts] })
+            impl_fn("from_row", quote { $(s.target) { ..$own } })
+            impl_fn("saved", std.meta.block_stmts(mut b, takes))
+            impl_fn("fill", fills)
+            impl_fn("tidied", if hooks { quote { $(tidy_fn)::<$(me)>(mut $first) } } else { quote { () } })
+        ] }
+    ]
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+priv fn last_part(path: str) -> str { let parts = path.split("."); parts[parts.len() - 1].clone() }
+
+pub fn derive_mixin(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let me = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let n = std.meta.u64_lit(mut b, s.fields().len())
+    let items: Vec<std.meta.Item> = [.Impl { trait_def: s.trait_def, self_type: me, fns: [impl_fn("count", n)] }]
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+pub fn derive_choices(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { choices_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn choices_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let variants = match std.meta.def_info(s, s.target).shape {
+        .Enum { variants, .. } => variants.clone()
+        _ => fail no("", "derive hemorm.Choices on an enum")
+    }
+    if variants.is_empty() { fail no("", "an enum needs at least one choice") }
+    let error_def = std.meta.declared_use(s, "hemorm.Error")?
+    let option_def = std.meta.declared_use(s, "std.Option")?
+    let text_val = std.meta.declared_use(s, "hemorm.text_val")?
+    let choice_text = std.meta.declared_use(s, "hemorm.choice_text")?
+    let text_fn = std.meta.declared_use(s, "templatelet.text")?
+    let target = std.meta.def_info(s, s.target).name
+    let b = std.meta.builder(s)
+    let me = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let first = std.meta.param(mut b, 0)
+
+    let names: Vec<std.meta.Expr> = []
+    let again: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    let arms_for_templates: Vec<std.meta.MatchArm> = []
+    let wrong = "a column has a value that isn't one of `$target`'s"
+    let from_val = quote { fail $(error_def).DatabaseError { message: $wrong } }
+    let from_text = std.meta.enum_unit(mut b, option_def, "None")
+    for v in variants {
+        if !v.fields.is_empty() { fail no(v.name, "a choice can't hold anything") }
+        let name = v.name
+        names.push(quote { $name })
+        again.push(quote { $name })
+        let pat = std.meta.variant_bind_pat(mut b, s.target, name, "", [])
+        arms.push(std.meta.arm(mut b, pat, quote { $(text_val)($name) }))
+        let pat = std.meta.variant_bind_pat(mut b, s.target, name, "", [])
+        arms_for_templates.push(std.meta.arm(mut b, pat, quote { $(text_fn)($name) }))
+        let made = std.meta.enum_unit(mut b, s.target, name)
+        from_val = quote { if $(choice_text)($first) == $name { $made } else { $from_val } }
+        let made = std.meta.enum_unit(mut b, s.target, name)
+        from_text = quote { if $first == $name { $(option_def).Some { value: $made } } else { $from_text } }
+    }
+    let first_choice = std.meta.enum_unit(mut b, s.target, variants[0].name)
+    let to_val = std.meta.match_expr(mut b, first, arms)
+    let to_value = std.meta.match_expr(mut b, first, arms_for_templates)
+    let items: Vec<std.meta.Item> = [
+        .Impl { trait_def: s.trait_def, self_type: me, fns: [impl_fn("names", quote { [..$names] })] }
+        .Impl { trait_def: std.meta.declared_use(s, "hemorm.Column")?, self_type: me, fns: [
+            impl_fn("kind", quote { "choice" })
+            impl_fn("to_val", to_val)
+            impl_fn("from_val", from_val)
+            impl_fn("choices", quote { [..$again] })
+        ] }
+        .Impl { trait_def: std.meta.declared_use(s, "hemorm.FromText")?, self_type: me, fns: [impl_fn("from_text", from_text)] }
+        .Impl { trait_def: std.meta.declared_use(s, "hemorm.Sample")?, self_type: me, fns: [impl_fn("sample", first_choice)] }
+        .Impl { trait_def: std.meta.declared_use(s, "templatelet.Context")?, self_type: me, fns: [impl_fn("to_value", to_value)] }
+    ]
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}

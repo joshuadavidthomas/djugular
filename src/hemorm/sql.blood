@@ -1,0 +1,488 @@
+namespace hemorm
+
+// Turns a query into SQL. Values are always parameters, never part of the text.
+
+@derive(Copy, Eq, Show)
+priv enum Dialect { Sqlite, Postgres }
+
+priv struct Writer { dialect: Dialect, now: std.time.Timestamp, rules: Vec<Rule>, sql: str = "", params: Vec<Val> = [] }
+
+/// A statement, and whether it answers with rows.
+priv struct Statement { sql: str, params: Vec<Val> = [], reads: bool = false }
+
+priv fn Writer.put(mut w: Writer, text: str) { w.sql.push(text) }
+
+/// A name in quotes, so that a column can be called `order`.
+priv fn quoted(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+priv fn Writer.name(mut w: Writer, name: str) { w.sql.push(quoted(name)) }
+
+priv fn Writer.column(mut w: Writer, table: str, column: str) {
+    w.name(table)
+    w.put(".")
+    w.name(column)
+}
+
+priv fn Writer.value(mut w: Writer, v: Val) {
+    w.params.push(if v is .Now { Val.Time { value: w.now } } else { v.clone() })
+    if w.dialect == .Postgres { w.put("$$${w.params.len()}") } else { w.put("?") }
+}
+
+priv fn Writer.values(mut w: Writer, vs: Vec<Val>) {
+    let first = true
+    for v in vs {
+        if !first { w.put(", ") }
+        first = false
+        w.value(v)
+    }
+}
+
+priv fn write(q: Query, dialect: Dialect, now: std.time.Timestamp) -> Statement {
+    let w = Writer { dialect, now, rules: q.rules.clone() }
+    match q.kind {
+        .Select => w.select(q)
+        .Insert => w.insert(q)
+        .Update => w.update(q)
+        .Delete => w.delete(q)
+        .Other => ()
+    }
+    let reads = q.kind == .Select || (!q.columns.is_empty() && !q.lenient && (q.kind == .Insert || q.kind == .Update) && q.what is .Rows && (q.kind == .Insert || one_row(q)))
+    Statement { sql: w.sql, params: w.params, reads }
+}
+
+/// Whether an update is of one saved row, which wants to know what the database made of it.
+priv fn one_row(q: Query) -> bool { q.orders.is_empty() && q.limit is .None && q.wheres.len() == 1 && q.wheres[0] is .Compare { column: "id", how: "=", .. } }
+
+priv fn Writer.select(mut w: Writer, q: Query) {
+    // What's counted or worked out is what `limit` and `distinct` leave.
+    let inside = q.limit.is_some() || q.offset > 0 || q.distinct
+    match q.what {
+        .Rows => w.rows(q)
+        .Count => if inside {
+            w.put("SELECT COUNT(*) FROM (")
+            w.rows(q)
+            w.put(") AS \"found\"")
+        } else {
+            w.put("SELECT COUNT(*) FROM ")
+            w.source(q)
+        }
+        .Exists => {
+            let one = q.clone()
+            if one.limit is .None { one.limit = .Some(1) }
+            one.orders = []
+            w.put("SELECT 1 FROM ")
+            w.source(one)
+            w.bounds(one)
+        }
+        .Column { name } => {
+            w.put(if q.distinct { "SELECT DISTINCT " } else { "SELECT " })
+            w.column(q.table, name)
+            w.put(" FROM ")
+            w.source(q)
+            w.order(q)
+            w.bounds(q)
+        }
+        .Worked { how, name, whole } => {
+            w.put("SELECT ")
+            // PostgreSQL adds whole numbers up to a decimal, which isn't the field's type.
+            let cast = whole && w.dialect == .Postgres
+            if cast { w.put("CAST(") }
+            w.put(how)
+            w.put("(")
+            if inside { w.column("found", name) } else { w.column(q.table, name) }
+            w.put(")")
+            if cast { w.put(" AS bigint)") }
+            w.put(" FROM ")
+            if inside {
+                w.put("(")
+                w.rows(q)
+                w.put(") AS \"found\"")
+            } else {
+                w.source(q)
+            }
+        }
+        .WithCount { table, column } => {
+            w.put("SELECT ")
+            w.list(q.table, q.columns)
+            w.put(", COALESCE(\"counted\".\"n\", 0) FROM ")
+            w.name(q.table)
+            w.put(" LEFT JOIN (SELECT ")
+            w.column(table, column)
+            w.put(" AS \"at\", COUNT(*) AS \"n\" FROM ")
+            w.name(table)
+            let _ = w.ruled(table, table, " WHERE ", true)
+            w.put(" GROUP BY ")
+            w.column(table, column)
+            w.put(") AS \"counted\" ON \"counted\".\"at\" = ")
+            w.column(q.table, "id")
+            w.where(q)
+            w.order(q)
+            w.bounds(q)
+        }
+    }
+}
+
+priv fn Writer.list(mut w: Writer, table: str, columns: Vec<str>) {
+    let first = true
+    for c in columns {
+        if !first { w.put(", ") }
+        first = false
+        w.column(table, c)
+    }
+}
+
+priv fn Writer.rows(mut w: Writer, q: Query) {
+    w.put(if q.distinct { "SELECT DISTINCT " } else { "SELECT " })
+    if q.via is .Some(v) {
+        w.column("link", v.link.near)
+        w.put(", ")
+    }
+    w.list(q.table, q.columns)
+    for i in 0..q.joins.len() {
+        w.put(", ")
+        w.list("joined$i", q.joins[i].columns)
+    }
+    w.put(" FROM ")
+    w.source(q)
+    w.order(q)
+    w.bounds(q)
+    if q.lock && w.dialect == .Postgres {
+        w.put(" FOR UPDATE OF ")
+        w.name(q.table)
+    }
+}
+
+/// The table, what's joined to it, and which rows.
+priv fn Writer.source(mut w: Writer, q: Query) {
+    w.name(q.table)
+    if q.via is .Some(v) {
+        w.put(" JOIN ")
+        w.name(v.link.table)
+        w.put(" AS \"link\" ON ")
+        w.column("link", v.link.far)
+        w.put(" = ")
+        w.column(q.table, "id")
+    }
+    for i in 0..q.joins.len() {
+        w.put(" LEFT JOIN ")
+        w.name(q.joins[i].table)
+        w.put(" AS \"joined$i\" ON ")
+        w.column("joined$i", "id")
+        w.put(" = ")
+        w.column(q.table, q.joins[i].column)
+        // A row that a rule hides isn't joined.
+        let _ = w.ruled(q.joins[i].table, "joined$i", " AND ", true)
+    }
+    w.where(q)
+}
+
+/// The rules for a table, after `lead`. `name` is what this part of the query calls the table.
+priv fn Writer.ruled(mut w: Writer, table: str, name: str, lead: str, start: bool) -> bool {
+    let fresh = start
+    // The rules aren't applied inside of a rule, which would never end.
+    let rules = std.mem.replace(mut w.rules, [])
+    for r in rules {
+        if r.table != table { continue }
+        w.put(if fresh { lead } else { " AND " })
+        fresh = false
+        w.cond(r.of, name)
+    }
+    w.rules = rules
+    fresh
+}
+
+priv fn Writer.where(mut w: Writer, q: Query) {
+    let fresh = true
+    if q.via is .Some(v) {
+        w.put(" WHERE ")
+        fresh = false
+        w.one_of("link", v.link.near, v.owners)
+    }
+    for c in q.wheres {
+        w.put(if fresh { " WHERE " } else { " AND " })
+        fresh = false
+        w.cond(c, q.table)
+    }
+    let _ = w.ruled(q.table, q.table, " WHERE ", fresh)
+}
+
+priv fn Writer.one_of(mut w: Writer, table: str, column: str, values: Vec<Val>) {
+    if values.is_empty() { w.put("FALSE"); return }
+    w.column(table, column)
+    w.put(" IN (")
+    w.values(values)
+    w.put(")")
+}
+
+priv fn Writer.cond(mut w: Writer, c: Cond, table: str) {
+    match c {
+        .Compare { column, how, value } => {
+            w.column(table, column)
+            w.put(" $how ")
+            w.value(value)
+        }
+        .OneOf { column, values } => w.one_of(table, column, values)
+        .IsNull { column, yes } => {
+            w.column(table, column)
+            w.put(if yes { " IS NULL" } else { " IS NOT NULL" })
+        }
+        .Like { column, how, text } => w.like(table, column, how, text)
+        .All { of } => w.several(of, table, " AND ")
+        .Any { of } => w.several(of, table, " OR ")
+        // A comparison with NULL is neither true nor false, and `NOT` would lose the row.
+        .Not { of } => {
+            w.put("(")
+            w.cond(of[0], table)
+            w.put(") IS NOT TRUE")
+        }
+        .Has { column, table: other, of } => {
+            w.column(table, column)
+            w.put(" IN (")
+            w.ids(other, of[0])
+            w.put(")")
+        }
+        .Linked { link, table: other, of } => {
+            w.column(table, "id")
+            w.put(" IN (SELECT ")
+            w.column(link.table, link.near)
+            w.put(" FROM ")
+            w.name(link.table)
+            w.put(" WHERE ")
+            w.column(link.table, link.far)
+            w.put(" IN (")
+            w.ids(other, of[0])
+            w.put("))")
+        }
+    }
+}
+
+/// The ids of a table's rows that match, and that no rule hides.
+priv fn Writer.ids(mut w: Writer, table: str, c: Cond) {
+    w.put("SELECT ")
+    w.column(table, "id")
+    w.put(" FROM ")
+    w.name(table)
+    w.put(" WHERE ")
+    w.cond(c, table)
+    let _ = w.ruled(table, table, " AND ", true)
+}
+
+priv fn Writer.several(mut w: Writer, of: Vec<Cond>, table: str, between: str) {
+    w.put("(")
+    let first = true
+    for c in of {
+        if !first { w.put(between) }
+        first = false
+        w.cond(c, table)
+    }
+    w.put(")")
+}
+
+priv fn Writer.like(mut w: Writer, table: str, column: str, how: Matching, text: str) {
+    match how {
+        // SQLite's LIKE doesn't mind capitals, so it can't do these.
+        .Contains => {
+            w.put(if w.dialect == .Postgres { "STRPOS(" } else { "INSTR(" })
+            w.column(table, column)
+            w.put(", ")
+            w.value(.Text { value: text.clone() })
+            w.put(") > 0")
+        }
+        .StartsWith => {
+            w.put("SUBSTR(")
+            w.column(table, column)
+            w.put(", 1, LENGTH(")
+            w.value(.Text { value: text.clone() })
+            w.put(")) = ")
+            w.value(.Text { value: text.clone() })
+        }
+        .IContains => {
+            w.put("UPPER(")
+            w.column(table, column)
+            w.put(") LIKE UPPER(")
+            let plain = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            w.value(.Text { value: "%$plain%" })
+            w.put(") ESCAPE '\\'")
+        }
+    }
+}
+
+priv fn Writer.order(mut w: Writer, q: Query) {
+    let first = true
+    for o in q.orders {
+        w.put(if first { " ORDER BY " } else { ", " })
+        first = false
+        w.column(q.table, o.column)
+        if o.descending { w.put(" DESC") }
+    }
+}
+
+priv fn Writer.bounds(mut w: Writer, q: Query) {
+    if q.limit is .Some(n) { w.put(" LIMIT $n") } else if q.offset > 0 && w.dialect == .Sqlite { w.put(" LIMIT -1") }
+    if q.offset > 0 { w.put(" OFFSET ${q.offset}") }
+}
+
+priv fn Writer.returning(mut w: Writer, columns: Vec<str>) {
+    w.put(" RETURNING ")
+    let first = true
+    for c in columns {
+        if !first { w.put(", ") }
+        first = false
+        w.name(c)
+    }
+}
+
+priv fn Writer.insert(mut w: Writer, q: Query) {
+    // The database picks an `id` for a row that doesn't have one.
+    let id: Option<u64> = .None
+    for i in 0..q.columns.len() { if q.columns[i] == "id" { id = .Some(i) } }
+    let given = false
+    if id is .Some(at) { for r in q.rows { if !unsaved(r[at]) { given = true } } }
+    let skipped: Option<u64> = if given { .None } else { id }
+
+    w.put("INSERT INTO ")
+    w.name(q.table)
+    if q.columns.len() == 1 && skipped is .Some(_) && q.rows.len() == 1 {
+        w.put(" DEFAULT VALUES")
+    } else {
+        w.put(" (")
+        let first = true
+        for i in 0..q.columns.len() {
+            if skipped == .Some(i) { continue }
+            if !first { w.put(", ") }
+            first = false
+            w.name(q.columns[i])
+        }
+        w.put(") VALUES ")
+        for n in 0..q.rows.len() {
+            w.put(if n == 0 { "(" } else { ", (" })
+            let first = true
+            for i in 0..q.columns.len() {
+                if skipped == .Some(i) { continue }
+                if !first { w.put(", ") }
+                first = false
+                if id == .Some(i) && unsaved(q.rows[n][i]) { w.put(if w.dialect == .Postgres { "DEFAULT" } else { "NULL" }) } else { w.value(q.rows[n][i]) }
+            }
+            w.put(")")
+        }
+    }
+    if q.lenient { w.put(" ON CONFLICT DO NOTHING") } else { w.returning(q.columns) }
+}
+
+priv fn Writer.update(mut w: Writer, q: Query) {
+    w.put("UPDATE ")
+    w.name(q.table)
+    w.put(" SET ")
+    let first = true
+    for c in q.changes {
+        if !first { w.put(", ") }
+        first = false
+        w.name(c.column)
+        w.put(" = ")
+        if c.add {
+            w.name(c.column)
+            w.put(" + ")
+        }
+        w.value(c.value)
+    }
+    w.affected(q)
+    if one_row(q) && !q.columns.is_empty() { w.returning(q.columns) }
+}
+
+priv fn Writer.delete(mut w: Writer, q: Query) {
+    w.put("DELETE FROM ")
+    w.name(q.table)
+    w.affected(q)
+}
+
+/// Which rows an update or a delete is for.
+priv fn Writer.affected(mut w: Writer, q: Query) {
+    if q.limit is .None && q.offset == 0 { w.where(q); return }
+    w.put(" WHERE ")
+    w.column(q.table, "id")
+    w.put(" IN (SELECT ")
+    w.column(q.table, "id")
+    w.put(" FROM ")
+    w.source(q)
+    w.order(q)
+    w.bounds(q)
+    w.put(")")
+}
+
+// ── Tables ──────────────────────────────────────────────────────────────────
+
+/// What creates a model's table, its indexes, and the tables between it and others.
+priv fn create_statements(m: ModelInfo, dialect: Dialect) -> Vec<Statement> {
+    let parts: Vec<str> = []
+    let after: Vec<Statement> = []
+    for f in m.fields {
+        if f.kind == "many" {
+            let key = column_type("key", 0, dialect)
+            let link = f.link
+            let sides = ["${quoted(link.near)} $key NOT NULL REFERENCES ${quoted(m.table)} (\"id\") ON DELETE CASCADE", "${quoted(link.far)} $key NOT NULL REFERENCES ${quoted(f.to)} (\"id\") ON DELETE CASCADE"]
+            after.push(Statement { sql: "CREATE TABLE ${quoted(link.table)} (${id_column(dialect)}, ${sides[0]}, ${sides[1]}, UNIQUE (${quoted(link.near)}, ${quoted(link.far)}))" })
+            after.push(index_statement(link.table, link.far))
+            continue
+        }
+        if f.column == "id" { parts.push(id_column(dialect)); continue }
+        let part = "${quoted(f.column)} ${column_type(f.kind, f.options.max_length, dialect)}"
+        if !f.optional { part.push(" NOT NULL") }
+        if f.options.unique { part.push(" UNIQUE") }
+        if f.kind == "key" {
+            part.push(" REFERENCES ${quoted(f.to)} (\"id\")")
+            part.push(match f.options.on_delete { "Cascade" => " ON DELETE CASCADE", "Protect" | "Restrict" => " ON DELETE RESTRICT", "SetNull" => " ON DELETE SET NULL", _ => "" })
+        }
+        parts.push(part)
+        if (f.kind == "key" || f.options.index) && !f.options.unique { after.push(index_statement(m.table, f.column)) }
+    }
+    if !m.unique_together.is_empty() { parts.push("UNIQUE (${std.text.join([quoted(c) for c in m.unique_together], ", ")})") }
+    let all = [Statement { sql: "CREATE TABLE ${quoted(m.table)} (${std.text.join(parts, ", ")})" }]
+    for s in after { all.push(s.clone()) }
+    all
+}
+
+priv fn index_statement(table: str, column: str) -> Statement { Statement { sql: "CREATE INDEX ${quoted("${table}_${column}")} ON ${quoted(table)} (${quoted(column)})" } }
+
+priv fn id_column(dialect: Dialect) -> str {
+    match dialect {
+        .Sqlite => "\"id\" integer NOT NULL PRIMARY KEY AUTOINCREMENT"
+        .Postgres => "\"id\" bigint NOT NULL PRIMARY KEY GENERATED BY DEFAULT AS IDENTITY"
+    }
+}
+
+/// The column type, as Django picks it.
+priv fn column_type(kind: str, max_length: u64, dialect: Dialect) -> str {
+    let lite = dialect == .Sqlite
+    match kind {
+        "str" | "choice" => if max_length > 0 { "varchar($max_length)" } else { "text" }
+        "i64" | "key" => "bigint"
+        "i32" => "integer"
+        "i16" => "smallint"
+        "f64" => if lite { "real" } else { "double precision" }
+        "bool" => if lite { "bool" } else { "boolean" }
+        "timestamp" => if lite { "datetime" } else { "timestamp with time zone" }
+        _ => "text"
+    }
+}
+
+/// Whether this is the `id` of a row that isn't saved yet.
+priv fn unsaved(id: Val) -> bool { if id is .Int { value } { value == 0 } else { false } }
+
+// ── Transactions ────────────────────────────────────────────────────────────
+
+/// The statements for one step, with `depth` transactions open. One inside another is a savepoint.
+priv fn transaction_step(step: Other, depth: u64, dialect: Dialect) -> Vec<str> fails { Error } {
+    match step {
+        // SQLite takes its lock now, so two transactions can't both read and then wait on each other to write.
+        .Begin => [if depth == 0 { if dialect == .Sqlite { "BEGIN IMMEDIATE" } else { "BEGIN" } } else { "SAVEPOINT \"s$depth\"" }]
+        .Commit => {
+            if depth == 0 { fail Error.DatabaseError { message: "there's no transaction to commit" } }
+            [if depth == 1 { "COMMIT" } else { "RELEASE SAVEPOINT \"s${depth - 1}\"" }]
+        }
+        .Rollback => {
+            if depth == 0 { fail Error.DatabaseError { message: "there's no transaction to undo" } }
+            if depth == 1 { ["ROLLBACK"] } else { ["ROLLBACK TO SAVEPOINT \"s${depth - 1}\"", "RELEASE SAVEPOINT \"s${depth - 1}\""] }
+        }
+        _ => []
+    }
+}

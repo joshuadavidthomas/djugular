@@ -1,0 +1,125 @@
+namespace hemorm
+
+@derive(Copy, Eq, Show)
+pub enum OnDelete { Cascade, Protect, SetNull, Restrict, DoNothing }
+@derive(Copy, Eq, Show)
+pub enum Kind { Plain, Email, Url, Slug, Image, File }
+
+/// Options for a model and its fields: `@hemorm.Model(max_length: 200)`.
+pub struct ModelAttrs {
+    // on a field
+    pub max_length: i64 = 0, pub unique: bool = false, pub index: bool = false, pub column: str = "", pub on_delete: OnDelete = OnDelete.DoNothing
+    pub kind: Kind = Kind.Plain, pub label: str = "", pub help_text: str = "", pub blank: bool = false, pub editable: bool = true
+    pub auto_now: bool = false, pub auto_now_add: bool = false, pub include: bool = false
+    // on the model
+    pub table: str = "", pub ordering: str = "", pub unique_together: str = "", pub display: str = "", pub plural: str = "", pub hooks: bool = false
+}
+
+/// What a model is, for migrations, forms and the admin.
+@derive(Eq, Show)
+pub struct ModelInfo {
+    pub name: str
+    pub table: str
+    pub fields: Vec<FieldInfo>
+    pub ordering: str = ""
+    pub display: str = ""
+    pub plural: str = ""
+    /// Columns that are unique as a set.
+    pub unique_together: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct FieldInfo {
+    pub name: str
+    pub column: str
+    /// `str`, `i64`, `i32`, `i16`, `f64`, `bool`, `timestamp`, `choice`, `key` or `many`.
+    pub kind: str
+    pub optional: bool = false
+    pub options: FieldOptions = FieldOptions {}
+    /// The table that a `key` or a `many` points at.
+    pub to: str = ""
+    pub choices: Vec<str> = []
+    /// The table in the middle, for a `many`.
+    pub link: Link = Link {}
+}
+
+@derive(Eq, Show)
+pub struct FieldOptions {
+    pub max_length: u64 = 0, pub unique: bool = false, pub index: bool = false, pub on_delete: str = ""
+    /// `Plain`, `Email`, `Url`, `Slug`, `Image` or `File`.
+    pub kind: str = "Plain"
+    pub label: str = "", pub help_text: str = "", pub blank: bool = false, pub editable: bool = true
+}
+
+// For the derive.
+pub fn field_info<V: Column>(name: str, column: str, move options: FieldOptions) -> FieldInfo {
+    FieldInfo { name: name.clone(), column: column.clone(), kind: Column.kind<V>(), optional: Column.is_optional<V>(), options, to: Column.points_at<V>(), choices: Column.choices<V>() }
+}
+pub fn many_info<T: Model>(name: str, table: str, near: str, far: str, move options: FieldOptions) -> FieldInfo {
+    FieldInfo { name: name.clone(), column: "", kind: "many", options, to: Model.table<T>(), link: Link { table: table.clone(), near: near.clone(), far: far.clone() } }
+}
+
+/// A struct that's a table. `@derive(hemorm.Model)` writes all of this.
+@deriver(derive_model, attrs: ModelAttrs, outputs: ["default", "struct {T}.Fields", "fn {T}.fields", "fn {T}.objects", "fn {T}.model", "fn {T}.save", "fn {T}.delete", "fn {T}.key", "fn {T}.specimen", "impl templatelet.Context for {T}"], uses: [Field, QuerySet, ModelInfo, FieldInfo, FieldOptions, now, field, objects, field_info, many_info, many_of, save, delete, key, ForeignKey, ManyToMany, templatelet.Context, templatelet.Value, templatelet.entry, sample, tidy, cell, put, load])
+pub trait Model {
+    fn table() -> str
+    /// Every field's column, in order. A many-to-many field has its own name.
+    fn columns() -> str
+    /// The columns that are really in the table.
+    fn stored() -> str
+    fn ordering() -> str
+    fn info() -> ModelInfo
+    fn id_of(m: Self) -> i64
+    /// One value for each stored column.
+    fn to_row(m: Self, adding: bool) -> Vec<Val>
+    fn from_row(row: Vec<Val>) -> Self fails { Error }
+    /// Takes what the database decided: the `id`, and times that set themselves.
+    fn saved(mut m: Self, row: Vec<Val>) fails { Error }
+    /// Puts rows that were loaded ahead of time in a field.
+    fn fill(mut m: Self, field: u64, rows: Vec<Vec<Val>>) fails { Error }
+    fn tidied(mut m: Self)
+}
+
+/// Changes to a row before it's saved, for a model with `hooks: true`.
+pub trait Hooks { fn before_save(mut row: Self) }
+pub fn tidy<M: Hooks>(mut row: M) { Hooks.before_save(mut row) }
+
+/// Fields to include in other models. Their options are written `@hemorm.Model(..)` too.
+@deriver(derive_mixin, outputs: ["default"])
+pub trait Mixin { fn count() -> u64 }
+
+/// An enum stored by its name.
+@deriver(derive_choices, outputs: ["default", "impl hemorm.Column for {T}", "impl hemorm.FromText for {T}", "impl hemorm.Sample for {T}", "impl templatelet.Context for {T}"], uses: [Column, Error, FromText, Sample, Val, templatelet.Context, templatelet.Value, templatelet.text, text_val, choice_text, std.Option])
+pub trait Choices { fn names() -> Vec<str> }
+
+// For the derive.
+/// Whatever time it is when the query runs.
+pub fn now() -> Val { .Now }
+pub fn text_val(name: str) -> Val { .Text { value: name.clone() } }
+pub fn choice_text(v: Val) -> str { if v is .Text { value } { value.clone() } else { "" } }
+
+/// Saves the row: a new one if its `id` is 0, and otherwise the one it came from.
+pub fn save<M: Model>(mut row: M) needs { Db } fails { Error } {
+    if Model.id_of(row) == 0 { return insert(mut row)? }
+    Model.tidied(mut row)
+    let columns = stored<M>()
+    let vals = Model.to_row(row, false)
+    let changes: Vec<Change> = []
+    for i in 0..columns.len() { if columns[i] != "id" { changes.push(Change { column: columns[i].clone(), value: vals[i].clone() }) } }
+    let a = Db.run(Query { kind: .Update, table: Model.table<M>(), columns, wheres: [with_id(Model.id_of(row))], changes })?
+    if a.changed == 0 { fail Error.DoesNotExist }
+    if !a.rows.is_empty() { Model.saved(mut row, a.rows[0])? }
+}
+
+priv fn insert<M: Model>(mut row: M) needs { Db } fails { Error } {
+    Model.tidied(mut row)
+    let a = Db.run(Query { kind: .Insert, table: Model.table<M>(), columns: stored<M>(), rows: [Model.to_row(row, true)] })?
+    if a.rows.is_empty() { fail Error.DatabaseError { message: "the database didn't say what it saved" } }
+    Model.saved(mut row, a.rows[0])?
+}
+
+priv fn with_id(id: i64) -> Cond { .Compare { column: "id", how: "=", value: .Int { value: id } } }
+
+pub fn delete<M: Model>(row: M) needs { Db } fails { Error } {
+    let _ = Db.run(Query { kind: .Delete, table: Model.table<M>(), wheres: [with_id(Model.id_of(row))] })?
+}
