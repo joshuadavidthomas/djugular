@@ -37,4 +37,4 @@ Django's template language in Rust, running inside Python as a Django template b
 
 Jeff Triplett's fork, written with agents and much further along ([notes and links](raw/2026-12-21-django-rusty-templates-agentic.md)). It says it covers every built-in tag and filter, and it runs Django's own template, admin, forms and contrib tests with its engine swapped in.
 
-Most of it works with live Python objects, which djugular won't have. The useful part here is a small separate core that takes JSON, [tested against saved cases](testing-against-django.md#who-else-does-this). Unlike the original, it [welcomes work done with agents](raw/2026-12-21-django-rusty-templates-agentic.md#contributions).
+Most of it works with live Python objects, which djugular won't have. The useful part is a small separate core that takes JSON, [tested against saved cases](testing-against-django.md#who-else-does-this). templatelet [started from what it covers](parts/templatelet.md#direction). Unlike the original, it [welcomes work done with agents](raw/2026-12-21-django-rusty-templates-agentic.md#contributions).

@@ -4,9 +4,11 @@ djugular is a port of Django to [Blood](blood.md). In Josh's words: "we're porti
 
 ## In the framework today
 
-Nothing is built yet. The [README](../README.md) and [docs/](../docs/README.md) describe it as it should be.
+The first part of [templatelet](parts/templatelet.md#in-the-framework-today). The [README](../README.md) and [docs/](../docs/README.md) describe the whole of it as it should be.
 
 ## Direction
+
+**It's all Blood, with no Python and no interop.** "this is a pure port, spiritually inspired by Django and fitting their API shapes and philosophy but written in Blood completely with no interop" ([Josh, 2026-12-23](raw/2026-12-23-josh-no-python.md#josh)). That covers the project's own tools too.
 
 Josh agreed to these when an agent proposed them together ([Josh, 2026-12-23](raw/2026-12-23-josh-port-shape.md#josh)):
 
@@ -26,7 +28,7 @@ Everything else in the docs is an agent's proposal that Josh hasn't reviewed.
 
 ## License
 
-djugular is MIT. Anything copied or adapted from Django, such as a template saved from its tests, stays under Django's BSD 3-Clause License, which asks for its copyright notice to be kept ([license](raw/2026-12-02-django-6.1.4.md#license)). That's what [LICENSE-django](../LICENSE-django) is for. Josh agreed to it on 2026-12-23. A file copied from Django should say so at the top. Code or test cases from [Django Rusty Templates](other-ports.md#django-rusty-templates) have the same license but other copyright holders, so they'd need their own notice.
+djugular is MIT. Anything copied or adapted from Django, such as a template saved from its tests, stays under Django's BSD 3-Clause License, which asks for its copyright notice to be kept ([license](raw/2026-12-02-django-6.1.4.md#license)). That's what [LICENSE-django](../LICENSE-django) is for. Josh agreed to it on 2026-12-23. A file copied from Django should say so at the top. Code or test cases from [Django Rusty Templates](other-ports.md#django-rusty-templates) have the same license but other copyright holders, so [the cases templatelet uses](../templatelet/cases/README.md) keep [their own notice](../templatelet/cases/LICENSE).
 
 ## Parts
 

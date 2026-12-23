@@ -1,10 +1,16 @@
 # templatelet
 
-Josh named it and agreed to build it first ([source](../sources/2026-12-23-josh-port-shape.md)). Everything below is an agent's research and proposals.
+Josh named it and agreed to build it first ([source](../sources/2026-12-23-josh-port-shape.md)). What it does first is [decided too](#direction). The rest is an agent's research and proposals.
 
 ## In the framework today
 
-Nothing is built yet. [docs/templatelet.md](../../docs/templatelet.md) drafts the API.
+The first slice is in [templatelet/](../../templatelet): the lexer, the parser, ten tags, eight filters, custom filters and tags, and loading from memory or folders. [The docs](../../docs/templatelet.md) list what works and how it differs from Django. It matches Django on [146 saved cases](../../templatelet/cases/README.md).
+
+Not there yet: the other tags and filters, and keeping parsed templates. It parses a template again on every render, which the docs say only `debug` does. A parsed template is plain data, so it can be kept, but [a layer can't change its own values](../blood.md#what-works-differently-from-python) without something like a `Mutex`.
+
+## Direction
+
+Josh agreed to follow [`dtl-core`](../raw/2026-12-21-django-rusty-templates-agentic.md#the-core-without-python) for what to build first, and to start the tests with its project's 39 cases ([source](../sources/2026-12-23-josh-no-python.md)).
 
 ## In Django
 
@@ -20,15 +26,15 @@ The template engine is 6,853 lines, 28 built-in tags and 57 built-in filters ([l
 
 The syntax doesn't depend on Python, but the values do. `{{ article.section }}` tries a dictionary key, then an attribute, then a list index, and calls the result if it can be called. Blood can't [look up a field by name](../blood.md#what-works-differently-from-python) while running.
 
-- **Values.** Proposed, and [tried](../raw/2026-12-23-blood-api-probes.md#results): a templatelet value type (null, bool, number, text, safe text, date, list, map) that every context is turned into, with a derive that converts a struct. `std.json.Value` has a similar shape.
+- **Values.** Built: a templatelet value type (null, bool, number, text, safe text, date, list, map) that every context is turned into, with a derive that converts a struct. `std.json.Value` has a similar shape.
 - **Methods.** `{{ user.get_full_name }}` works in Django because templates call methods. Here the value would have to be worked out before rendering, or offered by the derive.
-- **Tags and filters.** A registry can hold function pointers, not closures. Proposed: built-in tags as an enum, and custom ones as function pointers.
-- **Python's own formatting.** `stringformat` uses Python's `%` formatting, `pprint` prints Python values, and floats print Python's way. Each needs matching or a listed difference.
+- **Tags and filters.** Built: the built-in ones are enums, and custom ones are function pointers in a library. A list of those [can't be copied](../raw/2026-12-23-templatelet-first-slice.md#blood), so a template keeps their names and the `Templates` service runs them.
+- **Python's own formatting.** `stringformat` uses Python's `%` formatting, `pprint` prints Python values, and floats print Python's way. Floats match, because Django's templates don't use exponents. Lists and maps print like JSON, which is a listed difference.
 
 ## In other ports
 
 - [Django Rusty Templates](../other-ports.md#django-rusty-templates) reimplements this same language and aims for identical output. The one exception it lists is printing the engine's own `block` object.
-- [Its agentic fork](../other-ports.md#django-rusty-templates-agentic) has a [core that takes JSON](../raw/2026-12-21-django-rusty-templates-agentic.md#the-core-without-python), with no Python in it: `if`, `for`, `include`, `extends`, `block` and eight filters in 977 lines, plus a lexer. That's close to the first slice in the [roadmap](../roadmap.md#next-templatelet). It also lists [where filters are hard to match](../raw/2026-12-21-django-rusty-templates-agentic.md#where-matching-django-is-hard): badly formed HTML, unusual Unicode, and odd numbers and dates. It can hand those to Django's Python, and templatelet can't.
+- [Its agentic fork](../other-ports.md#django-rusty-templates-agentic) has a [core that takes JSON](../raw/2026-12-21-django-rusty-templates-agentic.md#the-core-without-python), with no Python in it: `if`, `for`, `include`, `extends`, `block` and eight filters in 977 lines, plus a lexer. templatelet's first slice does the same and a little more. It also lists [where filters are hard to match](../raw/2026-12-21-django-rusty-templates-agentic.md#where-matching-django-is-hard): badly formed HTML, unusual Unicode, and odd numbers and dates. It can hand those to Django's Python, and templatelet can't.
 - [Laravel for Rust](../other-ports.md#laravel-for-rust) reads templates from disk on every render in debug mode, and compiles each once otherwise.
 
 ## Open
@@ -37,3 +43,4 @@ The syntax doesn't depend on Python, but the values do. `{{ article.section }}` 
 - **When templates compile:** read from disk while running, as Django does, or also built into the program? Proposed in the docs: from disk.
 - **Python-only filters:** match `stringformat` and `pprint`, or leave them out? Proposed in the docs: leave them out.
 - **Tags that need a service:** a custom tag is a function pointer, so it [can't use the database](../blood.md#what-works-differently-from-python). Django's `inclusion_tag`s often do. Is passing the value in from the view enough?
+- **An unloaded relation:** the docs say using one is an error, and the value type has no way to say "not loaded" yet. It's needed when hemorm is built.

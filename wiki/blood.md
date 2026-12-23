@@ -1,6 +1,6 @@
 # Blood
 
-The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-23, a day after v0.0.19. Blood is changing daily, so check a fact here against the pinned version before relying on it. Most of this comes from [Blood's docs and source](raw/2026-12-23-blood.md). Bullets marked *tested* were compiled with 0.0.19 ([first set](raw/2026-12-23-blood-api-probes.md#results), [second set](raw/2026-12-23-blood-api-probes-2.md#results)).
+The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-23, a day after v0.0.19. Blood is changing daily, so check a fact here against the pinned version before relying on it. Most of this comes from [Blood's docs and source](raw/2026-12-23-blood.md). Bullets marked *tested* were compiled with 0.0.19 ([first set](raw/2026-12-23-blood-api-probes.md#results), [second set](raw/2026-12-23-blood-api-probes-2.md#results), [building templatelet](raw/2026-12-23-templatelet-first-slice.md#blood)).
 
 ## Before relying on it
 
@@ -17,11 +17,12 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-
 ## What works differently from Python
 
 - **No looking up a field by name while running.** Reflection happens only at compile time. Django's templates and ORM both do this constantly.
-- **Closures can't be kept.** They can only be passed straight to a call. A function pointer, `fn(A) -> B`, can be stored in a struct field.
+- **Closures can't be kept.** They can only be passed straight to a call. A function pointer, `fn(A) -> B`, can be stored in a struct field, but a list of them can't be copied. *Tested.*
 - **A function pointer can't use a service** such as the database, and neither can a trait's function. So Django's `urlpatterns`, a list of views, isn't possible. Blood's `http.Api` derive makes routes from a service instead. *Tested.*
 - **A service is fixed where it's provided.** Code that's given its services in `main` doesn't see one that middleware swaps in later. To give views something for one request, provide the views inside that request. *Tested.*
 - **Layers keep their order only when written with parentheses.** The last listed is outermost. *Tested.*
 - **A layer can't change its own values,** so state that changes needs something like a `Mutex`. *Tested.*
+- **A `priv` method can only be called in its own file,** while a `priv` function works across its package. *Tested.*
 - **Traits have no associated types.**
 - **Only the package that owns an error can say its HTTP status,** and a service that derives `http.Api` needs a status for every error it declares. [`djugular.Views`](parts/views.md#direction) gets around it. *Tested.*
 - **Trait objects are doubtful.** The parser accepts `dyn Trait`, but the docs don't explain it and Blood's own packages don't use it.

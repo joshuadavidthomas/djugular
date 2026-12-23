@@ -1,14 +1,14 @@
 # Testing against Django
 
-djugular is tested against saved results from real Django, which Josh agreed to ([source](sources/2026-12-23-josh-port-shape.md)). The rest of this page is an agent's research and proposal.
+djugular is tested against saved results from real Django, which Josh agreed to ([source](sources/2026-12-23-josh-port-shape.md)). The rest of this page is an agent's research and proposal, apart from [no Python in the project](sources/2026-12-23-josh-no-python.md).
 
 ## In the framework today
 
-Nothing is built yet.
+templatelet has [146 cases as JSON](../templatelet/cases/README.md): 39 from [Django Rusty Templates (Agentic)](other-ports.md#django-rusty-templates-agentic), and 107 that an agent [wrote and ran through Django 6.1.4](raw/2026-12-23-templatelet-first-slice.md#results-from-django). `blood test` compares them.
 
 ## How it works
 
-A script runs real Django once and saves each input with the result Django gave. Blood's tests read those files and compare. Python is needed to make the files, not to run the tests.
+Each case holds an input and the result real Django gave. Blood's tests read the files and compare. The project holds only the results, never Python that makes them.
 
 ## How much can be saved
 
@@ -22,13 +22,16 @@ Nothing similar has been measured for the ORM or migrations. The natural things 
 
 - **[Laravel for Rust](other-ports.md#laravel-for-rust)** has 4,472 validation cases captured from PHP Laravel, committed to its repository, and [a page of deliberate differences](raw/2026-12-22-laravel-rust.md#tests-against-php-laravel).
 - **[Django Rusty Templates](other-ports.md#django-rusty-templates)** renders each template with both engines in the same test. That works because it runs inside Python; djugular doesn't.
-- **[Its agentic fork](other-ports.md#django-rusty-templates-agentic)** also has [39 cases saved as JSON](raw/2026-12-21-django-rusty-templates-agentic.md#saved-cases), which a script checks against Django and its Python-free core has to match. That's the setup proposed below, on a small scale. They pass with Django 6.1.4.
+- **[Its agentic fork](other-ports.md#django-rusty-templates-agentic)** also has [39 cases saved as JSON](raw/2026-12-21-django-rusty-templates-agentic.md#saved-cases), which a script checks against Django and its Python-free core has to match. They pass with Django 6.1.4, and templatelet uses them.
 
-## Proposed setup
+## The cases
 
-- **A Python script with Django's version pinned** writes the cases, so anyone can remake them and the diff shows what a new Django changed.
 - **One JSON case per render:** the templates, the context, Django's settings that matter (such as `string_if_invalid`), and either the output or the kind of error.
-- **Error cases** compare that an error happens and where, not Django's wording or exception class.
+- **Error cases** compare Django's wording and line too, which turned out to be easy. Where templatelet says it better, the case is a test in Blood instead.
 - **Differences on purpose are listed** in the part's page with a reason. A case that fails and isn't on the list is a bug.
 
 Saved cases copy templates from Django's tests, so they're under [Django's license](what-djugular-is.md#license).
+
+## Open
+
+- **Getting more results from Django** takes Python somewhere, and it can't be in the project. Proposed: whoever needs them runs Django outside it and commits the JSON, as was done for templatelet. The cost is that nobody can remake the files from the project alone.

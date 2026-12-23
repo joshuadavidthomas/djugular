@@ -12,6 +12,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **Which Django:** the version to follow. Proposed: 6.1.4 now, 6.2 LTS in April 2027. → [What djugular is](what-djugular-is.md#open)
 - **Why Blood:** what made it the choice. → [What djugular is](what-djugular-is.md#open)
 - **What follows templatelet:** hemorm, or enough HTTP to serve a page. → [Roadmap](roadmap.md#open)
+- **Getting more results from Django** with no Python in the project. Proposed: run it elsewhere and commit the JSON. → [Testing against Django](testing-against-django.md#open)
 - **Which Blood version to pin,** and how often to move. → [Blood](blood.md#open)
 
 ## templatelet
@@ -20,6 +21,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **When templates compile:** while running, or also into the program. Proposed: while running. → [templatelet](parts/templatelet.md#open)
 - **Python-only filters:** match `stringformat` and `pprint`, or leave them out. Proposed: leave them out. → [templatelet](parts/templatelet.md#open)
 - **Tags that need a service,** such as the database. → [templatelet](parts/templatelet.md#open)
+- **An unloaded relation:** how a template value says it isn't loaded. → [templatelet](parts/templatelet.md#open)
 
 ## hemorm
 

@@ -6,8 +6,8 @@ The [Roadmap](roadmap.md) tracks what to build next. Everything else holds decis
 
 ## Whole project
 
-- [What djugular is](what-djugular-is.md): a port of Django to Blood, the direction Josh agreed to, and the names of its parts.
-- [Roadmap](roadmap.md): what to build next: Josh's review of the docs, then templatelet.
+- [What djugular is](what-djugular-is.md): a port of Django to Blood with no Python in it, the direction Josh agreed to, and the names of its parts.
+- [Roadmap](roadmap.md): what to build next: Josh's review of the docs, and the rest of templatelet.
 - [Testing against Django](testing-against-django.md): how saved results from real Django check the port.
 - [Blood](blood.md): what the language gives djugular, and what works differently from Python.
 - [Other ports](other-ports.md): Laravel Blood, Laravel for Rust, Artery and Django Rusty Templates, and what each chose.
