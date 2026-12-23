@@ -1,0 +1,311 @@
+namespace templatelet
+
+/// The filters that Django has and Jinja doesn't, apart from the ones for dates.
+priv fn django_filter(name: str, v: Value, args: Args, autoescape: bool) -> Value fails { Problem } {
+    let s = v.to_text()
+    match name {
+        "linebreaks" => {
+            check_args(name, args, 0, [])?
+            let html = same_newlines(if autoescape { escaped(v) } else { s })
+            let paragraphs: Vec<str> = []
+            let lines: Vec<str> = []
+            let blank = 0u64
+            // Two newlines or more start a paragraph.
+            for l in html.split("\n") {
+                if l.is_empty() { blank += 1; continue }
+                if blank > 0 && !lines.is_empty() { paragraphs.push("<p>${std.text.join(std.mem.replace(mut lines, []), "<br>")}</p>") }
+                blank = 0
+                lines.push(l.clone())
+            }
+            paragraphs.push("<p>${std.text.join(lines, "<br>")}</p>")
+            .Safe { value: std.text.join(paragraphs, "\n\n") }
+        }
+        "linebreaksbr" => {
+            check_args(name, args, 0, [])?
+            .Safe { value: same_newlines(if autoescape { escaped(v) } else { s }).replace("\n", "<br>") }
+        }
+        "slugify" => { check_args(name, args, 0, [])?; text(slug(s)) }
+        "truncatewords" => {
+            check_args(name, args, 1, ["length"])?
+            let n = whole_from(needed(args, 0, "length")?, 10) ?? return v.clone()
+            let words = split_space(s, -1)
+            if n <= 0 { return text("") }
+            if words.len().to_i64() <= n { return alike(v, std.text.join(words, " ")) }
+            alike(v, "${std.text.join(words[0..n.to_u64()].to_vec(), " ")} …")
+        }
+        "floatformat" => {
+            check_args(name, args, 1, ["places"])?
+            text(float_format(v, s, text_given(args, 0, "places", "-1")))
+        }
+        "pluralize" => {
+            check_args(name, args, 1, ["suffixes"])?
+            let suffixes = text_given(args, 0, "suffixes", "s").split(",")
+            if suffixes.len() > 2 { return text("") }
+            let one = if suffixes.len() == 2 { suffixes[0].clone() } else { "" }
+            let more = suffixes[suffixes.len() - 1].clone()
+            let single = if number(v) is .Some(n) { n == 1.0 } else if string(v).is_some() {
+                (std.num.parse_f64(s.trim()) ?? return text("")) == 1.0
+            } else { (size_of(v) ?? return text("")) == 1 }
+            text(if single { one } else { more })
+        }
+        "yesno" => {
+            check_args(name, args, 1, ["choices"])?
+            let choices = text_given(args, 0, "choices", "yes,no,maybe").split(",")
+            if choices.len() < 2 { return v.clone() }
+            let at: u64 = if v is .Null | .Undefined { .. } { if choices.len() == 3 { 2 } else { 1 } } else if v.is_true() { 0 } else { 1 }
+            text(choices[at])
+        }
+        _ => {
+            check_args(name, args, 1, ["element_id"])?
+            let json = ""
+            write_json(mut json, v, .None, 0)
+            let id = if given(args, 0, "element_id") is .Some(i) { " id=\"${escaped(i)}\"" } else { "" }
+            .Safe { value: "<script$id type=\"application/json\">$json</script>" }
+        }
+    }
+}
+
+priv fn same_newlines(s: str) -> str { s.replace("\r\n", "\n").replace("\r", "\n") }
+
+priv const ACCENTS: [(str, str); 20] = [
+    ("a", "àáâãäåāăą"), ("c", "çćĉċč"), ("d", "ď"), ("e", "èéêëēĕėęě"), ("g", "ĝğġģ"), ("h", "ĥ"), ("i", "ìíîïĩīĭį"), ("j", "ĵ")
+    ("k", "ķ"), ("l", "ĺļľ"), ("n", "ñńņň"), ("o", "òóôõöōŏő"), ("r", "ŕŗř"), ("s", "śŝşšș"), ("t", "ţťț"), ("u", "ùúûüũūŭůűų")
+    ("w", "ŵ"), ("y", "ýÿŷ"), ("z", "źżž"), ("i", "ı")
+]
+
+/// `Blood in the Boathouse!` is `blood-in-the-boathouse`.
+priv fn slug(s: str) -> str {
+    let out = ""
+    for c in std.text.lower(s).chars() {
+        let letter = std.text.from_scalar(c)
+        for a in ACCENTS { if a.1.contains(letter) { letter = a.0.clone() } }
+        if letter == "-" || std.text.is_whitespace(c) {
+            if !out.ends_with("-") { out.push("-") }
+        } else if letter.len() == 1 && (letter == "_" || std.text.is_ascii_alnum(std.text.byte(letter, 0))) { out.push(letter) }
+    }
+    trim_only(out, "-_")
+}
+
+// ── floatformat ─────────────────────────────────────────────────────────────
+
+/// A number as text, written out exactly. `whole` and `part` are the digits on each side of the point.
+priv struct Decimal { negative: bool, whole: str, part: str }
+
+/// `places` is how many decimals, `-2` to leave them out when they're all zero, and `2g` to put commas in.
+priv fn float_format(v: Value, s: str, places: str) -> str {
+    if v is .List { .. } | .Tuple { .. } | .Map { .. } | .Null | .Undefined { .. } { return "" }
+    let shown = if v is .Bool { value } { if value { "1" } else { "0" } } else if v is .Float { value } { "$value" } else { s.trim() }
+    let n = std.num.parse_f64(shown) ?? return ""
+    let commas = places.contains("g") && (places.ends_with("g") || places.ends_with("gu"))
+    let wanted = places.clone()
+    for mark in ["gu", "ug", "g", "u"] { if places.ends_with(mark) { wanted = places[0..places.len() - mark.len()].clone(); break } }
+    if !std.f64.is_finite(n) { return s.clone() }
+    let p = if wanted.is_empty() { -1 } else { std.num.parse_i64(wanted.trim()) ?? return s.clone() }
+    let d = decimal(shown) ?? return ""
+    if d.whole.len() + d.part.len() > 200 || p.abs() > 200 { return s.clone() }
+    if p <= 0 && trim_only(d.part, "0").is_empty() {
+        let digits = if commas { with_commas(d.whole) } else { d.whole.clone() }
+        return if d.negative && d.whole != "0" { "-$digits" } else { digits }
+    }
+    let r = rounded(d, p.abs().to_u64())
+    let digits = if commas { with_commas(r.whole) } else { r.whole.clone() }
+    if !r.part.is_empty() { digits.push(".${r.part}") }
+    if r.negative && !trim_only("${r.whole}${r.part}", "0").is_empty() { "-$digits" } else { digits }
+}
+
+/// Reads `-12.5` or `1.5e-15`.
+priv fn decimal(s: str) -> Option<Decimal> {
+    let negative = s.starts_with("-")
+    let body: str = if negative || s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    let low = std.text.ascii_lower_str(body)
+    let at = low.find("e") ?? low.len()
+    let power: i64 = if at < low.len() { std.num.parse_i64(low[at + 1..low.len()].clone().replace("+", "")) ?? return .None } else { 0 }
+    if power.abs() > 200 { return .None }
+    let point = low[0..at].find(".") ?? at
+    let whole: str = low[0..point].clone()
+    let part: str = if point < at { low[point + 1..at].clone() } else { "" }
+    if power > 0 {
+        let n = power.to_u64()
+        while part.len() < n { part.push("0") }
+        whole.push(part[0..n])
+        part = part[n..part.len()].clone()
+    } else if power < 0 {
+        let n = (0 - power).to_u64()
+        if whole.len() < n { whole = "${std.text.repeat("0", n - whole.len())}$whole" }
+        part = "${whole[whole.len() - n..whole.len()]}$part"
+        whole = whole[0..whole.len() - n].clone()
+    }
+    while whole.starts_with("0") { whole = whole[1..whole.len()].clone() }
+    .Some(Decimal { negative, whole: if whole.is_empty() { "0" } else { whole }, part })
+}
+
+/// Rounds to `places` decimals. Halves go away from zero.
+priv fn rounded(d: Decimal, places: u64) -> Decimal {
+    let part = d.part.clone()
+    while part.len() < places { part.push("0") }
+    let up = part.len() > places && std.text.byte(part, places) >= '5'
+    let from = "${d.whole}${part[0..places]}"
+    let digits: Vec<u8> = [std.text.byte(from, i) for i in 0..from.len()]
+    let i = digits.len()
+    while up && i > 0 {
+        i -= 1
+        if digits[i] == '9' { digits[i] = '0' } else { digits[i] += 1; up = false }
+    }
+    let all = "${if up { "1" } else { "" }}${std.text.from_utf8_lossy(digits)}"
+    Decimal { negative: d.negative, whole: all[0..all.len() - places].clone(), part: all[all.len() - places..all.len()].clone() }
+}
+
+priv fn with_commas(digits: str) -> str {
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+// ── Dates ───────────────────────────────────────────────────────────────────
+
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const MONTHS_AP: [str; 12] = ["Jan.", "Feb.", "March", "April", "May", "June", "July", "Aug.", "Sept.", "Oct.", "Nov.", "Dec."]
+priv const DAYS: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+priv fn time_filter(name: str, v: Value, args: Args) -> Value needs { Templates } fails { Problem } {
+    if name == "date" || name == "time" {
+        check_args(name, args, 1, ["format"])?
+        let .Time { value } = v else { return text("") }
+        return text(format_time(value, text_given(args, 0, "format", if name == "date" { "N j, Y" } else { "P" })))
+    }
+    check_args(name, args, 1, ["now"])?
+    let .Time { value } = v else { return text("") }
+    let now = match given(args, 0, "now") {
+        .Some(.Time { value: at }) => at
+        .Some(_) => return text("")
+        .None => Templates.now()
+    }
+    text(if name == "timesince" { time_between(value, now) } else { time_between(now, value) })
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Formats a time in UTC with [Django's letters](https://docs.djangoproject.com/en/6.1/ref/templates/builtins/#date).
+/// A `\` before a letter leaves it as it is.
+priv fn format_time(t: std.time.Timestamp, format: str) -> str {
+    let letters = match format {
+        "DATE_FORMAT" => "N j, Y"
+        "DATETIME_FORMAT" => "N j, Y, P"
+        "TIME_FORMAT" => "P"
+        "SHORT_DATE_FORMAT" => "m/d/Y"
+        "SHORT_DATETIME_FORMAT" => "m/d/Y P"
+        "YEAR_MONTH_FORMAT" => "F Y"
+        "MONTH_DAY_FORMAT" => "F j"
+        _ => format.clone()
+    }
+    let out = ""
+    let plain = false
+    for c in letters.chars() {
+        let letter = std.text.from_scalar(c)
+        if plain { out.push(letter); plain = false } else if letter == "\\" { plain = true } else { out.push(time_part(t, letter)) }
+    }
+    out
+}
+
+priv fn time_part(t: std.time.Timestamp, letter: str) -> str {
+    let at = std.time.utc(t)
+    let hour = at.time.hour.to_u64()
+    let minute = at.time.minute.to_u64()
+    let second = at.time.second.to_u64()
+    let day = at.date.day.to_u64()
+    let month = at.date.month.to_u64()
+    let year = at.date.year.to_i64()
+    let twelve = if hour % 12 == 0 { 12 } else { hour % 12 }
+    let weekday = day_number(at.date)
+    match letter {
+        "a" => if hour < 12 { "a.m." } else { "p.m." }
+        "A" => if hour < 12 { "AM" } else { "PM" }
+        "f" => if minute == 0 { "$twelve" } else { "$twelve:${two(minute)}" }
+        "g" => "$twelve"
+        "G" => "$hour"
+        "h" => two(twelve)
+        "H" => two(hour)
+        "i" => two(minute)
+        "s" => two(second)
+        "u" => six(at.time.nano.to_u64() / 1000)
+        "P" => if minute == 0 && hour == 0 { "midnight" } else if minute == 0 && hour == 12 { "noon" } else { "${time_part(t, "f")} ${time_part(t, "a")}" }
+        "e" | "T" => "UTC"
+        "O" => "+0000"
+        "Z" | "I" => "0"
+        "d" => two(day)
+        "j" => "$day"
+        "D" => DAYS[weekday][0..3].clone()
+        "l" => DAYS[weekday].clone()
+        "S" => if day > 10 && day < 14 { "th" } else { match day % 10 { 1 => "st", 2 => "nd", 3 => "rd", _ => "th" } }
+        "w" => "${(weekday + 1) % 7}"
+        "z" => "${std.time.days_from_civil(at.date) - year_start(year) + 1}"
+        "W" => "${iso_week(at.date).1}"
+        "o" => "${iso_week(at.date).0}"
+        "m" => two(month)
+        "n" => "$month"
+        "M" => MONTHS[month - 1][0..3].clone()
+        "b" => std.text.ascii_lower_str(MONTHS[month - 1][0..3].clone())
+        "F" | "E" => MONTHS[month - 1].clone()
+        "N" => MONTHS_AP[month - 1].clone()
+        "t" => "${std.time.days_in_month(at.date.year, at.date.month)}"
+        "L" => if std.time.is_leap(at.date.year) { "True" } else { "False" }
+        "y" => two(std.i64.rem_floor(year, 100).to_u64())
+        "Y" => { let y = "$year"; if y.len() < 4 { "${std.text.repeat("0", 4 - y.len())}$y" } else { y } }
+        "U" => "${std.i64.div_floor(t.ns, 1_000_000_000)}"
+        "c" => {
+            let micros = at.time.nano.to_u64() / 1000
+            "${format_time(t, "Y-m-d\\TH:i:s")}${if micros > 0 { ".${six(micros)}" } else { "" }}+00:00"
+        }
+        "r" => format_time(t, "D, d M Y H:i:s O")
+        _ => letter.clone()
+    }
+}
+
+priv fn six(n: u64) -> str {
+    let s = "$n"
+    "${std.text.repeat("0", 6 - std.num.min(s.len(), 6))}$s"
+}
+
+/// Monday is 0.
+priv fn day_number(d: std.time.Date) -> u64 { std.i64.rem_floor(std.time.days_from_civil(d) + 3, 7).to_u64() }
+
+/// The first of January, in days since 1970.
+priv fn year_start(year: i64) -> i64 { std.time.days_from_civil(std.time.Date { year: year.to_i32(), month: 1, day: 1 }) }
+
+/// The year and week by ISO 8601. A week belongs to the year that its Thursday is in.
+priv fn iso_week(d: std.time.Date) -> (i64, i64) {
+    let thursday = std.time.add_days(d, 3 - day_number(d).to_i64())
+    let year = thursday.year.to_i64()
+    (year, (std.time.days_from_civil(thursday) - year_start(year)) / 7 + 1)
+}
+
+/// `1 year, 11 months`: the two largest units, when they're next to each other.
+priv fn time_between(from: std.time.Timestamp, to: std.time.Timestamp) -> str {
+    let second: i64 = 1_000_000_000
+    if (std.i64.saturating_sub(to.ns, from.ns)) < second { return "0\u{a0}minutes" }
+    let a = std.time.utc(from)
+    let b = std.time.utc(to)
+    let months = (b.date.year.to_i64() - a.date.year.to_i64()) * 12 + b.date.month.to_i64() - a.date.month.to_i64()
+    let into_a = std.i64.rem_floor(from.ns, 86400 * second)
+    let into_b = std.i64.rem_floor(to.ns, 86400 * second)
+    if a.date.day > b.date.day || (a.date.day == b.date.day && into_a > into_b) { months -= 1 }
+    // What's left after the years and months.
+    let since = if months > 0 { std.time.days_from_civil(std.time.add_months(a.date, months)) * 86400 + into_a / second } else { std.i64.div_floor(from.ns, second) }
+    let left = std.i64.div_floor(to.ns, second) - since
+    let parts: Vec<i64> = [months / 12, months % 12]
+    for size in [604800i64, 86400, 3600, 60] {
+        parts.push(left / size)
+        left = left % size
+    }
+    let names = ["year", "month", "week", "day", "hour", "minute"]
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        if parts[i] == 0 { if out.is_empty() { continue }; break }
+        out.push("${parts[i]}\u{a0}${names[i]}${if parts[i] == 1 { "" } else { "s" }}")
+        if out.len() == 2 { break }
+    }
+    if out.is_empty() { "0\u{a0}minutes" } else { std.text.join(out, ", ") }
+}

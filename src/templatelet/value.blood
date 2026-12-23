@@ -3,6 +3,8 @@ namespace templatelet
 /// What a template sees. Every context is turned into one of these.
 @derive(Show)
 pub enum Value {
+    /// A variable that isn't there. `name` is how the template wrote it, or empty for the missing half of `a if b`.
+    Undefined { name: str }
     Null
     Bool { value: bool }
     Int { value: i64 }
@@ -12,8 +14,15 @@ pub enum Value {
     /// HTML that's left alone when it's printed.
     Safe { value: str }
     List { items: Vec<Value> }
+    /// A list that can't change, such as `(1, 2)`.
+    Tuple { items: Vec<Value> }
     Map { entries: Vec<Entry> }
+    /// Something that only means anything while its template is rendering.
+    Handle { kind: HandleKind, id: u64, name: str }
 }
+
+@derive(Copy, Eq, Show)
+pub enum HandleKind { Function, Loop, Macro, Namespace }
 
 @derive(Show)
 pub struct Entry { pub key: str, pub value: Value }
@@ -22,45 +31,63 @@ pub struct Entry { pub key: str, pub value: Value }
 @derive(Eq, Show)
 pub struct Safe { pub html: str }
 
+priv fn one_of(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
 pub fn text(v: str) -> Value { .Str { value: v.clone() } }
 
-/// One field of a row or a struct. `Null` when there's none by that name.
+/// One field of a row or a struct. `Undefined` when there's none by that name.
 pub fn Value.get(v: Value, key: str) -> Value {
     if v is .Map { entries } {
         for e in entries { if e.key == key { return e.value.clone() } }
     }
-    .Null
+    .Undefined { name: key.clone() }
 }
 
-/// The value as a template prints it, before escaping.
+/// The value as a template prints it, before escaping. Lists and maps print as in Python.
 pub fn Value.to_text(v: Value) -> str {
     match v {
+        .Undefined { .. } => ""
         .Null => "None"
         .Bool { value } => if value { "True" } else { "False" }
         .Int { value } => "$value"
         .Float { value } => plain_number("$value")
-        .Time { value } => long_date(value)
+        .Time { value } => format_time(value, "DATETIME_FORMAT")
         .Str { value } => value.clone()
         .Safe { value } => value.clone()
-        .List { items } => {
-            let parts = [quoted(x) for x in items]
-            "[${std.text.join(parts, ", ")}]"
-        }
-        .Map { entries } => {
-            let parts = ["\"${e.key}\": ${quoted(e.value)}" for e in entries]
-            "{${std.text.join(parts, ", ")}}"
+        .List { items } => "[${std.text.join([quoted(x) for x in items], ", ")}]"
+        .Tuple { items } => if items.len() == 1 { "(${quoted(items[0])},)" } else { "(${std.text.join([quoted(x) for x in items], ", ")})" }
+        .Map { entries } => "{${std.text.join(["${quote(e.key)}: ${quoted(e.value)}" for e in entries], ", ")}}"
+        .Handle { kind, name, .. } => match kind {
+            .Function => "<function $name>"
+            .Loop => "<loop>"
+            .Macro => "<macro $name>"
+            .Namespace => "<namespace>"
         }
     }
 }
 
+/// How a value prints inside a list.
 priv fn quoted(v: Value) -> str {
     match v {
-        .Str { value } | .Safe { value } => "\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+        .Undefined { .. } => "undefined"
+        .Float { value } => "$value"
+        .Str { value } | .Safe { value } => quote(value)
         _ => v.to_text()
     }
 }
 
-/// Django writes floats without an exponent: `1e16` is `10000000000000000`.
+/// Text in quotes, as Python writes it.
+priv fn quote(s: str) -> str {
+    let mark = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let inside = s.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    if mark == "'" { inside = inside.replace("'", "\\'") }
+    "$mark$inside$mark"
+}
+
+/// A float without an exponent: `1e16` is `10000000000000000.0`.
 priv fn plain_number(n: str) -> str {
     let at = n.find("e") ?? return n.clone()
     let power = std.num.parse_i64(n[at + 1..n.len()].clone().replace("+", "")) ?? return n.clone()
@@ -77,6 +104,7 @@ priv fn plain_number(n: str) -> str {
     } else if whole.to_u64() >= digits.len() {
         out.push(digits)
         out.push(std.text.repeat("0", whole.to_u64() - digits.len()))
+        out.push(".0")
     } else {
         out.push(digits[0..whole.to_u64()])
         out.push(".")
@@ -85,35 +113,37 @@ priv fn plain_number(n: str) -> str {
     out
 }
 
-/// Django's default for a date and time in English, such as `Dec. 23, 2026, 9:05 a.m.`, in UTC.
-priv fn long_date(t: std.time.Timestamp) -> str {
-    let months = ["Jan.", "Feb.", "March", "April", "May", "June", "July", "Aug.", "Sept.", "Oct.", "Nov.", "Dec."]
-    let at = std.time.utc(t)
-    let hour = at.time.hour.to_u64()
-    let minute = at.time.minute.to_u64()
-    let clock = if minute == 0 && hour == 0 {
-        "midnight"
-    } else if minute == 0 && hour == 12 {
-        "noon"
-    } else {
-        let twelve = if hour % 12 == 0 { 12 } else { hour % 12 }
-        let half = if hour < 12 { "a.m." } else { "p.m." }
-        if minute == 0 { "$twelve $half" } else if minute < 10 { "$twelve:0$minute $half" } else { "$twelve:$minute $half" }
-    }
-    "${months[at.date.month.to_u64() - 1]} ${at.date.day.to_u64()}, ${at.date.year}, $clock"
-}
-
 /// Whether `{% if %}` counts it as true: anything but nothing, zero and empty.
 pub fn Value.is_true(v: Value) -> bool {
     match v {
-        .Null => false
+        .Undefined { .. } | .Null => false
         .Bool { value } => value
         .Int { value } => value != 0
         .Float { value } => value != 0.0
-        .Time { .. } => true
         .Str { value } | .Safe { value } => !value.is_empty()
-        .List { items } => !items.is_empty()
+        .List { items } | .Tuple { items } => !items.is_empty()
         .Map { entries } => !entries.is_empty()
+        .Time { .. } | .Handle { .. } => true
+    }
+}
+
+/// What kind of value it is, for an error.
+priv fn kind_of(v: Value) -> str {
+    match v {
+        .Undefined { .. } => "undefined"
+        .Null => "none"
+        .Bool { .. } => "bool"
+        .Int { .. } | .Float { .. } => "number"
+        .Time { .. } => "time"
+        .Str { .. } | .Safe { .. } => "string"
+        .List { .. } | .Tuple { .. } => "sequence"
+        .Map { .. } => "map"
+        .Handle { kind, .. } => match kind {
+            .Function => "function"
+            .Loop => "loop"
+            .Macro => "macro"
+            .Namespace => "namespace"
+        }
     }
 }
 
@@ -123,6 +153,14 @@ priv fn number(v: Value) -> Option<f64> {
         .Bool { value } => .Some(if value { 1.0 } else { 0.0 })
         .Int { value } => .Some(value.to_f64())
         .Float { value } => .Some(value)
+        _ => .None
+    }
+}
+
+/// The items of a list or a tuple.
+priv fn sequence(v: Value) -> Option<view Vec<Value>> {
+    match v {
+        .List { items } | .Tuple { items } => .Some(items)
         _ => .None
     }
 }
@@ -139,15 +177,11 @@ pub fn Value.same(a: Value, b: Value) -> bool {
     if number(a) is .Some(x) { return if number(b) is .Some(y) { x == y } else { false } }
     if string(a) is .Some(x) { return if string(b) is .Some(y) { x == y } else { false } }
     match a {
+        .Undefined { .. } => b is .Undefined { .. }
         .Null => b is .Null
         .Time { value: x } => if b is .Time { value: y } { x.ns == y.ns } else { false }
-        .List { items: x } => {
-            if b is .List { items: y } {
-                if x.len() != y.len() { return false }
-                for i in 0..x.len() { if !x[i].same(y[i]) { return false } }
-                true
-            } else { false }
-        }
+        .List { items: x } => if b is .List { items: y } { all_same(x, y) } else { false }
+        .Tuple { items: x } => if b is .Tuple { items: y } { all_same(x, y) } else { false }
         .Map { entries: x } => {
             if b is .Map { entries: y } {
                 if x.len() != y.len() { return false }
@@ -159,54 +193,69 @@ pub fn Value.same(a: Value, b: Value) -> bool {
                 true
             } else { false }
         }
+        .Handle { kind: x, id: i, name: n } => if b is .Handle { kind: y, id: j, name: m } { x == y && i == j && n == m } else { false }
         _ => false
     }
 }
 
-/// Which comes first, if they can be put in order.
-pub fn Value.order(a: Value, b: Value) -> Option<Ordering> {
-    if a is .Int { value: x } { if b is .Int { value: y } { return .Some(x.cmp(y)) } }
+priv fn all_same(x: [Value], y: [Value]) -> bool {
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if !x[i].same(y[i]) { return false } }
+    true
+}
+
+/// Which comes first. Values of different kinds have an order too, so that any list can be sorted.
+pub fn Value.order(a: Value, b: Value) -> Ordering {
+    if a is .Int { value: x } { if b is .Int { value: y } { return x.cmp(y) } }
     if number(a) is .Some(x) {
-        if number(b) is .Some(y) {
-            return if x < y { .Some(.Less) } else if x > y { .Some(.Greater) } else if x == y { .Some(.Equal) } else { .None }
-        }
-        return .None
+        if number(b) is .Some(y) { return if x < y { .Less } else if x > y { .Greater } else { .Equal } }
     }
-    if string(a) is .Some(x) { return if string(b) is .Some(y) { .Some(std.text.cmp(x, y)) } else { .None } }
-    if a is .Time { value: x } { if b is .Time { value: y } { return .Some(x.ns.cmp(y.ns)) } }
-    if a is .List { items: x } {
-        if b is .List { items: y } {
+    if string(a) is .Some(x) { if string(b) is .Some(y) { return std.text.cmp(x, y) } }
+    match a {
+        .Time { value: x } => if b is .Time { value: y } { return x.ns.cmp(y.ns) }
+        .List { items: x } | .Tuple { items: x } => if sequence(b) is .Some(y) { return order_all(x, y.to_owned()) }
+        .Map { entries: x } => if b is .Map { entries: y } {
             for i in 0..x.len() {
-                if i >= y.len() { return .Some(.Greater) }
-                if !x[i].same(y[i]) { return x[i].order(y[i]) }
+                if i >= y.len() { return .Greater }
+                let keys = std.text.cmp(x[i].key, y[i].key)
+                if keys != .Equal { return keys }
+                let values = x[i].value.order(y[i].value)
+                if values != .Equal { return values }
             }
-            return .Some(x.len().cmp(y.len()))
+            return x.len().cmp(y.len())
         }
+        _ => {}
     }
-    .None
+    rank(a).cmp(rank(b))
 }
 
-/// Whether `item` is in it: a list's items, a map's keys, or part of some text.
-priv fn holds(v: Value, item: Value) -> Option<bool> {
+priv fn order_all(x: [Value], y: [Value]) -> Ordering {
+    for i in 0..x.len() {
+        if i >= y.len() { return .Greater }
+        let o = x[i].order(y[i])
+        if o != .Equal { return o }
+    }
+    x.len().cmp(y.len())
+}
+
+priv fn rank(v: Value) -> u64 {
     match v {
-        .List { items } => {
-            for x in items { if x.same(item) { return .Some(true) } }
-            .Some(false)
-        }
-        .Map { entries } => {
-            let key = string(item)
-            for e in entries { if key is .Some(k) { if e.key == k { return .Some(true) } } }
-            .Some(false)
-        }
-        .Str { value } | .Safe { value } => if string(item) is .Some(part) { .Some(value.contains(part)) } else { .None }
-        _ => .None
+        .Undefined { .. } => 0
+        .Null => 1
+        .Bool { .. } | .Int { .. } | .Float { .. } => 2
+        .Str { .. } | .Safe { .. } => 3
+        .Time { .. } => 4
+        .List { .. } | .Tuple { .. } => 5
+        .Map { .. } => 6
+        .Handle { .. } => 7
     }
 }
 
-/// What a loop goes over: a list's items, a map's keys, or text's characters.
+/// What a loop goes over: a list's items, a map's keys, or text's characters. Nothing at all for nothing.
 priv fn members(v: Value) -> Option<Vec<Value>> {
     match v {
-        .List { items } => .Some(items.clone())
+        .Undefined { .. } | .Null => .Some([])
+        .List { items } | .Tuple { items } => .Some(items.clone())
         .Map { entries } => .Some([text(e.key) for e in entries])
         .Str { value } | .Safe { value } => .Some([text(std.text.from_scalar(c)) for c in value.chars()])
         _ => .None

@@ -1,7 +1,7 @@
 # templatelet
 
 > [!WARNING]
-> templatelet doesn't read Jinja yet. What's built so far reads Django's template language instead, and only some of its tags and filters. The Blood on this page compiles, and the templates are the plan.
+> templatelet works by itself. Using it with [models](hemorm.md), [forms](intake.md) and [the rest of djugular](#what-djugular-adds) isn't built yet, and what this page says about that is the plan.
 
 templatelet is [Jinja](https://jinja.palletsprojects.com/en/stable/templates/), written in Blood. Jinja's guide to writing templates applies here too, apart from [what depends on Python](#differences-from-jinja). This page covers the rest: how you give a template its values, what djugular adds, and how you add your own.
 
@@ -92,7 +92,7 @@ In a djugular project, every template also has:
 | `_("Missing")` and `{% trans %}` | [Translation](i18n.md) |
 | `{% cache "noticeboard", 300 %}` | [Part of a page, kept for later](cache.md) |
 
-These filters come from Django, because Jinja has none like them:
+The rest works in any program that uses templatelet. These filters come from Django, because Jinja has none like them:
 
 | For | Filters |
 |---|---|
@@ -101,7 +101,7 @@ These filters come from Django, because Jinja has none like them:
 | Numbers | `floatformat`, `pluralize` |
 | Everything else | `yesno`, `json_script` |
 
-They do what [Django's guide](https://docs.djangoproject.com/en/6.1/ref/templates/builtins/#built-in-filter-reference) says, but take their arguments in parentheses: `{{ incident.explained_at|date("j F Y") }}`.
+They do what [Django's guide](https://docs.djangoproject.com/en/6.1/ref/templates/builtins/#built-in-filter-reference) says, but take their arguments in parentheses: `{{ incident.explained_at|date("j F Y") }}`. Times are in UTC.
 
 ## Say where templates live
 
@@ -182,7 +182,7 @@ None of them can use the database, the clock or anything else a function has to 
 let html = try { incident_page()? } catch {
     templatelet.Error.TemplateDoesNotExist { name } => "no template called $name"
     templatelet.Error.TemplateSyntaxError { template, line, message } => "$template, line $line: $message"
-    templatelet.Error.VariableDoesNotExist { name } => "$name isn't there"
+    templatelet.Error.VariableDoesNotExist { name, template, line } => "$template, line $line: $name isn't there"
     templatelet.Error.Unreadable { name, reason } => "couldn't read $name: $reason"
 }
 ```
@@ -201,15 +201,21 @@ test "names are escaped" {
 }
 ```
 
+In `Memory` it's always midnight on 1 January 2026, so `timesince` and `timeuntil` give the same answer every time.
+
 ## Differences from Jinja
 
 - **Values are always escaped.** Jinja leaves that off until you turn it on.
 - **No Python methods.** `{{ name.upper() }}` is `{{ name|upper }}`, and `counselors.items()` is `counselors|items`. Your own structs' methods can't be called either: work the value out first and put it in the struct.
-- **No `%` formatting,** as in `{{ "%s screams" % count }}`. Use `~` to join text: `{{ count ~ " screams" }}`.
+- **No `%` formatting,** as in `{{ "%s screams" % count }}`. Use the `format` filter, `{{ "%s screams"|format(count) }}`, or join text with `~`: `{{ count ~ " screams" }}`.
 - **Macros take only the arguments they name.** There's no `varargs` or `kwargs`.
 - **An unloaded row is an error,** not a query you didn't mean to make.
-- **Lists and maps print like JSON,** not like Python: `["a", 1]`, not `['a', 1]`.
+- **The keys of a map are text.** `{1: "canoe"}` and `{"1": "canoe"}` are the same map.
+- **Whole numbers have a limit,** a little over 9 quintillion. Going past it is an error.
+- **No `random` filter.** Pick in the view.
 - **No extensions.** Add functions instead.
+
+Where Jinja and [MiniJinja](https://docs.rs/minijinja/latest/minijinja/), its author's version for Rust, disagree, templatelet does what MiniJinja does.
 
 ## Coming from Django's templates
 

@@ -1,0 +1,547 @@
+namespace templatelet
+
+priv fn text_filter(name: str, v: Value, args: Args, autoescape: bool, strict: bool) -> Value fails { Problem } {
+    let s = v.to_text()
+    match name {
+        "upper" => { check_args(name, args, 0, [])?; alike(v, upper_text(s)) }
+        "lower" => { check_args(name, args, 0, [])?; alike(v, lower_text(s)) }
+        "capitalize" => { check_args(name, args, 0, [])?; alike(v, capitalized(s)) }
+        "title" => { check_args(name, args, 0, [])?; alike(v, titled(s)) }
+        "string" => { check_args(name, args, 0, [])?; if string(v).is_some() { v.clone() } else { text(s) } }
+        "bool" => { check_args(name, args, 0, [])?; .Bool { value: v.is_true() } }
+        "safe" => { check_args(name, args, 0, [])?; .Safe { value: s } }
+        "escape" | "e" => { check_args(name, args, 0, [])?; .Safe { value: escaped(v) } }
+        "forceescape" => { check_args(name, args, 0, [])?; .Safe { value: escape_html(s) } }
+        "pprint" => { check_args(name, args, 0, [])?; text(pretty(v, 0)) }
+        "tojson" => {
+            check_args(name, args, 1, ["indent"])?
+            let spaces: Option<u64> = match given(args, 0, "indent") {
+                .None => .None
+                .Some(.Bool { value }) => if value { .Some(2) } else { .None }
+                .Some(_) => .Some(std.num.min(count_given(args, 0, "indent", 0)?, 100))
+            }
+            let out = ""
+            write_json(mut out, v, spaces, 0)
+            .Safe { value: out }
+        }
+        "attr" => {
+            check_args(name, args, 1, ["name"])?
+            let key = needed(args, 0, "name")?
+            if v is .Undefined { name: n } { fail undefined(n) }
+            item_at(v, key) ?? .Undefined { name: key.to_text() }
+        }
+        "replace" => {
+            check_args(name, args, 3, ["old", "new", "count"])?
+            let old = needed(args, 0, "old")?
+            let new = needed(args, 1, "new")?
+            let count = whole_given(args, 2, "count", -1)?
+            let most = if count < 0 { std.u64.MAX } else { count.to_u64() }
+            if autoescape && (v is .Safe { .. } || old is .Safe { .. } || new is .Safe { .. }) {
+                return .Safe { value: replace_some(escaped(v), old.to_text(), escaped(new), most) }
+            }
+            text(replace_some(s, old.to_text(), new.to_text(), most))
+        }
+        "trim" => {
+            check_args(name, args, 1, ["chars"])?
+            alike(v, if given(args, 0, "chars") is .Some(c) { trim_only(s, c.to_text()) } else { trim_space(s) })
+        }
+        "join" => {
+            check_args(name, args, 2, ["d", "attribute"])?
+            let attribute = attribute_given(args, 1)
+            let items = [key_of(x, attribute) for x in items_in(v, "cannot join value of type ${kind_of(v)}")?]
+            join_all(items, given(args, 0, "d") ?? text(""), autoescape)
+        }
+        "split" => {
+            check_args(name, args, 2, ["split", "maxsplits"])?
+            let most = whole_given(args, 1, "maxsplits", -1)?
+            let parts: Vec<str> = if given(args, 0, "split") is .Some(by) {
+                let sep = by.to_text()
+                if sep.is_empty() { fail problem("empty separator") }
+                if most < 0 { s.split(sep) } else { std.text.splitn(s, sep, most.to_u64() + 1) }
+            } else { split_space(s, most) }
+            .List { items: [alike(v, p.clone()) for p in parts] }
+        }
+        "lines" => { check_args(name, args, 0, [])?; .List { items: [alike(v, l.clone()) for l in text_lines(s)] } }
+        "indent" => {
+            check_args(name, args, 3, ["width", "first", "blank"])?
+            alike(v, indented(s, std.num.min(count_given(args, 0, "width", 4)?, 1000), flag_given(args, 1, "first", false), flag_given(args, 2, "blank", false)))
+        }
+        "center" => {
+            check_args(name, args, 1, ["width"])?
+            let width = std.num.min(count_given(args, 0, "width", 80)?, MAX_REPEATED)
+            let size = char_count(s)
+            if size >= width { return v.clone() }
+            let left = (width - size) / 2 + if (width - size) % 2 == 1 && width % 2 == 1 { 1 } else { 0 }
+            alike(v, "${std.text.repeat(" ", left)}$s${std.text.repeat(" ", width - size - left)}")
+        }
+        "wordcount" => {
+            check_args(name, args, 0, [])?
+            let words: i64 = 0
+            let inside = false
+            for c in s.chars() {
+                let part = c == '_' || std.text.is_alphanumeric(c)
+                if part && !inside { words += 1 }
+                inside = part
+            }
+            .Int { value: words }
+        }
+        "truncate" => truncated(v, s, args)?
+        "wordwrap" => {
+            check_args(name, args, 4, ["width", "break_long_words", "wrapstring", "break_on_hyphens"])?
+            let width = count_given(args, 0, "width", 79)?
+            if width == 0 { fail problem("'width' can't be 0") }
+            alike(v, wrapped(s, width, flag_given(args, 1, "break_long_words", true), text_given(args, 2, "wrapstring", "\n"), flag_given(args, 3, "break_on_hyphens", true)))
+        }
+        "striptags" => { check_args(name, args, 0, [])?; text(without_tags(s)) }
+        "urlencode" => {
+            check_args(name, args, 0, [])?
+            if v is .Null { return text("") }
+            let .Map { entries } = v else { return text(percent(s)) }
+            let pairs: Vec<str> = []
+            for e in entries { if !(e.value is .Null | .Undefined { .. }) { pairs.push("${percent(e.key)}=${percent(e.value.to_text())}") } }
+            text(std.text.join(pairs, "&"))
+        }
+        "urlize" => {
+            check_args(name, args, 4, ["trim_url_limit", "nofollow", "target", "rel"])?
+            .Safe { value: linked(escaped(v), args)? }
+        }
+        "xmlattr" => {
+            check_args(name, args, 1, ["autospace"])?
+            let .Map { entries } = v else { fail problem("xmlattr takes a map, not ${kind_of(v)}") }
+            let out = ""
+            for e in entries {
+                if e.value is .Null | .Undefined { .. } { continue }
+                for bad in [" ", "\t", "\n", "\r", "\u{c}", "/", ">", "="] { if e.key.contains(bad) { fail problem("invalid character in attribute name ${quote(e.key)}") } }
+                if !out.is_empty() || flag_given(args, 0, "autospace", true) { out.push(" ") }
+                out.push("${escape_html(e.key)}=\"${escaped(e.value)}\"")
+            }
+            if autoescape { .Safe { value: out } } else { text(out) }
+        }
+        _ => {
+            if string(v).is_none() { fail problem("value is not a string") }
+            printf(v, s, args, strict)?
+        }
+    }
+}
+
+// ── Letters ─────────────────────────────────────────────────────────────────
+
+/// `ß` is the one common letter that turns into two.
+priv fn upper_text(s: str) -> str { std.text.upper(s.replace("ß", "SS")) }
+
+/// Greek writes `σ` as `ς` at the end of a word.
+priv fn lower_text(s: str) -> str {
+    let low = std.text.lower(s)
+    if !low.contains("σ") { return low }
+    let out = ""
+    let after = false
+    let letters: Vec<std.text.Char> = [c for c in low.chars()]
+    for i in 0..letters.len() {
+        // An apostrophe doesn't end a word.
+        let next = i + 1
+        while next < letters.len() && letters[next] == '\'' { next += 1 }
+        let last = next == letters.len() || !std.text.is_alphabetic(letters[next])
+        if letters[i] == 0x3c3 && after && last { out.push("ς") } else { out.push_char(letters[i]) }
+        if letters[i] != '\'' { after = std.text.is_alphabetic(letters[i]) }
+    }
+    out
+}
+
+/// A word with its first letter a capital, and the rest not.
+priv fn capitalized(s: str) -> str {
+    let first = first_chars(s, 1)
+    let low = lower_text(s)
+    "${if first == "ß" { "Ss" } else { std.text.upper(first) }}${low[first_chars(low, 1).len()..low.len()]}"
+}
+
+/// A capital at the start of each word. An apostrophe doesn't start one.
+priv fn titled(s: str) -> str {
+    let out = ""
+    let word = ""
+    for c in s.chars() {
+        if c == '-' || c == '(' || c == '{' || c == '[' || c == '<' || std.text.is_whitespace(c) {
+            out.push(capitalized(word))
+            out.push_char(c)
+            word = ""
+        } else { word.push_char(c) }
+    }
+    out.push(capitalized(word))
+    out
+}
+
+/// Replaces the first `most`. Replacing nothing puts `new` between the letters.
+priv fn replace_some(s: str, old: str, new: str, most: u64) -> str {
+    let left = most
+    let out = ""
+    if old.is_empty() {
+        for c in s.chars() {
+            if left > 0 { out.push(new); left -= 1 }
+            out.push_char(c)
+        }
+        if left > 0 { out.push(new) }
+        return out
+    }
+    let from: u64 = 0
+    while left > 0 {
+        let at = std.text.find_from(s, old, from) ?? break
+        out.push(s[from..at])
+        out.push(new)
+        from = at + old.len()
+        left -= 1
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+/// Where the text starts and ends once what's `cut` is gone from both ends.
+priv fn trimmed_by(s: str, cut: |std.text.Char| -> bool) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    for p in s.char_indices() {
+        if cut(p.1) { continue }
+        if start == s.len() { start = p.0 }
+        end = p.0 + std.text.from_scalar(p.1).len()
+    }
+    if start >= end { "" } else { s[start..end].clone() }
+}
+
+priv fn trim_space(s: str) -> str { trimmed_by(s, |c| std.text.is_whitespace(c)) }
+priv fn trim_only(s: str, chars: str) -> str { trimmed_by(s, |c| chars.contains(std.text.from_scalar(c))) }
+
+/// Splits at spaces, at most `most` times when it isn't negative. What's left keeps its own spaces.
+priv fn split_space(s: str, most: i64) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: Option<u64> = .None
+    for p in s.char_indices() {
+        if std.text.is_whitespace(p.1) {
+            if start is .Some(at) { parts.push(s[at..p.0].clone()) }
+            start = .None
+        } else if start.is_none() {
+            if most >= 0 && parts.len().to_i64() == most { parts.push(s[p.0..s.len()].clone()); return parts }
+            start = .Some(p.0)
+        }
+    }
+    if start is .Some(at) { parts.push(s[at..s.len()].clone()) }
+    parts
+}
+
+/// The lines in it, without what ends them. A newline at the end doesn't start another.
+priv fn text_lines(s: str) -> Vec<str> {
+    if s.is_empty() { return [] }
+    let lines: Vec<str> = [l.strip_suffix("\r") ?? l.clone() for l in s.split("\n")]
+    if s.ends_with("\n") { let _ = try lines.pop() }
+    lines
+}
+
+priv fn indented(s: str, width: u64, first: bool, blank: bool) -> str {
+    let body = s.strip_suffix("\n") ?? s.clone()
+    body = body.strip_suffix("\r") ?? body.clone()
+    let spaces = std.text.repeat(" ", width)
+    let lines = body.split("\n")
+    let out = ""
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if i > 0 { out.push("\n") }
+        if (i > 0 || first) && (blank || !(l.is_empty() || l == "\r")) { out.push(spaces) }
+        out.push(l)
+    }
+    out
+}
+
+/// Joins values into text. When any of it is safe, the rest is escaped and the result is safe.
+priv fn join_all(items: [Value], by: Value, autoescape: bool) -> Value {
+    let safe = by is .Safe { .. }
+    for x in items { if x is .Safe { .. } { safe = true } }
+    if autoescape && safe { return .Safe { value: std.text.join([escaped(x) for x in items], escaped(by)) } }
+    text(std.text.join([x.to_text() for x in items], by.to_text()))
+}
+
+priv fn first_chars(s: str, n: u64) -> str {
+    let left = n
+    for p in s.char_indices() {
+        if left == 0 { return s[0..p.0].clone() }
+        left -= 1
+    }
+    s.clone()
+}
+
+priv fn truncated(v: Value, s: str, args: Args) -> Value fails { Problem } {
+    check_args("truncate", args, 4, ["length", "killwords", "end", "leeway"])?
+    if v is .Null | .Undefined { .. } { return text("") }
+    let length = count_given(args, 0, "length", 255)?
+    let end = given(args, 2, "end") ?? text("...")
+    let end_size = char_count(end.to_text())
+    if length < end_size { fail problem("expected length >= $end_size, got $length") }
+    if char_count(s) <= std.u64.saturating_add(length, count_given(args, 3, "leeway", 5)?) { return v.clone() }
+    let kept = first_chars(s, length - end_size)
+    if !flag_given(args, 1, "killwords", false) { if (try std.text.rfind(kept, " ")) is .Ok(at) { kept = kept[0..at].clone() } }
+    if v is .Safe { .. } || end is .Safe { .. } { return .Safe { value: "${escaped(alike(v, kept))}${escaped(end)}" } }
+    text("$kept${end.to_text()}")
+}
+
+// ── Wrapping ────────────────────────────────────────────────────────────────
+
+/// Breaks lines longer than `width`.
+priv fn wrapped(s: str, width: u64, break_words: bool, by: str, hyphens: bool) -> str {
+    std.text.join([std.text.join(wrap_line(l, width, break_words, hyphens), by) for l in text_lines(s)], by)
+}
+
+priv fn wrap_line(line: str, width: u64, break_words: bool, hyphens: bool) -> Vec<str> {
+    if trim_space(line).is_empty() { return [""] }
+    let lines: Vec<str> = []
+    let now = ""
+    let now_size: u64 = 0
+    // Spaces that only count if another word fits after them.
+    let gap = ""
+    for word in line.split(" ") {
+        let first = true
+        for part in word_parts(word, hyphens) {
+            let rest = part.clone()
+            let size = char_count(part)
+            let space = if first { gap.len() } else { 0 }
+            let breaks = break_words && size > width
+            // A word too long for any line starts in what's left of this one.
+            if now_size > 0 && (if breaks { now_size + space >= width } else { now_size + space + size > width }) {
+                lines.push(std.mem.replace(mut now, ""))
+                now_size = 0
+                space = 0
+            }
+            if space > 0 { now.push(gap); now_size += space }
+            while breaks && now_size + char_count(rest) > width {
+                let head = first_chars(rest, width - now_size)
+                rest = rest[head.len()..rest.len()].clone()
+                now.push(head)
+                lines.push(std.mem.replace(mut now, ""))
+                now_size = 0
+            }
+            now.push(rest)
+            now_size += char_count(rest)
+            first = false
+        }
+        if word.is_empty() { gap.push(" ") } else { gap = " " }
+    }
+    if !now.is_empty() { lines.push(now) }
+    lines
+}
+
+/// `canoe-paddle` can break after the hyphen.
+priv fn word_parts(word: str, hyphens: bool) -> Vec<str> {
+    if !hyphens || !word.contains("-") { return [word.clone()] }
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    for p in word.char_indices() {
+        if p.1 == '-' && p.0 > from && p.0 + 1 < word.len() && word.is_char_boundary(p.0 + 1) {
+            parts.push(word[from..p.0 + 1].clone())
+            from = p.0 + 1
+        }
+    }
+    parts.push(word[from..word.len()].clone())
+    parts
+}
+
+// ── HTML and addresses ──────────────────────────────────────────────────────
+
+/// HTML as plain text: no tags, no comments, single spaces, and `&amp;` as `&`.
+priv fn without_tags(s: str) -> str {
+    let plain = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let open = std.text.find_from(s, "<", at) ?? s.len()
+        plain.push(s[at..open])
+        if open == s.len() { break }
+        let comment = std.text.matches_at(s, open, "<!--")
+        let mark = if comment { "-->" } else { ">" }
+        // What's never closed is dropped, as a browser does.
+        at = if (try std.text.find_from(s, mark, open)) is .Ok(end) { end + mark.len() } else { s.len() }
+    }
+    let words = std.text.join(split_space(unescape_html(plain), -1), " ")
+    words
+}
+
+priv const ENTITIES: [(str, str); 16] = [
+    ("amp", "&"), ("lt", "<"), ("gt", ">"), ("quot", "\""), ("apos", "'"), ("nbsp", "\u{a0}"), ("copy", "©"), ("reg", "®")
+    ("trade", "™"), ("hellip", "…"), ("mdash", "—"), ("ndash", "–"), ("lsquo", "‘"), ("rsquo", "’"), ("ldquo", "“"), ("rdquo", "”")
+]
+
+priv fn unescape_html(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let start = std.text.find_from(s, "&", at) ?? s.len()
+        out.push(s[at..start])
+        if start == s.len() { break }
+        at = start + 1
+        let end = std.text.find_from(s, ";", start) ?? s.len()
+        let found: Option<str> = if end < s.len() && end - start < 12 { entity(s[start + 1..end].clone()) } else { .None }
+        if found is .Some(c) { out.push(c); at = end + 1 } else { out.push("&") }
+    }
+    out
+}
+
+priv fn entity(name: str) -> Option<str> {
+    if name.starts_with("#") {
+        let hex = name.starts_with("#x") || name.starts_with("#X")
+        let code = std.num.parse_u64_radix(name[if hex { 2u64 } else { 1u64 }..name.len()].clone(), if hex { 16 } else { 10 }) ?? return .None
+        if code == 0 || code > 0x10ffff || (code >= 0xd800 && code < 0xe000) { return .None }
+        return .Some(std.text.from_scalar(code.to_u32()))
+    }
+    for e in ENTITIES { if e.0 == name { return .Some(e.1.clone()) } }
+    .None
+}
+
+/// Text for the path of an address. `/` stays.
+priv fn percent(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if std.text.is_ascii_alnum(b) || b == '/' || b == '.' || b == '-' || b == '_' || b == '~' {
+            out.push(s[i..i + 1])
+        } else {
+            out.push("%")
+            std.text.push_hex_u64_upper(mut out, b.to_u64(), 2)
+        }
+    }
+    out
+}
+
+/// Makes links of the addresses in escaped text.
+priv fn linked(s: str, args: Args) -> str fails { Problem } {
+    let limit = count_given(args, 0, "trim_url_limit", std.i64.MAX.to_u64())?
+    let rel: Vec<str> = split_space(text_given(args, 3, "rel", ""), -1)
+    if flag_given(args, 1, "nofollow", false) && !rel.contains("nofollow") { rel.push("nofollow") }
+    if !rel.contains("noopener") { rel.push("noopener") }
+    let extra = " rel=\"${escape_html(std.text.join(rel, " "))}\""
+    if given(args, 2, "target") is .Some(t) { extra.push(" target=\"${escape_html(t.to_text())}\"") }
+    let out = ""
+    let word = ""
+    for c in s.chars() {
+        if std.text.is_whitespace(c) {
+            out.push(link_word(word, limit, extra))
+            out.push_char(c)
+            word = ""
+        } else { word.push_char(c) }
+    }
+    out.push(link_word(word, limit, extra))
+    out
+}
+
+priv fn link_word(word: str, limit: u64, extra: str) -> str {
+    let head = ""
+    let middle = word.clone()
+    let tail = ""
+    let again = true
+    while again {
+        again = false
+        for mark in ["(", "[", "&lt;", "&quot;", "&#x27;"] {
+            if middle.starts_with(mark) { head.push(mark); middle = middle[mark.len()..middle.len()].clone(); again = true }
+        }
+        for mark in [")", "]", "&gt;", "&quot;", "&#x27;", ".", ",", ":", "!", "?"] {
+            // A bracket that was opened inside the address belongs to it.
+            if (mark == ")" && middle.contains("(")) || (mark == "]" && middle.contains("[")) { continue }
+            if middle.ends_with(mark) { tail = "$mark$tail"; middle = middle[0..middle.len() - mark.len()].clone(); again = true }
+        }
+    }
+    let shown = if char_count(middle) > limit { "${first_chars(middle, limit)}..." } else { middle.clone() }
+    let low = std.text.ascii_lower_str(middle)
+    let link: Option<str> = if (low.starts_with("https://") && low.len() > 8) || (low.starts_with("http://") && low.len() > 7) {
+        .Some("<a href=\"$middle\"$extra>$shown</a>")
+    } else if low.starts_with("www.") && low.len() > 4 {
+        .Some("<a href=\"https://$middle\"$extra>$shown</a>")
+    } else if low.starts_with("mailto:") && is_email(middle[7..middle.len()].clone()) {
+        .Some("<a href=\"$middle\">${middle[7..middle.len()]}</a>")
+    } else if is_email(middle) {
+        .Some("<a href=\"mailto:$middle\">$middle</a>")
+    } else { .None }
+    if link is .Some(a) { "$head$a$tail" } else { word.clone() }
+}
+
+priv fn is_email(s: str) -> bool {
+    let parts = s.split("@")
+    if parts.len() != 2 || parts[0].is_empty() || !parts[1].contains(".") { return false }
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if !(std.text.is_ascii_alnum(b) || b == '@' || b == '.' || b == '-' || b == '_' || b == '+') { return false }
+    }
+    !parts[1].starts_with(".") && !parts[1].ends_with(".")
+}
+
+// ── Writing values out ──────────────────────────────────────────────────────
+
+/// JSON that's safe inside a `<script>` and in a quoted attribute.
+priv fn write_json(mut out: str, v: Value, spaces: Option<u64>, depth: u64) {
+    match v {
+        .Undefined { .. } | .Null => out.push("null")
+        .Bool { value } => out.push(if value { "true" } else { "false" })
+        .Int { value } => out.push("$value")
+        .Float { value } => out.push(if std.f64.is_finite(value) { "$value" } else { "null" })
+        .Time { value } => write_json_text(mut out, std.time.format_rfc3339(value))
+        .Str { value } | .Safe { value } => write_json_text(mut out, value)
+        .Handle { .. } => write_json_text(mut out, v.to_text())
+        .List { items } | .Tuple { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                json_gap(mut out, i > 0, spaces, depth + 1)
+                write_json(mut out, items[i], spaces, depth + 1)
+            }
+            if !items.is_empty() { json_end(mut out, spaces, depth) }
+            out.push("]")
+        }
+        .Map { entries } => {
+            out.push("{")
+            for i in 0..entries.len() {
+                json_gap(mut out, i > 0, spaces, depth + 1)
+                write_json_text(mut out, entries[i].key)
+                out.push(": ")
+                write_json(mut out, entries[i].value, spaces, depth + 1)
+            }
+            if !entries.is_empty() { json_end(mut out, spaces, depth) }
+            out.push("}")
+        }
+    }
+}
+
+priv fn json_gap(mut out: str, after: bool, spaces: Option<u64>, depth: u64) {
+    if spaces is .Some(n) {
+        out.push(if after { ",\n" } else { "\n" })
+        out.push(std.text.repeat(" ", n * depth))
+    } else if after { out.push(", ") }
+}
+
+priv fn json_end(mut out: str, spaces: Option<u64>, depth: u64) {
+    if spaces is .Some(n) {
+        out.push("\n")
+        out.push(std.text.repeat(" ", n * depth))
+    }
+}
+
+priv fn write_json_text(mut out: str, s: str) {
+    out.push("\"")
+    for c in s.chars() {
+        match c {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            '\u{8}' => out.push("\\b")
+            '\u{c}' => out.push("\\f")
+            _ => if c < 0x20 || c == '<' || c == '>' || c == '&' || c == '\'' {
+                out.push("\\u")
+                std.text.push_hex_u64(mut out, c.to_u64(), 4)
+            } else { out.push_char(c) }
+        }
+    }
+    out.push("\"")
+}
+
+/// A value over several lines, one item on each.
+priv fn pretty(v: Value, depth: u64) -> str {
+    let inside = std.text.repeat("    ", depth + 1)
+    let end = std.text.repeat("    ", depth)
+    match v {
+        .List { items } if !items.is_empty() => "[\n${std.text.join(["$inside${pretty(x, depth + 1)},\n" for x in items], "")}$end]"
+        .Tuple { items } if !items.is_empty() => "(\n${std.text.join(["$inside${pretty(x, depth + 1)},\n" for x in items], "")}$end)"
+        .Map { entries } if !entries.is_empty() => "{\n${std.text.join(["$inside${quote(e.key)}: ${pretty(e.value, depth + 1)},\n" for e in entries], "")}$end}"
+        _ => quoted(v)
+    }
+}

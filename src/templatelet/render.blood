@@ -4,349 +4,681 @@ namespace templatelet
 pub enum Error {
     TemplateDoesNotExist { name: str }
     TemplateSyntaxError { template: str, line: u64, message: str }
-    /// The argument of a filter isn't there. Any other missing variable is `string_if_invalid`.
-    VariableDoesNotExist { name: str }
+    /// `name` is how the template wrote it, such as `counselor.whistle`.
+    VariableDoesNotExist { name: str, template: str, line: u64 }
     /// The template is there, but reading it didn't work.
     Unreadable { name: str, reason: str }
 }
 
-/// Renders the template called `name`.
+/// Renders the template called `name`. `"page.html#block"` renders only that block.
 pub fn render<C: Context>(name: str, context: C) -> str needs { Templates } fails { Error } {
     render_value(name, Context.to_value(context), true)?
 }
 
 priv fn render_value(name: str, context: Value, autoescape: bool) -> str needs { Templates } fails { Error } {
-    let vars: Vec<Entry> = [
-        Entry { key: "True", value: .Bool { value: true } }
-        Entry { key: "False", value: .Bool { value: false } }
-        Entry { key: "None", value: .Null }
-    ]
-    if context is .Map { entries } { for e in entries { vars.push(e.clone()) } }
-    let template = parse(name, Templates.source(name)?)?
-    let out = ""
-    render_template(template, [], mut vars, Frame { block: .None, level: 0, autoescape, depth: 0, scope: 3 }, mut out)?
+    let at = name.find("#") ?? name.len()
+    let file: str = name[0..at].clone()
+    let block: Option<str> = if at < name.len() { .Some(name[at + 1..name.len()].clone()) } else { .None }
+    let root: Vec<Entry> = if context is .Map { entries } { entries.clone() } else { [] }
+    let run = Run {
+        templates: Vec.new_linear<Shared<Template>>(), names: [], current: 0, parent: .None
+        root, frames: [new_frame()], floor: 0, extra: 0, closures: [], loops: [], macros: [], spaces: []
+        blocks: [], block: .None, extended: [], piped: .Null
+        autoescape, strict: Templates.strict(), discarding: block.is_some(), out: ""
+    }
+    let done = try render_file(mut run, file, block)
+    let Run { templates, out, .. } = move run
+    templates.drain_with { move t => Shared.release(move t) }
+    done?
     out
 }
 
-/// A template in a chain of `{% extends %}`, the one furthest from the base first.
-priv struct Level { template: view Template }
+priv fn render_file(mut run: Run, file: str, block: Option<str>) needs { Templates } fails { Error } {
+    let t = load(mut run, file)?
+    start_blocks(mut run, t)
+    run_part(mut run, t, .Body { at: 0 })?
+    if block is .Some(name) {
+        run.out = ""
+        run.discarding = false
+        try { run_block(mut run, name)? } catch {
+            Problem { message, .. } => fail Error.TemplateSyntaxError { template: file.clone(), line: 1, message }
+            e => fail e
+        }
+    }
+}
 
-@derive(Copy)
-priv struct Frame {
-    /// The block being rendered, and how many `{{ block.super }}` it's behind the one furthest from the base.
-    block: Option<u64>
-    level: u64
+// ── What a render keeps ─────────────────────────────────────────────────────
+
+priv linear struct Run {
+    /// Every template it has used. `current` is the one it's in.
+    templates: Vec<Shared<Template>>
+    names: Vec<str>
+    current: u64
+    /// What `{% extends %}` named. It's rendered once the template that named it has run.
+    parent: Option<Parent>
+
+    /// The context.
+    root: Vec<Entry>
+    frames: Vec<Scope>
+    /// The first frame of the macro it's in. A macro doesn't see what's around the call.
+    floor: u64
+    /// How much `{% include %}` and macros add to how deep it is.
+    extra: u64
+    closures: Vec<Scope>
+    loops: Vec<LoopState>
+    macros: Vec<MacroState>
+    spaces: Vec<Vec<Entry>>
+
+    blocks: Vec<BlockState>
+    /// The block it's in.
+    block: Option<str>
+    /// The templates in a chain of `{% extends %}`.
+    extended: Vec<str>
+    piped: Value
+
     autoescape: bool
-    /// How many `{% include %}` it's inside.
+    strict: bool
+    /// Whether what's rendered is thrown away, so that blocks don't need to run.
+    discarding: bool
+    out: str
+}
+
+priv struct Parent { template: u64, out: str, discarding: bool }
+
+/// The names set in one place, such as a round of a loop.
+priv struct Scope {
+    names: Vec<Entry>
+    /// `loop`, in a loop.
+    loop_value: Option<Value>
+    /// Where the macros defined here find the names they use. Setting one here changes it there too.
+    closure: Option<u64>
+    /// In a macro, the closure it was defined with.
+    around: Option<u64>
+}
+
+priv struct LoopState {
+    template: u64
+    at: u64
+    recursive: bool
+    autoescape: bool
+    items: Vec<Value>
+    len: u64
+    /// Which round it is, from 0.
+    index: u64
     depth: u64
-    /// Where in `vars` the names of the current scope start. `{% for %}`, `{% with %}`, `{% block %}` and
-    /// `{% include %}` open one, and `{% if %}` doesn't.
-    scope: u64
+    changed: Option<Vec<Value>>
+    running: bool
 }
 
-/// Django stops when Python runs out of stack. This stops well before Blood does.
-priv const MAX_DEPTH: u64 = 100
+priv struct MacroState { template: u64, at: u64, closure: Option<u64> }
 
-priv fn render_template(template: Template, chain: [Level], mut vars: Vec<Entry>, frame: Frame, mut out: str) needs { Templates } fails { Error } {
-    let next: Vec<Level> = []
-    for l in chain { next.push(Level { template: l.template }) }
-    next.push(Level { template })
-    render_nodes(template.nodes, template, next, mut vars, Frame { block: .None, level: 0, ..frame }, mut out)?
+/// A block, and each template that fills it in, the one furthest from the base first.
+priv struct BlockState { name: str, from: Vec<(u64, u64)>, level: u64 }
+
+priv const MAX_DEPTH: u64 = 500
+
+priv fn new_frame() -> Scope { Scope { names: [], loop_value: .None, closure: .None, around: .None } }
+
+priv fn check_depth(run: Run) fails { Problem } {
+    if run.frames.len() + run.extra > MAX_DEPTH { fail problem("recursion limit exceeded") }
 }
 
-/// `vars` is searched from the end. A tag that opens a scope takes off what's in it again.
-priv fn render_nodes(nodes: [Node], own: Template, chain: [Level], mut vars: Vec<Entry>, frame: Frame, mut out: str) needs { Templates } fails { Error } {
+/// Finds a template, and gives its place in `templates`.
+priv fn load(mut run: Run, name: str) -> u64 needs { Templates } fails { Error } {
+    for i in 0..run.names.len() { if run.names[i] == name { return i } }
+    run.templates.push_linear(Templates.load(name)?)
+    run.names.push(name.clone())
+    run.names.len() - 1
+}
+
+/// The part of a template to run.
+priv enum Part { Body { at: u64 }, Loop { at: u64, items: Vec<Value> }, Macro { at: u64, args: Args, closure: Option<u64> } }
+
+/// Runs part of a template, which doesn't have to be the current one.
+priv fn run_part(mut run: Run, template: u64, part: Part) needs { Templates } fails { Error } {
+    let shared = run.templates.view_linear()[template].share()
+    let was = run.current
+    run.current = template
+    let done = Shared.with(shared) { t => try run_here(mut run, t, part) }
+    Shared.release(move shared)
+    run.current = was
+    done?
+}
+
+priv fn run_here(mut run: Run, t: Template, part: Part) needs { Templates } fails { Error } {
+    match part {
+        .Body { at } => {
+            let was = std.mem.replace(mut run.parent, .None)
+            let _ = run_nodes(mut run, t, t.bodies[at])?
+            let parent = std.mem.replace(mut run.parent, was)
+            if parent is .Some(p) {
+                run.out = p.out.clone()
+                run.discarding = p.discarding
+                run_part(mut run, p.template, .Body { at: 0 })?
+            }
+        }
+        .Loop { at, items } => { let _ = run_rounds(mut run, t, at, items.clone())? }
+        .Macro { at, args, closure } => run_macro(mut run, t, t.macros[at], args, closure)?
+    }
+}
+
+// ── Tags ────────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+priv enum Flow { Next, Break, Continue }
+
+/// Says where an error happened.
+priv fn placed(p: Problem, t: Template, line: u64) -> Error {
+    if p.missing.is_empty() {
+        .TemplateSyntaxError { template: t.name.clone(), line, message: p.message.clone() }
+    } else {
+        .VariableDoesNotExist { name: p.missing.clone(), template: t.name.clone(), line }
+    }
+}
+
+priv fn run_nodes(mut run: Run, t: Template, nodes: [Node]) -> Flow needs { Templates } fails { Error } {
     for node in nodes {
-        let depth = vars.len()
-        match node {
-            .Text { text } => out.push(text)
-            .Print { value } => {
-                let v = evaluate(value, own, chain, mut vars, frame, .None)?
-                out.push(if frame.autoescape { escaped(v) } else { v.to_text() })
+        if node.kind is .Text { text } { run.out.push(text); continue }
+        let flow = try { run_node(mut run, t, node)? } catch {
+            Problem { message, missing } => fail placed(Problem { message, missing }, t, node.line)
+            e => fail e
+        }
+        if flow != .Next { return flow }
+    }
+    .Next
+}
+
+priv fn run_node(mut run: Run, t: Template, node: Node) -> Flow needs { Templates } fails { Problem, Error } {
+    match node.kind {
+        .Text { text } => run.out.push(text)
+        .Print { value } => {
+            let v = eval(mut run, t, value)?
+            print(mut run, v)?
+        }
+        .If { cond, yes, no } => {
+            if eval_true(mut run, t, cond)? { return run_nodes(mut run, t, t.bodies[yes])? }
+            if no is .Some(body) { return run_nodes(mut run, t, t.bodies[body])? }
+        }
+        .For { at } => {
+            let l = t.loops[at]
+            let over = eval(mut run, t, l.over)?
+            let items = iterate(run, over)?
+            if l.only is .Some(cond) { items = only_items(mut run, t, l.target, cond, items)? }
+            let any = !items.is_empty()
+            if any { run_rounds(mut run, t, at, items)? }
+            if !any { if l.otherwise is .Some(body) { return run_nodes(mut run, t, t.bodies[body])? } }
+        }
+        .With { pairs, body } => {
+            open(mut run, new_frame())?
+            for pair in pairs {
+                let v = eval(mut run, t, pair.1)?
+                assign(mut run, t, pair.0, v)?
             }
-            .If { branches, otherwise } => {
-                let done = false
-                for branch in branches {
-                    if holds_true(branch.when, own, chain, mut vars, frame)? {
-                        render_nodes(branch.body, own, chain, mut vars, frame, mut out)?
-                        done = true
-                        break
-                    }
-                }
-                if !done { render_nodes(otherwise, own, chain, mut vars, frame, mut out)? }
+            let flow = run_nodes(mut run, t, t.bodies[body])?
+            close(mut run)
+            return flow
+        }
+        .Set { target, value } => {
+            let v = eval(mut run, t, value)?
+            assign(mut run, t, target, v)?
+        }
+        .SetBlock { target, filter, body } => {
+            let v = capture_body(mut run, t, body)?
+            if filter is .Some(f) {
+                run.piped = v
+                v = eval(mut run, t, f)?
             }
-            .For { names, over, reversed, body, empty } => {
-                let items = loop_items(over, own, chain, mut vars, frame)?
-                if items.is_empty() { render_nodes(empty, own, chain, mut vars, frame, mut out)? }
-                let parent = find(vars, ["forloop"]) ?? Value.Map { entries: [] }
-                // As in Django, names set in one round are there in the next, except when a list is taken apart.
-                let single = names.len() == 1
-                vars.push(Entry { key: "forloop", value: .Null })
-                if single { vars.push(Entry { key: names[0].clone(), value: .Null }) }
-                let inside = Frame { scope: if single { depth } else { depth + 1 }, ..frame }
-                for i in 0..items.len() {
-                    let item = items[if reversed { items.len() - 1 - i } else { i }].clone()
-                    vars[depth].value = forloop(i, items.len(), parent)
-                    if single {
-                        vars[depth + 1].value = item
-                    } else {
-                        vars.truncate(depth + 1)
-                        bind(names, item, over.line, own, mut vars)?
-                    }
-                    render_nodes(body, own, chain, mut vars, inside, mut out)?
-                }
-                vars.truncate(depth)
+            assign(mut run, t, target, v)?
+        }
+        .Autoescape { on, body } => {
+            let v = eval(mut run, t, on)?
+            let escapes = match v {
+                .Str { value } | .Safe { value } => if value == "html" { true } else if value == "none" { false } else { fail problem("invalid value to autoescape tag") }
+                .Bool { value } => value
+                _ => false
             }
-            .With { bindings, body } => {
-                let found = evaluate_bindings(bindings, own, chain, mut vars, frame)?
-                for e in found { vars.push(e.clone()) }
-                render_nodes(body, own, chain, mut vars, Frame { scope: depth, ..frame }, mut out)?
-                vars.truncate(depth)
-            }
-            .Autoescape { on, body } => render_nodes(body, own, chain, mut vars, Frame { autoescape: on, ..frame }, mut out)?
-            .Block { at } => { let _ = render_block(own.blocks[at].name, 0, chain, mut vars, frame, mut out)? }
-            .Extends { parent } => {
-                let name = evaluate(parent, own, chain, mut vars, frame, .None)?
-                if !name.is_true() {
-                    fail Error.TemplateSyntaxError { template: own.name.clone(), line: parent.line, message: "Invalid template name in 'extends' tag: '${name.to_text()}'. Got this from the '${parent.source}' variable." }
-                }
-                let wanted = name.to_text()
-                for l in chain { if l.template.name == wanted { fail Error.TemplateDoesNotExist { name: wanted } } }
-                let base = parse(wanted, Templates.source(wanted)?)?
-                // The parent adds itself to the end of the chain, and it does the rest.
-                render_template(base, chain, mut vars, frame, mut out)?
-                return
-            }
-            .Include { name, bindings, only } => {
-                if frame.depth >= MAX_DEPTH {
-                    fail Error.TemplateSyntaxError { template: own.name.clone(), line: name.line, message: "Templates include each other more than $MAX_DEPTH deep." }
-                }
-                let wanted = evaluate(name, own, chain, mut vars, frame, .None)?
-                let template = included(wanted, own, name.line)?
-                let found = evaluate_bindings(bindings, own, chain, mut vars, frame)?
-                let inside = Frame { depth: frame.depth + 1, scope: if only { 3 } else { depth }, ..frame }
-                if only {
-                    // `True`, `False` and `None` are always there.
-                    let alone: Vec<Entry> = [vars[0].clone(), vars[1].clone(), vars[2].clone()]
-                    for e in found { alone.push(e.clone()) }
-                    render_template(template, [], mut alone, inside, mut out)?
-                } else {
-                    for e in found { vars.push(e.clone()) }
-                    render_template(template, [], mut vars, inside, mut out)?
-                    vars.truncate(depth)
-                }
-            }
-            .Tag { library, name: tag, args, into } => {
-                let given: Vec<Value> = []
-                for a in args { given.push(evaluate(a, own, chain, mut vars, frame, .None)?) }
-                let v = Templates.run_function(library, tag, Args.new(given, []))
-                if into is .Some(name) {
-                    set(name, v, frame.scope, mut vars)
-                    continue
-                }
-                out.push(if frame.autoescape { escaped(v) } else { v.to_text() })
-            }
+            let was = std.mem.replace(mut run.autoescape, escapes)
+            let flow = run_nodes(mut run, t, t.bodies[body])?
+            run.autoescape = was
+            return flow
+        }
+        .Filter { filter, body } => {
+            run.piped = capture_body(mut run, t, body)?
+            let v = eval(mut run, t, filter)?
+            print(mut run, v)?
+        }
+        .Block { at } => if run.parent.is_none() && !run.discarding { run_block(mut run, t.blocks[at].name)? }
+        .Extends { name } => {
+            let v = eval(mut run, t, name)?
+            if run.parent.is_some() { fail problem("tried to extend a second time in a template") }
+            let file = string(v) ?? fail not_a_name(v)
+            if run.extended.contains(file) { fail problem("cycle in template inheritance. \"$file\" was referenced more than once") }
+            let parent = load(mut run, file)?
+            run.extended.push(file)
+            add_blocks(mut run, parent)
+            run.parent = .Some(Parent { template: parent, out: std.mem.replace(mut run.out, ""), discarding: run.discarding })
+            run.discarding = true
+        }
+        .Include { name, optional } => {
+            let v = eval(mut run, t, name)?
+            include(mut run, v, optional)?
+        }
+        .Import { name, target } => {
+            let v = eval(mut run, t, name)?
+            let names = import(mut run, v)?
+            assign(mut run, t, target, .Map { entries: names })?
+        }
+        .From { name, names } => {
+            let v = eval(mut run, t, name)?
+            let all = Value.Map { entries: import(mut run, v)? }
+            for n in names { set(mut run, n.1, all.get(n.0)) }
+        }
+        .Macro { at } => {
+            let v = make_macro(mut run, t, at)
+            set(mut run, t.macros[at].name, v)
+        }
+        .Call { call, at } => {
+            let caller = make_macro(mut run, t, at)
+            let v = eval_call(mut run, t, call, .Some(caller))?
+            print(mut run, v)?
+        }
+        .Do { call } => { let _ = eval(mut run, t, call)? }
+        .Break => return .Break
+        .Continue => return .Continue
+    }
+    .Next
+}
+
+priv fn not_a_name(v: Value) -> Problem {
+    if v is .Undefined { name } { if !name.is_empty() { return undefined(name) } }
+    problem("template name was not a string")
+}
+
+priv fn print(mut run: Run, v: Value) fails { Problem } {
+    check_defined(v, run.strict)?
+    if has_handle(v) {
+        let shown = settle(run, v, false, 0)
+        run.out.push(if run.autoescape { escaped(shown) } else { shown.to_text() })
+    } else {
+        run.out.push(if run.autoescape { escaped(v) } else { v.to_text() })
+    }
+}
+
+/// Renders what's between two tags to a value.
+priv fn capture_body(mut run: Run, t: Template, body: u64) -> Value needs { Templates } fails { Error } {
+    let out = std.mem.replace(mut run.out, "")
+    let discarding = std.mem.replace(mut run.discarding, false)
+    let _ = run_nodes(mut run, t, t.bodies[body])?
+    run.discarding = discarding
+    markup(run.autoescape, std.mem.replace(mut run.out, out))
+}
+
+/// What a template has rendered: safe, because its values are escaped already.
+priv fn markup(autoescape: bool, move html: str) -> Value { if autoescape { .Safe { value: html } } else { .Str { value: html } } }
+
+// ── Names ───────────────────────────────────────────────────────────────────
+
+priv fn open(mut run: Run, move scope: Scope) fails { Problem } {
+    run.frames.push(scope)
+    check_depth(run)?
+}
+
+priv fn close(mut run: Run) { let _ = try run.frames.pop() }
+
+priv fn put(mut names: Vec<Entry>, name: str, move value: Value) {
+    for i in 0..names.len() { if names[i].key == name { names[i].value = value; return } }
+    names.push(Entry { key: name.clone(), value })
+}
+
+priv fn set(mut run: Run, name: str, move value: Value) {
+    let top = run.frames.len() - 1
+    if run.frames[top].closure is .Some(c) { put(mut run.closures[c].names, name, value.clone()) }
+    put(mut run.frames[top].names, name, value)
+}
+
+priv fn assign(mut run: Run, t: Template, target: Target, value: Value) needs { Templates } fails { Problem, Error } {
+    match target {
+        .Name { name } => set(mut run, name, value.clone())
+        .Attribute { of, name } => {
+            let space = eval(mut run, t, of)?
+            if space is .Handle { kind, id, .. } { if kind == .Namespace { put(mut run.spaces[id], name, value.clone()); return } }
+            if space is .Undefined { name: n } { if !n.is_empty() { fail undefined(n) } }
+            fail problem("can only assign to namespaces, not ${kind_of(space)}")
+        }
+        .Several { targets } => {
+            let items = if value is .Undefined { .. } | .Null | .Str { .. } | .Safe { .. } { fail problem("value is not iterable") } else { members(value) ?? fail problem("value is not iterable") }
+            if items.len() != targets.len() { fail problem("sequence of wrong length (expected ${targets.len()}, got ${items.len()})") }
+            for i in 0..targets.len() { assign(mut run, t, targets[i], items[i])? }
         }
     }
 }
 
-/// Sets a name in the current scope.
-priv fn set(name: str, move value: Value, scope: u64, mut vars: Vec<Entry>) {
-    for i in scope..vars.len() { if vars[i].key == name { vars[i].value = value; return } }
-    vars.push(Entry { key: name.clone(), value })
-}
+/// Where a name is set.
+priv enum Place { Frame { at: u64, entry: u64 }, Loop { at: u64 }, Closure { at: u64, entry: u64 }, Context { entry: u64 } }
 
-/// Renders the block `name`, `level` steps from the template furthest from the base. False when there's none there.
-priv fn render_block(name: str, level: u64, chain: [Level], mut vars: Vec<Entry>, frame: Frame, mut out: str) -> bool needs { Templates } fails { Error } {
-    let left = level
-    for l in chain {
-        let t = l.template
-        for at in 0..t.blocks.len() {
-            if t.blocks[at].name != name { continue }
-            if left > 0 { left = left - 1; break }
-            let depth = vars.len()
-            vars.push(Entry { key: "block", value: .Map { entries: [Entry { key: "name", value: text(name) }] } })
-            render_nodes(t.blocks[at].nodes, t, chain, mut vars, Frame { block: .Some(at), level, scope: depth, ..frame }, mut out)?
-            vars.truncate(depth)
-            return true
+/// Finds a name, the closest scope first.
+priv fn place_of(run: Run, name: str) -> Option<Place> {
+    let at = run.frames.len()
+    while at > run.floor {
+        at -= 1
+        for entry in 0..run.frames[at].names.len() { if run.frames[at].names[entry].key == name { return .Some(.Frame { at, entry }) } }
+        if name == "loop" && run.frames[at].loop_value.is_some() { return .Some(.Loop { at }) }
+        if run.frames[at].around is .Some(c) {
+            for entry in 0..run.closures[c].names.len() { if run.closures[c].names[entry].key == name { return .Some(.Closure { at: c, entry }) } }
         }
     }
-    false
-}
-
-/// The value of an expression. A missing variable is `missing`, or `string_if_invalid` when that's `None`.
-priv fn evaluate(e: Expression, own: Template, chain: [Level], mut vars: Vec<Entry>, frame: Frame, missing: Option<Value>) -> Value needs { Templates } fails { Error } {
-    let value = match operand(e.root, e.line, own, chain, mut vars, frame)? {
-        .Some(v) => v
-        .None => missing.clone() ?? {
-            if Templates.strict() { fail Error.VariableDoesNotExist { name: operand_name(e.root) } }
-            let invalid = Templates.string_if_invalid()
-            if !invalid.is_empty() { return text(invalid.replace("%s", operand_name(e.root))) }
-            text("")
-        }
-    }
-    for call in e.filters {
-        let arg: Option<Value> = .None
-        if call.arg is .Some(a) {
-            arg = .Some(operand(a, e.line, own, chain, mut vars, frame)? ?? fail Error.VariableDoesNotExist { name: operand_name(a) })
-        }
-        value = apply(call.filter, value, arg, frame.autoescape)
-    }
-    value
-}
-
-priv fn operand_name(o: Operand) -> str {
-    match o {
-        .Path { name, .. } => name.clone()
-        .Literal { value } => value.to_text()
-    }
-}
-
-priv fn operand(o: Operand, line: u64, own: Template, chain: [Level], mut vars: Vec<Entry>, frame: Frame) -> Option<Value> needs { Templates } fails { Error } {
-    match o {
-        .Literal { value } => .Some(value.clone())
-        .Path { parts, .. } => {
-            if frame.block is .Some(at) {
-                if parts.len() == 2 && parts[0] == "block" && parts[1] == "super" {
-                    if chain.len() == 1 {
-                        fail Error.TemplateSyntaxError { template: own.name.clone(), line, message: "{{ block.super }} is used in a template that doesn't extend another." }
-                    }
-                    let html = ""
-                    let _ = render_block(own.blocks[at].name, frame.level + 1, chain, mut vars, frame, mut html)?
-                    return .Some(.Safe { value: html })
-                }
-            }
-            find(vars, parts)
-        }
-    }
-}
-
-priv fn evaluate_bindings(bindings: [Binding], own: Template, chain: [Level], mut vars: Vec<Entry>, frame: Frame) -> Vec<Entry> needs { Templates } fails { Error } {
-    let found: Vec<Entry> = []
-    for b in bindings { found.push(Entry { key: b.name.clone(), value: evaluate(b.value, own, chain, mut vars, frame, .None)? }) }
-    found
-}
-
-/// Whether a condition holds. When the argument of a filter isn't there, it doesn't.
-priv fn holds_true(c: Condition, own: Template, chain: [Level], mut vars: Vec<Entry>, frame: Frame) -> bool needs { Templates } fails { Error } {
-    try { part_value(c, c.root, own, chain, mut vars, frame)?.is_true() } catch {
-        Error.VariableDoesNotExist { .. } => false
-        other => fail other
-    }
-}
-
-/// One part of a condition. In a condition, a variable that isn't there is `None`.
-priv fn part_value(c: Condition, at: u64, own: Template, chain: [Level], mut vars: Vec<Entry>, frame: Frame) -> Value needs { Templates } fails { Error } {
-    if c.parts[at] is .Term { value } { return evaluate(value, own, chain, mut vars, frame, .Some(.Null))? }
-    // `not gone` is false too when `gone` can't be worked out, so each operator catches it for itself.
-    try { operate(c, at, own, chain, mut vars, frame)? } catch {
-        Error.VariableDoesNotExist { .. } => Value.Bool { value: false }
-        other => fail other
-    }
-}
-
-priv fn operate(c: Condition, at: u64, own: Template, chain: [Level], mut vars: Vec<Entry>, frame: Frame) -> Value needs { Templates } fails { Error } {
-    match c.parts[at] {
-        .Term { .. } => .Null
-        .Not { a } => .Bool { value: !part_value(c, a, own, chain, mut vars, frame)?.is_true() }
-        .Pair { op, a, b } => {
-            let left = part_value(c, a, own, chain, mut vars, frame)?
-            if op == .Or && left.is_true() { return left }
-            if op == .And && !left.is_true() { return left }
-            let right = part_value(c, b, own, chain, mut vars, frame)?
-            if op == .Or || op == .And { return right }
-            .Bool { value: compare(op, left, right) }
-        }
-    }
-}
-
-priv fn loop_items(over: Expression, own: Template, chain: [Level], mut vars: Vec<Entry>, frame: Frame) -> Vec<Value> needs { Templates } fails { Error } {
-    let value = evaluate(over, own, chain, mut vars, frame, .Some(.Null))?
-    if value is .Null { return [] }
-    members(value) ?? fail Error.TemplateSyntaxError { template: own.name.clone(), line: over.line, message: "'${over.source}' can't be looped over: it's ${value.to_text()}." }
-}
-
-/// Takes a list apart and gives each of a loop's names its part.
-priv fn bind(names: [str], item: Value, line: u64, own: Template, mut vars: Vec<Entry>) fails { Error } {
-    let parts = members(item) ?? [item.clone()]
-    if parts.len() != names.len() {
-        fail Error.TemplateSyntaxError { template: own.name.clone(), line, message: "Need ${names.len()} values to unpack in for loop; got ${parts.len()}." }
-    }
-    for i in 0..names.len() { vars.push(Entry { key: names[i].clone(), value: parts[i].clone() }) }
-}
-
-priv fn forloop(i: u64, len: u64, parent: Value) -> Value {
-    .Map { entries: [
-        entry("parentloop", parent)
-        entry("length", len)
-        entry("counter0", i)
-        entry("counter", i + 1)
-        entry("revcounter", len - i)
-        entry("revcounter0", len - i - 1)
-        entry("first", i == 0)
-        entry("last", i + 1 == len)
-    ] }
-}
-
-/// Loads the template that `{% include %}` names. A list names several, and the first that exists is used.
-priv fn included(names: Value, own: Template, line: u64) -> Template needs { Templates } fails { Error } {
-    if !names.is_true() { fail Error.TemplateDoesNotExist { name: "No template names provided" } }
-    if names is .List { items } {
-        for item in items {
-            let name = item.to_text()
-            let source: Option<str> = try { .Some(Templates.source(name)?) } catch {
-                Error.TemplateDoesNotExist { .. } => .None
-                other => fail other
-            }
-            if source is .Some(s) { return parse(name, s)? }
-        }
-        fail Error.TemplateDoesNotExist { name: std.text.join([x.to_text() for x in items], ", ") }
-    }
-    let name = names.to_text()
-    // As in Django, a relative name in a variable works, one in a list doesn't, and neither can name its own template.
-    if is_relative(name) {
-        name = try { full_name(name, own.name, name, false)? } catch {
-            Problem { message } => fail Error.TemplateSyntaxError { template: own.name.clone(), line, message }
-        }
-    }
-    parse(name, Templates.source(name)?)?
-}
-
-// ── Looking things up ───────────────────────────────────────────────────────
-
-priv fn find(vars: [Entry], parts: [str]) -> Option<Value> {
-    let i = vars.len()
-    while i > 0 {
-        i = i - 1
-        if vars[i].key == parts[0] { return walk(vars[i].value, parts, 1) }
-    }
+    for entry in 0..run.root.len() { if run.root[entry].key == name { return .Some(.Context { entry }) } }
     .None
 }
 
-/// Follows `parts` from `at` on: a field, or a place in a list or some text.
-priv fn walk(v: Value, parts: [str], at: u64) -> Option<Value> {
-    if at == parts.len() { return .Some(v.clone()) }
-    let part = parts[at].clone()
-    match v {
-        .Map { entries } => {
-            for e in entries { if e.key == part { return walk(e.value, parts, at + 1) } }
-            let made: Vec<Value> = match part {
-                "items" => [.List { items: [text(e.key), e.value.clone()] } for e in entries]
-                "keys" => [text(e.key) for e in entries]
-                "values" => [e.value.clone() for e in entries]
-                _ => return .None
-            }
-            walk(.List { items: made }, parts, at + 1)
-        }
-        .List { items } => {
-            let i = std.num.parse_u64(part) ?? return .None
-            if i < items.len() { walk(items[i], parts, at + 1) } else { .None }
-        }
-        .Str { .. } | .Safe { .. } => {
-            let i = std.num.parse_u64(part) ?? return .None
-            let letters = members(v) ?? return .None
-            if i < letters.len() { walk(letters[i], parts, at + 1) } else { .None }
-        }
-        _ => .None
+priv fn find(run: Run, name: str) -> Option<view Value> from { run } {
+    match place_of(run, name)? {
+        .Frame { at, entry } => .Some(value_in(run.frames[at].names, entry))
+        .Loop { at } => if run.frames[at].loop_value is .Some(l) { .Some(l) } else { .None }
+        .Closure { at, entry } => .Some(value_in(run.closures[at].names, entry))
+        .Context { entry } => .Some(value_in(run.root, entry))
     }
+}
+
+priv fn value_in(names: Vec<Entry>, at: u64) -> view Value from { names } { names[at].value }
+
+priv const FUNCTIONS: [str; 3] = ["dict", "namespace", "range"]
+
+priv fn value_of(run: Run, name: str) -> Value needs { Templates } {
+    if find(run, name) is .Some(v) { return v.to_owned() }
+    if one_of(FUNCTIONS, name) || Templates.has(.Function, name) { return .Handle { kind: .Function, id: 0, name: name.clone() } }
+    .Undefined { name: name.clone() }
+}
+
+// ── Loops ───────────────────────────────────────────────────────────────────
+
+/// What a loop goes over.
+priv fn iterate(run: Run, v: Value) -> Vec<Value> fails { Problem } {
+    check_defined(v, run.strict)?
+    if has_handle(v) { return members(settle(run, v, true, 0)) ?? fail problem("${kind_of(v)} is not iterable") }
+    members(v) ?? fail problem("${kind_of(v)} is not iterable")
+}
+
+/// The items for which the `if` of a loop holds.
+priv fn only_items(mut run: Run, t: Template, target: Target, cond: u64, items: Vec<Value>) -> Vec<Value> needs { Templates } fails { Problem, Error } {
+    let kept: Vec<Value> = []
+    open(mut run, new_frame())?
+    for item in items {
+        let top = run.frames.len() - 1
+        run.frames[top].names.clear()
+        assign(mut run, t, target, item)?
+        if eval_true(mut run, t, cond)? { kept.push(item.clone()) }
+    }
+    close(mut run)
+    kept
+}
+
+priv fn run_rounds(mut run: Run, t: Template, at: u64, move items: Vec<Value>) needs { Templates } fails { Error } {
+    let l = t.loops[at]
+    // How many recursive loops this one is inside.
+    let depth: u64 = 0
+    let i = run.frames.len()
+    while i > run.floor {
+        i -= 1
+        if run.frames[i].loop_value is .Some(.Handle { id, .. }) {
+            if run.loops[id].recursive { depth = run.loops[id].depth + 1 }
+            break
+        }
+    }
+    let id = run.loops.len()
+    let len = items.len()
+    run.loops.push(LoopState { template: run.current, at, recursive: l.recursive, autoescape: run.autoescape, items, len, index: 0, depth, changed: .None, running: true })
+    let scope = Scope { loop_value: .Some(.Handle { kind: .Loop, id, name: "loop" }), ..new_frame() }
+    let opened = try open(mut run, scope)
+    if opened is .Err(p) { fail placed(p, t, l.line) }
+    let top = run.frames.len() - 1
+    for round in 0..len {
+        run.loops[id].index = round
+        run.frames[top].names.clear()
+        let item = run.loops[id].items[round].clone()
+        try { assign(mut run, t, l.target, item)? } catch {
+            Problem { message, missing } => fail placed(Problem { message, missing }, t, l.line)
+            e => fail e
+        }
+        if run_nodes(mut run, t, t.bodies[l.body])? == .Break { break }
+    }
+    close(mut run)
+    run.loops[id].running = false
+    // The rest is kept, for a name that still has the loop.
+    run.loops[id].items = []
+}
+
+/// `loop(items)`: runs a recursive loop again, inside itself.
+priv fn recurse(mut run: Run, id: u64, over: Value) -> Value needs { Templates } fails { Problem, Error } {
+    if !run.loops[id].recursive || !run.loops[id].running { fail problem("cannot recurse outside of recursive loop") }
+    let template = run.loops[id].template
+    let at = run.loops[id].at
+    let items = try { iterate(run, over)? } catch {
+        Problem { message, missing } => {
+            let shared = run.templates.view_linear()[template].share()
+            let p = Problem { message, missing }
+            let e = Shared.with(shared) { t => placed(p, t, t.loops[at].line) }
+            Shared.release(move shared)
+            fail e
+        }
+    }
+    let out = std.mem.replace(mut run.out, "")
+    let discarding = std.mem.replace(mut run.discarding, false)
+    let autoescape = std.mem.replace(mut run.autoescape, run.loops[id].autoescape)
+    run_part(mut run, template, .Loop { at, items })?
+    run.autoescape = autoescape
+    run.discarding = discarding
+    markup(run.autoescape, std.mem.replace(mut run.out, out))
+}
+
+priv const LOOP_NAMES: [str; 11] = ["index0", "index", "length", "revindex", "revindex0", "first", "last", "depth", "depth0", "previtem", "nextitem"]
+
+priv fn loop_field(l: LoopState, name: str) -> Option<Value> {
+    let left = l.len - l.index
+    .Some(match name {
+        "index" => Context.to_value(l.index + 1)
+        "index0" => Context.to_value(l.index)
+        "length" => Context.to_value(l.len)
+        "revindex" => Context.to_value(left)
+        "revindex0" => Context.to_value(left - 1)
+        "first" => Context.to_value(l.index == 0)
+        "last" => Context.to_value(left == 1)
+        "depth" => Context.to_value(l.depth + 1)
+        "depth0" => Context.to_value(l.depth)
+        "previtem" => if l.index > 0 && l.index <= l.items.len() { l.items[l.index - 1].clone() } else { .Undefined { name: "" } }
+        "nextitem" => if l.index + 1 < l.items.len() { l.items[l.index + 1].clone() } else { .Undefined { name: "" } }
+        _ => return .None
+    })
+}
+
+priv fn call_loop(mut run: Run, id: u64, name: str, args: Args) -> Value fails { Problem } {
+    match name {
+        "cycle" => {
+            if args.list.is_empty() { fail problem("cycle needs something to choose from") }
+            args.list[run.loops[id].index % args.list.len()].clone()
+        }
+        "changed" => {
+            let same = if run.loops[id].changed is .Some(was) { all_same(was, args.list) } else { false }
+            if !same { run.loops[id].changed = .Some(args.list.clone()) }
+            .Bool { value: !same }
+        }
+        _ => fail problem("loop has no method named $name")
+    }
+}
+
+// ── Macros ──────────────────────────────────────────────────────────────────
+
+/// Makes a macro, with the names it uses from around it.
+priv fn make_macro(mut run: Run, t: Template, at: u64) -> Value needs { Templates } {
+    let top = run.frames.len() - 1
+    let m = t.macros[at]
+    if !m.free.is_empty() {
+        let c = run.frames[top].closure ?? run.closures.len()
+        if c == run.closures.len() {
+            run.closures.push(new_frame())
+            run.frames[top].closure = .Some(c)
+        }
+        for name in m.free {
+            let known = false
+            for e in run.closures[c].names { if e.key == name { known = true } }
+            if !known {
+                let v = value_of(run, name)
+                run.closures[c].names.push(Entry { key: name.clone(), value: v })
+            }
+        }
+    }
+    run.macros.push(MacroState { template: run.current, at, closure: run.frames[top].closure })
+    .Handle { kind: .Macro, id: run.macros.len() - 1, name: m.name.clone() }
+}
+
+priv fn call_macro(mut run: Run, id: u64, args: Args) -> Value needs { Templates } fails { Error } {
+    let out = std.mem.replace(mut run.out, "")
+    let discarding = std.mem.replace(mut run.discarding, false)
+    let parent = std.mem.replace(mut run.parent, .None)
+    let floor = std.mem.replace(mut run.floor, run.frames.len())
+    run.extra += 4
+    run_part(mut run, run.macros[id].template, .Macro { at: run.macros[id].at, args: args.clone(), closure: run.macros[id].closure })?
+    run.extra -= 4
+    run.floor = floor
+    run.parent = parent
+    run.discarding = discarding
+    markup(run.autoescape, std.mem.replace(mut run.out, out))
+}
+
+/// Calling a macro the wrong way is an error in the template that calls it.
+priv fn check_macro(m: Macro, args: Args) fails { Problem } {
+    if args.list.len() > m.params.len() { fail problem("too many arguments") }
+    for i in 0..args.list.len() {
+        for n in args.named { if n.key == m.params[i].name { fail problem("duplicate argument `${n.key}`") } }
+    }
+    for n in args.named {
+        let known = m.calls_back && n.key == "caller"
+        for p in m.params { if p.name == n.key { known = true } }
+        if !known { fail problem("unknown keyword argument `${n.key}`") }
+    }
+}
+
+priv fn run_macro(mut run: Run, t: Template, m: Macro, args: Args, closure: Option<u64>) needs { Templates } fails { Error } {
+    run.frames.push(Scope { around: closure, ..new_frame() })
+    for i in 0..m.params.len() {
+        let p = m.params[i]
+        let v = args.get(i, p.name) ?? Value.Undefined { name: p.name.clone() }
+        if v is .Undefined { .. } { if p.default is .Some(d) { v = eval(mut run, t, d)? } }
+        set(mut run, p.name, v)
+    }
+    if m.calls_back { set(mut run, "caller", args.get(std.u64.MAX, "caller") ?? .Undefined { name: "caller" }) }
+    let _ = run_nodes(mut run, t, t.bodies[m.body])?
+    close(mut run)
+}
+
+// ── Blocks and other templates ──────────────────────────────────────────────
+
+/// Starts over with the blocks of one template.
+priv fn start_blocks(mut run: Run, template: u64) {
+    run.blocks = []
+    run.extended = [run.names[template].clone()]
+    add_blocks(mut run, template)
+}
+
+priv fn add_blocks(mut run: Run, template: u64) {
+    let shared = run.templates.view_linear()[template].share()
+    Shared.with(shared) { t => add_blocks_of(mut run, t, template) }
+    Shared.release(move shared)
+}
+
+priv fn add_blocks_of(mut run: Run, t: Template, template: u64) {
+    for at in 0..t.blocks.len() {
+        let known = false
+        for i in 0..run.blocks.len() {
+            if run.blocks[i].name == t.blocks[at].name {
+                run.blocks[i].from.push((template, at))
+                known = true
+            }
+        }
+        if !known { run.blocks.push(BlockState { name: t.blocks[at].name.clone(), from: [(template, at)], level: 0 }) }
+    }
+}
+
+priv fn block_place(run: Run, name: str) -> Option<u64> {
+    for i in 0..run.blocks.len() { if run.blocks[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Where a block's body is, unless it has to be filled in and isn't.
+priv fn block_body(run: Run, at: u64) -> (u64, u64) fails { Problem } {
+    let b = run.blocks[at]
+    let from = b.from[b.level]
+    let shared = run.templates.view_linear()[from.0].share()
+    let found = Shared.with(shared) { t => (t.blocks[from.1].body, t.blocks[from.1].required) }
+    Shared.release(move shared)
+    if found.1 && b.from.len() == 1 { fail problem("Required block '${b.name}' not found") }
+    (from.0, found.0)
+}
+
+priv fn run_block(mut run: Run, name: str) needs { Templates } fails { Problem, Error } {
+    let at = block_place(run, name) ?? fail problem("block '$name' not found")
+    let body = block_body(run, at)?
+    open(mut run, new_frame())?
+    let was = std.mem.replace(mut run.block, .Some(name.clone()))
+    let parent = std.mem.replace(mut run.parent, .None)
+    run_part(mut run, body.0, .Body { at: body.1 })?
+    run.parent = parent
+    run.block = was
+    close(mut run)
+}
+
+/// `super()`: what the block held in the template this one extends.
+priv fn run_super(mut run: Run) needs { Templates } fails { Problem, Error } {
+    let name = run.block.clone() ?? fail problem("cannot super outside of block")
+    let at = block_place(run, name) ?? fail problem("cannot super outside of block")
+    if run.blocks[at].level + 1 >= run.blocks[at].from.len() { fail problem("no parent block exists") }
+    run.blocks[at].level += 1
+    run_block(mut run, name)?
+    run.blocks[at].level -= 1
+}
+
+/// Renders the first of the templates in `names` that exists.
+priv fn include(mut run: Run, names: Value, optional: bool) needs { Templates } fails { Problem, Error } {
+    let all: Vec<Value> = if sequence(names) is .Some(items) { items.to_owned() } else { [names.clone()] }
+    let tried: Vec<str> = []
+    for v in all {
+        let name = string(v) ?? fail not_a_name(v)
+        let found: Option<u64> = try { .Some(load(mut run, name)?) } catch {
+            // Only this template can be missing. One it needs is an error.
+            Error.TemplateDoesNotExist { .. } => .None
+            e => fail e
+        }
+        if found is .Some(at) { return run_included(mut run, at)? }
+        tried.push(name)
+    }
+    if !optional && !tried.is_empty() { fail Error.TemplateDoesNotExist { name: std.text.join(tried, ", ") } }
+}
+
+priv fn run_included(mut run: Run, template: u64) needs { Templates } fails { Problem, Error } {
+    run.extra += 10
+    check_depth(run)?
+    let top = run.frames.len() - 1
+    let closure = std.mem.replace(mut run.frames[top].closure, .None)
+    let blocks = std.mem.replace(mut run.blocks, [])
+    let extended = std.mem.replace(mut run.extended, [])
+    start_blocks(mut run, template)
+    run_part(mut run, template, .Body { at: 0 })?
+    run.extended = extended
+    run.blocks = blocks
+    run.frames[top].closure = closure
+    run.extra -= 10
+}
+
+/// The names that a template sets, without what it renders. Those that start with `_` are its own.
+priv fn import(mut run: Run, name: Value) -> Vec<Entry> needs { Templates } fails { Problem, Error } {
+    let out = std.mem.replace(mut run.out, "")
+    let discarding = std.mem.replace(mut run.discarding, true)
+    open(mut run, new_frame())?
+    include(mut run, name, false)?
+    let names: Vec<Entry> = []
+    for e in run.frames[run.frames.len() - 1].names { if !e.key.starts_with("_") { names.push(e.clone()) } }
+    close(mut run)
+    run.discarding = discarding
+    run.out = out
+    names
 }

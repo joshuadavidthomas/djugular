@@ -1,49 +1,59 @@
 namespace templatelet
 
-/// Where templates come from, and what they can load.
+/// Where templates come from, and what they can use.
 pub service Templates {
-    fn source(name: str) -> str fails { Error }
-    /// What's in the library called `name`, if there is one.
-    fn library(name: str) -> Option<Names>
-    fn run_filter(library: str, name: str, value: Value, args: Args) -> Value
-    fn run_function(library: str, name: str, args: Args) -> Value
-    /// What a variable that isn't there renders as. `%s` in it is the variable's name.
-    fn string_if_invalid() -> str
-    /// Whether a variable that isn't there is an error instead.
+    /// Finds a template and parses it. Whoever asks for it releases it.
+    fn load(name: str) -> Shared<Template> fails { Error }
+    /// Whether a library has a filter, a function or a test by that name.
+    fn has(kind: Kind, name: str) -> bool
+    fn run_filter(name: str, value: Value, args: Args) -> Value
+    fn run_function(name: str, args: Args) -> Value
+    fn run_test(name: str, value: Value, args: Args) -> bool
+    /// Whether a variable that isn't there is an error.
     fn strict() -> bool
+    /// The time, for `timesince` and `timeuntil`.
+    fn now() -> std.time.Timestamp
 }
 
-/// Templates from a list of names and sources, for tests.
+/// Templates from a list of names and sources, for tests. It's always the first of January 2026 in them, so `timesince`
+/// gives the same answer every day.
 pub layer Memory(move files: Vec<(str, str)>): Templates {
-    fn source(name: str) -> str fails { Error } {
-        for f in files { if f.0 == name { return f.1.clone() } }
+    fn load(name: str) -> Shared<Template> fails { Error } {
+        for f in files { if f.0 == name { return Shared.new(parse(name, f.1)?) } }
         fail Error.TemplateDoesNotExist { name: name.clone() }
     }
-    fn library(name: str) -> Option<Names> { let _ = name; .None }
-    fn run_filter(library: str, name: str, value: Value, args: Args) -> Value { .Null }
-    fn run_function(library: str, name: str, args: Args) -> Value { .Null }
-    fn string_if_invalid() -> str { "" }
+    fn has(kind: Kind, name: str) -> bool { let _ = (kind, name.len()); false }
+    fn run_filter(name: str, value: Value, args: Args) -> Value { .Null }
+    fn run_function(name: str, args: Args) -> Value { .Null }
+    fn run_test(name: str, value: Value, args: Args) -> bool { false }
     fn strict() -> bool { false }
+    fn now() -> std.time.Timestamp { std.time.Timestamp { ns: NEW_YEAR } }
 }
+
+priv const NEW_YEAR: i64 = 1_767_225_600_000_000_000
 
 /// No templates at all.
 pub layer Empty: Templates {
-    fn source(name: str) -> str fails { Error } { fail Error.TemplateDoesNotExist { name: name.clone() } }
-    fn library(name: str) -> Option<Names> { let _ = name; .None }
-    fn run_filter(library: str, name: str, value: Value, args: Args) -> Value { .Null }
-    fn run_function(library: str, name: str, args: Args) -> Value { .Null }
-    fn string_if_invalid() -> str { "" }
+    fn load(name: str) -> Shared<Template> fails { Error } { fail Error.TemplateDoesNotExist { name: name.clone() } }
+    fn has(kind: Kind, name: str) -> bool { let _ = (kind, name.len()); false }
+    fn run_filter(name: str, value: Value, args: Args) -> Value { .Null }
+    fn run_function(name: str, args: Args) -> Value { .Null }
+    fn run_test(name: str, value: Value, args: Args) -> bool { false }
     fn strict() -> bool { false }
+    fn now() -> std.time.Timestamp { std.time.Timestamp { ns: NEW_YEAR } }
 }
 
-/// Templates from the files in a folder.
-pub layer Dir(dir: str): Templates needs { std.sys.Fs } {
-    fn source(name: str) -> str fails { Error } { read([dir.clone()], name)? }
-    fn library(name: str) -> Option<Names> { let _ = name; .None }
-    fn run_filter(library: str, name: str, value: Value, args: Args) -> Value { .Null }
-    fn run_function(library: str, name: str, args: Args) -> Value { .Null }
-    fn string_if_invalid() -> str { "" }
+/// Templates from the files in a folder. Each is read and parsed once.
+pub layer Dir(dir: str): Templates needs { std.sys.Fs, std.sys.Clock } {
+    let store: Shared<Mutex<Store>> = Shared.new_mutex(new_store())
+    defer release_store(move store)
+    fn load(name: str) -> Shared<Template> fails { Error } { load_once(store, [dir.clone()], name)? }
+    fn has(kind: Kind, name: str) -> bool { let _ = (kind, name.len()); false }
+    fn run_filter(name: str, value: Value, args: Args) -> Value { .Null }
+    fn run_function(name: str, args: Args) -> Value { .Null }
+    fn run_test(name: str, value: Value, args: Args) -> bool { false }
     fn strict() -> bool { false }
+    fn now() -> std.time.Timestamp { std.sys.Clock.wall() }
 }
 
 pub struct Options {
@@ -57,39 +67,71 @@ pub struct Options {
     pub debug: bool = false
 }
 
-pub layer Engine(move options: Options): Templates needs { std.sys.Fs } {
-    fn source(name: str) -> str fails { Error } { read(options.dirs, name)? }
-    fn library(name: str) -> Option<Names> {
-        // Libraries have no names of their own, so any `{% load %}` loads them all.
-        let _ = name
-        let all = Names { filters: [], tags: [] }
-        for l in options.libraries {
-            let names = l.names()
-            for f in names.filters { all.filters.push(f.clone()) }
-            for t in names.tags { all.tags.push(t.clone()) }
-        }
-        .Some(all)
+pub layer Engine(move options: Options): Templates needs { std.sys.Fs, std.sys.Clock } {
+    let store: Shared<Mutex<Store>> = Shared.new_mutex(new_store())
+    defer release_store(move store)
+    fn load(name: str) -> Shared<Template> fails { Error } {
+        if options.debug { return Shared.new(parse(name, read(options.dirs, name)?)?) }
+        load_once(store, options.dirs, name)?
     }
-    fn run_filter(library: str, name: str, value: Value, args: Args) -> Value {
-        let _ = library
-        let at = options.libraries.len()
-        while at > 0 {
-            at = at - 1
-            if options.libraries[at].names().filters.contains(name) { return options.libraries[at].run_filter(name, value, args) }
-        }
-        .Null
+    fn has(kind: Kind, name: str) -> bool { library_with(options.libraries, kind, name).is_some() }
+    fn run_filter(name: str, value: Value, args: Args) -> Value {
+        if library_with(options.libraries, .Filter, name) is .Some(at) { options.libraries[at].run_filter(name, value, args) } else { .Null }
     }
-    fn run_function(library: str, name: str, args: Args) -> Value {
-        let _ = library
-        let at = options.libraries.len()
-        while at > 0 {
-            at = at - 1
-            if options.libraries[at].names().tags.contains(name) { return options.libraries[at].run_function(name, args) }
-        }
-        .Null
+    fn run_function(name: str, args: Args) -> Value {
+        if library_with(options.libraries, .Function, name) is .Some(at) { options.libraries[at].run_function(name, args) } else { .Null }
     }
-    fn string_if_invalid() -> str { "" }
+    fn run_test(name: str, value: Value, args: Args) -> bool {
+        if library_with(options.libraries, .Test, name) is .Some(at) { options.libraries[at].run_test(name, value, args) } else { false }
+    }
     fn strict() -> bool { options.strict }
+    fn now() -> std.time.Timestamp { std.sys.Clock.wall() }
+}
+
+/// The last library with something by that name.
+priv fn library_with(libraries: [Library], kind: Kind, name: str) -> Option<u64> {
+    let at = libraries.len()
+    while at > 0 {
+        at -= 1
+        if libraries[at].has(kind, name) { return .Some(at) }
+    }
+    .None
+}
+
+/// The templates that have been read.
+priv linear struct Store { names: Vec<str>, templates: Vec<Shared<Template>> }
+
+priv fn new_store() -> Store { Store { names: [], templates: Vec.new_linear<Shared<Template>>() } }
+
+priv fn release_store(move store: Shared<Mutex<Store>>) { Shared.release_mutex_with(move store) { move s => empty_store(move s) } }
+
+priv fn empty_store(move s: Store) {
+    let Store { templates, .. } = move s
+    templates.drain_with { move t => Shared.release(move t) }
+}
+
+priv fn stored(s: Store, name: str) -> Option<Shared<Template>> {
+    for i in 0..s.names.len() { if s.names[i] == name { return .Some(s.templates.view_linear()[i].share()) } }
+    .None
+}
+
+priv fn keep(mut s: Store, name: str, move t: Shared<Template>) {
+    s.names.push(name.clone())
+    s.templates.push_linear(move t)
+}
+
+/// Two renders can both read a template at first. Either will do.
+priv fn load_once(store: Shared<Mutex<Store>>, dirs: [str], name: str) -> Shared<Template> needs { std.sys.Fs } fails { Error } {
+    let known = Shared.with_mutex(store) { mut s => stored(s, name) }
+    match move known {
+        .Some(t) => t
+        .None => {
+            let t = Shared.new(parse(name, read(dirs, name)?)?)
+            let copy = t.share()
+            Shared.with_mutex(store) { mut s => keep(mut s, name, move copy) }
+            t
+        }
+    }
 }
 
 /// Reads the first file by that name. A name that leads out of the folders isn't there.
@@ -107,4 +149,19 @@ priv fn read(dirs: [str], name: str) -> str needs { std.sys.Fs } fails { Error }
         if found is .Some(source) { return source }
     }
     fail Error.TemplateDoesNotExist { name: name.clone() }
+}
+
+/// A path without `.` and `..`. `None` when it leads outside the folder it starts in.
+priv fn tidy(path: str) -> Option<str> {
+    if path.starts_with("/") || path.contains("\\") { return .None }
+    let kept: Vec<str> = []
+    for part in path.split("/") {
+        if part == ".." {
+            if kept.is_empty() { return .None }
+            kept.truncate(kept.len() - 1)
+        } else if !part.is_empty() && part != "." {
+            kept.push(part.clone())
+        }
+    }
+    .Some(std.text.join(kept, "/"))
 }

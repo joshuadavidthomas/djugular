@@ -21,7 +21,7 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-
 - **A function pointer can't use a service** such as the database, and neither can a trait's function. So Django's `urlpatterns`, a list of views, isn't possible. Blood's `http.Api` derive makes routes from a service instead. *Tested.*
 - **A service is fixed where it's provided.** Code that's given its services in `main` doesn't see one that middleware swaps in later. To give views something for one request, provide the views inside that request. *Tested.*
 - **Layers keep their order only when written with parentheses.** The last listed is outermost. *Tested.*
-- **A layer can't change its own values,** so state that changes needs something like a `Mutex`. *Tested.*
+- **A layer can't change its own values,** so state that changes needs a `Mutex`: `let store: Shared<Mutex<Store>> = Shared.new_mutex(..)` in the layer, with a `defer` that releases it. *Tested.*
 - **A `priv` method can only be called in its own file,** while a `priv` function works across its package. *Tested.*
 - **Traits have no associated types,** and one can't extend another. Default methods work. *Tested.*
 - **No inheritance, and no taking in another struct's fields.** A derive can read a nested struct's fields, but it can't add one to the struct it's on, or write a service. Services can't be generic. [What hemorm does instead](parts/hemorm.md#what-replaces-inheritance). *Tested.*
@@ -29,6 +29,9 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-
 - **Only the package that owns an error can say its HTTP status,** and a service that derives `http.Api` needs a status for every error it declares. [`djugular.Views`](parts/views.md#direction) gets around it. *Tested.*
 - **Trait objects are doubtful.** The parser accepts `dyn Trait`, but the docs don't explain it and Blood's own packages don't use it.
 - **A derive sees one type and what it refers to,** not every type in the program. Something has to list a project's models.
+- **A layer's `needs` spread to its users.** A layer that needs the clock can't be provided in a test that doesn't provide one. *Tested.*
+- **Upper and lower case map one letter to one,** so `ß` stays `ß`, and there's no Unicode normalization. *Tested.*
+- **`blood run` leaves out a file named `tests.blood`,** as it does `*_tests.blood`, but `blood check` and `blood test` read it. Code in one passes every check and then won't build. *Tested.*
 - **No arithmetic operator overloading,** so expressions like Django's `F("votes") + 1` become method calls.
 
 ## Where to look things up

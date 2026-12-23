@@ -1,6 +1,7 @@
 namespace templatelet
 
-// The cases in `cases/` are templates with what Django renders for them.
+// `cases/minijinja.json` is MiniJinja's own test suite: templates, what goes into them, and what they render.
+// `django.json` is the part of Django's for the filters that come from it, and `jinja.json` was checked against Jinja.
 
 priv fn from_json(j: std.json.Value) -> Value {
     match j {
@@ -9,64 +10,80 @@ priv fn from_json(j: std.json.Value) -> Value {
         .Number { .. } => if j.as_i64() is .Some(n) { .Int { value: n } } else { .Float { value: j.as_f64() ?? 0.0 } }
         .Str { value } => text(value)
         .List { items } => .List { items: [from_json(items[i]) for i in 0..items.len()] }
-        // A value JSON has no type for.
+        // Values JSON has no type for.
         .Object { keys, values } if keys.len() == 1 && keys[0] == "$$safe" => .Safe { value: from_json(values[0]).to_text() }
+        .Object { keys, values } if keys.len() == 1 && keys[0] == "$$datetime" => a_time(from_json(values[0]).to_text())
+        .Object { keys, values } if keys.len() == 1 && keys[0] == "$$date" => a_time("${from_json(values[0]).to_text()}T00:00:00")
+        .Object { keys, values } if keys.len() == 1 && keys[0] == "$$time" => a_time("2026-12-23T${from_json(values[0]).to_text()}")
         .Object { keys, values } => .Map { entries: [Entry { key: keys[i].clone(), value: from_json(values[i]) } for i in 0..keys.len()] }
     }
 }
 
-priv fn field(j: std.json.Value, key: str) -> str { if from_json(j).get(key) is .Str { value } { value } else { "" } }
-
-/// Runs one case, and says what's wrong if it doesn't come out as Django's.
-priv fn run_case(case: std.json.Value) -> Option<str> {
-    let name = field(case, "name")
-    let files: Vec<(str, str)> = [(name.clone(), field(case, "source"))]
-    if from_json(case).get("templates") is .Map { entries } { for e in entries { files.push((e.key.clone(), e.value.to_text())) } }
-    let expected = expected_result(case)
-    provide { Memory(files) } {
-        let got = try { render(name, from_json(case).get("context"))? } catch { e => shown(e) }
-        if got == expected { .None } else { .Some("$name\n  expected: $expected\n  got:      $got") }
-    }
+/// A time in UTC, unless it says otherwise.
+priv fn a_time(s: str) -> Value {
+    let zoned = if s.contains("+") || s.ends_with("Z") { s.clone() } else { "${s}Z" }
+    .Time { value: std.time.parse_rfc3339(zoned) ?? std.time.Timestamp { ns: 0 } }
 }
 
-/// What a case should render, or how its error is shown.
-priv fn expected_result(case: std.json.Value) -> str {
-    let c = from_json(case)
-    let error = c.get("error")
-    if error is .Map { .. } { return "${error.get("template").to_text()}:${error.get("line").to_text()}: ${error.get("message").to_text()}" }
-    let missing = c.get("missing")
-    if missing is .Str { value } { return "no template: $value" }
-    field(case, "expected")
+/// A case's templates, with the settings it's rendered with.
+priv layer Fixed(move files: Vec<(str, str)>, undefined: bool): Templates {
+    fn load(name: str) -> Shared<Template> fails { Error } {
+        for f in files { if f.0 == name { return Shared.new(parse(name, f.1)?) } }
+        fail Error.TemplateDoesNotExist { name: name.clone() }
+    }
+    fn has(kind: Kind, name: str) -> bool { kind == .Function && name == "get_args" }
+    fn run_filter(name: str, value: Value, args: Args) -> Value { .Null }
+    fn run_function(name: str, args: Args) -> Value {
+        let all = args.list.clone()
+        if !args.named.is_empty() { all.push(.Map { entries: args.named.clone() }) }
+        .List { items: all }
+    }
+    fn run_test(name: str, value: Value, args: Args) -> bool { false }
+    fn strict() -> bool { undefined }
+    fn now() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
 }
 
 priv fn shown(e: Error) -> str {
     match e {
         .TemplateSyntaxError { template, line, message } => "$template:$line: $message"
         .TemplateDoesNotExist { name } => "no template: $name"
-        .VariableDoesNotExist { name } => "no variable: $name"
+        .VariableDoesNotExist { name, template, line } => "$template:$line: `$name` is undefined"
         .Unreadable { name, reason } => "$name: $reason"
     }
 }
 
-priv fn failures(cases: std.json.Value) -> Vec<str> {
-    let wrong: Vec<str> = []
-    for i in 0..cases.len() { if cases.at_view(i) is .Some(c) { if run_case(c) is .Some(w) { wrong.push(w) } } }
-    wrong
+/// What a case should come out as.
+priv fn wanted(case: Value) -> str {
+    let error = case.get("error")
+    if error is .Undefined { .. } { return case.get("expected").to_text() }
+    if error is .Map { .. } { return "${error.get("template").to_text()}:${error.get("line").to_text()}: ${error.get("message").to_text()}" }
+    error.to_text()
 }
 
-priv fn read_cases(file: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    std.json.Value.parse(std.sys.Fs.read_text("src/templatelet/cases/$file")?)?
-}
-
-test "the cases from Django Rusty Templates" {
-    provide { std.sys.Host } {
-        let cases = read_cases("parity.json")?
-        assert cases.len() == 38
-        assert std.text.join(failures(cases), "\n") == ""
-        assert run_case(read_cases("catalog.json")?) == .None
+/// Renders a case, and says what's wrong if it doesn't come out right.
+priv fn check_case(case: Value) -> Option<str> {
+    let name = case.get("name").to_text()
+    let files: Vec<(str, str)> = [(name.clone(), case.get("source").to_text())]
+    if case.get("templates") is .Map { entries } { for e in entries { files.push((e.key.clone(), e.value.to_text())) } }
+    let target = if case.get("block") is .Str { value } { "$name#$value" } else { name.clone() }
+    let escapes = if case.get("autoescape") is .Bool { value } { value } else { name.ends_with(".html") }
+    let expected = wanted(case)
+    provide { Fixed(files, case.get("strict").is_true()) } {
+        let got = try { render_value(target, case.get("context"), escapes)? } catch { e => shown(e) }
+        if trim_only(got, "\n") == trim_only(expected, "\n") { .None } else { .Some("== $name\n-- source\n${case.get("source").to_text()}\n-- expected\n$expected\n-- got\n$got") }
     }
 }
 
-test "the cases checked against Django 6.1.4" {
-    provide { std.sys.Host } { assert std.text.join(failures(read_cases("django.json")?), "\n") == "" }
+priv fn read_cases(file: str) -> Vec<Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    members(from_json(std.json.Value.parse(std.sys.Fs.read_text("src/templatelet/cases/$file")?)?)) ?? []
 }
+
+priv fn failures(cases: [Value]) -> Vec<str> {
+    let wrong: Vec<str> = []
+    for c in cases { if check_case(c) is .Some(w) { wrong.push(w) } }
+    wrong
+}
+
+test "MiniJinja's own cases" { provide { std.sys.Host } { assert std.text.join(failures(read_cases("minijinja.json")?), "\n") == "" } }
+test "Django's cases for its filters" { provide { std.sys.Host } { assert std.text.join(failures(read_cases("django.json")?), "\n") == "" } }
+test "the cases checked against Jinja 3.1.6" { provide { std.sys.Host } { assert std.text.join(failures(read_cases("jinja.json")?), "\n") == "" } }

@@ -1,0 +1,388 @@
+namespace templatelet
+
+/// The value of an expression. An error says which line it's on.
+priv fn eval(mut run: Run, t: Template, at: u64) -> Value needs { Templates } fails { Error } {
+    try { eval_kind(mut run, t, at)? } catch {
+        Problem { message, missing } => fail placed(Problem { message, missing }, t, t.exprs[at].line)
+        e => fail e
+    }
+}
+
+priv fn eval_kind(mut run: Run, t: Template, at: u64) -> Value needs { Templates } fails { Problem, Error } {
+    match t.exprs[at].kind {
+        .Constant { value } => value.clone()
+        .Name { name } => value_of(run, name)
+        .Piped => std.mem.replace(mut run.piped, .Null)
+        .List { items } => .List { items: eval_all(mut run, t, items)? }
+        .Tuple { items } => .Tuple { items: eval_all(mut run, t, items)? }
+        .Map { pairs } => {
+            let entries: Vec<Entry> = []
+            for p in pairs {
+                let k = eval(mut run, t, p.0)?
+                let key = map_key(k) ?? fail problem("${kind_of(k)} can't be the key of a map")
+                put(mut entries, key, eval(mut run, t, p.1)?)
+            }
+            .Map { entries }
+        }
+        .Not { a } => .Bool { value: !eval_true(mut run, t, a)? }
+        .Negative { a } => negate(eval(mut run, t, a)?)?
+        .Pair { op, a, b } => eval_pair(mut run, t, op, a, b)?
+        .Compare { first, rest } => {
+            let left = eval(mut run, t, first)?
+            for r in rest {
+                let right = eval(mut run, t, r.1)?
+                if !compare(run, r.0, left, right)? { return .Bool { value: false } }
+                left = right
+            }
+            .Bool { value: true }
+        }
+        .IfElse { cond, yes, no } => {
+            if eval_true(mut run, t, cond)? { return eval(mut run, t, yes)? }
+            if no is .Some(e) { return eval(mut run, t, e)? }
+            .Undefined { name: "" }
+        }
+        .Attribute { of, name } => {
+            if locate(run, t, of) is .Some(v) { return attribute(run, t, at, v, name)? }
+            let v = eval(mut run, t, of)?
+            attribute(run, t, at, v, name)?
+        }
+        .Item { of, key } => {
+            let k = eval(mut run, t, key)?
+            if locate(run, t, of) is .Some(v) { return item(run, t, at, v, k)? }
+            let v = eval(mut run, t, of)?
+            item(run, t, at, v, k)?
+        }
+        .Slice { of, start, stop, step } => {
+            let v = eval(mut run, t, of)?
+            check_defined(v, run.strict)?
+            let from = eval_bound(mut run, t, start)?
+            let to = eval_bound(mut run, t, stop)?
+            let by = eval_bound(mut run, t, step)?
+            slice(v, from, to, by)?
+        }
+        .Call { .. } => eval_call(mut run, t, at, .None)?
+        .Filter { name, value, args } => {
+            if locate(run, t, value).is_some() {
+                let given = eval_args(mut run, t, args)?
+                if locate(run, t, value) is .Some(v) { return filter(run, name, v, given)? }
+            }
+            let v = eval(mut run, t, value)?
+            let given = eval_args(mut run, t, args)?
+            filter(run, name, v, given)?
+        }
+        .Test { name, value, args } => {
+            let v = eval(mut run, t, value)?
+            let given = eval_args(mut run, t, args)?
+            .Bool { value: is_so(run, name, v, given)? }
+        }
+    }
+}
+
+priv fn eval_all(mut run: Run, t: Template, items: [u64]) -> Vec<Value> needs { Templates } fails { Error } {
+    let out: Vec<Value> = []
+    for i in items { out.push(eval(mut run, t, i)?) }
+    out
+}
+
+priv fn eval_bound(mut run: Run, t: Template, at: Option<u64>) -> Value needs { Templates } fails { Error } {
+    if at is .Some(e) { eval(mut run, t, e)? } else { .Null }
+}
+
+/// Whether an expression counts as true.
+priv fn eval_true(mut run: Run, t: Template, at: u64) -> bool needs { Templates } fails { Error } {
+    if locate(run, t, at) is .Some(v) { if !(v is .Undefined { .. }) { return v.is_true() } }
+    let v = eval(mut run, t, at)?
+    if (try check_defined(v, run.strict)) is .Err(p) { fail placed(p, t, t.exprs[at].line) }
+    v.is_true()
+}
+
+priv fn eval_pair(mut run: Run, t: Template, op: Op, a: u64, b: u64) -> Value needs { Templates } fails { Problem, Error } {
+    let left = eval(mut run, t, a)?
+    if op == .Or || op == .And {
+        check_defined(left, run.strict)?
+        return if left.is_true() == (op == .Or) { left } else { eval(mut run, t, b)? }
+    }
+    let right = eval(mut run, t, b)?
+    match op {
+        .Add => add(left, right, run.autoescape)?
+        .Subtract => subtract(left, right)?
+        .Multiply => multiply(left, right)?
+        .Divide => divide(left, right)?
+        .FloorDivide => floor_divide(left, right)?
+        .Remainder => remainder(left, right)?
+        .Power => power(left, right)?
+        _ => {
+            check_defined(left, run.strict)?
+            check_defined(right, run.strict)?
+            join_two(settled(run, left), settled(run, right), run.autoescape)
+        }
+    }
+}
+
+priv fn compare(run: Run, op: Op, a: Value, b: Value) -> bool fails { Problem } {
+    check_defined(a, run.strict)?
+    check_defined(b, run.strict)?
+    match op {
+        .Equal => a.same(b)
+        .NotEqual => !a.same(b)
+        .Less => a.order(b) == .Less
+        .LessEqual => a.order(b) != .Greater
+        .Greater => a.order(b) == .Greater
+        .GreaterEqual => a.order(b) != .Less
+        .In => holds(b, a)?
+        _ => !holds(b, a)?
+    }
+}
+
+// ── Looking things up ───────────────────────────────────────────────────────
+
+/// Finds a value that the render already has, without copying it.
+priv fn locate(run: Run, t: Template, at: u64) -> Option<view Value> from { run } {
+    match t.exprs[at].kind {
+        .Name { name } => find(run, name)
+        .Attribute { of, name } => {
+            if locate(run, t, of) is .Some(v) { if v is .Map { entries } { for i in 0..entries.len() { if entries[i].key == name { return .Some(entries[i].value) } } } }
+            .None
+        }
+        .Item { of, key } => {
+            if t.exprs[key].kind is .Constant { value: k } {
+                if locate(run, t, of) is .Some(v) {
+                    if sequence(v) is .Some(items) {
+                        if whole(k) is .Some(n) { if place_in(items.len(), n) is .Some(i) { return .Some(items[i]) } }
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Asking for something inside a variable that isn't there is always an error.
+priv fn nothing_inside(t: Template, at: u64, v: Value) -> Problem {
+    let name = if v is .Undefined { name } { name.clone() } else { "" }
+    if name.is_empty() { undefined(written(t, at)) } else { undefined(name) }
+}
+
+priv fn attribute(run: Run, t: Template, at: u64, v: Value, name: str) -> Value fails { Problem } {
+    let found: Option<Value> = match v {
+        .Undefined { .. } => fail nothing_inside(t, inner(t, at), v)
+        .Map { entries } => {
+            for e in entries { if e.key == name { return e.value.clone() } }
+            .None
+        }
+        // What `groupby` makes.
+        .Tuple { items } => if items.len() == 2 && name == "grouper" { .Some(items[0].clone()) } else if items.len() == 2 && name == "list" { .Some(items[1].clone()) } else { .None }
+        .Handle { kind, id, .. } => match kind {
+            .Loop => loop_field(run.loops[id], name)
+            .Macro => macro_field(run, id, name)
+            .Namespace => {
+                for e in run.spaces[id] { if e.key == name { return e.value.clone() } }
+                .None
+            }
+            .Function => .None
+        }
+        _ => .None
+    }
+    found ?? .Undefined { name: written(t, at) }
+}
+
+/// What an expression asks for something inside of.
+priv fn inner(t: Template, at: u64) -> u64 {
+    match t.exprs[at].kind {
+        .Attribute { of, .. } | .Item { of, .. } => of
+        _ => at
+    }
+}
+
+priv fn item(run: Run, t: Template, at: u64, v: Value, key: Value) -> Value fails { Problem } {
+    if v is .Undefined { .. } { fail nothing_inside(t, inner(t, at), v) }
+    if v is .Handle { .. } { if string(key) is .Some(name) { return attribute(run, t, at, v, name)? } }
+    item_at(v, key) ?? .Undefined { name: written(t, at) }
+}
+
+priv fn macro_field(run: Run, id: u64, name: str) -> Option<Value> {
+    let shared = run.templates.view_linear()[run.macros[id].template].share()
+    let at = run.macros[id].at
+    let found = Shared.with(shared) { t => macro_part(t.macros[at], name) }
+    Shared.release(move shared)
+    found
+}
+
+priv fn macro_part(m: Macro, name: str) -> Option<Value> {
+    match name {
+        "name" => .Some(text(m.name))
+        "arguments" => .Some(.List { items: [text(p.name) for p in m.params] })
+        "caller" => .Some(.Bool { value: m.calls_back })
+        _ => .None
+    }
+}
+
+/// Whether there's a loop or a namespace in it, which only `Run` knows the inside of.
+priv fn has_handle(v: Value) -> bool {
+    match v {
+        .Handle { .. } => true
+        .List { items } | .Tuple { items } => {
+            for x in items { if has_handle(x) { return true } }
+            false
+        }
+        .Map { entries } => {
+            for e in entries { if has_handle(e.value) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn settled(run: Run, v: Value) -> Value { if has_handle(v) { settle(run, v, false, 0) } else { v.clone() } }
+
+/// Turns namespaces into maps, and with `loops`, loops too.
+priv fn settle(run: Run, v: Value, loops: bool, depth: u64) -> Value {
+    // A namespace can hold itself.
+    if depth > 20 { return .Null }
+    match v {
+        .Handle { kind, id, .. } => match kind {
+            .Namespace => .Map { entries: [Entry { key: e.key.clone(), value: settle(run, e.value, loops, depth + 1) } for e in run.spaces[id]] }
+            .Loop if loops => .Map { entries: [Entry { key: n.clone(), value: loop_field(run.loops[id], n) ?? .Null } for n in LOOP_NAMES] }
+            _ => v.clone()
+        }
+        .List { items } => .List { items: [settle(run, x, loops, depth + 1) for x in items] }
+        .Tuple { items } => .Tuple { items: [settle(run, x, loops, depth + 1) for x in items] }
+        .Map { entries } => .Map { entries: [Entry { key: e.key.clone(), value: settle(run, e.value, loops, depth + 1) } for e in entries] }
+        _ => v.clone()
+    }
+}
+
+// ── Calls ───────────────────────────────────────────────────────────────────
+
+priv fn eval_args(mut run: Run, t: Template, given: [Given]) -> Args needs { Templates } fails { Problem, Error } {
+    let args = Args.new([], [])
+    for g in given {
+        let v = eval(mut run, t, g.value)?
+        match g.how {
+            .Place => args.list.push(v)
+            .Name => put(mut args.named, g.name, v)
+            .Spread => args.list.append_move(iterate(run, v)?)
+            .SpreadNames => {
+                check_defined(v, run.strict)?
+                let map = if has_handle(v) { settle(run, v, true, 0) } else { v }
+                if map is .Map { entries } { for e in entries { put(mut args.named, e.key, e.value.clone()) } } else {
+                    fail problem("attempted to apply keyword arguments from non map (got ${kind_of(map)})")
+                }
+            }
+        }
+    }
+    args
+}
+
+priv fn eval_call(mut run: Run, t: Template, at: u64, caller: Option<Value>) -> Value needs { Templates } fails { Problem, Error } {
+    let .Call { what, args: given } = t.exprs[at].kind else { return .Null }
+    let args = eval_args(mut run, t, given)?
+    if caller is .Some(c) { put(mut args.named, "caller", c.clone()) }
+    match t.exprs[what].kind {
+        .Name { name } => {
+            if name == "super" {
+                if !args.list.is_empty() || !args.named.is_empty() { fail problem("super() takes no arguments") }
+                return capture_block(mut run, .None)?
+            }
+            let f = value_of(run, name)
+            if f is .Undefined { .. } { fail problem("$name is unknown") }
+            call(mut run, f, args)?
+        }
+        .Attribute { of, name } => {
+            if t.exprs[of].kind is .Name { name: n } {
+                if n == "self" && find(run, "self").is_none() { return capture_block(mut run, .Some(name.clone()))? }
+            }
+            let v = eval(mut run, t, of)?
+            if v is .Handle { kind, id, .. } { if kind == .Loop { return call_loop(mut run, id, name, args)? } }
+            let f = attribute(run, t, what, v, name)?
+            if f is .Undefined { .. } { fail problem("${kind_of(v)} has no method named $name") }
+            call(mut run, f, args)?
+        }
+        _ => call(mut run, eval(mut run, t, what)?, args)?
+    }
+}
+
+/// Renders a block to a value: the one named, or what the current one held before.
+priv fn capture_block(mut run: Run, name: Option<str>) -> Value needs { Templates } fails { Problem, Error } {
+    let out = std.mem.replace(mut run.out, "")
+    let discarding = std.mem.replace(mut run.discarding, false)
+    if name is .Some(n) { run_block(mut run, n)? } else { run_super(mut run)? }
+    run.discarding = discarding
+    markup(run.autoescape, std.mem.replace(mut run.out, out))
+}
+
+priv fn call(mut run: Run, f: Value, args: Args) -> Value needs { Templates } fails { Problem, Error } {
+    if f is .Handle { kind, id, name } {
+        match kind {
+            .Function => return call_function(mut run, name, args)?
+            .Loop => {
+                if args.list.len() != 1 || !args.named.is_empty() { fail problem("loop() takes one argument") }
+                return recurse(mut run, id, args.list[0])?
+            }
+            .Macro => {
+                check_macro_call(run, id, args)?
+                return call_macro(mut run, id, args)?
+            }
+            .Namespace => {}
+        }
+    }
+    fail problem("${kind_of(f)} can't be called")
+}
+
+priv fn check_macro_call(run: Run, id: u64, args: Args) fails { Problem } {
+    let shared = run.templates.view_linear()[run.macros[id].template].share()
+    let at = run.macros[id].at
+    let checked = Shared.with(shared) { t => try check_macro(t.macros[at], args) }
+    Shared.release(move shared)
+    checked?
+    if run.frames.len() + run.extra + 5 > MAX_DEPTH { fail problem("recursion limit exceeded") }
+}
+
+priv fn call_function(mut run: Run, name: str, args: Args) -> Value needs { Templates } fails { Problem } {
+    let given = settle_args(run, args)
+    if Templates.has(.Function, name) { return Templates.run_function(name, given) }
+    match name {
+        "range" => range(given)?
+        "dict" => {
+            if given.list.len() > 1 { fail problem("too many arguments for dict") }
+            let entries: Vec<Entry> = if given.list.is_empty() || given.list[0] is .Undefined { .. } { [] } else if given.list[0] is .Map { entries } { entries.clone() } else { fail problem("dict takes a map, not ${kind_of(given.list[0])}") }
+            for n in given.named { put(mut entries, n.key, n.value.clone()) }
+            .Map { entries }
+        }
+        "namespace" => {
+            let names: Vec<Entry> = []
+            if !args.list.is_empty() {
+                let from = given.list[0].clone()
+                if from is .Map { entries } { names = entries.clone() } else { fail problem("expected object or keyword arguments, got ${kind_of(from)}") }
+            }
+            for n in args.named { put(mut names, n.key, n.value.clone()) }
+            run.spaces.push(names)
+            .Handle { kind: .Namespace, id: run.spaces.len() - 1, name: "namespace" }
+        }
+        _ => fail problem("$name is unknown")
+    }
+}
+
+priv fn settle_args(run: Run, args: Args) -> Args {
+    Args.new([if has_handle(v) { settle(run, v, true, 0) } else { v.clone() } for v in args.list], [Entry { key: e.key.clone(), value: if has_handle(e.value) { settle(run, e.value, true, 0) } else { e.value.clone() } } for e in args.named])
+}
+
+/// `range(stop)`, `range(start, stop)` or `range(start, stop, step)`
+priv fn range(args: Args) -> Value fails { Problem } {
+    let n: Vec<i64> = []
+    for v in args.list { n.push(whole(v) ?? fail problem("range takes whole numbers, not ${kind_of(v)}")) }
+    if n.is_empty() || n.len() > 3 || !args.named.is_empty() { fail problem("range takes one to three numbers") }
+    let start = if n.len() == 1 { 0 } else { n[0] }
+    let stop = if n.len() == 1 { n[0] } else { n[1] }
+    let step = if n.len() == 3 { n[2] } else { 1 }
+    if step == 0 { fail problem("cannot create range with step of 0") }
+    let items: Vec<Value> = []
+    let i = start
+    while (step > 0 && i < stop) || (step < 0 && i > stop) {
+        if items.len() == 100000 { fail problem("range has too many elements") }
+        items.push(.Int { value: i })
+        i = std.i64.saturating_add(i, step)
+    }
+    .List { items }
+}

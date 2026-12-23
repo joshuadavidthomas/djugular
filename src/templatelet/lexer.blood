@@ -1,108 +1,405 @@
 namespace templatelet
 
-@derive(Copy, Eq, Show)
-priv enum TokenKind { Text, Variable, Block, Comment }
+/// A piece of a template.
+@derive(Eq, Show)
+priv enum Token {
+    Text { text: str }
+    /// `{{` or `{%`
+    Open { block: bool }
+    /// `}}` or `%}`
+    Close { block: bool }
+    Name { name: str }
+    Str { value: str }
+    Int { value: i64 }
+    Float { value: f64 }
+    Mark { mark: str }
+    /// What's wrong with the template from here on.
+    Bad { message: str }
+    End
+}
 
 @derive(Show)
-priv struct Token { kind: TokenKind, contents: str, line: u64 }
+priv struct Spot { token: Token, line: u64 }
 
-/// Splits a template into text, `{{ }}`, `{% %}` and `{# #}`. A tag has to end on the line it starts on.
-priv fn tokenize(source: str) -> Vec<Token> {
-    let tokens: Vec<Token> = []
-    let line: u64 = 1
-    let start: u64 = 0
-    let from: u64 = 0
-    // Inside `{% verbatim %}`, the tag that ends it.
-    let verbatim = ""
+/// What a token is called in an error.
+priv fn describe(t: Token) -> str {
+    match t {
+        .Text { .. } => "template-data"
+        .Open { block } => if block { "start of block" } else { "start of variable block" }
+        .Close { block } => if block { "end of block" } else { "end of variable block" }
+        .Name { .. } => "identifier"
+        .Str { .. } => "string"
+        .Int { .. } => "integer"
+        .Float { .. } => "float"
+        .Mark { mark } => "`$mark`"
+        .Bad { message } => message.clone()
+        .End => "end of input"
+    }
+}
+
+/// Something wrong with a template, and the line it's on.
+priv struct Slip { line: u64, message: str }
+
+priv struct Lexer {
+    source: str
+    at: u64
+    /// The line `counted` is on.
+    line: u64
+    counted: u64
+    spots: Vec<Spot>
+}
+
+/// Splits a template into tokens. The last one is `End` or `Bad`.
+priv fn tokenize(source: str) -> Vec<Spot> {
+    // One newline at the end of a template doesn't count.
+    let end = source.len()
+    if end > 0 && source.byte(end - 1) == '\n' { end -= 1 }
+    if end > 0 && source.byte(end - 1) == '\r' { end -= 1 }
+    let l = Lexer { source: source[0..end].clone(), at: 0, line: 1, counted: 0, spots: [] }
+    try { lex(mut l)? } catch { Slip { line, message } => l.spots.push(Spot { token: .Bad { message }, line }) }
+    let line = line_at(mut l, end)
+    l.spots.push(Spot { token: .End, line })
+    l.spots
+}
+
+/// The line that `at` is on. It only looks forward.
+priv fn line_at(mut l: Lexer, at: u64) -> u64 {
+    while l.counted < at {
+        if l.source.byte(l.counted) == '\n' { l.line += 1 }
+        l.counted += 1
+    }
+    l.line
+}
+
+priv fn byte_at(s: str, at: u64) -> u8 { if at < s.len() { s.byte(at) } else { 0 } }
+
+priv fn starts_at(s: str, at: u64, part: str) -> bool {
+    if at + part.len() > s.len() { return false }
+    for i in 0..part.len() { if s.byte(at + i) != part.byte(i) { return false } }
+    true
+}
+
+/// Moves past white space, newlines included.
+priv fn after_space(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(c.c) { return at }
+        at += c.len
+    }
+    at
+}
+
+/// Moves back past white space that ends at `to`.
+priv fn before_space(s: str, from: u64, to: u64) -> u64 {
+    let at = to
+    while at > from {
+        let start = std.text.char_start_before(s, at)
+        if !std.text.is_whitespace(std.text.decode_char(s, start).c) { return at }
+        at = start
+    }
+    at
+}
+
+priv fn trimmed(s: str) -> str {
+    let from = after_space(s, 0)
+    s[from..before_space(s, from, s.len())].clone()
+}
+
+priv fn add_token(mut l: Lexer, move token: Token, at: u64) {
+    let line = line_at(mut l, at)
+    l.spots.push(Spot { token, line })
+}
+
+priv fn slip(mut l: Lexer, at: u64, message: str) -> Slip { Slip { line: line_at(mut l, at), message: message.clone() } }
+
+/// Where the next `{{`, `{%` or `{#` is.
+priv fn next_tag(s: str, from: u64) -> Option<u64> {
+    let at = from
     while true {
-        let at = source.find_from("{", from) ?? break
-        let end = tag_end(source, at)
-        if end is .Some(stop) {
-            let contents = source[at + 2..stop - 2].clone().trim()
-            let kind: TokenKind = match source.byte(at + 1) {
-                37u8 => .Block
-                35u8 => .Comment
-                _ => .Variable
-            }
-            let is_tag = verbatim.is_empty() || (kind == .Block && contents == verbatim)
-            if is_tag {
-                if at > start { line = push_text(mut tokens, source[start..at].clone(), line) }
-                if kind == .Block {
-                    let opens = verbatim.is_empty() && (contents == "verbatim" || contents.starts_with("verbatim "))
-                    verbatim = if opens { "end$contents" } else { "" }
-                }
-                tokens.push(Token { kind, contents, line })
-                start = stop
-            }
-            from = stop
-        } else {
-            from = at + 1
-        }
-    }
-    if start < source.len() { let _ = push_text(mut tokens, source[start..source.len()].clone(), line) }
-    tokens
-}
-
-priv fn push_text(mut tokens: Vec<Token>, move contents: str, line: u64) -> u64 {
-    let after = line + std.text.count(contents, "\n")
-    tokens.push(Token { kind: .Text, contents, line })
-    after
-}
-
-/// Where the tag that opens at `at` stops, if a tag does open there.
-priv fn tag_end(source: str, at: u64) -> Option<u64> {
-    if at + 1 >= source.len() { return .None }
-    let closer = match source.byte(at + 1) {
-        37u8 => "%}"
-        123u8 => "}}"
-        35u8 => "#}"
-        _ => return .None
-    }
-    let end = source.find_from(closer, at + 2) ?? return .None
-    let newline = source.find_from("\n", at) ?? source.len()
-    if newline < end { .None } else { .Some(end + 2) }
-}
-
-/// Splits a tag's contents on spaces, keeping quoted text whole.
-priv fn split_contents(contents: str) -> Vec<str> {
-    let bits: Vec<str> = []
-    let at = skip_spaces(contents, 0)
-    while at < contents.len() {
-        let end = bit_end(contents, at)
-        bits.push(contents[at..end].clone())
-        at = skip_spaces(contents, end)
-    }
-    bits
-}
-
-priv fn skip_spaces(s: str, from: u64) -> u64 {
-    let at = from
-    while at < s.len() && std.text.is_ascii_space(s.byte(at)) { at = at + 1 }
-    at
-}
-
-priv fn bit_end(s: str, from: u64) -> u64 {
-    let at = from
-    while at < s.len() {
-        let b = s.byte(at)
-        if std.text.is_ascii_space(b) { return at }
-        if b == 34u8 || b == 39u8 {
-            // A quote that never closes is just a character.
-            at = quote_end(s, at) ?? at + 1
-        } else {
-            at = at + 1
-        }
-    }
-    at
-}
-
-/// Where the quoted text that starts at `from` stops, after its closing quote.
-priv fn quote_end(s: str, from: u64) -> Option<u64> {
-    let quote = s.byte(from)
-    let at = from + 1
-    while at < s.len() {
-        let b = s.byte(at)
-        if b == 92u8 { at = at + 2 } else if b == quote { return .Some(at + 1) } else { at = at + 1 }
+        at = s.find_from("{", at) ?? return .None
+        let b = byte_at(s, at + 1)
+        if b == '{' || b == '%' || b == '#' { return .Some(at) }
+        at += 1
     }
     .None
+}
+
+priv fn lex(mut l: Lexer) fails { Slip } {
+    let len = l.source.len()
+    // Whether the last tag ended in `-`, which takes the white space after it.
+    let trim = false
+    while l.at < len {
+        let from = if trim { after_space(l.source, l.at) } else { l.at }
+        trim = false
+        let open = next_tag(l.source, from)
+        let at = open ?? len
+        let control = byte_at(l.source, at + 2)
+        let to = if open.is_some() && control == '-' { before_space(l.source, from, at) } else { at }
+        if to > from {
+            let text: str = l.source[from..to].clone()
+            add_token(mut l, .Text { text }, from)
+        }
+        if open.is_none() { return }
+        let inside = at + if control == '-' || control == '+' { 3 } else { 2 }
+        let kind = byte_at(l.source, at + 1)
+        if kind == '#' {
+            let end = l.source.find_from("#}", inside) ?? fail slip(mut l, len, "unexpected end of comment")
+            trim = l.source.byte(end - 1) == '-'
+            l.at = end + 2
+        } else if kind == '%' {
+            if raw_tag(l.source, inside, "raw", false) is .Some(start) {
+                trim = lex_raw(mut l, start)?
+            } else {
+                add_token(mut l, .Open { block: true }, at)
+                l.at = inside
+                trim = lex_tag(mut l, true)?
+            }
+        } else {
+            add_token(mut l, .Open { block: false }, at)
+            l.at = inside
+            trim = lex_tag(mut l, false)?
+        }
+    }
+}
+
+@derive(Copy)
+priv struct RawTag { end: u64, trim: bool }
+
+/// Reads `raw %}` or `endraw %}`, if that's what is there.
+priv fn raw_tag(s: str, from: u64, name: str, control: bool) -> Option<RawTag> {
+    let at = from
+    if control && (byte_at(s, at) == '-' || byte_at(s, at) == '+') { at += 1 }
+    at = after_ascii_space(s, at)
+    if !starts_at(s, at, name) { return .None }
+    at = after_ascii_space(s, at + name.len())
+    let trim = byte_at(s, at) == '-'
+    if trim || byte_at(s, at) == '+' { at += 1 }
+    if starts_at(s, at, "%}") { .Some(RawTag { end: at + 2, trim }) } else { .None }
+}
+
+priv fn after_ascii_space(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() && std.text.is_ascii_space(s.byte(at)) { at += 1 }
+    at
+}
+
+/// Copies everything up to `{% endraw %}`. Says whether to take the white space after it.
+priv fn lex_raw(mut l: Lexer, start: RawTag) -> bool fails { Slip } {
+    let at = start.end
+    while true {
+        at = l.source.find_from("{%", at) ?? break
+        if raw_tag(l.source, at + 2, "endraw", true) is .Some(end) {
+            let from = if start.trim { after_space(l.source, start.end) } else { start.end }
+            if from > at { from = at }
+            let to = if byte_at(l.source, at + 2) == '-' { before_space(l.source, from, at) } else { at }
+            let text: str = l.source[from..to].clone()
+            add_token(mut l, .Text { text }, from)
+            l.at = end.end
+            return end.trim
+        }
+        at += 2
+    }
+    let len = l.source.len()
+    fail slip(mut l, len, "unexpected end of raw block")
+}
+
+/// Splits up the inside of a tag. Says whether to take the white space after it.
+priv fn lex_tag(mut l: Lexer, block: bool) -> bool fails { Slip } {
+    let closer = if block { "%}" } else { "}}" }
+    // How many brackets are open. A `}}` inside a map doesn't end the tag.
+    let depth: i64 = 0
+    while true {
+        l.at = after_space(l.source, l.at)
+        let at = l.at
+        if at >= l.source.len() { return false }
+        let b = l.source.byte(at)
+        if depth <= 0 {
+            let control = b == '-' || b == '+'
+            let end = if control { at + 1 } else { at }
+            if starts_at(l.source, end, closer) {
+                add_token(mut l, .Close { block }, at)
+                l.at = end + 2
+                return b == '-'
+            }
+        }
+        if b == '"' || b == '\'' {
+            lex_string(mut l, b)?
+        } else if std.text.is_ascii_digit(b) {
+            lex_number(mut l)?
+        } else if mark_at(l.source, at) is .Some(mark) {
+            if mark == "(" || mark == "[" || mark == "{" { depth += 1 }
+            if mark == ")" || mark == "]" || mark == "}" { depth -= 1 }
+            l.at = at + mark.len()
+            add_token(mut l, .Mark { mark }, at)
+        } else {
+            let end = name_end(l.source, at)
+            if end == at { fail slip(mut l, at, "unexpected character") }
+            let name: str = l.source[at..end].clone()
+            add_token(mut l, .Name { name }, at)
+            l.at = end
+        }
+    }
+    false
+}
+
+priv const MARKS: [str; 25] = [
+    "//", "**", "==", "!=", ">=", "<=", "+", "-", "*", "/", "%", ".", ",", ":", "~", "|", "=", ">", "<", "(", ")", "[", "]", "{", "}"
+]
+
+priv fn mark_at(s: str, at: u64) -> Option<str> {
+    for m in MARKS { if starts_at(s, at, m) { return .Some(m.clone()) } }
+    .None
+}
+
+/// Where the name that starts at `from` ends. The same place when none starts there.
+priv fn name_end(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        let letter = c.c == '_' || std.text.is_alphabetic(c.c) || (at > from && std.text.is_alphanumeric(c.c))
+        if !letter { return at }
+        at += c.len
+    }
+    at
+}
+
+@derive(Copy)
+priv struct Number { start: u64, end: u64, radix: u8, float: bool }
+
+/// Finds where the number at `from` ends, and what kind it is.
+priv fn find_number(s: str, from: u64) -> Number {
+    let radix: u8 = if s.byte(from) != '0' { 10 } else {
+        match byte_at(s, from + 1) {
+            120u8 | 88u8 => 16
+            111u8 | 79u8 => 8
+            98u8 | 66u8 => 2
+            _ => 10
+        }
+    }
+    let start = if radix == 10 { from } else { from + 2 }
+    // In `a.0.1`, the numbers are places, not `0.1`.
+    let place = from > 0 && s.byte(from - 1) == '.'
+    let at = start
+    let float = false
+    let exponent = false
+    while at < s.len() {
+        let b = s.byte(at)
+        let hex = radix == 16 && std.text.is_ascii_hexdigit(b)
+        if std.text.is_ascii_digit(b) || b == '_' || hex {
+            at += 1
+        } else if radix == 10 && b == '.' && !float && !place {
+            let after = byte_at(s, at + 1)
+            let sign = byte_at(s, at + 2)
+            let power = (after == 'e' || after == 'E') && (sign == '+' || sign == '-' || std.text.is_ascii_digit(sign))
+            if !power && name_end(s, at + 1) > at + 1 { break }
+            float = true
+            at += 1
+        } else if radix == 10 && (b == 'e' || b == 'E') && !exponent {
+            float = true
+            exponent = true
+            at += 1
+            if byte_at(s, at) == '+' || byte_at(s, at) == '-' { at += 1 }
+        } else {
+            break
+        }
+    }
+    Number { start, end: at, radix, float }
+}
+
+priv fn lex_number(mut l: Lexer) fails { Slip } {
+    let from = l.at
+    let n = find_number(l.source, from)
+    l.at = n.end
+    let written: str = l.source[n.start..n.end].clone()
+    if written.ends_with("_") { fail slip(mut l, from, "'_' may not occur at end of number") }
+    let digits = written.replace("_", "")
+    if n.float {
+        let value = std.num.parse_f64(digits) ?? fail slip(mut l, from, "invalid float")
+        add_token(mut l, .Float { value }, from)
+    } else {
+        let value = std.num.parse_i64_radix(digits, n.radix) ?? fail slip(mut l, from, "invalid integer (too large)")
+        add_token(mut l, .Int { value }, from)
+    }
+}
+
+priv fn lex_string(mut l: Lexer, quote: u8) fails { Slip } {
+    let from = l.at
+    let at = from + 1
+    let escapes = false
+    while at < l.source.len() && l.source.byte(at) != quote {
+        if l.source.byte(at) == '\\' { escapes = true; at += 1 }
+        at += 1
+    }
+    let len = l.source.len()
+    if at >= len { fail slip(mut l, len, "unexpected end of string") }
+    let inside: str = l.source[from + 1..at].clone()
+    let value = if escapes { unescape(inside) ?? fail slip(mut l, from, "bad string escape") } else { inside }
+    add_token(mut l, .Str { value }, from)
+    l.at = at + 1
+}
+
+/// Reads `\n`, `\x41`, `\101`, `\u0041` and the rest. `None` when one is cut short.
+priv fn unescape(s: str) -> Option<str> {
+    let out = ""
+    // The first half of a character that takes two `\u`.
+    let half: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        at += c.len
+        if c.c != '\\' {
+            if half != 0 { return .None }
+            out.push(std.text.from_scalar(c.c))
+            continue
+        }
+        if at >= s.len() { return .None }
+        let e = std.text.decode_char(s, at)
+        at += e.len
+        if e.c == 'u' {
+            if at + 4 > s.len() || !s.is_char_boundary(at + 4) { return .None }
+            let unit = std.num.parse_u64_radix(s[at..at + 4], 16) ?? return .None
+            at += 4
+            let is_half = unit >= 0xD800 && unit <= 0xDFFF
+            if half == 0 {
+                if is_half { half = unit } else { out.push(std.text.from_scalar(unit.to_u32())) }
+            } else {
+                if !(half <= 0xDBFF && unit >= 0xDC00 && unit <= 0xDFFF) { return .None }
+                out.push(std.text.from_scalar((0x10000 + (half - 0xD800) * 1024 + (unit - 0xDC00)).to_u32()))
+                half = 0
+            }
+            continue
+        }
+        if half != 0 { return .None }
+        if e.c == 'x' {
+            if at + 2 > s.len() || !s.is_char_boundary(at + 2) { return .None }
+            let n = std.num.parse_u64_radix(s[at..at + 2], 16) ?? return .None
+            out.push(std.text.from_scalar(n.to_u32()))
+            at += 2
+        } else if e.c >= '0' && e.c <= '7' {
+            let n: u32 = e.c - '0'
+            let more: u64 = 0
+            while more < 2 && byte_at(s, at) >= '0' && byte_at(s, at) <= '7' {
+                n = n * 8 + (s.byte(at) - '0').to_u32()
+                at += 1
+                more += 1
+            }
+            if n > 255 { return .None }
+            out.push(std.text.from_scalar(n))
+        } else {
+            out.push(match std.text.from_scalar(e.c) {
+                "b" => "\u{8}"
+                "f" => "\u{c}"
+                "n" => "\n"
+                "r" => "\r"
+                "t" => "\t"
+                "\"" => "\""
+                "\\" => "\\"
+                "/" => "/"
+                "'" => "'"
+                other => "\\$other"
+            })
+        }
+    }
+    if half != 0 { .None } else { .Some(out) }
 }

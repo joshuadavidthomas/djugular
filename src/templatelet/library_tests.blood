@@ -3,28 +3,25 @@ namespace templatelet
 // What `cases/` can't say: structs, dates, folders, options and libraries.
 
 @derive(Context)
-struct Author { name: str }
+struct Counselor { name: str }
 
 @derive(Context)
-struct Post { title: str, author: Author, tags: Vec<str>, subtitle: Option<str> = .None, body: Safe, posted: std.time.Timestamp }
-
-priv fn show(source: str, context: Value) -> str fails { Error } {
-    provide { Memory([("t", source.clone())]) } { render("t", context)? }
-}
+struct Incident { title: str, reporter: Counselor, weapons: Vec<str>, explanation: Option<str> = .None, report: Safe, at: std.time.Timestamp }
 
 priv fn nothing() -> Value { .Map { entries: [] } }
 
-/// The error a template gives.
-priv fn error(source: str) -> str { try { show(source, nothing())? } catch { e => shown(e) } }
+priv fn show(source: str, context: Value) -> str {
+    provide { Memory([("t", source.clone())]) } { try { render("t", context)? } catch { e => shown(e) } }
+}
 
 test "a struct is a context" {
-    let post = Post {
-        title: "Hi <you>", author: Author { name: "Ada" }, tags: ["a", "b"]
-        body: Safe { html: "<p>" }, posted: std.time.Timestamp { ns: 1798016700000000000 }
+    let incident = Incident {
+        title: "Blood in the <boathouse>", reporter: Counselor { name: "Robin" }, weapons: ["paddle", "rope"]
+        report: Safe { html: "<p>" }, at: std.time.Timestamp { ns: 1798016700000000000 }
     }
-    let source = "{{ title }} {{ author.name }} {{ tags.1 }} {{ subtitle }} {{ body }} {{ posted }}"
+    let source = "{{ title }} {{ reporter.name }} {{ weapons[1] }} {{ explanation }} {{ report }} {{ at }} {{ at|date('j F Y') }}"
     provide { Memory([("t", source)]) } {
-        assert render("t", post)? == "Hi &lt;you&gt; Ada b None <p> Dec. 23, 2026, 9:05 a.m."
+        assert render("t", incident)? == "Blood in the &lt;boathouse&gt; Robin rope None <p> Dec. 23, 2026, 9:05 a.m. 23 December 2026"
     }
 }
 
@@ -39,41 +36,72 @@ test "dates print as in Django" {
     for e in expected { assert Value.Time { value: std.time.Timestamp { ns: e.0 * 1000000000 } }.to_text() == e.1 }
 }
 
-test "lists and maps print as JSON" {
-    let list = Value.List { items: [text("a\"b"), .Int { value: 1 }, .Null] }
-    assert list.to_text() == "[\"a\\\"b\", 1, None]"
-    assert Value.Map { entries: [entry("a", list)] }.to_text() == "{\"a\": [\"a\\\"b\", 1, None]}"
+test "timesince counts from the clock" {
+    let at = std.time.Timestamp { ns: NEW_YEAR - 90061 * 1000000000 }
+    assert show("{{ at|timesince }}|{{ at|timeuntil }}|{{ at|timesince(at) }}", .Map { entries: [entry("at", at)] }) == "1\u{a0}day, 1\u{a0}hour|0\u{a0}minutes|0\u{a0}minutes"
 }
 
-test "errors Django words differently" {
-    assert error("{% block a %}\n{{ block.super }}{% endblock %}") == "t:2: {{ block.super }} is used in a template that doesn't extend another."
-    assert error("{% load nope %}") == "t:1: 'nope' is not a registered tag library."
-    assert error("{% load a from nope %}") == "t:1: 'nope' is not a registered tag library."
-    assert error("{% block a %}{% extends 'b' %}{% endblock %}") == "t:1: {% extends 'b' %} must be the first tag in 't'."
-    assert error("{{ a|default:gone.x }}") == "no variable: gone.x"
-    assert error("{% for a, b in 'xyz' %}{% endfor %}") == "t:1: Need 2 values to unpack in for loop; got 1."
-    assert error("{% for a in 5 %}{% endfor %}") == "t:1: '5' can't be looped over: it's 5."
-    assert error("{% include 't' %}") == "t:1: Templates include each other more than 100 deep."
+test "a block by itself" {
+    let base = "<{% block a %}base{% endblock %}{% block b %}{{ n }}{% endblock %}>"
+    provide { Memory([("base", base), ("page", "{% extends 'base' %}{% set n = 1 %}{% block a %}({{ super() }}){% endblock %}")]) } {
+        assert render("page", nothing())? == "<(base)1>"
+        assert render("page#a", nothing())? == "(base)"
+        assert (try { render("page#gone", nothing())? } catch { e => shown(e) }) == "page:1: block 'gone' not found"
+    }
 }
 
-priv fn shout(value: Value, args: Args) -> Value {
+test "errors say where they are" {
+    assert show("{% if x %}\n{% endfor %}", nothing()).starts_with("t:2: ")
+    assert show("\n{{ x.y }}", nothing()) == "t:2: `x` is undefined"
+    assert show("{{ x|gone }}", nothing()) == "t:1: filter gone is unknown"
+    assert show("{{ x is gone }}", nothing()) == "t:1: test gone is unknown"
+    assert show("{{ gone() }}", nothing()) == "t:1: gone is unknown"
+    assert show("{{ 1|upper(2) }}", nothing()) == "t:1: too many arguments for upper"
+    assert show("{% include 'gone' %}", nothing()) == "no template: gone"
+    // A macro's error is where the macro is.
+    provide { Memory([("m", "{% macro f(x) %}\n{{ x.a.b }}{% endmacro %}"), ("t", "{% from 'm' import f %}\n\n{{ f({}) }}")]) } {
+        assert (try { render("t", nothing())? } catch { e => shown(e) }) == "m:2: `x.a` is undefined"
+    }
+}
+
+test "nothing a template says can take the program down" {
+    for source in [
+        "{{ 'x' * 999999999999 }}", "{{ [1] * 999999999999 }}", "{{ range(999999999) }}", "{{ 1 // 0 }}", "{{ 9223372036854775807 + 1 }}"
+        "{{ 1|round(-999999999999) }}{{ 2 ** 999 }}", "{{ 'a'|center(999999999999) }}{{ gone.x }}", "{{ [1]|slice(999999999999) }}"
+        "{{ '%99999999999d'|format(1) }}", "{% macro f() %}{{ f() }}{% endmacro %}{{ f() }}", "{% include 't' %}"
+        "{% set ns = namespace() %}{% set ns.a = ns %}{{ ns }}{{ gone.x }}"
+    ] {
+        let got = show(source, nothing())
+        assert got.starts_with("t:1: ")
+    }
+    let deep = "{{ ${std.text.repeat("(", 5000)}1${std.text.repeat(")", 5000)} }}"
+    assert show(deep, nothing()).starts_with("t:1: ")
+    assert show("{{ ${std.text.repeat("[", 5000)}", nothing()).starts_with("t:1: ")
+    assert show(std.text.repeat("{% if 1 %}", 5000), nothing()).starts_with("t:1: ")
+}
+
+priv fn scream(value: Value, args: Args) -> Value {
     let end = match args.get(0, "end") { .Some(a) => a.to_text(), .None => "!" }
     .Str { value: "${value.to_text()}$end" }
 }
-priv fn upper_twice(value: Value, args: Args) -> Value { let _ = args; .Str { value: "${value.to_text()}${value.to_text()}" } }
+priv fn twice(value: Value, _args: Args) -> Value { .Str { value: "${value.to_text()}${value.to_text()}" } }
 priv fn greeting(args: Args) -> Value { .Str { value: "Hello, ${(args.get(0, "name") ?? text("you")).to_text()}" } }
-priv fn rule(args: Args) -> Value { let _ = args; .Safe { value: "<hr>" } }
+priv fn rule(_args: Args) -> Value { .Safe { value: "<hr>" } }
+priv fn missing(value: Value, _args: Args) -> bool { value.to_text() == "Robin" }
 
 priv fn extras() -> Library {
     let library = Library.new()
-    library.add_filter("shout", shout)
+    library.add_filter("scream", scream)
     library.add_function("greeting", greeting)
     library.add_function("rule", rule)
+    library.add_test("missing", missing)
     library
 }
-priv fn other() -> Library {
+priv fn others() -> Library {
     let library = Library.new()
-    library.add_filter("upper", upper_twice)
+    library.add_filter("upper", twice)
+    library.add_filter("scream", twice)
+    library.add_test("odd", missing)
     library
 }
 
@@ -82,85 +110,49 @@ test "libraries, folders and options" {
         let folder = std.r#test.TempDir.with_prefix("templatelet")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let dir: str = std.r#test.TempDir.path(folder)
-        std.sys.Fs.make_dir_all("$dir/one/blog")?
+        std.sys.Fs.make_dir_all("$dir/one/camp")?
         std.sys.Fs.make_dir_all("$dir/two")?
         std.sys.write_text("$dir/secret.html", "secret")?
         std.sys.write_text("$dir/one/a.html", "one")?
         std.sys.write_text("$dir/two/a.html", "two")?
-        std.sys.write_text("$dir/two/b.html", "{% extends 'base.html' %}{% block a %}{% include './a.html' %}{% endblock %}")?
+        std.sys.write_text("$dir/two/b.html", "{% extends 'base.html' %}{% block a %}{% include 'a.html' %}{% endblock %}")?
         std.sys.write_text("$dir/two/base.html", "<{% block a %}{% endblock %}>")?
-        std.sys.write_text("$dir/one/blog/tags.html", "{% load extras %}{{ n|shout:'?' }}{{ n|shout }}{% greeting n %}{% greeting %}{% rule %}{% greeting n as g %}[{{ g }}]{{ gone }}")?
-        std.sys.write_text("$dir/one/blog/some.html", "{% load shout from extras %}{{ 'a'|shout }}{% rule %}")?
-        std.sys.write_text("$dir/one/blog/none.html", "{% load loud from extras %}")?
-        std.sys.write_text("$dir/one/blog/over.html", "{{ 'a'|upper }}{% load other %}{{ 'a'|upper }}")?
-        std.sys.write_text("$dir/one/blog/scope.html", "{% with x=1 %}{% load extras %}{% greeting x as g %}{{ g }}{% endwith %}[{{ g }}]")?
-        std.sys.write_text("$dir/one/invalid.html", "{{ gone }}|{{ gone|upper }}|{{ gone|default:'x' }}|{% if gone %}a{% else %}b{% endif %}|{% for x in gone %}{{ x }}{% endfor %}|{% with a=gone %}{{ a }}{% endwith %}")?
+        std.sys.write_text("$dir/one/camp/index.html", "{{ n|scream('?') }}{{ n|scream(end='.') }}{{ greeting(n) }}{{ greeting() }}{{ rule() }}{{ 'Robin' is missing }}{{ [n]|map('scream')|join }}{{ ['Robin', 'Casey']|select('missing')|join }}{% set g = greeting %}{{ g('me') }}")?
+        std.sys.write_text("$dir/one/camp/over.html", "{{ 'a'|upper }}{{ 'b'|scream }}{{ 3 is odd }}{{ 'Robin' is odd }}")?
+        std.sys.write_text("$dir/one/gone.html", "{{ gone }}|{{ gone|upper }}|{{ gone|default('x') }}|{% if gone %}a{% else %}b{% endif %}|{% for x in gone %}{{ x }}{% endfor %}|{{ gone is defined }}")?
+        std.sys.write_text("$dir/one/fine.html", "{{ gone|default('x') }}{{ gone is defined }}")?
 
         provide { Dir("$dir/one") } {
             assert render("a.html", nothing())? == "one"
-            assert render("invalid.html", nothing())? == "||x|b||"
-            for name in ["../secret.html", "$dir/secret.html", "blog/../../secret.html", "gone.html", ""] {
+            assert render("./camp/../a.html", nothing())? == "one"
+            assert render("gone.html", nothing())? == "||x|b||False"
+            for name in ["../secret.html", "$dir/secret.html", "camp/../../secret.html", "none.html", ""] {
                 assert (try { render(name, nothing())? } catch { e => shown(e) }) == "no template: $name"
             }
-            assert (try { render("blog", nothing())? } catch { Error.Unreadable { name, .. } => "can't read $name", e => shown(e) }) == "can't read blog"
+            assert (try { render("camp", nothing())? } catch { Error.Unreadable { name, .. } => "can't read $name", e => shown(e) }) == "can't read camp"
         }
-        provide { Engine(Options { dirs: ["$dir/one", "$dir/two"], libraries: [extras(), other()] }) } {
+        provide { Engine(Options { dirs: ["$dir/one", "$dir/two"], libraries: [extras()] }) } {
             let context = Value.Map { entries: [entry("n", "<b>")] }
-            assert render("a.html", nothing())? == "one"
             assert render("b.html", nothing())? == "<one>"
-            assert render("blog/tags.html", context)? == "&lt;b&gt;?&lt;b&gt;!Hello, &lt;b&gt;Hello, you<hr>[Hello, &lt;b&gt;]"
-            assert (try { render("blog/some.html", nothing())? } catch { e => shown(e) }) == "blog/some.html:1: Invalid block tag on line 1: 'rule'. Did you forget to register or load this tag?"
-            assert (try { render("blog/none.html", nothing())? } catch { e => shown(e) }) == "blog/none.html:1: 'loud' is not a valid tag or filter in tag library 'extras'"
-            assert render("blog/over.html", nothing())? == "Aaa"
-            assert render("blog/scope.html", nothing())? == "Hello, 1[]"
-            assert render("invalid.html", nothing())? == "||x|b||"
+            assert render("camp/index.html", context)? == "&lt;b&gt;?&lt;b&gt;.Hello, &lt;b&gt;Hello, you<hr>True&lt;b&gt;!RobinHello, me"
+            assert render("camp/over.html", nothing())? == "Ab!TrueFalse"
         }
+        // The last library wins, and wins over what's built in.
+        provide { Engine(Options { dirs: ["$dir/one"], libraries: [extras(), others()] }) } { assert render("camp/over.html", nothing())? == "aabbFalseTrue" }
         provide { Engine(Options { dirs: ["$dir/one"], strict: true }) } {
-            assert (try { render("invalid.html", nothing())? } catch { Error.VariableDoesNotExist { name } => name, e => shown(e) }) == "gone"
+            assert (try { render("gone.html", nothing())? } catch { e => shown(e) }) == "gone.html:1: `gone` is undefined"
+            assert render("fine.html", nothing())? == "xFalse"
+        }
+        // Without `debug`, a template is read once.
+        provide { Engine(Options { dirs: ["$dir/one"] }) } {
+            assert render("a.html", nothing())? == "one"
+            std.sys.write_text("$dir/one/a.html", "changed")?
+            assert render("a.html", nothing())? == "one"
+        }
+        provide { Engine(Options { dirs: ["$dir/one"], debug: true }) } {
+            assert render("a.html", nothing())? == "changed"
+            std.sys.write_text("$dir/one/a.html", "again")?
+            assert render("a.html", nothing())? == "again"
         }
     }
-}
-
-test "how long a name set with `as` lasts" {
-    // What Django 6.1.4 renders for each.
-    let cases: Vec<(str, str)> = [
-        ("{% if 1 %}{% greeting 1 as g %}{% endif %}[{{ g }}]", "[Hello, 1]")
-        ("{% autoescape off %}{% greeting 1 as g %}{% endautoescape %}[{{ g }}]", "[Hello, 1]")
-        ("{% for x in l %}[{{ g }}]{% greeting x as g %}{% endfor %}[{{ g }}]", "[][Hello, 1][]")
-        ("{% for x, y in p %}[{{ g }}]{% greeting x as g %}{% endfor %}[{{ g }}]", "[][][]")
-        ("{% for x in l %}{% greeting x as x %}{{ x }};{% endfor %}", "Hello, 1;Hello, 2;")
-        ("{% greeting 0 as g %}{% for x in l %}{{ g }};{% if x == 1 %}{% greeting x as g %}{% endif %}{% endfor %}{{ g }}", "Hello, 0;Hello, 1;Hello, 0")
-        ("{% with g=1 %}{% greeting 2 as g %}{{ g }}{% endwith %}[{{ g }}]", "Hello, 2[]")
-        ("{% greeting 0 as g %}{% include 'inc' %}[{{ g }}]", "Hello, 0Hello, i[Hello, 0]")
-        ("{% block a %}{% greeting 1 as g %}{{ g }}{% endblock %}[{{ g }}]", "Hello, 1[]")
-        ("{% greeting 1 as l %}{{ l }}", "Hello, 1")
-    ]
-    let pairs = Value.List { items: [
-        .List { items: [.Int { value: 1 }, .Int { value: 2 }] }
-        .List { items: [.Int { value: 3 }, .Int { value: 4 }] }
-    ] }
-    let list: Vec<i64> = [1, 2]
-    let context = Value.Map { entries: [entry("l", list), entry("p", pairs)] }
-    for c in cases {
-        provide { Scoped(c.0.clone(), extras()) } { assert render("t", context)? == c.1 }
-    }
-    provide { Scoped("", extras()) } { assert render("ext", context)? == "Hello, bHello, cHello, b" }
-}
-
-/// Templates from memory, with a library.
-priv layer Scoped(source: str, move library: Library): Templates {
-    fn source(name: str) -> str fails { Error } {
-        match name {
-            "t" => "{% load extras %}$source"
-            "base" => "{% load extras %}{% greeting 'b' as g %}{% block a %}{{ g }}{% endblock %}{{ g }}"
-            "inc" => "{% load extras %}{{ g }}{% greeting 'i' as g %}{{ g }}"
-            "ext" => "{% extends 'base' %}{% load extras %}{% block a %}{{ g }}{% greeting 'c' as g %}{{ block.super }}{% endblock %}"
-            _ => fail Error.TemplateDoesNotExist { name: name.clone() }
-        }
-    }
-    fn library(name: str) -> Option<Names> { if name == "extras" { .Some(library.names()) } else { .None } }
-    fn run_filter(from: str, name: str, value: Value, args: Args) -> Value { let _ = from; library.run_filter(name, value, args) }
-    fn run_function(from: str, name: str, args: Args) -> Value { let _ = from; library.run_function(name, args) }
-    fn string_if_invalid() -> str { "" }
-    fn strict() -> bool { false }
 }

@@ -1,0 +1,192 @@
+namespace templatelet
+
+/// One `%` in the text that `format` fills in, such as `%-8.2f`.
+priv struct Spec { left: bool, plus: bool, space: bool, other: bool, zeros: bool, width: u64, precision: Option<u64>, kind: u8 }
+
+/// `"%s in %d cabins"|format(name, count)`
+priv fn printf(v: Value, s: str, args: Args, strict: bool) -> Value fails { Problem } {
+    let safe = v is .Safe { .. }
+    let out = ""
+    let at: u64 = 0
+    let next: u64 = 0
+    while at < s.len() {
+        let start = std.text.find_from(s, "%", at) ?? s.len()
+        out.push(s[at..start])
+        if start == s.len() { break }
+        at = start + 1
+        if std.text.matches_at(s, at, "%") { out.push("%"); at += 1; continue }
+        let key: Option<str> = .None
+        if std.text.matches_at(s, at, "(") {
+            let end = std.text.find_from(s, ")", at) ?? fail problem("missing ')' in format spec at offset $start")
+            key = .Some(s[at + 1..end].clone())
+            at = end + 1
+        }
+        let spec = read_spec(s, mut at, start)?
+        let arg: Option<Value> = if key is .Some(k) { named_value(args, k)? } else {
+            next += 1
+            if next <= args.list.len() { .Some(args.list[next - 1].clone()) } else if next == 1 && !args.named.is_empty() { .Some(.Map { entries: args.named.clone() }) } else { .None }
+        }
+        let value = arg ?? fail problem("missing an argument for format spec at offset '$start'")
+        check_defined(value, strict)?
+        if safe && !(value is .Bool { .. } | .Int { .. } | .Float { .. }) { value = .Str { value: escaped(value) } }
+        out.push(fill_in(value, spec, start)?)
+    }
+    alike(v, out)
+}
+
+/// `%(name)s` takes a named argument, or what's in the only one when that's a map.
+priv fn named_value(args: Args, key: str) -> Option<Value> fails { Problem } {
+    if args.list.is_empty() {
+        for e in args.named { if e.key == key { return .Some(e.value.clone()) } }
+        return .None
+    }
+    if !(args.list[0] is .Map { .. }) { fail problem("format argument must be a mapping") }
+    item_at(args.list[0], text(key))
+}
+
+priv fn read_spec(s: str, mut at: u64, start: u64) -> Spec fails { Problem } {
+    let spec = Spec { left: false, plus: false, space: false, other: false, zeros: false, width: 0, precision: .None, kind: 's' }
+    while at < s.len() {
+        match std.text.byte(s, at) {
+            '-' => spec.left = true
+            '+' => spec.plus = true
+            ' ' => spec.space = true
+            '#' => spec.other = true
+            '0' => spec.zeros = true
+            _ => break
+        }
+        at += 1
+    }
+    spec.width = read_digits(s, mut at)?
+    if at < s.len() && std.text.byte(s, at) == '.' {
+        at += 1
+        spec.precision = .Some(read_digits(s, mut at)?)
+    }
+    if at < s.len() { let b = std.text.byte(s, at); if b == 'h' || b == 'l' || b == 'L' { at += 1 } }
+    if at >= s.len() || !"sdiuoxXeEfFgGc".contains(std.text.from_scalar(std.text.byte(s, at).to_u32())) { fail problem("invalid format spec at offset $start") }
+    spec.kind = std.text.byte(s, at)
+    at += 1
+    spec
+}
+
+priv fn read_digits(s: str, mut at: u64) -> u64 fails { Problem } {
+    let n: u64 = 0
+    while at < s.len() && std.text.is_ascii_digit(std.text.byte(s, at)) {
+        n = n * 10 + (std.text.byte(s, at) - '0').to_u64()
+        if n > 10000 { fail problem("format width is too large") }
+        at += 1
+    }
+    n
+}
+
+priv fn fill_in(v: Value, spec: Spec, start: u64) -> str fails { Problem } {
+    if spec.kind == 's' {
+        let s = if v is .Float { value } { float_text(value) } else { v.to_text() }
+        if spec.precision is .Some(n) { if !(v is .Int { .. } | .Bool { .. }) { s = first_chars(s, n) } }
+        return padded(s, spec)
+    }
+    if spec.kind == 'c' {
+        if v is .Int { value } {
+            if value < 0 || value > 0x10ffff || (value >= 0xd800 && value < 0xe000) { fail problem("character format ('c') arg not in range(0x110000)") }
+            return padded(std.text.from_scalar(value.to_u32()), spec)
+        }
+        let s = string(v) ?? ""
+        if char_count(s) != 1 { fail problem("character format ('c') requires integer or char") }
+        return padded(s, spec)
+    }
+    let letter = std.text.from_scalar(spec.kind.to_u32())
+    let upper = std.text.is_ascii_upper(spec.kind)
+    let negative = false
+    let prefix = ""
+    let digits = ""
+    match spec.kind {
+        'd' | 'i' | 'u' | 'o' | 'x' | 'X' => {
+            if v is .Float { .. } || whole(v).is_none() { fail problem("invalid format spec at offset $start; '${kind_of(v)}' cannot be formatted with '%$letter'") }
+            let n = whole(v) ?? 0
+            negative = n < 0
+            let size = std.i64.unsigned_abs(n)
+            digits = match spec.kind {
+                'o' => in_eights(size)
+                'x' => std.text.fmt_hex_u64(size, 1)
+                'X' => std.text.fmt_hex_u64_upper(size, 1)
+                _ => "$size"
+            }
+            if spec.other { prefix = match spec.kind { 'o' => "0o", 'x' => "0x", 'X' => "0X", _ => "" } }
+        }
+        _ => {
+            let x = number(v) ?? fail problem("invalid format spec at offset $start; '${kind_of(v)}' cannot be formatted with '%$letter'")
+            negative = std.f64.copysign(1.0, x) < 0.0 && !std.f64.is_nan(x)
+            digits = float_digits(x.abs(), std.text.ascii_lower(spec.kind), spec)
+            if upper { digits = std.text.ascii_upper_str(digits) }
+        }
+    }
+    let sign = if negative { "-" } else if spec.plus { "+" } else if spec.space { " " } else { "" }
+    if v is .Float { value } { if std.f64.is_nan(value) { sign = "" } }
+    let size = sign.len() + prefix.len() + digits.len()
+    if spec.zeros && !spec.left && size < spec.width { return "$sign$prefix${std.text.repeat("0", spec.width - size)}$digits" }
+    padded("$sign$prefix$digits", spec)
+}
+
+priv fn padded(s: str, spec: Spec) -> str {
+    let size = char_count(s)
+    if size >= spec.width { return s.clone() }
+    let spaces = std.text.repeat(" ", spec.width - size)
+    if spec.left { "$s$spaces" } else { "$spaces$s" }
+}
+
+priv fn in_eights(n: u64) -> str {
+    if n == 0 { return "0" }
+    let out = ""
+    let left = n
+    while left > 0 { out = "${left % 8}$out"; left = left / 8 }
+    out
+}
+
+/// A float as Python's `str` writes it: `1e+16`, `nan`.
+priv fn float_text(x: f64) -> str {
+    if std.f64.is_nan(x) { return "nan" }
+    let s = "$x"
+    let at = s.find("e") ?? return s
+    "${s[0..at]}${power_text(std.num.parse_i64(s[at + 1..s.len()].clone().replace("+", "")) ?? 0)}"
+}
+
+/// `e+07`: always a sign, and at least two digits.
+priv fn power_text(n: i64) -> str {
+    let size = std.i64.unsigned_abs(n)
+    "e${if n < 0 { "-" } else { "+" }}${if size < 10 { "0" } else { "" }}$size"
+}
+
+priv fn float_digits(x: f64, kind: u8, spec: Spec) -> str {
+    if std.f64.is_nan(x) { return "nan" }
+    if std.f64.is_infinite(x) { return "inf" }
+    let precision = spec.precision ?? 6
+    // `#` keeps the point even when nothing follows it.
+    let point = if spec.other && precision == 0 { "." } else { "" }
+    if kind == 'f' { return "${std.text.fmt_f64_fixed_ties_even(x, precision)}$point" }
+    if kind == 'e' {
+        let parts = by_powers(x, precision)
+        return "${parts.0}$point${power_text(parts.1)}"
+    }
+    let digits = std.num.max(precision, 1)
+    let parts = by_powers(x, digits - 1)
+    if parts.1 >= -4 && parts.1 < digits.to_i64() {
+        let fixed = std.text.fmt_f64_fixed_ties_even(x, (digits.to_i64() - 1 - parts.1).to_u64())
+        return if spec.other { fixed } else { without_zeros(fixed) }
+    }
+    "${if spec.other { parts.0 } else { without_zeros(parts.0) }}${power_text(parts.1)}"
+}
+
+/// `1234.5` as `1.2345` and 3.
+priv fn by_powers(x: f64, decimals: u64) -> (str, i64) {
+    let s = std.text.fmt_f64_sci(x, decimals)
+    let at = s.find("e") ?? return (s, 0)
+    (s[0..at].clone(), std.num.parse_i64(s[at + 1..s.len()].clone().replace("+", "")) ?? 0)
+}
+
+priv fn without_zeros(s: str) -> str {
+    if !s.contains(".") { return s.clone() }
+    let end = s.len()
+    while end > 0 && std.text.byte(s, end - 1) == '0' { end -= 1 }
+    if end > 0 && std.text.byte(s, end - 1) == '.' { end -= 1 }
+    s[0..end].clone()
+}

@@ -1,0 +1,508 @@
+namespace templatelet
+
+priv const FILTERS: [str; 70] = [
+    "abs", "attr", "batch", "bool", "capitalize", "center", "chain", "count", "d", "default", "dictsort", "e", "escape"
+    "filesizeformat", "first", "float", "forceescape", "format", "groupby", "indent", "int", "items", "join", "last"
+    "length", "lines", "list", "lower", "map", "max", "min", "pprint", "reject", "rejectattr", "replace", "reverse"
+    "round", "safe", "select", "selectattr", "slice", "sort", "split", "string", "striptags", "sum", "title", "tojson"
+    "trim", "truncate", "unique", "upper", "urlencode", "urlize", "wordcount", "wordwrap", "xmlattr", "zip"
+    // Django's.
+    "date", "floatformat", "json_script", "linebreaks", "linebreaksbr", "pluralize", "slugify", "time", "timesince"
+    "timeuntil", "truncatewords", "yesno"
+]
+
+/// `value|name(args)`. A library's filter comes before a built-in one.
+priv fn filter(run: Run, name: str, value: Value, args: Args) -> Value needs { Templates } fails { Problem } {
+    let given = settle_args(run, args)
+    if has_handle(value) { return filter_plain(run, name, settle(run, value, true, 0), given)? }
+    filter_plain(run, name, value, given)?
+}
+
+priv fn filter_plain(run: Run, name: str, v: Value, args: Args) -> Value needs { Templates } fails { Problem } {
+    if Templates.has(.Filter, name) { return Templates.run_filter(name, v, args) }
+    if !one_of(FILTERS, name) { fail problem("filter $name is unknown") }
+    match name {
+        // These are for variables that may not be there.
+        "default" | "d" => return default_to(v, args, run.strict)?
+        "map" => return map_items(run, v, args)?
+        "select" | "reject" | "selectattr" | "rejectattr" => return pick(run, name, v, args)?
+        _ => check_defined(v, run.strict)?
+    }
+    match name {
+        "date" | "time" | "timesince" | "timeuntil" => return time_filter(name, v, args)?
+        "floatformat" | "json_script" | "linebreaks" | "linebreaksbr" | "pluralize" | "slugify" | "truncatewords" | "yesno" => return django_filter(name, v, args, run.autoescape)?
+        "abs" | "filesizeformat" | "float" | "int" | "round" | "sum" => return number_filter(name, v, args)?
+        "batch" | "chain" | "dictsort" | "first" | "groupby" | "items" | "last" | "length" | "count" | "list" | "max" | "min" | "reverse" | "slice" | "sort" | "unique" | "zip" => return list_filter(name, v, args)?
+        _ => {}
+    }
+    text_filter(name, v, args, run.autoescape, run.strict)?
+}
+
+// ── Arguments ───────────────────────────────────────────────────────────────
+
+/// Checks what was passed to something that takes at most `most` arguments by place, and only `names` by name.
+priv fn check_args(what: str, args: Args, most: u64, names: [str]) fails { Problem } {
+    if args.list.len() > most { fail problem("too many arguments for $what") }
+    for n in args.named { if !one_of(names, n.key) { fail problem("unknown keyword argument '${n.key}'") } }
+}
+
+/// The argument in a place or by a name. `none` is the same as leaving it out.
+priv fn given(args: Args, at: u64, name: str) -> Option<Value> {
+    let v = args.get(at, name) ?? return .None
+    if v is .Null | .Undefined { .. } { .None } else { .Some(v) }
+}
+
+priv fn needed(args: Args, at: u64, name: str) -> Value fails { Problem } { args.get(at, name) ?? fail problem("missing argument '$name'") }
+
+priv fn whole_given(args: Args, at: u64, name: str, otherwise: i64) -> i64 fails { Problem } {
+    let v = given(args, at, name) ?? return otherwise
+    whole(v) ?? fail problem("'$name' takes a whole number, not ${kind_of(v)}")
+}
+
+/// A number that can't be less than 0.
+priv fn count_given(args: Args, at: u64, name: str, otherwise: u64) -> u64 fails { Problem } {
+    let n = whole_given(args, at, name, otherwise.to_i64())?
+    if n < 0 { fail problem("'$name' can't be negative") }
+    n.to_u64()
+}
+
+priv fn flag_given(args: Args, at: u64, name: str, otherwise: bool) -> bool { if given(args, at, name) is .Some(v) { v.is_true() } else { otherwise } }
+
+priv fn text_given(args: Args, at: u64, name: str, otherwise: str) -> str { if given(args, at, name) is .Some(v) { v.to_text() } else { otherwise.clone() } }
+
+/// Text that's safe when `v` was.
+priv fn alike(v: Value, move s: str) -> Value { if v is .Safe { .. } { .Safe { value: s } } else { .Str { value: s } } }
+
+/// The items to go through, or what's wrong.
+priv fn items_in(v: Value, or: str) -> Vec<Value> fails { Problem } { members(v) ?? fail problem(or) }
+
+/// The value that `path` leads to, such as `reporter.name` or `weapons.0`. Undefined when it leads nowhere.
+priv fn at_path(v: Value, path: str) -> Value {
+    let at = v.clone()
+    for part in path.split(".") {
+        let next: Option<Value> = match at {
+            .Map { .. } => item_at(at, text(part))
+            _ => {
+                let place: Option<i64> = try std.num.parse_i64(part)
+                if place is .Some(n) { item_at(at, .Int { value: n }) } else { pair_part(at, part) }
+            }
+        }
+        at = next ?? return .Undefined { name: path.clone() }
+    }
+    at
+}
+
+/// A group that `groupby` made is a pair, whose parts have names.
+priv fn pair_part(v: Value, name: str) -> Option<Value> {
+    let .Tuple { items } = v else { return .None }
+    if items.len() != 2 { return .None }
+    match name { "grouper" => .Some(items[0].clone()), "list" => .Some(items[1].clone()), _ => .None }
+}
+
+priv fn attribute_given(args: Args, at: u64) -> Option<str> { .Some(given(args, at, "attribute")?.to_text()) }
+
+priv fn key_of(v: Value, attribute: Option<str>) -> Value { if attribute is .Some(path) { at_path(v, path) } else { v.clone() } }
+
+// ── Filters that use other filters and tests ────────────────────────────────
+
+priv fn default_to(v: Value, args: Args, strict: bool) -> Value fails { Problem } {
+    check_args("default", args, 2, ["default_value", "boolean"])?
+    let missing = v is .Undefined { .. }
+    if args.get(1, "boolean") is .Some(also) {
+        check_defined(also, strict)?
+        if also.is_true() && !v.is_true() { missing = true }
+    }
+    if !missing { return v.clone() }
+    args.get(0, "default_value") ?? text("")
+}
+
+priv fn map_items(run: Run, v: Value, args: Args) -> Value needs { Templates } fails { Problem } {
+    let items = iterate(run, v)?
+    let out: Vec<Value> = []
+    if args.get(std.u64.MAX, "attribute") is .Some(attribute) {
+        check_args("map", args, 0, ["attribute", "default"])?
+        let otherwise = args.get(std.u64.MAX, "default") ?? .Undefined { name: "" }
+        for item in items {
+            let found = at_path(item, attribute.to_text())
+            out.push(if found is .Undefined { .. } { otherwise.clone() } else { found })
+        }
+        return .List { items: out }
+    }
+    let name = string(needed(args, 0, "filter")?) ?? fail problem("filter name must be a string")
+    let rest = Args { list: args.list[1..args.list.len()].to_vec(), named: args.named.clone() }
+    for item in items { out.push(filter_plain(run, name, item, rest)?) }
+    .List { items: out }
+}
+
+/// `select`, `reject`, `selectattr` and `rejectattr`.
+priv fn pick(run: Run, name: str, v: Value, args: Args) -> Value needs { Templates } fails { Problem } {
+    let keeps = name.starts_with("select")
+    let used: u64 = if name.ends_with("attr") { 1 } else { 0 }
+    let attribute: Option<str> = if used == 1 { .Some(needed(args, 0, "attribute")?.to_text()) } else { .None }
+    let rest = Args { list: [], named: args.named.clone() }
+    for i in used + 1..std.num.max(args.list.len(), used + 1) { rest.list.push(args.list[i].clone()) }
+    let out: Vec<Value> = []
+    for item in iterate(run, v)? {
+        let key = key_of(item, attribute)
+        let passes = if args.list.len() > used { is_so(run, args.list[used].to_text(), key, rest)? } else { key.is_true() }
+        if passes == keeps { out.push(item.clone()) }
+    }
+    .List { items: out }
+}
+
+// ── Lists ───────────────────────────────────────────────────────────────────
+
+priv fn list_filter(name: str, v: Value, args: Args) -> Value fails { Problem } {
+    match name {
+        "length" | "count" => {
+            check_args(name, args, 0, [])?
+            .Int { value: size_of(v) ?? fail problem("cannot calculate length of value of type ${kind_of(v)}") }
+        }
+        "list" => {
+            check_args(name, args, 0, [])?
+            .List { items: items_in(v, "cannot convert value to list")? }
+        }
+        "first" => {
+            check_args(name, args, 0, [])?
+            let items = items_in(v, "cannot get first item from value")?
+            if items.is_empty() { return .Undefined { name: "" } }
+            items[0].clone()
+        }
+        "last" => {
+            check_args(name, args, 0, [])?
+            let items = items_in(v, "cannot get last item from value")?
+            if items.is_empty() { return .Undefined { name: "" } }
+            let last = items[items.len() - 1].clone()
+            if v is .Safe { .. } { alike(v, last.to_text()) } else { last }
+        }
+        "reverse" => {
+            check_args(name, args, 0, [])?
+            if v is .Null { fail problem("cannot reverse values of type none") }
+            if v is .Undefined { .. } { return v.clone() }
+            let items = backwards(items_in(v, "cannot reverse values of type ${kind_of(v)}")?)
+            if v is .Str { .. } | .Safe { .. } { alike(v, std.text.join([x.to_text() for x in items], "")) } else { .List { items } }
+        }
+        "items" => {
+            check_args(name, args, 0, [])?
+            if v is .Undefined { .. } { return .List { items: [] } }
+            let .Map { entries } = v else { fail problem("cannot convert value into pairs") }
+            .List { items: [pair_of(text(e.key), e.value) for e in entries] }
+        }
+        "dictsort" => {
+            check_args(name, args, 3, ["case_sensitive", "by", "reverse"])?
+            let .Map { entries } = v else { fail problem("cannot convert value into pair list") }
+            let by = text_given(args, 1, "by", "key")
+            if by != "key" && by != "value" { fail problem("'by' takes \"key\" or \"value\"") }
+            let keys = [if by == "value" { e.value.clone() } else { text(e.key) } for e in entries]
+            let places = sorted(keys, flag_given(args, 0, "case_sensitive", false), flag_given(args, 2, "reverse", false))
+            .List { items: [pair_of(text(entries[i].key), entries[i].value) for i in places] }
+        }
+        "sort" => {
+            check_args(name, args, 3, ["reverse", "case_sensitive", "attribute"])?
+            let items = items_in(v, "cannot convert value to list")?
+            let cased = flag_given(args, 1, "case_sensitive", false)
+            let keys = sort_keys(items, attribute_given(args, 2), cased)
+            .List { items: [items[i].clone() for i in sorted(keys, cased, flag_given(args, 0, "reverse", false))] }
+        }
+        "min" | "max" => {
+            check_args(name, args, 2, ["case_sensitive", "attribute"])?
+            let items = items_in(v, "cannot convert value to list")?
+            if items.is_empty() { return .Undefined { name: "" } }
+            let cased = flag_given(args, 0, "case_sensitive", false)
+            let attribute = attribute_given(args, 1)
+            let wanted: Ordering = if name == "min" { .Less } else { .Greater }
+            let best: u64 = 0
+            for i in 1..items.len() { if order_text(key_of(items[i], attribute), key_of(items[best], attribute), cased) == wanted { best = i } }
+            items[best].clone()
+        }
+        "unique" => {
+            check_args(name, args, 2, ["case_sensitive", "attribute"])?
+            let items = items_in(v, "cannot convert value to list")?
+            let cased = flag_given(args, 0, "case_sensitive", false)
+            let keys = [key_of(x, attribute_given(args, 1)) for x in items]
+            // Sorting brings the same ones together, the first of them first.
+            let first: Vec<bool> = [true for _ in items]
+            let places = sorted(keys, cased, false)
+            for i in 1..std.num.max(places.len(), 1) { if order_text(keys[places[i - 1]], keys[places[i]], cased) == .Equal { first[places[i]] = false } }
+            .List { items: [items[i].clone() for i in 0..items.len() if first[i]] }
+        }
+        "groupby" => {
+            check_args(name, args, 3, ["attribute", "default", "case_sensitive"])?
+            let attribute = needed(args, 0, "attribute")?.to_text()
+            let otherwise = args.get(1, "default") ?? .Undefined { name: "" }
+            let cased = flag_given(args, 2, "case_sensitive", false)
+            let items = items_in(v, "${kind_of(v)} is not iterable")?
+            let keys: Vec<Value> = []
+            for x in items {
+                let k = at_path(x, attribute)
+                keys.push(if k is .Undefined { .. } { otherwise.clone() } else { k })
+            }
+            let groups: Vec<Value> = []
+            let group: Vec<Value> = []
+            let start: u64 = 0
+            for i in sorted(keys, cased, false) {
+                if !group.is_empty() && order_text(keys[start], keys[i], cased) != .Equal {
+                    groups.push(pair_of(keys[start], .List { items: std.mem.replace(mut group, []) }))
+                }
+                if group.is_empty() { start = i }
+                group.push(items[i].clone())
+            }
+            if !group.is_empty() { groups.push(pair_of(keys[start], .List { items: group })) }
+            .List { items: groups }
+        }
+        "batch" => {
+            check_args(name, args, 2, ["linecount", "count", "fill_with"])?
+            let count = group_count(args, "linecount")?
+            let out: Vec<Value> = []
+            let row: Vec<Value> = []
+            for x in items_in(v, "${kind_of(v)} is not iterable")? {
+                if row.len() == count { out.push(.List { items: std.mem.replace(mut row, []) }) }
+                row.push(x.clone())
+            }
+            if row.is_empty() { return .List { items: out } }
+            if given(args, 1, "fill_with") is .Some(fill) { while row.len() < count { row.push(fill.clone()) } }
+            out.push(.List { items: row })
+            .List { items: out }
+        }
+        "slice" => {
+            check_args(name, args, 2, ["slices", "count", "fill_with"])?
+            let count = group_count(args, "slices")?
+            let items = items_in(v, "${kind_of(v)} is not iterable")?
+            let longer = items.len() % count
+            let out: Vec<Value> = []
+            let at: u64 = 0
+            for i in 0..count {
+                let size = items.len() / count + if i < longer { 1 } else { 0 }
+                let column: Vec<Value> = items[at..at + size].to_vec()
+                at += size
+                if i >= longer { if given(args, 1, "fill_with") is .Some(fill) { column.push(fill) } }
+                out.push(.List { items: column })
+            }
+            .List { items: out }
+        }
+        "chain" => {
+            check_args(name, args, std.u64.MAX, [])?
+            let all_maps = v is .Map { .. }
+            for a in args.list { if !(a is .Map { .. }) { all_maps = false } }
+            if all_maps {
+                let entries: Vec<Entry> = []
+                for m in joined([v.clone()], args.list) { if m is .Map { entries: more } { for e in more { put(mut entries, e.key, e.value.clone()) } } }
+                return .Map { entries }
+            }
+            let items: Vec<Value> = []
+            for l in joined([v.clone()], args.list) { items.append_move(items_in(l, "${kind_of(l)} is not iterable")?) }
+            .List { items }
+        }
+        _ => {
+            check_args(name, args, std.u64.MAX, [])?
+            let lists: Vec<Vec<Value>> = []
+            let shortest = std.u64.MAX
+            for l in joined([v.clone()], args.list) {
+                let items = items_in(l, "zip filter argument must be iterable, got ${kind_of(l)}")?
+                shortest = std.num.min(shortest, items.len())
+                lists.push(items)
+            }
+            .List { items: [Value.Tuple { items: [l[i].clone() for l in lists] } for i in 0..shortest] }
+        }
+    }
+}
+
+/// How many there are, which can't be 0.
+priv fn group_count(args: Args, name: str) -> u64 fails { Problem } {
+    let count = count_given(args, 0, if args.get(std.u64.MAX, "count").is_some() { "count" } else { name }, 0)?
+    if count == 0 { fail problem("count cannot be 0") }
+    // More than this can't be meant, and would use up the memory.
+    if count > MAX_REPEATED { fail problem("count is too large") }
+    count
+}
+
+priv fn size_of(v: Value) -> Option<i64> {
+    match v {
+        .List { items } | .Tuple { items } => .Some(items.len().to_i64())
+        .Map { entries } => .Some(entries.len().to_i64())
+        .Str { value } | .Safe { value } => .Some(char_count(value).to_i64())
+        .Undefined { .. } => .Some(0)
+        _ => .None
+    }
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+priv fn pair_of(a: Value, b: Value) -> Value { .Tuple { items: [a.clone(), b.clone()] } }
+
+priv fn backwards(items: Vec<Value>) -> Vec<Value> { [items[items.len() - 1 - i].clone() for i in 0..items.len()] }
+
+/// `Value.order`, without telling `A` from `a` unless `cased`.
+priv fn order_text(a: Value, b: Value, cased: bool) -> Ordering {
+    if !cased { if string(a) is .Some(x) { if string(b) is .Some(y) { return std.text.cmp(std.text.lower(x), std.text.lower(y)) } } }
+    a.order(b)
+}
+
+/// What to sort each item by. `attribute` can name several, such as `"name,cabin"`.
+priv fn sort_keys(items: [Value], attribute: Option<str>, cased: bool) -> Vec<Value> {
+    let path = attribute ?? return items.to_vec()
+    let names: Vec<str> = []
+    for n in path.split(",") { if !n.trim().is_empty() { names.push(n.trim()) } }
+    if names.len() < 2 { return [at_path(x, if names.is_empty() { path } else { names[0] }) for x in items] }
+    [Value.List { items: [folded(at_path(x, n), cased) for n in names] } for x in items]
+}
+
+priv fn folded(v: Value, cased: bool) -> Value {
+    if !cased { if string(v) is .Some(s) { return .Str { value: std.text.lower(s) } } }
+    v.clone()
+}
+
+/// The places of `keys` in order. Those that are the same keep the order they were in.
+priv fn sorted(keys: [Value], cased: bool, reverse: bool) -> Vec<u64> {
+    let places: Vec<u64> = [i for i in 0..keys.len()]
+    let width: u64 = 1
+    while width < places.len() {
+        let next: Vec<u64> = []
+        let from: u64 = 0
+        while from < places.len() {
+            let middle = std.num.min(from + width, places.len())
+            let end = std.num.min(middle + width, places.len())
+            let a = from
+            let b = middle
+            while a < middle || b < end {
+                let second = if a == middle { true } else if b == end { false } else {
+                    order_text(keys[places[b]], keys[places[a]], cased) == if reverse { Ordering.Greater } else { Ordering.Less }
+                }
+                if second { next.push(places[b]); b += 1 } else { next.push(places[a]); a += 1 }
+            }
+            from = end
+        }
+        places = next
+        width *= 2
+    }
+    places
+}
+
+// ── Numbers ─────────────────────────────────────────────────────────────────
+
+priv fn number_filter(name: str, v: Value, args: Args) -> Value fails { Problem } {
+    match name {
+        "abs" => {
+            check_args(name, args, 0, [])?
+            match v {
+                .Int { value } => .Int { value: if value < 0 { std.i64.checked_neg(value) ?? fail problem("overflow on abs") } else { value } }
+                .Float { value } => .Float { value: value.abs() }
+                _ => fail problem("cannot get absolute value")
+            }
+        }
+        "int" => {
+            check_args(name, args, 2, ["default", "base"])?
+            let base = whole_given(args, 1, "base", 10)?
+            if v is .Undefined { .. } | .Null { return given(args, 0, "default") ?? .Int { value: 0 } }
+            if whole_from(v, base) is .Some(n) { return .Int { value: n } }
+            if given(args, 0, "default") is .Some(d) { return d }
+            if string(v) is .Some(s) { fail problem("cannot convert ${quote(s)} to integer") }
+            fail problem("cannot convert ${kind_of(v)} to integer")
+        }
+        "float" => {
+            check_args(name, args, 1, ["default"])?
+            if v is .Undefined { .. } | .Null { return given(args, 0, "default") ?? .Float { value: 0.0 } }
+            if number(v) is .Some(n) { return .Float { value: n } }
+            if string(v) is .Some(s) { if (try std.num.parse_f64(s.trim())) is .Ok(n) { return .Float { value: n } } }
+            if given(args, 0, "default") is .Some(d) { return d }
+            if string(v) is .Some(s) { fail problem("cannot convert ${quote(s)} to float") }
+            fail problem("cannot convert ${kind_of(v)} to float")
+        }
+        "round" => {
+            check_args(name, args, 2, ["precision", "method"])?
+            let precision = whole_given(args, 0, "precision", 0)?
+            let method = text_given(args, 1, "method", "common")
+            if method != "common" && method != "ceil" && method != "floor" { fail problem("method must be common, ceil or floor") }
+            match v {
+                .Int { value } => .Int { value: if precision >= 0 { value } else { round_whole(value, 0 - precision, method) ?? fail problem("rounded value is too large to represent") } }
+                .Float { value } => .Float { value: round_float(value, precision, method) }
+                _ => fail problem("cannot round value (${kind_of(v)})")
+            }
+        }
+        "sum" => {
+            check_args(name, args, 2, ["attribute", "start"])?
+            let attribute = attribute_given(args, 0)
+            let total = given(args, 1, "start") ?? .Int { value: 0 }
+            for x in items_in(v, "${kind_of(v)} is not iterable")? {
+                let n = key_of(x, attribute)
+                if n is .Undefined { .. } { continue }
+                if number(total).is_some() && number(n).is_none() { fail problem("can only sum numbers, got ${kind_of(n)}") }
+                total = add(total, n, false)?
+            }
+            total
+        }
+        _ => {
+            check_args(name, args, 1, ["binary"])?
+            let size = number(v) ?? std.num.parse_f64(v.to_text()) ?? fail problem("cannot convert ${kind_of(v)} to float")
+            text(file_size(size, flag_given(args, 0, "binary", false)))
+        }
+    }
+}
+
+priv fn whole_from(v: Value, base: i64) -> Option<i64> {
+    if v is .Float { value } { return if value.abs() < 9.2e18 { .Some(value.to_i64()) } else { .None } }
+    if v is .Int { .. } | .Bool { .. } { return whole(v) }
+    let s = string(v)?.trim()
+    if in_base(s, base) is .Some(n) { return .Some(n) }
+    let f = std.num.parse_f64(s) ?? return .None
+    if f.abs() < 9.2e18 { .Some(f.to_i64()) } else { .None }
+}
+
+/// A whole number written in another base, such as `0x1f` in base 16.
+priv fn in_base(s: str, base: i64) -> Option<i64> {
+    if base < 2 || base > 36 { return .None }
+    let negative = s.starts_with("-")
+    let digits: str = if negative || s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    let prefix = match base { 2 => "0b", 8 => "0o", 16 => "0x", _ => "" }
+    if !prefix.is_empty() && std.text.ascii_lower_str(digits).starts_with(prefix) { digits = digits[2..digits.len()].clone() }
+    if digits.starts_with("+") || digits.starts_with("-") { return .None }
+    .Some(std.num.parse_i64_radix(if negative { "-$digits" } else { digits }, base.to_u8()) ?? return .None)
+}
+
+/// Rounds to tens, hundreds and so on. A number right between two goes to the even one.
+priv fn round_whole(n: i64, zeros: i64, method: str) -> Option<i64> {
+    if zeros > 18 {
+        return if (method == "ceil" && n > 0) || (method == "floor" && n < 0) { .None } else { .Some(0) }
+    }
+    let unit = whole_power(10, zeros)?
+    let times = std.i64.div_floor(n, unit)
+    let rest = std.i64.rem_floor(n, unit)
+    let up = match method {
+        "ceil" => rest > 0
+        "floor" => false
+        _ => rest > unit - rest || (rest == unit - rest && times % 2 != 0)
+    }
+    .Some(std.i64.checked_mul(times + if up { 1 } else { 0 }, unit) ?? return .None)
+}
+
+priv fn round_float(x: f64, precision: i64, method: str) -> f64 {
+    if !std.f64.is_finite(x) { return x }
+    if method == "common" && precision >= 0 {
+        if precision > 300 { return x }
+        return std.num.parse_f64(std.text.fmt_f64_fixed_ties_even(x, precision.to_u64())) ?? x
+    }
+    let unit = std.num.parse_f64("1e$precision") ?? 1.0
+    let scaled = x * unit
+    if !std.f64.is_finite(scaled) || unit == 0.0 { return x }
+    let near = match method { "ceil" => scaled.ceil(), "floor" => scaled.floor(), _ => std.f64.round_ties_even(scaled) }
+    // Adding 0 makes `-0.0` plain, except when that's what rounding gives.
+    let out = (if method == "common" { near } else { near + 0.0 }) / unit
+    if std.f64.is_finite(out) { out } else { x }
+}
+
+priv fn file_size(size: f64, binary: bool) -> str {
+    let units = if binary { ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB", "ZiB", "YiB"] } else { ["kB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"] }
+    let base = if binary { 1024.0 } else { 1000.0 }
+    if size == 1.0 { return "1 Byte" }
+    let sign = if size < 0.0 { "-" } else { "" }
+    let left = size.abs()
+    if left < base { return "$sign${left.to_i64()} Bytes" }
+    let at: u64 = 0
+    left = left / base
+    while left >= base && at < units.len() - 1 { left = left / base; at += 1 }
+    "$sign${std.text.fmt_f64_fixed(left, 1)} ${units[at]}"
+}

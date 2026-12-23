@@ -1,0 +1,289 @@
+namespace templatelet
+
+/// Something that went wrong while rendering. What catches it knows where. `missing` is the variable that wasn't
+/// there, when that's what it is.
+priv struct Problem { message: str, missing: str = "" }
+
+priv fn problem(message: str) -> Problem { Problem { message: message.clone() } }
+priv fn undefined(name: str) -> Problem { Problem { message: "`$name` is undefined", missing: name.clone() } }
+
+/// With `strict`, a variable that isn't there can't be used.
+priv fn check_defined(v: Value, strict: bool) fails { Problem } {
+    if strict { if v is .Undefined { name } { if !name.is_empty() { fail undefined(name) } } }
+}
+
+priv fn cannot(op: str, a: Value, b: Value) -> Problem {
+    for v in [a.clone(), b.clone()] { if v is .Undefined { name } { if !name.is_empty() { return undefined(name) } } }
+    problem("tried to use $op operator on unsupported types ${kind_of(a)} and ${kind_of(b)}")
+}
+priv fn failed(op: str, a: Value, b: Value) -> Problem { problem("unable to calculate ${a.to_text()} $op ${b.to_text()}") }
+
+/// The whole number in it, counting `True` as 1.
+priv fn whole(v: Value) -> Option<i64> {
+    match v {
+        .Int { value } => .Some(value)
+        .Bool { value } => .Some(if value { 1 } else { 0 })
+        .Float { value } => if value == value.trunc() && value.abs() < 9.2e18 { .Some(value.to_i64()) } else { .None }
+        _ => .None
+    }
+}
+
+/// Both numbers, when neither is a float.
+priv fn both_whole(a: Value, b: Value) -> Option<(i64, i64)> {
+    if a is .Float { .. } || b is .Float { .. } { return .None }
+    .Some((whole(a)?, whole(b)?))
+}
+
+priv fn both_numbers(a: Value, b: Value) -> Option<(f64, f64)> { .Some((number(a)?, number(b)?)) }
+
+priv fn joined(a: [Value], b: [Value]) -> Vec<Value> {
+    let all = a.to_vec()
+    for x in b { all.push(x.clone()) }
+    all
+}
+
+priv fn add(a: Value, b: Value, autoescape: bool) -> Value fails { Problem } {
+    if both_whole(a, b) is .Some(n) { return .Int { value: std.i64.checked_add(n.0, n.1) ?? fail failed("+", a, b) } }
+    if both_numbers(a, b) is .Some(n) { return .Float { value: n.0 + n.1 } }
+    if string(a).is_some() && string(b).is_some() { return join_two(a, b, autoescape) }
+    if a is .Tuple { items: x } {
+        if b is .Tuple { items: y } { return .Tuple { items: joined(x, y) } }
+    }
+    if a is .List { items: x } {
+        if b is .List { items: y } { return .List { items: joined(x, y) } }
+    }
+    fail cannot("+", a, b)
+}
+
+/// `a ~ b`. When only one of them is safe, the other is escaped and the result is safe.
+priv fn join_two(a: Value, b: Value, autoescape: bool) -> Value {
+    let left = a is .Safe { .. }
+    let right = b is .Safe { .. }
+    if left != right && autoescape { return .Safe { value: "${escaped(a)}${escaped(b)}" } }
+    let value = "${a.to_text()}${b.to_text()}"
+    if left && right { .Safe { value } } else { .Str { value } }
+}
+
+priv fn subtract(a: Value, b: Value) -> Value fails { Problem } {
+    if both_whole(a, b) is .Some(n) { return .Int { value: std.i64.checked_sub(n.0, n.1) ?? fail failed("-", a, b) } }
+    let n = both_numbers(a, b) ?? fail cannot("-", a, b)
+    .Float { value: n.0 - n.1 }
+}
+
+priv const MAX_REPEATED: u64 = 100_000_000
+
+priv fn multiply(a: Value, b: Value) -> Value fails { Problem } {
+    if string(a) is .Some(s) { return repeat_text(a, s, b)? }
+    if string(b) is .Some(s) { return repeat_text(b, s, a)? }
+    for pair in [(a.clone(), b.clone()), (b.clone(), a.clone())] {
+        if sequence(pair.0) is .Some(items) {
+            let n = repeat_count(pair.1) ?? fail problem("sequences and iterables can only be multiplied with integers")
+            if items.len() > 0 && n > MAX_REPEATED / items.len() { fail problem("repeated sequence is too large") }
+            let out: Vec<Value> = []
+            if !items.is_empty() { for i in 0..n * items.len() { out.push(items[i % items.len()].clone()) } }
+            return if pair.0 is .Tuple { .. } { .Tuple { items: out } } else { .List { items: out } }
+        }
+    }
+    if both_whole(a, b) is .Some(n) { return .Int { value: std.i64.checked_mul(n.0, n.1) ?? fail failed("*", a, b) } }
+    let n = both_numbers(a, b) ?? fail cannot("*", a, b)
+    .Float { value: n.0 * n.1 }
+}
+
+/// How many times to repeat something. Less than none is none.
+priv fn repeat_count(v: Value) -> Option<u64> {
+    if v is .Float { .. } { return .None }
+    let n = whole(v)?
+    .Some(if n < 0 { 0 } else { n.to_u64() })
+}
+
+priv fn repeat_text(v: Value, s: str, times: Value) -> Value fails { Problem } {
+    let n = repeat_count(times) ?? fail problem("strings can only be multiplied with integers")
+    if s.len() > 0 && n > MAX_REPEATED / s.len() { fail problem("repeated string is too large") }
+    let value = std.text.repeat(s, n)
+    if v is .Safe { .. } { .Safe { value } } else { .Str { value } }
+}
+
+priv fn divide(a: Value, b: Value) -> Value fails { Problem } {
+    let n = both_numbers(a, b) ?? fail cannot("/", a, b)
+    if n.1 == 0.0 { fail failed("/", a, b) }
+    .Float { value: n.0 / n.1 }
+}
+
+/// `//` and `%`, which round down as in Python. Division by zero is an error.
+priv fn floor_divide(a: Value, b: Value) -> Value fails { Problem } {
+    if both_whole(a, b) is .Some(n) {
+        if n.1 == 0 || (n.1 == -1 && n.0 == std.i64.MIN) { fail failed("//", a, b) }
+        return .Int { value: std.i64.div_floor(n.0, n.1) }
+    }
+    let n = both_numbers(a, b) ?? fail cannot("//", a, b)
+    if n.1 == 0.0 { fail failed("//", a, b) }
+    .Float { value: float_floor(n.0, n.1).0 }
+}
+
+priv fn remainder(a: Value, b: Value) -> Value fails { Problem } {
+    if both_whole(a, b) is .Some(n) {
+        if n.1 == 0 { fail failed("%", a, b) }
+        return .Int { value: if n.1 == -1 { 0 } else { std.i64.rem_floor(n.0, n.1) } }
+    }
+    let n = both_numbers(a, b) ?? fail cannot("%", a, b)
+    if n.1 == 0.0 { fail failed("%", a, b) }
+    .Float { value: float_floor(n.0, n.1).1 }
+}
+
+/// Divides and rounds down. The remainder has the sign of `b`.
+priv fn float_floor(a: f64, b: f64) -> (f64, f64) {
+    let rest = a % b
+    let times = (a - rest) / b
+    if rest != 0.0 {
+        if (rest < 0.0) != (b < 0.0) {
+            rest += b
+            times -= 1.0
+        }
+    } else {
+        rest = std.f64.copysign(0.0, b)
+    }
+    if times == 0.0 { return (std.f64.copysign(0.0, a / b), rest) }
+    let down = times.floor()
+    if times - down > 0.5 { down += 1.0 }
+    (down, rest)
+}
+
+priv fn power(a: Value, b: Value) -> Value fails { Problem } {
+    if both_whole(a, b) is .Some(n) {
+        if n.1 < 0 {
+            if n.0 == 0 { fail failed("**", a, b) }
+            return .Float { value: std.f64.pow(n.0.to_f64(), n.1.to_f64()) }
+        }
+        return .Int { value: whole_power(n.0, n.1) ?? fail failed("**", a, b) }
+    }
+    let n = both_numbers(a, b) ?? fail cannot("**", a, b)
+    if n.0 == 0.0 && n.1 < 0.0 { fail failed("**", a, b) }
+    .Float { value: std.f64.pow(n.0, n.1) }
+}
+
+priv fn whole_power(base: i64, times: i64) -> Option<i64> {
+    let out: i64 = 1
+    let square = base
+    let left = times
+    while left > 0 {
+        if left % 2 == 1 { out = std.i64.checked_mul(out, square) ?? return .None }
+        left = left / 2
+        if left > 0 { square = std.i64.checked_mul(square, square) ?? return .None }
+    }
+    .Some(out)
+}
+
+priv fn negate(v: Value) -> Value fails { Problem } {
+    match v {
+        .Int { value } => .Int { value: std.i64.checked_neg(value) ?? fail problem("unable to calculate -$value") }
+        .Float { value } => .Float { value: -value }
+        .Undefined { name } if !name.is_empty() => fail undefined(name)
+        _ => fail problem("${kind_of(v)} can't be negative")
+    }
+}
+
+/// Whether `item` is in it: a list's items, a map's keys, or part of some text.
+priv fn holds(v: Value, item: Value) -> bool fails { Problem } {
+    match v {
+        .Undefined { .. } => false
+        .List { items } | .Tuple { items } => {
+            for x in items { if x.same(item) { return true } }
+            false
+        }
+        .Map { entries } => {
+            let key = map_key(item) ?? return false
+            for e in entries { if e.key == key { return true } }
+            false
+        }
+        .Str { value } | .Safe { value } => value.contains(item.to_text())
+        _ => fail problem("cannot perform a containment check on this value")
+    }
+}
+
+/// What a value is as the key of a map. Keys are text, so `{1: "a"}` is `{"1": "a"}`.
+priv fn map_key(v: Value) -> Option<str> {
+    match v {
+        .Str { value } | .Safe { value } => .Some(value.clone())
+        .Float { value } => .Some(if whole(v) is .Some(n) { "$n" } else { "$value" })
+        .Null | .Bool { .. } | .Int { .. } | .Tuple { .. } | .Time { .. } => .Some(v.to_text())
+        _ => .None
+    }
+}
+
+/// `v[key]`, when there is one.
+priv fn item_at(v: Value, key: Value) -> Option<Value> {
+    match v {
+        .Map { entries } => {
+            let k = map_key(key) ?? return .None
+            for e in entries { if e.key == k { return .Some(e.value.clone()) } }
+            .None
+        }
+        .List { items } | .Tuple { items } => .Some(items[place_in(items.len(), whole(key) ?? return .None) ?? return .None].clone())
+        .Str { .. } | .Safe { .. } => {
+            let letters = members(v) ?? return .None
+            .Some(letters[place_in(letters.len(), whole(key) ?? return .None) ?? return .None].clone())
+        }
+        _ => .None
+    }
+}
+
+/// The place a number means in a list. `-1` is the last.
+priv fn place_in(len: u64, at: i64) -> Option<u64> {
+    let i = if at < 0 { std.i64.saturating_add(at, len.to_i64()) } else { at }
+    if i < 0 || i >= len.to_i64() { .None } else { .Some(i.to_u64()) }
+}
+
+/// `v[start:stop:step]`
+priv fn slice(v: Value, start: Value, stop: Value, step: Value) -> Value fails { Problem } {
+    let by = bound(step)? ?? 1
+    if by == 0 { fail problem("cannot slice by step size of 0") }
+    let from = bound(start)?
+    let to = bound(stop)?
+    let items: Vec<Value> = match v {
+        .Undefined { .. } | .Null => return .List { items: [] }
+        .Str { .. } | .Safe { .. } | .List { .. } | .Tuple { .. } => members(v) ?? []
+        _ => fail problem("value of type ${kind_of(v)} cannot be sliced")
+    }
+    let picked: Vec<Value> = []
+    for i in steps(items.len(), from, to, by) { picked.push(items[i].clone()) }
+    match v {
+        .Str { .. } | .Safe { .. } => .Str { value: std.text.join([x.to_text() for x in picked], "") }
+        .Tuple { .. } => .Tuple { items: picked }
+        _ => .List { items: picked }
+    }
+}
+
+priv fn bound(v: Value) -> Option<i64> fails { Problem } {
+    if v is .Null { return .None }
+    .Some(whole(v) ?? fail problem("cannot convert ${kind_of(v)} to an integer"))
+}
+
+/// The places that a slice picks, in order.
+priv fn steps(len: u64, from: Option<i64>, to: Option<i64>, by: i64) -> Vec<u64> {
+    let n = len.to_i64()
+    let low: i64 = if by > 0 { 0 } else { -1 }
+    let high = if by > 0 { n } else { n - 1 }
+    let at = limit(from ?? if by > 0 { 0 } else { std.i64.MAX }, n, low, high)
+    let end = if to is .Some(t) { limit(t, n, low, high) } else if by > 0 { high } else { low }
+    let out: Vec<u64> = []
+    while (by > 0 && at < end) || (by < 0 && at > end) {
+        out.push(at.to_u64())
+        at = std.i64.saturating_add(at, by)
+    }
+    out
+}
+
+priv fn limit(at: i64, len: i64, low: i64, high: i64) -> i64 {
+    let i = if at < 0 { std.i64.saturating_add(at, len) } else { at }
+    if i < low { low } else if i > high { high } else { i }
+}
+
+/// The value's text with HTML's special characters replaced, unless it's already safe.
+priv fn escaped(value: Value) -> str {
+    if value is .Safe { value: html } { return html.clone() }
+    escape_html(value.to_text())
+}
+
+priv fn escape_html(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#x27;")
+}

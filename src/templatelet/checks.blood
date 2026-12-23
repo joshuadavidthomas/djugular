@@ -1,0 +1,87 @@
+namespace templatelet
+
+/// The tests that take nothing, such as `x is defined`.
+priv const PLAIN_TESTS: [str; 22] = [
+    "boolean", "callable", "defined", "escaped", "even", "false", "filter", "float", "integer", "iterable", "lower"
+    "mapping", "none", "number", "odd", "safe", "sequence", "string", "test", "true", "undefined", "upper"
+]
+
+/// The tests that take one argument, such as `x is divisibleby(3)`.
+priv const OTHER_TESTS: [str; 20] = [
+    "divisibleby", "sameas", "startingwith", "endingwith", "in", "eq", "equalto", "==", "ne", "!=", "lt"
+    "lessthan", "<", "le", "<=", "gt", "greaterthan", ">", "ge", ">="
+]
+
+/// `value is name(args)`. A library's test comes before a built-in one.
+priv fn is_so(run: Run, name: str, value: Value, args: Args) -> bool needs { Templates } fails { Problem } {
+    if Templates.has(.Test, name) { return Templates.run_test(name, settled(run, value), settle_args(run, args)) }
+    if one_of(PLAIN_TESTS, name) {
+        check_args("test $name", args, 0, [])?
+        return plain_test(run, name, value)
+    }
+    if !one_of(OTHER_TESTS, name) { fail problem("test $name is unknown") }
+    check_args("test $name", args, 1, [])?
+    if args.list.is_empty() { fail problem("test $name takes an argument") }
+    let other = args.list[0]
+    match name {
+        "divisibleby" => if number(value).is_some() && number(other).is_some() { number(remainder(value, other)?) == .Some(0.0) } else { false }
+        "sameas" => kind_of(value) == kind_of(other) && (value is .Float { .. }) == (other is .Float { .. }) && value.same(other)
+        "startingwith" => value.to_text().starts_with(other.to_text())
+        "endingwith" => value.to_text().ends_with(other.to_text())
+        "in" => {
+            check_defined(other, run.strict)?
+            holds(other, value) ?? false
+        }
+        "eq" | "equalto" | "==" => value.same(other)
+        "ne" | "!=" => !value.same(other)
+        "lt" | "lessthan" | "<" => value.order(other) == .Less
+        "le" | "<=" => value.order(other) != .Greater
+        "gt" | "greaterthan" | ">" => value.order(other) == .Greater
+        _ => value.order(other) != .Less
+    }
+}
+
+priv fn plain_test(run: Run, name: str, v: Value) -> bool needs { Templates } {
+    match name {
+        "defined" => !(v is .Undefined { .. })
+        "undefined" => v is .Undefined { .. }
+        "none" => v is .Null
+        "safe" | "escaped" => v is .Safe { .. }
+        "boolean" => v is .Bool { .. }
+        "true" => if v is .Bool { value } { value } else { false }
+        "false" => if v is .Bool { value } { !value } else { false }
+        "number" => number(v).is_some()
+        "integer" => v is .Int { .. }
+        "float" => v is .Float { .. }
+        "odd" => half_left(v) == .Some(true)
+        "even" => half_left(v) == .Some(false)
+        "string" => v is .Str { .. } | .Safe { .. }
+        "sequence" => v is .List { .. } | .Tuple { .. } | .Undefined { .. }
+        "mapping" => settled(run, v) is .Map { .. }
+        "iterable" => members(v).is_some() || (v is .Handle { kind: .Loop, .. } | .Handle { kind: .Namespace, .. })
+        "callable" => v is .Handle { kind: .Function, .. } | .Handle { kind: .Macro, .. }
+        "filter" => one_of(FILTERS, v.to_text()) || Templates.has(.Filter, v.to_text())
+        "test" => one_of(PLAIN_TESTS, v.to_text()) || one_of(OTHER_TESTS, v.to_text()) || Templates.has(.Test, v.to_text())
+        "lower" => all_cased(v, false)
+        _ => all_cased(v, true)
+    }
+}
+
+/// Whether one is left over after halving it. A fraction is neither odd nor even.
+priv fn half_left(v: Value) -> Option<bool> {
+    if v is .Float { value } { return if value == value.trunc() && std.f64.is_finite(value) { .Some(value % 2.0 != 0.0) } else { .None } }
+    .Some(whole(v)? % 2 != 0)
+}
+
+/// Whether every letter that could be a capital is one, or with `upper` off, isn't one.
+priv fn all_cased(v: Value, upper: bool) -> bool {
+    let s = string(v) ?? return false
+    let any = false
+    for c in s.chars() {
+        let is_upper = std.text.lower_char(c) != c
+        let is_lower = std.text.upper_char(c) != c
+        if if upper { is_lower } else { is_upper } { return false }
+        if is_upper || is_lower { any = true }
+    }
+    any
+}

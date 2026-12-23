@@ -4,11 +4,24 @@ Josh named it and agreed to build it first ([source](../sources/2026-12-23-josh-
 
 ## In the framework today
 
-What's built reads Django's template language, from before the move to Jinja. It's in [src/templatelet/](../../src/templatelet): the lexer, the parser, ten tags, eight filters, custom filters and tags, and loading from memory or folders. Its API is already the one in [the docs](../../docs/templatelet.md), except that tests added with `add_test` do nothing yet, and `{% load %}` loads every library whatever it names.
+Built, and [the docs](../../docs/templatelet.md) describe it, apart from what needs the rest of djugular: `url`, `static`, `csrf_input`, `vite_asset`, `{% cache %}`, `{% trans %}`, `_()`, models and forms. It's in [src/templatelet/](../../src/templatelet), and [506 saved cases](../testing-against-django.md#in-the-framework-today) check it.
 
-These carry over to Jinja: the value type and its derive, escaping, finding and reading templates, and most of how inheritance and `include` render. The lexer, the expressions and the tags need rewriting.
+- **All of Jinja's tags, tests and filters,** apart from `random`, `{% trans %}` and what MiniJinja leaves out. MiniJinja's `bool`, `chain`, `lines`, `split` and `zip` are there too, and 12 filters from Django.
+- **Templates are read once** and shared between renders, unless `debug` is on.
+- **A runaway template is an error.** Templates that include themselves, macros that call themselves and huge ranges stop with one, and don't take the program down.
 
-It parses a template again on every render, which the docs say only `debug` does. A parsed template is plain data, so it can be kept, but [a layer can't change its own values](../blood.md#what-works-differently-from-python) without something like a `Mutex`.
+Where it differs from MiniJinja on purpose, besides what the docs list:
+
+- **A missing template is `TemplateDoesNotExist`,** with no line, wherever it was asked for.
+- **`range` and `reverse` give lists.** MiniJinja gives something to loop over.
+- **Names in a map or a module keep the order they were set in.**
+- **`/` isn't escaped,** and quotes are escaped as Django does it, `&#x27;` and `&quot;`.
+- **Upper and lower case go letter by letter,** as Blood's own do, except that `ß` becomes `SS`.
+- **`sameas` compares lists by what's in them.** Blood has no identity to compare.
+
+Dates are always in UTC, so Django's cases about time zones aren't used.
+
+**Speed:** a table of 1,000 rows, with a loop inside each, takes about 2 ms in a release build on Josh's Mac, and 10,000 rows take 18 ms. A loop copies the list it goes over, and a value passed to a filter is searched for macros first, so there's room to make it faster.
 
 ## Direction
 
@@ -35,9 +48,11 @@ An agent's choices, in [the docs](../../docs/templatelet.md) for Josh to review:
 ## What Blood changes
 
 - **Values.** Built: a value type (null, bool, number, text, safe text, date, list, map) that every context is turned into, with a derive that converts a struct. Blood can't [look up a field by name](../blood.md#what-works-differently-from-python) while running. `std.json.Value` has a similar shape.
+- **Macros aren't values that hold code.** A template's value can only hold data, so a macro is a number that the running render looks up.
+- **Keeping parsed templates** takes a `Mutex` around a list of shared ones, because [a layer can't change its own values](../blood.md#what-works-differently-from-python).
 - **Filters, functions and tests** are function pointers in a library. A list of those [can't be copied](../raw/2026-12-23-templatelet-first-slice.md#blood), so a template keeps their names and the `Templates` service runs them. In 0.0.19 a pointer's type can't say that it fails (*tested*), so none of them can.
 - **`test` and `is` are keywords in Blood,** which is why the call is `add_test`.
-- **Python's own formatting.** Lists and maps print like JSON, which is a listed difference.
+- **Python's own formatting** is written by hand: how lists, maps and floats print, and the `format` filter.
 
 ## In Django
 
@@ -46,15 +61,14 @@ The template engine is 6,853 lines, 28 built-in tags and 57 built-in filters ([l
 ## In other ports
 
 - [Django Rusty Templates](../other-ports.md#django-rusty-templates) reimplements Django's language and aims for identical output. The one exception it lists is printing the engine's own `block` object.
-- [Its agentic fork](../other-ports.md#django-rusty-templates-agentic) has a [core that takes JSON](../raw/2026-12-21-django-rusty-templates-agentic.md#the-core-without-python), with no Python in it: `if`, `for`, `include`, `extends`, `block` and eight filters in 977 lines, plus a lexer. What templatelet has built does the same and a little more. It also lists [where filters are hard to match](../raw/2026-12-21-django-rusty-templates-agentic.md#where-matching-django-is-hard): badly formed HTML, unusual Unicode, and odd numbers and dates. It can hand those to Django's Python, and templatelet can't.
+- [Its agentic fork](../other-ports.md#django-rusty-templates-agentic) has a [core that takes JSON](../raw/2026-12-21-django-rusty-templates-agentic.md#the-core-without-python), with no Python in it: `if`, `for`, `include`, `extends`, `block` and eight filters in 977 lines, plus a lexer. templatelet did the same before it moved to Jinja. It also lists [where filters are hard to match](../raw/2026-12-21-django-rusty-templates-agentic.md#where-matching-django-is-hard): badly formed HTML, unusual Unicode, and odd numbers and dates. It can hand those to Django's Python, and templatelet can't.
 - [Laravel for Rust](../other-ports.md#laravel-for-rust-and-go) uses Jinja, through MiniJinja. It reads templates from disk on every render in debug mode, and compiles each once otherwise.
 
 ## Open
 
-- **Which Jinja:** MiniJinja's behavior, or Jinja's wherever Blood can match it? Proposed: MiniJinja's.
-- **`None` in the page:** Jinja prints `None` for a missing `Option`, as Django does. Print nothing instead?
-- **Calling methods:** does templatelet support `{{ user.get_full_name() }}`, and how? Proposed in the docs: no. Put the value in the context struct.
-- **When templates compile:** read from disk while running, as Django does, or also built into the program? Proposed in the docs: from disk.
+- **`None` in the page:** a missing `Option` prints `None`, as in Jinja and Django. Print nothing instead?
+- **Time zones:** dates are in UTC, and Django shows them in the site's zone. Blood's `Timestamp` has none.
+- **When templates compile:** they're read from disk while running, as in Django. Also build them into the program?
 - **Functions that need a service:** a custom function is a function pointer, so it [can't use the database](../blood.md#what-works-differently-from-python). Is passing the value in from the view enough? `url`, `static` and the others that djugular adds need one too, so they're built in.
 - **Extending the template you replace:** in Django, a project's `admin/base_site.html` can [extend the `admin/base_site.html` it replaces](https://docs.djangoproject.com/en/6.1/howto/overriding-templates/#extending-an-overridden-template), to change one block. templatelet finds one template per name, so it can't. People do this to the admin, so [morgue](morgue.md) needs it. Proposed: let a loader look past the templates already in use.
 - **An unloaded relation:** the docs say using one is an error, and the value type has no way to say "not loaded" yet. It's needed when hemorm is built.

@@ -4,7 +4,7 @@ djugular is a port of Django to [Blood](blood.md). In Josh's words: "we're porti
 
 ## In the framework today
 
-The first part of [templatelet](parts/templatelet.md#in-the-framework-today), which still reads Django's template language. The [README](../README.md) and [docs/](../docs/README.md) describe the whole of it as it should be.
+[templatelet](parts/templatelet.md#in-the-framework-today), apart from what needs the rest of djugular. The [README](../README.md) and [docs/](../docs/README.md) describe the whole of it as it should be.
 
 ## Direction
 
@@ -41,7 +41,7 @@ Proposed, and followed so far: say terrible things in the voice of camp paperwor
 
 ## License
 
-djugular is MIT. Anything copied or adapted from Django, such as a template saved from its tests, stays under Django's BSD 3-Clause License, which asks for its copyright notice to be kept ([license](raw/2026-12-02-django-6.1.4.md#license)). That's what [LICENSE-django](../LICENSE-django) is for. Josh agreed to it on 2026-12-23. A file copied from Django should say so at the top. Code or test cases from [Django Rusty Templates](other-ports.md#django-rusty-templates) have the same license but other copyright holders, so [the cases templatelet uses](../src/templatelet/cases/README.md) keep [their own notice](../src/templatelet/cases/LICENSE).
+djugular is MIT. Anything copied or adapted from Django, such as a template saved from its tests, stays under Django's BSD 3-Clause License, which asks for its copyright notice to be kept ([license](raw/2026-12-02-django-6.1.4.md#license)). That's what [LICENSE-django](../LICENSE-django) is for. Josh agreed to it on 2026-12-23. A file copied from Django should say so at the top. [The cases from MiniJinja](../src/templatelet/cases/README.md) are Apache-2.0, and keep [their own license](../src/templatelet/cases/LICENSE-minijinja).
 
 ## Parts
 

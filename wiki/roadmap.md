@@ -22,22 +22,22 @@ Josh agreed to start here ([source](sources/2026-12-23-josh-port-shape.md)). The
 - [x] Settle where [Django's license](what-djugular-is.md#license) goes. The next steps copy templates out of Django's tests.
 - [x] Set up the project so `blood test` runs.
 - [ ] Pin Blood's version.
-- [x] Start the tests with [39 saved cases](testing-against-django.md#in-the-framework-today). Josh [agreed to these](sources/2026-12-23-josh-no-python.md), and to no Python in the project.
-- [x] Save cases [from Django's own template tests](testing-against-django.md#in-the-framework-today), by [running Django outside the project](testing-against-django.md#how-it-works).
+- [x] Start the tests with [39 saved cases](testing-against-django.md#after-the-move-to-jinja). Josh [agreed to these](sources/2026-12-23-josh-no-python.md), and to no Python in the project.
+- [x] Save cases [from Django's own template tests](testing-against-django.md#how-much-can-be-saved), by [running Django outside the project](testing-against-django.md#how-it-works).
 - [ ] As each real package is built, check the docs' examples against it and delete [its stub](../src/stubs/README.md). Done for templatelet.
 - [x] Lexer and parser: text, `{{ }}`, `{% %}`, `{# #}`, and syntax errors with a line number.
 - [x] The [value type](parts/templatelet.md#what-blood-changes), variable lookups, autoescaping and the first few filters.
 - [x] `if`, `for`, `with` and `comment`.
 - [x] `include`, `extends` and `block`, with a file loader.
 - [x] Move the docs, and the API for filters and functions, to [Jinja](parts/templatelet.md#direction).
-- [ ] Josh reviews [the choices in them](parts/templatelet.md#proposed).
-- [ ] Save [MiniJinja's cases](testing-against-django.md#after-the-move-to-jinja), with its license.
-- [ ] Jinja's lexer and expressions: arithmetic, comparisons, calls, tests and whitespace control.
-- [ ] Its tags: `for` with `loop`, `set`, `macro`, `import`, `call`, `filter`, `raw`, and `super()` and `self` in blocks.
-- [ ] Its filters and tests, then the Django filters that stay.
-- [ ] Rendering one block by name.
-- [ ] Delete what only Django's language needs.
-- [ ] Keep parsed templates when `debug` is off.
+- [x] Josh reviews [the choices in them](parts/templatelet.md#direction).
+- [x] Save [MiniJinja's cases](testing-against-django.md#after-the-move-to-jinja), with its license.
+- [x] Jinja's lexer and expressions: arithmetic, comparisons, calls, tests and whitespace control.
+- [x] Its tags: `for` with `loop`, `set`, `macro`, `import`, `call`, `filter`, `raw`, and `super()` and `self` in blocks.
+- [x] Its filters and tests, then the Django filters that stay.
+- [x] Rendering one block by name.
+- [x] Delete what only Django's language needs.
+- [x] Keep parsed templates when `debug` is off.
 - [ ] `url`, `static`, `csrf_input`, `{% cache %}` and `{% trans %}`, once the parts of djugular they need are there.
 
 ## Later
