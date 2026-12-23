@@ -97,7 +97,7 @@ fn published(id: i64) -> Post needs { djugular.Web } fails { djugular.Error, hem
 }
 ```
 
-A `hemorm.Error` that reaches the end of a view is a 500. With `debug` on you see the error, and otherwise your own `500.html`. Add `404.html`, `403.html` and `400.html` for the others.
+A `hemorm.Error` that reaches the end of a view is a 500. With `debug` on you get the autopsy, a page with the error and the request that caused it. Otherwise people get your own `500.html`. Add `404.html`, `403.html` and `400.html` for the others.
 
 Your own errors can have answers too:
 

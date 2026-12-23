@@ -39,7 +39,7 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `apps` | | Every app, as in `INSTALLED_APPS` |
 | `urls` | | The project's URLs, as in `ROOT_URLCONF` |
 | `secret_key` | | Signs cookies and tokens. Keep it out of your code |
-| `debug` | `false` | Show errors in the browser, read templates again on every request, and serve static files |
+| `debug` | `false` | Show [the autopsy](views.md#stop-early) when a view fails, read templates again on every request, and serve static files |
 | `allowed_hosts` | `[]` | The names your site answers to |
 | `static_url`, `static_dirs`, `static_root` | `/static/`, `["static"]`, `staticfiles` | See [static files](#static-files) |
 | `login_url`, `login_redirect_url` | `/accounts/login/`, `/` | |

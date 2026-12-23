@@ -1,17 +1,21 @@
-# Tutorial: a blog
+# Tutorial: a summer camp
 
 > [!WARNING]
 > This describes djugular as it should be. None of it is built yet.
 
-You'll build a blog where people log in, write posts and edit their own. It uses most of djugular, and each step links to the page with the details.
+Welcome to Camp Redwater. The lake is lovely, the campers are all accounted for, and the counselors keep hearing something in the boathouse.
+
+Management would like that written down. You'll build the incident log: counselors log in, file reports and edit their own. An incident goes on the public noticeboard once somebody has explained it, and until then it didn't happen.
+
+This uses most of djugular, and each step links to the page with the details.
 
 It assumes you've written a little Blood. If you haven't, `blood guide language` is a good start.
 
 ## Start a project
 
 ```sh
-blood new blog
-cd blog
+blood new camp
+cd camp
 ```
 
 Then add djugular to `package.blood`. There's nothing to add yet, so this step gets written when there is.
@@ -19,7 +23,7 @@ Then add djugular to `package.blood`. There's nothing to add yet, so this step g
 A djugular project is an ordinary Blood program. Here is where things will go:
 
 ```text
-blog/
+camp/
   package.blood
   main.blood            settings, URLs and main
   models.blood
@@ -35,90 +39,92 @@ blog/
 In `models.blood`:
 
 ```blood
-namespace blog
+namespace camp
 
 @derive(Eq, Show, hemorm.Choices)
-pub enum Status { Draft, Published }
+pub enum Status { Unexplained, Explained }
 
 @derive(hemorm.Model)
 @hemorm.Model(ordering: "-created_at", display: "title")
-pub struct Post {
+pub struct Incident {
     id: i64 = 0
     @hemorm.Model(max_length: 200) title: str
-    body: str
-    status: Status = .Draft
+    report: str
+    status: Status = .Unexplained
     @hemorm.Model(auto_now_add: true) created_at: Option<std.time.Timestamp> = .None
-    @hemorm.Model(on_delete: .Cascade) author: hemorm.ForeignKey<djugular.auth.User>
+    @hemorm.Model(on_delete: .Cascade) reporter: hemorm.ForeignKey<djugular.auth.User>
 }
 
-pub fn Post.published() -> hemorm.QuerySet<Post, Post.Fields> {
-    Post.objects().filter { p => p.status.eq(.Published) }
+pub fn Incident.explained() -> hemorm.QuerySet<Incident, Incident.Fields> {
+    Incident.objects().filter { i => i.status.eq(.Explained) }
 }
 ```
 
-`Post.published()` is an ordinary function. It does the job of a custom manager in Django. More in [models and queries](hemorm.md).
+`Incident.explained()` is what the public gets to see. It's an ordinary function, and does the job of a custom manager in Django. More in [models and queries](hemorm.md).
 
 ## Add it to the admin
 
 In `admin.blood`:
 
 ```blood
-namespace blog
+namespace camp
 
-pub fn post_admin() -> djugular.admin.ModelAdmin {
-    let p = Post.fields()
+pub fn incident_admin() -> djugular.admin.ModelAdmin {
+    let i = Incident.fields()
     djugular.admin.ModelAdmin {
-        model: Post.model()
-        list_display: [p.title.name(), p.author.name(), p.status.name()]
-        list_filter: [p.status.name()]
-        search_fields: [p.title.name(), p.body.name()]
-        actions: [djugular.admin.action("Publish", [p.status.set(.Published)])]
+        model: Incident.model()
+        list_display: [i.title.name(), i.reporter.name(), i.status.name()]
+        list_filter: [i.status.name()]
+        search_fields: [i.title.name(), i.report.name()]
+        actions: [djugular.admin.action("Blame raccoons", [i.status.set(.Explained)])]
     }
 }
 ```
 
-`p.title.name()` is just `"title"`, except that a typo doesn't compile. More in [the admin](admin.md).
+Management can now pick any number of incidents and explain them all at once.
+
+`i.title.name()` is just `"title"`, except that a typo doesn't compile. More in [the admin](admin.md).
 
 ## Describe the form
 
 In `forms.blood`:
 
 ```blood
-namespace blog
+namespace camp
 
 @derive(forms.Form)
-pub struct PostForm {
+pub struct IncidentForm {
     title: str
-    @forms.Form(widget: .Textarea) body: str
+    @forms.Form(widget: .Textarea) report: str
     status: Status
 }
 ```
 
-These are the fields a person may change. `author` isn't one, so nobody can post as somebody else. More in [forms](forms.md).
+These are the fields a counselor may change. `reporter` isn't one, so nobody can file a report as somebody else. More in [forms](forms.md).
 
 ## Write the views
 
 In `views.blood`, start with the URLs:
 
 ```blood
-namespace blog
+namespace camp
 
 @derive(djugular.Views)
-pub service Blog {
+pub service Incidents {
     @http.get(path: "/")
     fn index() -> http.Response fails { djugular.Error, hemorm.Error }
 
-    @http.get(path: "/posts/{id}/")
+    @http.get(path: "/incidents/{id}/")
     fn detail(id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
 
-    @http.get(path: "/posts/new/")
+    @http.get(path: "/incidents/new/")
     fn new() -> http.Response fails { djugular.Error, hemorm.Error }
-    @http.post(path: "/posts/new/")
+    @http.post(path: "/incidents/new/")
     fn create() -> http.Response fails { djugular.Error, hemorm.Error }
 
-    @http.get(path: "/posts/{id}/edit/")
+    @http.get(path: "/incidents/{id}/edit/")
     fn edit(id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
-    @http.post(path: "/posts/{id}/edit/")
+    @http.post(path: "/incidents/{id}/edit/")
     fn update(id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
 }
 ```
@@ -127,94 +133,95 @@ Then what each template gets:
 
 ```blood
 @derive(templatelet.Context)
-struct IndexPage { posts: djugular.Page<Post> }
+struct IndexPage { incidents: djugular.Page<Incident> }
 
 @derive(templatelet.Context)
-struct DetailPage { post: Post }
+struct DetailPage { incident: Incident }
 
 @derive(templatelet.Context)
-struct FormPage { form: forms.Bound<PostForm> }
+struct FormPage { form: forms.Bound<IncidentForm> }
 ```
 
 And the views:
 
 ```blood
-pub layer BlogViews: Blog needs { djugular.Web } {
+pub layer IncidentViews: Incidents needs { djugular.Web } {
     fn index() -> http.Response fails { djugular.Error, hemorm.Error } {
-        let posts = djugular.paginate(Post.published().select_related { p => p.author }, 10)?
-        djugular.render("blog/index.html", IndexPage { posts })?
+        let incidents = djugular.paginate(Incident.explained().select_related { i => i.reporter }, 10)?
+        djugular.render("camp/index.html", IndexPage { incidents })?
     }
 
     fn detail(id: i64) -> http.Response fails { djugular.Error, hemorm.Error } {
-        let post = djugular.get_object_or_404(
-            Post.published().filter { p => p.id.eq(id) }.select_related { p => p.author },
+        let incident = djugular.get_object_or_404(
+            Incident.explained().filter { i => i.id.eq(id) }.select_related { i => i.reporter },
         )?
-        djugular.render("blog/detail.html", DetailPage { post })?
+        djugular.render("camp/detail.html", DetailPage { incident })?
     }
 
     fn new() -> http.Response fails { djugular.Error, hemorm.Error } {
         let _ = djugular.auth.login_required()?
-        djugular.render("blog/form.html", FormPage { form: PostForm.blank().model(Post.model()) })?
+        djugular.render("camp/form.html", FormPage { form: IncidentForm.blank().model(Incident.model()) })?
     }
 
     fn create() -> http.Response fails { djugular.Error, hemorm.Error } {
         let user = djugular.auth.login_required()?
-        let form = PostForm.bind(djugular.Request.post()).model(Post.model())
+        let form = IncidentForm.bind(djugular.Request.post()).model(Incident.model())
         match form.clean() {
             .Some(data) => {
-                let post = Post.objects().create(Post {
+                let incident = Incident.objects().create(Incident {
                     title: data.title
-                    body: data.body
+                    report: data.report
                     status: data.status
-                    author: user.key()
+                    reporter: user.key()
                 })?
-                djugular.messages.success("Your post is saved.")?
-                djugular.redirect(Blog.Url {}.edit(post.id))
+                djugular.messages.success("Your report is filed. Please go back to your cabin.")?
+                djugular.redirect(Incidents.Url {}.edit(incident.id))
             }
-            .None => djugular.render("blog/form.html", FormPage { form })?
+            .None => djugular.render("camp/form.html", FormPage { form })?
         }
     }
 
     fn edit(id: i64) -> http.Response fails { djugular.Error, hemorm.Error } {
-        let post = own_post(id)?
-        let form = PostForm.initial(PostForm { title: post.title, body: post.body, status: post.status })
-        djugular.render("blog/form.html", FormPage { form: form.model(Post.model()) })?
+        let incident = own_incident(id)?
+        let form = IncidentForm.initial(IncidentForm { title: incident.title, report: incident.report, status: incident.status })
+        djugular.render("camp/form.html", FormPage { form: form.model(Incident.model()) })?
     }
 
     fn update(id: i64) -> http.Response fails { djugular.Error, hemorm.Error } {
-        let post = own_post(id)?
-        let form = PostForm.bind(djugular.Request.post()).model(Post.model())
+        let incident = own_incident(id)?
+        let form = IncidentForm.bind(djugular.Request.post()).model(Incident.model())
         match form.clean() {
             .Some(data) => {
-                post.title = data.title
-                post.body = data.body
-                post.status = data.status
-                post.save()?
-                djugular.messages.success("Your changes are saved.")?
-                djugular.redirect(Blog.Url {}.edit(post.id))
+                incident.title = data.title
+                incident.report = data.report
+                incident.status = data.status
+                incident.save()?
+                djugular.messages.success("Your report is updated.")?
+                djugular.redirect(Incidents.Url {}.edit(incident.id))
             }
-            .None => djugular.render("blog/form.html", FormPage { form })?
+            .None => djugular.render("camp/form.html", FormPage { form })?
         }
     }
 }
 
-/// The post, if it's the logged-in person's own. Anyone else gets a 404.
-fn own_post(id: i64) -> Post needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+/// The incident, if the logged-in counselor reported it. Anyone else gets a 404.
+fn own_incident(id: i64) -> Incident needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
     let user = djugular.auth.login_required()?
-    djugular.get_object_or_404(Post.objects().filter { p => p.id.eq(id).and(p.author.eq(user.key())) })?
+    djugular.get_object_or_404(Incident.objects().filter { i => i.id.eq(id).and(i.reporter.eq(user.key())) })?
 }
 ```
 
-Two things to notice:
+Three things to notice:
 
 - **A bad form isn't an error.** `clean` gives you the data or nothing. When it's nothing, the form remembers what was typed and what was wrong, so you render it again.
-- **`own_post` is an ordinary function.** It can log somebody in or answer 404, because `?` passes that on to the view, and the view passes it on to djugular.
+- **An unexplained incident is a 404.** `detail` only looks through `Incident.explained()`, so nobody can find the others by guessing a number.
+- **`own_incident` is an ordinary function.** It can log somebody in or answer 404, because `?` passes that on to the view, and the view passes it on to djugular.
 
 More in [views](views.md).
 
 ## Write the templates
 
-`templates/blog/form.html` serves both forms:
+`templates/camp/form.html` serves both forms:
 
 ```html
 {% extends "base.html" %}
@@ -223,25 +230,25 @@ More in [views](views.md).
   <form method="post">
     {% csrf_token %}
     {{ form }}
-    <button>Save</button>
+    <button>File report</button>
   </form>
 {% endblock %}
 ```
 
-`templates/blog/index.html` lists the posts:
+`templates/camp/index.html` is the noticeboard:
 
 ```html
 {% extends "base.html" %}
 
 {% block content %}
-  {% for post in posts %}
-    <h2><a href="{% url "blog:detail" post.id %}">{{ post.title }}</a></h2>
-    <p>by {{ post.author.username }}</p>
+  {% for incident in incidents %}
+    <h2><a href="{% url "camp:detail" incident.id %}">{{ incident.title }}</a></h2>
+    <p>Reported by {{ incident.reporter.username }}</p>
   {% empty %}
-    <p>Nothing yet.</p>
+    <p>Nothing has happened here.</p>
   {% endfor %}
 
-  {% if posts.has_next %}<a href="?page={{ posts.next_page_number }}">Older posts</a>{% endif %}
+  {% if incidents.has_next %}<a href="?page={{ incidents.next_page_number }}">Earlier incidents</a>{% endif %}
 {% endblock %}
 ```
 
@@ -252,21 +259,21 @@ More in [views](views.md).
 In `main.blood`, list the apps and give each one a place:
 
 ```blood
-namespace blog
+namespace camp
 
 pub fn app() -> djugular.App {
     djugular.App {
-        name: "blog"
-        models: [Post.model()]
-        migrations: blog.migrations.all()
-        admin: [post_admin()]
+        name: "camp"
+        models: [Incident.model()]
+        migrations: camp.migrations.all()
+        admin: [incident_admin()]
     }
 }
 
 @derive(http.Api)
 pub service Site {
     @http.mount(path: "/")
-    fn blog(mut r: http.At<Blog.Routes>) -> http.Response
+    fn camp(mut r: http.At<Incidents.Routes>) -> http.Response
     @http.mount(path: "/accounts")
     fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response
     @http.mount(path: "/admin")
@@ -274,9 +281,9 @@ pub service Site {
 }
 
 layer Urls: Site needs { djugular.Project } {
-    fn blog(mut r: http.At<Blog.Routes>) -> http.Response {
-        provide { djugular.Request.Of(djugular.incoming(r)), BlogViews } {
-            djugular.finish(Blog.handle(mut r))
+    fn camp(mut r: http.At<Incidents.Routes>) -> http.Response {
+        provide { djugular.Request.Of(djugular.incoming(r)), IncidentViews } {
+            djugular.finish(Incidents.handle(mut r))
         }
     }
 
@@ -312,7 +319,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error } {
     let secret_key = djugular.env("SECRET_KEY")?
     provide {
         djugular.Config(settings(secret_key))
-        hemorm.Sqlite("blog.db")
+        hemorm.Sqlite("camp.db")
         templatelet.Dir("templates")
         Urls
         Site.App
@@ -335,12 +342,14 @@ blood run -- createsuperuser
 blood run -- runserver
 ```
 
-Log in at <http://localhost:8000/admin/>, then write a post at <http://localhost:8000/posts/new/>.
+Log in at <http://localhost:8000/admin/>, then report something at <http://localhost:8000/incidents/new/>.
+
+It won't be on the noticeboard until you explain it. Pick it in the admin and blame raccoons.
 
 ## Test it
 
 ```blood
-test "a post needs a title" {
+test "an incident needs a title" {
     provide {
         djugular.Host
         djugular.Config(settings("test"))
@@ -351,17 +360,17 @@ test "a post needs a title" {
         djugular.Middleware()
     } {
         djugular.testing.create_tables()?
-        let ada = djugular.auth.create_user("ada", "ada@example.com", "correct horse")?
+        let robin = djugular.auth.create_user("robin", "robin@example.com", "correct horse")?
         let client = djugular.testing.client()
-        client.login(ada)
+        client.login(robin)
 
-        let bad = client.post("/posts/new/", [("title", ""), ("body", "Hi"), ("status", "Draft")])
+        let bad = client.post("/incidents/new/", [("title", ""), ("report", "It was behind the canoes"), ("status", "Unexplained")])
         assert bad.status == 200
-        assert Post.objects().count()? == 0
+        assert Incident.objects().count()? == 0
 
-        let good = client.post("/posts/new/", [("title", "Hello"), ("body", "Hi"), ("status", "Draft")])
+        let good = client.post("/incidents/new/", [("title", "Noise in the boathouse"), ("report", "It was behind the canoes"), ("status", "Unexplained")])
         assert good.status == 302
-        assert Post.objects().count()? == 1
+        assert Incident.objects().count()? == 1
     }
 }
 ```

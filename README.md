@@ -5,70 +5,74 @@ An arteries included web framework written in [Blood](https://blood-lang.org).
 > [!WARNING]
 > Almost none of this works yet. We wrote the docs first, to get the API right, and now we're building what they describe. So far that's [part of templatelet](docs/templatelet.md).
 
-djugular is a port of [Django](https://www.djangoproject.com). If you know Django, you should feel at home: models, migrations, templates, forms, the admin, and one command to manage them. Where Python and Blood pull in different directions, djugular goes with Blood.
+djugular is a port of [Django](https://www.djangoproject.com). If you know Django, you should feel at home: models, migrations, templates, forms, the admin, and one command to manage them. Only the lighting has changed. Where Python and Blood pull in different directions, djugular goes with Blood.
 
 ## A taste
+
+Camp Redwater is a summer camp where things keep happening. Management wants them logged.
 
 A model is a struct:
 
 ```blood
 @derive(hemorm.Model)
-@hemorm.Model(ordering: "-published_at", display: "title")
-pub struct Post {
+@hemorm.Model(ordering: "-explained_at", display: "title")
+pub struct Incident {
     id: i64 = 0
     @hemorm.Model(max_length: 200) title: str
-    body: str
-    published_at: Option<std.time.Timestamp> = .None
-    @hemorm.Model(on_delete: .Cascade) author: hemorm.ForeignKey<djugular.auth.User>
+    report: str
+    explained_at: Option<std.time.Timestamp> = .None
+    @hemorm.Model(on_delete: .Cascade) reporter: hemorm.ForeignKey<djugular.auth.User>
 }
 ```
 
 A few lines put it in the admin:
 
 ```blood
-pub fn post_admin() -> djugular.admin.ModelAdmin {
-    let p = Post.fields()
+pub fn incident_admin() -> djugular.admin.ModelAdmin {
+    let i = Incident.fields()
     djugular.admin.ModelAdmin {
-        model: Post.model()
-        list_display: [p.title.name(), p.author.name(), p.published_at.name()]
-        search_fields: [p.title.name(), p.body.name()]
+        model: Incident.model()
+        list_display: [i.title.name(), i.reporter.name(), i.explained_at.name()]
+        search_fields: [i.title.name(), i.report.name()]
     }
 }
 ```
 
-URLs are a service, and views are what it does:
+URLs are a service, and views are what it does. These only show incidents that have been explained. Officially, there are no others:
 
 ```blood
 @derive(djugular.Views)
-pub service Blog {
+pub service Incidents {
     @http.get(path: "/")
     fn index() -> http.Response fails { djugular.Error, hemorm.Error }
 
-    @http.get(path: "/posts/{id}/")
-    fn post_detail(id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.get(path: "/incidents/{id}/")
+    fn incident_detail(id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
 }
 
 @derive(templatelet.Context)
-struct Index { posts: Vec<Post> }
+struct Index { incidents: Vec<Incident> }
 
 @derive(templatelet.Context)
-struct PostDetail { post: Post }
+struct IncidentDetail { incident: Incident }
 
-pub layer BlogViews: Blog needs { djugular.Web } {
+pub layer IncidentViews: Incidents needs { djugular.Web } {
     fn index() -> http.Response fails { djugular.Error, hemorm.Error } {
-        let posts = Post.objects()
-            .filter { p => p.published_at.is_not_null() }
-            .select_related { p => p.author }
+        let incidents = Incident.objects()
+            .filter { i => i.explained_at.is_not_null() }
+            .select_related { i => i.reporter }
             .limit(10)
             .all()?
-        djugular.render("blog/index.html", Index { posts })?
+        djugular.render("camp/index.html", Index { incidents })?
     }
 
-    fn post_detail(id: i64) -> http.Response fails { djugular.Error, hemorm.Error } {
-        let post = djugular.get_object_or_404(
-            Post.objects().filter { p => p.id.eq(id) }.select_related { p => p.author },
+    fn incident_detail(id: i64) -> http.Response fails { djugular.Error, hemorm.Error } {
+        let incident = djugular.get_object_or_404(
+            Incident.objects()
+                .filter { i => i.id.eq(id).and(i.explained_at.is_not_null()) }
+                .select_related { i => i.reporter },
         )?
-        djugular.render("blog/post_detail.html", PostDetail { post })?
+        djugular.render("camp/incident_detail.html", IncidentDetail { incident })?
     }
 }
 ```
@@ -79,9 +83,9 @@ Templates are Django's:
 {% extends "base.html" %}
 
 {% block content %}
-  <h1>{{ post.title }}</h1>
-  <p>by {{ post.author.username }}, {{ post.published_at|date:"j F Y" }}</p>
-  {{ post.body|linebreaks }}
+  <h1>{{ incident.title }}</h1>
+  <p>Reported by {{ incident.reporter.username }}. Explained {{ incident.explained_at|date:"j F Y" }}.</p>
+  {{ incident.report|linebreaks }}
 {% endblock %}
 ```
 
@@ -94,7 +98,7 @@ blood run -- createsuperuser
 blood run -- runserver
 ```
 
-[The tutorial](docs/tutorial.md) builds the rest of this blog: the project around it, logging in, and writing and editing posts.
+[The tutorial](docs/tutorial.md) builds the rest of the incident log: the project around it, logging in, and filing and editing reports.
 
 ## What's included
 
