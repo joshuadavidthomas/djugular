@@ -1,7 +1,7 @@
 # Models and queries
 
 > [!WARNING]
-> hemorm works, on SQLite and PostgreSQL. [The admin](morgue.md) isn't built, and neither are [users](auth.md), which some examples here use.
+> hemorm works, on SQLite and PostgreSQL. [The admin](morgue.md) isn't built.
 
 hemorm is the ORM. A struct is a table, a query is built a step at a time, and the compiler checks both.
 
@@ -62,6 +62,7 @@ For one-to-one, use a `ForeignKey` with `unique: true`.
 | `auto_now`, `auto_now_add` | Set the time on every save, or on the first |
 | `include` | Add [another struct's fields](#share-fields-between-models) to this model |
 | `label`, `help_text`, `blank`, `editable` | For forms and the admin. `label` is Django's `verbose_name` |
+| `secret` | Keep it out of templates, such as a password's hash |
 
 ### Model options
 
@@ -70,7 +71,7 @@ These go above the struct, and do the job of Django's `class Meta`:
 | Option | What it does |
 |---|---|
 | `ordering` | The order when a query doesn't say, such as `"-explained_at"` |
-| `display` | The field that stands for the row in the admin and in menus. This is `__str__` |
+| `display` | The field that stands for the row in the admin, in menus and in `{{ incident }}`. This is `__str__` |
 | `table` | The table's name |
 | `unique_together` | Fields that are unique as a set, such as `"reporter,slug"` |
 | `plural` | The model's name for more than one |
@@ -368,7 +369,7 @@ As with middleware, the last one is the outermost, and you always write the pare
 A layer that needs the request goes where you [mount the app](views.md#mount-an-app), in a `provide` inside the request's, [as here](morgue.md#limit-who-sees-which-rows). This one also refuses to add a row in somebody else's name:
 
 ```blood
-pub layer OwnSightings(): hemorm.Db needs { hemorm.Db, djugular.Request } {
+pub layer OwnSightings(): hemorm.Db needs { hemorm.Db, djugular.Request, djugular.Configuration } {
     fn run(query: hemorm.Query) -> hemorm.Answer fails { hemorm.Error } {
         let user = djugular.auth.user()? ?? fail hemorm.Error.Refused { message: "Log in first." }
         if user.is_superuser { return hemorm.Db.run(query)? }

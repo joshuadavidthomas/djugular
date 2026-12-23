@@ -11,6 +11,7 @@ Built, and [the docs](../../docs/bloodline.md) describe it. It's in [src/bloodli
 - **All the changes go in one list first,** in an order that works for every app, and the list is cut into migrations. An app gets a second one only when two apps would need each other.
 - **SQLite remakes a table** for most changes, as Django does. Unlike Django, it turns foreign keys off only for a migration that does that, so a `DELETE` in a `RunSql` cascades. Afterwards it looks for keys that point nowhere.
 - **The main test** takes a set of models through seven versions and back, on SQLite and PostgreSQL. After each step the tables have to match ones made fresh from the models, and the rows have to still be there.
+- **An app that's for others to install says so,** with `installed: true`, and `makemigrations` in their projects stops instead of writing for it. djugular's own users app does.
 
 Not built: squashing, `--fake-initial`, a lock against two servers migrating at once, and more than one `unique_together` on a model, which hemorm doesn't have either. A default, a label or a list of choices that changes doesn't make a migration.
 
@@ -31,7 +32,6 @@ Both [Laravel for Rust](../raw/2026-12-22-laravel-rust.md#migrations) and [Arter
 ## Open
 
 - **Two servers that migrate at once:** each could apply the same migration. PostgreSQL has locks for this. Django doesn't use one either.
-- **Writing the `migrations` folder of somebody else's app:** if a package's models and migrations don't match, `makemigrations` would write in your project. Should it only touch apps with source here?
 - **Reversing:** support it as Django does, or only go forward as Blood and both ports do? Built both ways.
 - **What a migration file is:** Blood code, SQL, or a data file the tool reads? Built as a Blood file holding a list of Django's operations, with `RunSql` and no `RunPython`.
 - **Listing the models:** by hand, or by a tool that reads the source? Built by hand, in `djugular.App`.

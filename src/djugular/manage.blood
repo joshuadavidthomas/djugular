@@ -3,10 +3,10 @@ namespace djugular
 /// The first word after the program's name.
 pub fn command() -> Option<str> needs { std.sys.Env } { std.sys.Env.arg(0) }
 
-priv const COMMANDS: str = "Commands:\n  runserver [port]                Serve the site, on port 8000 unless you say\n  runserver [address:port]        Serve it to other computers too, with 0.0.0.0\n  makemigrations [app]            Write a migration for whatever changed in your models\n  migrate [app] [name]            Apply the migrations that haven't run, or go to one\n  showmigrations [app]            List them, and which have run\n  sqlmigrate app name             Print a migration's SQL\n"
+priv const COMMANDS: str = "Commands:\n  runserver [port]                Serve the site, on port 8000 unless you say\n  runserver [address:port]        Serve it to other computers too, with 0.0.0.0\n  makemigrations [app]            Write a migration for whatever changed in your models\n  migrate [app] [name]            Apply the migrations that haven't run, or go to one\n  showmigrations [app]            List them, and which have run\n  sqlmigrate app name             Print a migration's SQL\n  createsuperuser                 Make somebody who can do everything\n  changepassword username         Change somebody's password\n  clearsessions                   Remove sessions that have run out\n"
 
 /// Does what the command line says.
-pub fn manage() needs { http.App, hemorm.Db, Configuration, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { Error } {
+pub fn manage() needs { http.App, hemorm.Db, Configuration, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { Error } {
     match command() {
         .Some("runserver") => {
             remind()
@@ -14,17 +14,42 @@ pub fn manage() needs { http.App, hemorm.Db, Configuration, std.sys.Env, std.sys
         }
         .None | .Some("help") => std.sys.Stdio.eprintln(COMMANDS)
         .Some(name) if bloodline.has_command(name) => migrations_command(name)?
+        .Some(name) if name == "createsuperuser" || name == "changepassword" || name == "clearsessions" => users_command(name)?
         .Some(other) => fail Error.Broken { message: "there's no command called $other. Run `help` for a list" }
     }
 }
 
 priv fn migrations_command(name: str) needs { hemorm.Db, Configuration, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    try {
+        bloodline.command(name, words_after(), Configuration.migrations())?
+        // Every model has four, and there may be new models.
+        if name == "migrate" { djugular.auth.sync_permissions()? }
+    } catch {
+        bloodline.Error.Stopped { message } => fail Error.Broken { message }
+        e => fail Error.Broken { message: hemorm.Error.message(e) }
+    }
+}
+
+/// What was typed after the command.
+priv fn words_after() -> Vec<str> needs { std.sys.Env } {
     let args: Vec<str> = []
     let i: u64 = 1
     while std.sys.Env.arg(i) is .Some(a) { args.push(a); i += 1 }
-    try { bloodline.command(name, args, Configuration.migrations())? } catch {
-        bloodline.Error.Stopped { message } => fail Error.Broken { message }
-        e => fail Error.Broken { message: hemorm.Error.message(e) }
+    args
+}
+
+priv fn users_command(name: str) needs { hemorm.Db, Configuration, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { Error } {
+    try {
+        match name {
+            "createsuperuser" => djugular.auth.create_superuser(words_after())?
+            "changepassword" => djugular.auth.change_password(words_after())?
+            _ => { let n = djugular.session.clear_old()?; std.sys.Stdio.eprintln("Removed $n.") }
+        }
+    } catch {
+        hemorm.Error.DatabaseError { message } => fail Error.Broken { message: "$message. Is `djugular.auth.app()` in your settings' `apps`, and have you run `migrate`?" }
+        hemorm.Error.IntegrityError { message } | hemorm.Error.Refused { message } => fail Error.Broken { message }
+        Error.Broken { message } => fail Error.Broken { message }
+        _ => fail Error.Broken { message: "$name didn't work" }
     }
 }
 

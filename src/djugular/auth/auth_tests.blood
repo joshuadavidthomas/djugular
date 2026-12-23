@@ -1,0 +1,257 @@
+namespace djugular.auth
+
+test "a hash that Django made, and ones of ours" {
+    provide { djugular.Config.Default } {
+        // From Django 6.1.4's `Argon2PasswordHasher`.
+        let theirs = "argon2$$argon2id$$v=19$$m=102400,t=2,p=8$$c2Vhc2FsdHNlYXNhbHQxMg$$NLAcboTG941RgdTW2kmbXC7p+Kl/5pKCdkJKdY4dsiI"
+        assert matches("lètmein", theirs) && !matches("letmein", theirs) && is_old(theirs)
+        let u = User { username: "robin" }
+        assert !u.check_password("") && !u.check_password("x")
+        u.set_password("correct horse")
+        assert u.check_password("correct horse") && !u.check_password("correct horse ") && !is_old(u.password) && u.password.len() <= 128
+        for odd in ["", "x", "$$$$$$$$$$", "argon2$$argon2id$$v=19$$m=9999999999,t=2,p=1$$c2FsdHNhbHQ$$aGFzaA", "argon2$$argon2id$$v=19$$m=64,t=0,p=0$$c2FsdHNhbHQ$$NLAcboTG941RgdTW2kmbXC7p", "argon2$$argon2id$$v=19$$m=64,t=1,p=1$$$$"] { assert !matches("", odd) && !matches("x", odd) }
+    }
+}
+
+test "what's wrong with a password" {
+    let u = User { username: "robin_banks", first_name: "Robin", last_name: "O'Leary", email: "robin.banks@example.com" }
+    let short = "This password is too short. It must contain at least 8 characters."
+    let common = "This password is too common."
+    let numeric = "This password is entirely numeric."
+    // What Django 6.1.4 says, except that it also calls the numbers common.
+    let cases: Vec<(str, Vec<str>)> = [
+        ("correct horse", []), ("password1", [common.clone()]), ("12345678", [numeric.clone()]), ("1234567", [short.clone(), numeric.clone()]), ("short", [short.clone()]), ("", [short.clone()])
+        ("robinbanks", ["The password is too similar to the username."]), ("Robin_Banks1", ["The password is too similar to the username."])
+        ("xrobinx", ["The password is too similar to the first name.", short.clone()]), ("learyoleary", []), ("example.com1", ["The password is too similar to the email address."])
+        ("IloveYou1", [common.clone()]), ("qwerty123", [common.clone()]), ("bankrobber", []), ("banks4ever", []), ("lakehouse9", []), ("0987654321x", []), ("trustno1", [common.clone()]), ("aaaaaaaa", [common.clone()])
+        ("ROBIN.BANKS@EXAMPLE.COM", ["The password is too similar to the email address."]), ("moc.elpmaxe", ["The password is too similar to the email address."])
+        ("robinhood", ["The password is too similar to the first name.", common.clone()]), ("password12345678", [])
+    ]
+    for (password, want) in cases { assert "$password: ${std.text.join(password_problems(password, u), " ")}" == "$password: ${std.text.join(want, " ")}" }
+}
+
+// ── A site with logins ──────────────────────────────────────────────────────
+
+@derive(djugular.Views)
+pub service Camp {
+    @http.get(path: "/")
+    fn home() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.get(path: "/cabin/{name}/")
+    fn cabin(name: str) -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.get(path: "/keys/")
+    fn keys() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.post(path: "/pack/")
+    fn pack() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.get(path: "/plain/")
+    fn plain() -> http.Response fails { djugular.Error, hemorm.Error }
+}
+
+layer CampViews: Camp needs { djugular.Web } {
+    fn home() -> http.Response fails { djugular.Error, hemorm.Error } { djugular.render("home.html", templatelet.Value.Map { entries: [] })? }
+    fn cabin(name: str) -> http.Response fails { djugular.Error, hemorm.Error } { http.Response.ok("$name for ${login_required()?.username}") }
+    fn keys() -> http.Response fails { djugular.Error, hemorm.Error } { http.Response.ok(permission_required("auth.change_group")?.username.clone()) }
+    fn pack() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let item = djugular.last_of(djugular.Request.post(), "item") ?? ""
+        djugular.session.set("bag", "${djugular.session.get("bag")? ?? ""}$item,")?
+        if item == "axe" { fail djugular.Error.Broken { message: "no axes" } }
+        djugular.messages.success("Packed <$item>.")?
+        djugular.redirect("/")
+    }
+    fn plain() -> http.Response fails { djugular.Error, hemorm.Error } { djugular.render("plain.html", templatelet.Value.Map { entries: [] })? }
+}
+
+@derive(djugular.Views)
+pub service Grounds {
+    @http.mount(path: "/accounts")
+    fn accounts(mut r: http.At<Accounts.Routes>) -> http.Response
+    @http.mount(path: "/")
+    fn camp(mut r: http.At<Camp.Routes>) -> http.Response
+}
+
+layer GroundsUrls: Grounds needs { djugular.Project } {
+    fn accounts(mut r: http.At<Accounts.Routes>) -> http.Response { provide { djugular.Request.Of(djugular.incoming(r)), AccountsViews } { djugular.finish(Accounts.handle(mut r)) } }
+    fn camp(mut r: http.At<Camp.Routes>) -> http.Response { provide { djugular.Request.Of(djugular.incoming(r)), CampViews } { djugular.finish(Camp.handle(mut r)) } }
+}
+
+const HOME: str = "{% if user.is_authenticated %}Hello, {{ user }}{% else %}Who's there?{% endif %}{% if messages %}{% for m in messages %} [{{ m.tags }}: {{ m }}]{% endfor %}{% endif %}"
+
+fn grounds() -> djugular.Settings { djugular.Settings { apps: [app()], urls: Grounds.contract(), secret_key: "x", allowed_hosts: ["localhost"] } }
+
+fn said(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes().to_vec()) }
+fn to(r: http.Response) -> str { r.header("Location") ?? "" }
+
+/// Robin and Casey, with a password each.
+fn staff() -> (User, User) needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    djugular.testing.create_tables()?
+    (create_user("robin", "robin@EXAMPLE.com", "correct horse")?, create_user("casey", "", "battery staple")?)
+}
+
+test "logging in and out" {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME), ("plain.html", "x")]), djugular.NoShared, GroundsUrls, Grounds.App, djugular.Middleware() } {
+        let (robin, _) = staff()?
+        assert robin.email == "robin@example.com" && !robin.password.contains("horse")
+        let c = djugular.testing.client()
+        assert said(c.get("/")) == "Who's there?" && c.cookie("sessionid") is .None
+
+        // A stranger is sent to log in, and comes back to the same place.
+        let sent = c.get("/cabin/heron%20lodge/?a=1&b=x%26y")
+        assert sent.status == 302 && to(sent) == "/accounts/login/?next=/cabin/heron%2520lodge/%3Fa%3D1%26b%3Dx%2526y"
+        let page = said(c.get(to(sent)))
+        assert page.contains("name=\"next\" value=\"/cabin/heron%20lodge/?a=1&amp;b=x%26y\"") && page.contains("autocomplete=\"current-password\"")
+
+        for (name, password) in [("robin", "wrong"), ("nobody", "correct horse"), ("ROBIN", "correct horse"), ("robin", "")] {
+            let r = c.post("/accounts/login/", [("username", name.clone()), ("password", password.clone())])
+            assert r.status == 200 && c.cookie("sessionid") is .None
+        }
+        assert said(c.post("/accounts/login/", [("username", "robin"), ("password", "wrong")])).contains("Please enter a correct username and password.")
+
+        let token = c.cookie("csrftoken")
+        let r = c.post(to(sent), [("username", "robin"), ("password", "correct horse")])
+        assert r.status == 302 && to(r) == "/cabin/heron%20lodge/?a=1&b=x%26y"
+        // The token from before the login won't do any more.
+        assert c.cookie("csrftoken") != token
+        assert said(c.get("/cabin/heron/")) == "heron for robin" && said(c.get("/")) == "Hello, robin"
+        assert User.objects().filter { u => u.username.eq("robin") }.get()?.last_login is .Some(_)
+
+        let old = c.cookie("sessionid") ?? ""
+        assert c.post("/accounts/logout/", []).status == 200 && c.cookie("sessionid") is .None
+        assert said(c.get("/")) == "Who's there?" && Session.objects().count()? == 0
+        assert said(http.call(.Get, "/", "Host: localhost\r\nCookie: sessionid=$old\r\n")) == "Who's there?"
+        // A link can't log anybody out.
+        assert http.call(.Get, "/accounts/logout/", "Host: localhost\r\n").status == 405
+    }
+}
+
+test "a link to the login page can't send people to another site" {
+    for bad in ["https://evil.example/", "//evil.example", "/\\evil.example", "///evil.example", "javascript:alert(1)", "evil.example", "", "/ok\r\nSet-Cookie: a=b", "/\t/evil.example", " //evil.example"] { assert own_address(.Some(bad.clone())) == "" }
+    for good in ["/", "/camp/?a=b//c", "/a:b"] { assert own_address(.Some(good.clone())) == good }
+}
+
+test "what a session is worth" {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME), ("plain.html", "x")]), djugular.NoShared, GroundsUrls, Grounds.App, djugular.Middleware() } {
+        let (robin, casey) = staff()?
+        // A page that doesn't ask has no session, no cookie and no `Vary`.
+        let plain = http.call(.Get, "/plain/", "Host: localhost\r\nCookie: sessionid=abcdefghijklmnopqrstuvwxyz012345\r\n")
+        assert plain.header("Set-Cookie") is .None && plain.header("Vary") is .None
+
+        // A key that somebody planted before a login is no use after it.
+        let c = djugular.testing.client()
+        let _ = c.post("/pack/", [("item", "rope")])
+        let planted = c.cookie("sessionid") ?? ""
+        assert planted.len() == 32
+        let r = c.post("/accounts/login/", [("username", "robin"), ("password", "correct horse")])
+        let key = c.cookie("sessionid") ?? ""
+        assert key != planted && r.headers.contains("HttpOnly; SameSite=Lax")
+        assert said(http.call(.Get, "/", "Host: localhost\r\nCookie: sessionid=$planted\r\n")).starts_with("Who's there?")
+
+        // The database has neither the key nor a password in it.
+        let row = Session.objects().get()?
+        assert row.key != key && row.key == djugular.hashed_key(key) && row.data.contains("rope")
+        assert said(http.call(.Get, "/", "Host: localhost\r\nCookie: sessionid=${row.key[0..32]}\r\n")) == "Who's there?"
+
+        // The bag is still Robin's. Casey starts with an empty one.
+        assert said(c.get("/")) == "Hello, robin [success: Packed &lt;rope&gt;.]" && said(c.get("/")) == "Hello, robin"
+        let _ = c.post("/accounts/login/", [("username", "casey"), ("password", "battery staple")])
+        assert said(c.get("/")) == "Hello, casey" && !Session.objects().get()?.data.contains("rope")
+
+        // Nothing is saved by a page that fails.
+        let _ = c.post("/pack/", [("item", "axe")])
+        assert !Session.objects().get()?.data.contains("axe")
+
+        // Turned off, they're out at once.
+        casey.is_active = false
+        casey.save()?
+        assert said(c.get("/")) == "Who's there?"
+
+        // And a session runs out.
+        let d = djugular.testing.client()
+        d.login(robin)?
+        assert said(d.get("/")) == "Hello, robin"
+        let _ = Session.objects().update { s => [s.expires_at.set(std.time.Timestamp { ns: 1000000000 })] }?
+        assert said(d.get("/")) == "Who's there?"
+        assert djugular.session.clear_old()? >= 1 && Session.objects().count()? == 0
+    }
+}
+
+test "changing a password logs everybody else out" {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME)]), djugular.NoShared, GroundsUrls, Grounds.App, djugular.Middleware() } {
+        let (robin, _) = staff()?
+        let here = djugular.testing.client()
+        let there = djugular.testing.client()
+        here.login(robin)?
+        there.login(robin)?
+        let stranger = djugular.testing.client()
+        assert to(stranger.get("/accounts/password_change/")) == "/accounts/login/?next=/accounts/password_change/"
+        let url = "/accounts/password_change/"
+        for (old, new, again, wrong) in [("nope", "lake house 9", "lake house 9", "Your old password was entered incorrectly."), ("correct horse", "lake house 9", "lake house 8", "The two password fields didn’t match."), ("correct horse", "robin", "robin", "too similar to the username"), ("correct horse", "password1", "password1", "too common")] {
+            let r = here.post(url, [("old_password", old.clone()), ("new_password1", new.clone()), ("new_password2", again.clone())])
+            assert r.status == 200 && said(r).contains(wrong) && !said(r).contains("lake house")
+        }
+        let r = here.post(url, [("old_password", "correct horse"), ("new_password1", "lake house 9"), ("new_password2", "lake house 9")])
+        assert to(r) == "/accounts/password_change/done/" && here.get(to(r)).status == 200
+        assert said(here.get("/")) == "Hello, robin" && said(there.get("/")) == "Who's there?"
+        assert authenticate("robin", "correct horse")? is .None && authenticate("robin", "lake house 9")? is .Some(_)
+    }
+}
+
+test "permissions" {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([]), djugular.NoShared, GroundsUrls, Grounds.App, djugular.Middleware() } {
+        let (robin, casey) = staff()?
+        assert Permission.objects().count()? == 16
+        sync_permissions()?
+        assert Permission.objects().count()? == 16
+        let c = djugular.testing.client()
+        assert to(c.get("/keys/")) == "/accounts/login/?next=/keys/"
+        c.login(robin)?
+        assert c.get("/keys/").status == 403 && !robin.has_perm("auth.change_group")? && !robin.has_perm("nonsense")?
+        let change = Permission.objects().filter { p => p.codename.eq("change_group") }.get()?
+        robin.permissions.add(change)?
+        assert c.get("/keys/").status == 200 && !robin.has_perm("auth.delete_group")? && !robin.has_perm("camp.change_group")?
+        let leaders = Group.objects().create(Group { name: "Leaders" })?
+        leaders.permissions.add(change)?
+        casey.groups.add(leaders)?
+        assert casey.has_perm("auth.change_group")? && !casey.has_perm("auth.add_group")?
+        casey.is_superuser = true
+        assert casey.has_perm("anything.at_all")?
+        casey.is_active = false
+        assert !casey.has_perm("auth.change_group")?
+    }
+}
+
+test "a view, asked by somebody" {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", "{{ user }} {{ user.full_name }} {{ user.password is defined }}{{ user.is_staff }}")]), djugular.NoShared } {
+        let (robin, _) = staff()?
+        robin.first_name = "Robin"
+        provide { djugular.Request.Of(djugular.testing.get("/").as_user(robin)), CampViews } {
+            assert said(Camp.home()?) == "robin Robin FalseFalse" && said(Camp.cabin("heron")?) == "heron for robin"
+            assert djugular.Request.incoming().user()? is .Some(u) && u.id == robin.id
+        }
+        provide { djugular.Request.Of(djugular.testing.get("/")), CampViews } {
+            assert said(Camp.home()?) == "AnonymousUser  FalseFalse" && djugular.Request.incoming().user()? is .None
+        }
+    }
+}
+
+/// Needs a PostgreSQL with nothing in it worth keeping, as hemorm's tests do.
+test "logins on PostgreSQL" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("HEMORM_TEST_POSTGRES") ?? ""
+        if url.is_empty() { return }
+        provide { hemorm.Postgres(url), djugular.Config(grounds()), templatelet.Memory([("home.html", HOME)]), djugular.NoShared, GroundsUrls, Grounds.App, djugular.Middleware() } {
+            for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? }
+            djugular.testing.run_migrations()?
+            let robin = create_user("robin", "", "correct horse")?
+            let c = djugular.testing.client()
+            assert c.post("/accounts/login/", [("username", "robin"), ("password", "correct horse")]).status == 302
+            assert said(c.get("/")) == "Hello, robin" && c.get("/keys/").status == 403
+            let leaders = Group.objects().create(Group { name: "Leaders" })?
+            leaders.permissions.add(Permission.objects().filter { p => p.codename.eq("change_group") }.get()?)?
+            robin.groups.add(leaders)?
+            assert c.get("/keys/").status == 200 && Permission.objects().count()? == 16
+            let _ = c.post("/pack/", [("item", "rope")])
+            assert said(c.get("/")) == "Hello, robin [success: Packed &lt;rope&gt;.]"
+            let _ = c.post("/accounts/logout/", [])
+            assert said(c.get("/")) == "Who's there?" && Session.objects().count()? == 0
+        }
+    }
+}

@@ -17,6 +17,13 @@ pub service Configuration {
     fn new_secret() -> str
     /// A name the site answers to.
     fn a_host() -> str
+    fn login_url() -> str
+    fn login_redirect_url() -> str
+    /// In seconds.
+    fn session_age() -> u64
+    fn now() -> std.time.Timestamp
+    /// Something that only this site can work out from `text`. A different `purpose` gives a different answer.
+    fn signed(purpose: str, text: str) -> str
     /// Every app's models, in order.
     fn models() -> Vec<hemorm.ModelInfo>
     /// What bloodline needs to know about each app.
@@ -34,7 +41,7 @@ pub service Configuration {
     fn run_test(name: str, value: templatelet.Value, args: templatelet.Args) -> bool
 }
 
-pub layer Config(move settings: Settings): Configuration needs { std.sys.Random } {
+pub layer Config(move settings: Settings): Configuration needs { std.sys.Random, std.sys.Clock } {
     fn debug() -> bool { settings.debug }
     fn allows(host: str) -> bool { host_allowed(host, settings.allowed_hosts, settings.debug) }
     fn static_file(path: str) -> str { static_address(settings.static_url, path) }
@@ -45,8 +52,13 @@ pub layer Config(move settings: Settings): Configuration needs { std.sys.Random 
     fn csrf_trusts(origin: str) -> bool { origin_listed(origin, settings.csrf_trusted_origins) }
     fn new_secret() -> str { random_secret() }
     fn a_host() -> str { first_host(settings.allowed_hosts) }
+    fn login_url() -> str { settings.login_url.clone() }
+    fn login_redirect_url() -> str { settings.login_redirect_url.clone() }
+    fn session_age() -> u64 { settings.session_cookie_age }
+    fn now() -> std.time.Timestamp { std.time.Timestamp { ns: std.time.wall_ns() } }
+    fn signed(purpose: str, text: str) -> str { signature(settings.secret_key, purpose, text) }
     fn models() -> Vec<hemorm.ModelInfo> { all_models(settings.apps) }
-    fn migrations() -> Vec<bloodline.App> { [bloodline.App { name: a.name.clone(), folder: a.folder.clone(), models: a.models.clone(), migrations: a.migrations.clone() } for a in settings.apps] }
+    fn migrations() -> Vec<bloodline.App> { [bloodline.App { name: a.name.clone(), folder: a.folder.clone(), installed: a.installed, models: a.models.clone(), migrations: a.migrations.clone() } for a in settings.apps] }
     fn url(name: str, args: templatelet.Args) -> str fails { NoAddress } { address(settings.urls.endpoints, name, args)? }
     fn knows(path: str) -> bool {
         for e in settings.urls.endpoints { if fits(e.path, path) { return true } }
@@ -81,6 +93,12 @@ pub layer Config.Default: Configuration {
     // Always the same, because only tests use this layer.
     fn new_secret() -> str { "abcdefghijklmnopqrstuvwxyz012345" }
     fn a_host() -> str { "localhost" }
+    fn login_url() -> str { "/accounts/login/" }
+    fn login_redirect_url() -> str { "/" }
+    fn session_age() -> u64 { 1209600 }
+    // Noon on 23 December 2026, as in `hemorm.Memory`.
+    fn now() -> std.time.Timestamp { std.time.Timestamp { ns: 1798027200000000000 } }
+    fn signed(purpose: str, text: str) -> str { signature("", purpose, text) }
     fn models() -> Vec<hemorm.ModelInfo> { [] }
     fn migrations() -> Vec<bloodline.App> { [] }
     fn url(name: str, args: templatelet.Args) -> str fails { NoAddress } { address([], name, args)? }
@@ -161,4 +179,10 @@ priv fn origin_listed(origin: str, listed: [str]) -> bool {
 priv fn first_host(allowed: [str]) -> str {
     for a in allowed { if a != "*" { return a.strip_prefix(".") ?? a.clone() } }
     "localhost"
+}
+
+priv fn signature(secret: str, purpose: str, text: str) -> str {
+    // A key for each purpose, so that what's signed for one can't be used for another.
+    let key = std.crypto.sha256("djugular.$purpose:$secret")
+    hex(std.crypto.hmac_sha256(key, text))
 }

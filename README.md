@@ -108,14 +108,15 @@ blood run -- runserver
 
 ## Try it
 
-[src/camp](src/camp) is a small Camp Redwater that uses only what's built: models, migrations, queries, templates, forms and views. You need [Blood](https://blood-lang.org) 0.0.19. From the top of this repository:
+[src/camp](src/camp) is a small Camp Redwater that uses only what's built: models, migrations, queries, templates, forms, views and logins. You need [Blood](https://blood-lang.org) 0.0.19. From the top of this repository:
 
 ```sh
 blood run src/camp -- migrate
+blood run src/camp -- createsuperuser
 blood run src/camp -- runserver
 ```
 
-Then open <http://127.0.0.1:8000/camp/>.
+Then open <http://127.0.0.1:8000/camp/>, and log in to file an incident. Don't use a password you use anywhere else: nobody has audited the code that hashes it.
 
 ## What's included
 

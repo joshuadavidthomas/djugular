@@ -1,7 +1,7 @@
 # Project
 
 > [!WARNING]
-> What works: `djugular.manage()` with `runserver` and the [migration commands](bloodline.md), an app's `name`, `models`, `migrations`, `folder` and `library`, databases, and the settings `apps`, `urls`, `secret_key`, `debug`, `allowed_hosts`, `static_url`, `static_dirs`, `x_frame_options`, `csrf_exempt` and `csrf_trusted_origins`. Static files are only served with `debug` on. The rest isn't built. [The example site](../src/camp/main.blood) has a `main` that runs.
+> What works: `djugular.manage()` with `runserver` and the [migration commands](bloodline.md), `createsuperuser`, `changepassword` and `clearsessions`, an app's `name`, `models`, `migrations`, `folder`, `installed` and `library`, databases, and the settings `apps`, `urls`, `secret_key`, `debug`, `allowed_hosts`, `static_url`, `static_dirs`, `x_frame_options`, `csrf_exempt`, `csrf_trusted_origins`, `login_url`, `login_redirect_url` and `session_cookie_age`. Static files are only served with `debug` on. The rest isn't built. [The example site](../src/camp/main.blood) has a `main` that runs.
 
 A djugular project is a Blood program. Its `main` says what to use, and hands over to `djugular.manage()`:
 
@@ -66,12 +66,12 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 |---|---|---|
 | `apps` | | Every app, as in `INSTALLED_APPS` |
 | `urls` | | The project's URLs, as in `ROOT_URLCONF` |
-| `secret_key` | | Signs cookies and tokens. Keep it out of your code |
+| `secret_key` | | Signs sessions and tokens. Keep it out of your code. Changing it logs everybody out |
 | `debug` | `false` | Show [the autopsy](views.md#stop-early) when a view fails, read templates again on every request, and serve static files |
 | `allowed_hosts` | `[]` | The names your site answers to. `.example.com` is every name that ends in it, and `*` is any name. With `debug` on and none listed, it answers to your own computer |
 | `static_url`, `static_dirs`, `static_root` | `/static/`, `["static"]`, `staticfiles` | See [static files](#static-files) |
 | `vite_server`, `vite_build` | `http://localhost:5173`, `static/build` | See [Vite](#build-scripts-and-styles-with-vite) |
-| `login_url`, `login_redirect_url` | `/accounts/login/`, `/` | |
+| `login_url`, `login_redirect_url` | `/accounts/login/`, `/` | Where people are sent to log in, and where they go afterwards. See [login pages](auth.md#login-pages) |
 | `session_cookie_age` | `1209600` | Two weeks, in seconds |
 | `x_frame_options`, `ssl_redirect`, `hsts_seconds` | `DENY`, `false`, `0` | See [security headers](middleware.md#security-headers) |
 | `csp`, `csp_report_only` | `[]` | See [Content Security Policy](middleware.md#content-security-policy) |
@@ -108,7 +108,7 @@ pub fn app() -> djugular.App {
 }
 ```
 
-It can also have a `library` of [template filters and functions](templatelet.md#add-a-filter-a-function-or-a-test), and `pages` for [Inertia](inertia.md). Its views are [mounted](views.md#mount-an-app) in the project's URLs. Each app's name goes in front of its tables, so it has to be unique. Its [migrations](bloodline.md#set-it-up) need one file before you start.
+If it's for other people to use, set `installed: true`, and `makemigrations` in their projects leaves it alone. It can also have a `library` of [template filters and functions](templatelet.md#add-a-filter-a-function-or-a-test), and `pages` for [Inertia](inertia.md). Its views are [mounted](views.md#mount-an-app) in the project's URLs. Each app's name goes in front of its tables, so it has to be unique. Its [migrations](bloodline.md#set-it-up) need one file before you start.
 
 ## Commands
 

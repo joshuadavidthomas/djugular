@@ -347,7 +347,7 @@ pub struct CounselorOut { name: str }
 @djugular.inertia.Page(shared: true)
 pub struct Everywhere { camp: str, counselor: Option<CounselorOut> }
 
-pub layer OnEveryPage: djugular.inertia.Shared needs { hemorm.Db } {
+pub layer OnEveryPage: djugular.inertia.Shared needs { hemorm.Db, djugular.Configuration } {
     fn props(request: djugular.Incoming) -> Vec<djugular.inertia.Sent> fails { hemorm.Error } {
         let counselor: Option<CounselorOut> = if request.user()? is .Some(user) { .Some(CounselorOut { name: user.username }) } else { .None }
         djugular.inertia.props(Everywhere { camp: "Redwater", counselor })

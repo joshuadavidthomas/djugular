@@ -1,7 +1,7 @@
 # Middleware
 
 > [!WARNING]
-> `djugular.Middleware()` checks `allowed_hosts`, serves static files with `debug` on, adds a missing slash to an address, checks [CSRF tokens](#csrf), shows pages for errors, and sends the first three [security headers](#security-headers). Writing your own works, and so does [giving every template a value](#give-every-template-a-value). The rest isn't built.
+> `djugular.Middleware()` checks `allowed_hosts`, serves static files with `debug` on, adds a missing slash to an address, looks after [sessions](auth.md#sessions), checks [CSRF tokens](#csrf), shows pages for errors, and sends the first three [security headers](#security-headers). Writing your own works, and so does [giving every template a value](#give-every-template-a-value). The rest isn't built.
 
 `djugular.Middleware()` is Django's standard middleware in Django's order: security, sessions, common, CSRF, authentication, messages and clickjacking. Put it in `main`, after your URLs, and you have all of it. Its options are in [settings](project.md#settings).
 

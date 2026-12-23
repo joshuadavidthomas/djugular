@@ -8,11 +8,11 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **Names for the rest:** proposed: only one that describes the job, and nothing for security. → [What djugular is](what-djugular-is.md#open)
 - **Another bloodline:** another Blood project has the name. Proposed: keep ours. → [What djugular is](what-djugular-is.md#open)
 - **The user model:** fixed, or one a project can replace. Proposed in the docs: fixed. → [What djugular is](what-djugular-is.md#open)
-- **Unaudited cryptography:** ship logins with a warning, or wait. Proposed in the docs: a warning. → [What djugular is](what-djugular-is.md#open)
+- **Unaudited cryptography:** ship logins with a warning, or wait. Built with a warning, in the docs and the README. → [What djugular is](what-djugular-is.md#open)
 - **What the first version holds,** besides leaving out the admin. → [Roadmap](roadmap.md#open)
 - **Which Django:** the version to follow. Proposed: 6.1.4 now, 6.2 LTS in April 2027. → [What djugular is](what-djugular-is.md#open)
 - **Why Blood:** what made it the choice. → [What djugular is](what-djugular-is.md#open)
-- **What follows intake:** users or Inertia. → [Roadmap](roadmap.md#open)
+- **What follows users:** the admin, mail or Inertia. → [Roadmap](roadmap.md#open)
 - **Which Blood version to pin,** and how often to move. → [Blood](blood.md#open)
 
 ## Packages
@@ -47,7 +47,6 @@ Everything unanswered across the project, and every contradiction, by area, with
 ## bloodline
 
 - **Two servers that migrate at once.** → [bloodline](parts/bloodline.md#open)
-- **Somebody else's app:** whether `makemigrations` should write for one. → [bloodline](parts/bloodline.md#open)
 - **Reversing:** both ways, or only forward. Built both ways. → [bloodline](parts/bloodline.md#open)
 - **What a migration file is:** Blood, SQL or data. Built as Blood. → [bloodline](parts/bloodline.md#open)
 - **Listing the models:** by hand, or by a tool. Built by hand. → [bloodline](parts/bloodline.md#open)
@@ -55,7 +54,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 ## The other parts
 
 - **A shorter mount:** whether a derive could write the four lines each app needs. → [Views](parts/views.md#open)
-- **Where a session lives** during a request: in memory, or written on each change. → [Views](parts/views.md#open)
+- **Guessing passwords:** whether djugular slows somebody down. → [Views](parts/views.md#open)
 - **Asking Blood for a default error status,** which could replace part of `djugular.Views`. → [Views](parts/views.md#open)
 - **A form field its model doesn't have:** whether `check` reports it. → [intake](parts/intake.md#open)
 - **Login pages as components.** Proposed: templates, and a guide to replacing them. → [Inertia](parts/inertia.md#open)

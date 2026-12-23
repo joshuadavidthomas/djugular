@@ -5,14 +5,17 @@ priv const UNFINISHED: str = "text/x-djugular-error"
 
 priv fn unfinished(status: u16, detail: str) -> http.Response { http.Response.text(status, detail.clone()).with_content_type(UNFINISHED) }
 
-/// The last step of a mounted app's answer: errors become pages.
-pub fn finish(move r: http.Response) -> http.Response needs { Request, templatelet.Templates, Configuration } {
-    let done = with_csrf_cookie(finished(move r, http.method_name(Request.method()), Request.path()))
+/// The last step of a mounted app's answer: errors become pages, and what the visitor should keep is saved.
+pub fn finish(move r: http.Response) -> http.Response needs { Request, hemorm.Db, templatelet.Templates, Configuration } {
+    let method = http.method_name(Request.method())
+    let page = finished(move r, method, Request.path())
+    let kept = try { with_session(move page)? } catch { e => finished(unfinished(500, hemorm.Error.message(e)), method, Request.path()) }
+    let done = with_csrf_cookie(move kept)
     // A view that asked about htmx can answer with a piece of a page, and a cache has to keep the two apart.
-    if Request.varies(false) { done.with_added_header("Vary", "HX-Request") } else { done }
+    if Request.varies(false) { varying(done, "HX-Request") } else { done }
 }
 
-priv fn finished(move r: http.Response, method: str, path: str) -> http.Response needs { Request, templatelet.Templates, Configuration } {
+priv fn finished(move r: http.Response, method: str, path: str) -> http.Response needs { Request, hemorm.Db, templatelet.Templates, Configuration } {
     // When something in the path has the wrong type, `http` says so in JSON.
     let from_http = r.content_type == http.PROBLEM_MEDIA_TYPE && (r.status == 404 || r.status == 400)
     if r.content_type != UNFINISHED && !from_http { return r }
@@ -21,12 +24,12 @@ priv fn finished(move r: http.Response, method: str, path: str) -> http.Response
 }
 
 /// The page for an error: what happened with `debug` on, and otherwise the project's own, such as `404.html`.
-priv fn error_page(status: u16, detail: str, method: str, path: str) -> http.Response needs { Request, templatelet.Templates, Configuration } {
+priv fn error_page(status: u16, detail: str, method: str, path: str) -> http.Response needs { Request, hemorm.Db, templatelet.Templates, Configuration } {
     let html = if Configuration.debug() { debug_page(status, detail, method, path) } else { own_page(status) }
     http.Response.text(status, html).with_content_type(HTML)
 }
 
-priv fn own_page(status: u16) -> str needs { Request, templatelet.Templates, Configuration } {
+priv fn own_page(status: u16) -> str needs { Request, hemorm.Db, templatelet.Templates, Configuration } {
     let own: Option<str> = try page("$status.html", .Map { entries: [] })
     own ?? "<!doctype html>\n<html lang=\"en\">\n<title>${title(status)}</title>\n<h1>${title(status)}</h1>\n</html>\n"
 }

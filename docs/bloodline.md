@@ -1,7 +1,7 @@
 # bloodline
 
 > [!WARNING]
-> bloodline works, on SQLite and PostgreSQL. The page's examples use [users](auth.md), which aren't built.
+> bloodline works, on SQLite and PostgreSQL.
 
 bloodline is migrations. Change a model, and it works out what changed, writes a migration, and applies it.
 

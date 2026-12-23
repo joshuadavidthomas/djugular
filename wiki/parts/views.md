@@ -8,15 +8,19 @@ Enough to serve a page, in [src/djugular/](../../src/djugular). [src/camp/](../.
 
 - **[Views](../../docs/views.md):** the request, `render`, `redirect`, `json`, errors, mounts, names such as `camp:detail`, and htmx.
 - **[Middleware](../../docs/middleware.md):** allowed hosts, static files while `debug` is on, the missing slash, CSRF, error pages and three security headers.
+- **[Users, sessions and messages](../../docs/auth.md),** in [src/djugular/auth/](../../src/djugular/auth): login pages, permissions, and `createsuperuser`.
 - **[Projects](../../docs/project.md):** the settings those need, `Shared`, `runserver`, and [bloodline's commands](bloodline.md).
 - **With a database:** `get_object_or_404`, `paginate`, and pages for hemorm's errors.
 
-Not built: sessions, users, `collectstatic`, and the other commands.
+Not built: resetting a password, which waits for mail, other sites' logins, a second step, `collectstatic`, and the other commands.
 
 - **`djugular.Views` changes four of `http.Api`'s calls,** not only the one for errors. Blood turns the `/` of an app at `/camp` into `/camp`, and drops the mount's name from its views' names, so a project's own URLs derive `djugular.Views` too.
 - **An error leaves its view as an unfinished answer,** and `djugular.finish` or the middleware makes it a page. A derive can only turn an error into a response, without the templates or settings a page needs.
 - **CSRF is Django's,** with a secret in a cookie and a masked copy of it in each form, and `Origin` checked too. It differs where Django needs settings to work behind a proxy: djugular compares the name in `Origin` with `Host`, and takes `X-Forwarded-Proto` at its word when it says HTTPS. Another site can't make a browser send that header, and it only ever makes the check stricter.
 - **`csrf_input` is worked out only when a template uses it,** through templatelet's `variable`. `user` and `messages` can come the same way, so a page that doesn't show them won't query.
+- **A session lives in the request and is saved once,** by `djugular.finish`, as in Django. The request's layer keeps it, with the user, so a page looks both up once at most, and a page that asks for neither runs no query.
+- **The database holds a hash of each session's key,** where Django holds the key. Reading the table doesn't let anybody in.
+- **Passwords use Django's format and its Argon2,** so a hash can move between the two. Ours cost 46 MiB and one pass, one of [OWASP's settings](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html), about 14 ms. Django's cost 56 ms here, and [the server answers one request at a time](../blood.md#before-relying-on-it), so everybody waits for each login.
 - **`debug` pages say what happened and list the site's URLs.** They don't show the source or what the page did before.
 
 ## Direction
@@ -32,10 +36,10 @@ Josh agreed to these ([source](../sources/2026-12-23-josh-whole-framework.md#wha
 - **Where the request comes from.** Views get the services in place where they're provided, so middleware [can't hand them the request](../raw/2026-12-23-blood-api-probes-2.md#results). Each mount in the project's `Urls` provides it instead.
 - **Middleware order.** Layers keep their order only when written with parentheses, and the last is outermost, the reverse of Django's `MIDDLEWARE`. Proposed: Django's standard middleware is one layer, `djugular.Middleware()`, so its order can't be wrong. The cost is that nothing can go between two of its pieces.
 - **Context processors** become one service for the project, `djugular.Shared`, that can use the database.
-- **Sessions.** A layer can't change its own values. A session can live in a `Mutex` made [for each request](../raw/2026-12-23-blood-api-probes-2.md#results), as the note that a view asked about htmx already does, or every change can go straight to the database.
+- **Sessions.** A layer can't change its own values. A session lives in a `Mutex` made [for each request](../raw/2026-12-23-blood-api-probes-2.md#results), and is saved at the end.
 
 ## Open
 
 - **A shorter mount:** each app takes four lines in `Urls`, all alike. Could a derive write them?
-- **Where a session lives** during a request: in memory and saved at the end, as in Django, or written on each change?
+- **Guessing passwords:** should djugular slow somebody down who keeps getting it wrong? Django leaves it to packages such as django-axes. Here each guess also holds up everyone else.
 - **Asking Blood for a default status:** if `http.Api` answered 500 for an error without a status, `djugular.Views` could shrink, but it would still have to fix `/camp/` and the names. Nobody has asked.

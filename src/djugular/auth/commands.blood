@@ -1,0 +1,69 @@
+namespace djugular.auth
+
+/// `createsuperuser [username] [email]`
+fn create_superuser(args: Vec<str>) needs { hemorm.Db, djugular.Configuration, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { djugular.Error, hemorm.Error } {
+    let given = [a.clone() for a in args if !a.starts_with("-")]
+    let quiet = args.contains("--noinput")
+    let username = if given.len() > 0 { given[0].clone() } else { std.sys.Env.var("DJUGULAR_SUPERUSER_USERNAME") ?? (if quiet { "" } else { ask("Username: ")? }) }
+    if !is_username(username) { fail broken(if username.is_empty() { "a user needs a name" } else { "a username can only have letters, digits and @/./+/-/_ in it, and 150 of them at most" }) }
+    let taken = User.objects().filter { u => u.username.eq(username) }.exists()?
+    if taken { fail broken("somebody is already called $username") }
+    let email = if given.len() > 1 { given[1].clone() } else { std.sys.Env.var("DJUGULAR_SUPERUSER_EMAIL") ?? (if quiet { "" } else { ask("Email address, or nothing: ")? }) }
+    if !email.trim().is_empty() && !intake.is_email(email.trim()) { fail broken("$email isn't an email address") }
+    let password = std.sys.Env.var("DJUGULAR_SUPERUSER_PASSWORD") ?? (if quiet { "" } else { new_password(User { username: username.clone(), email: email.clone() })? })
+    if password.is_empty() { fail broken("a superuser needs a password. With --noinput, put it in DJUGULAR_SUPERUSER_PASSWORD") }
+    let u = create_user(username, email, password)?
+    u.is_staff = true
+    u.is_superuser = true
+    u.save()?
+    std.sys.Stdio.eprintln("${u.username} can do anything now.")
+}
+
+/// `changepassword username`
+fn change_password(args: Vec<str>) needs { hemorm.Db, djugular.Configuration, std.sys.Stdio, std.sys.Tty } fails { djugular.Error, hemorm.Error } {
+    if args.len() != 1 { fail broken("changepassword takes a username, such as `changepassword robin`") }
+    let name = args[0].clone()
+    let .Some(u) = User.objects().filter { u => u.username.eq(name) }.first()? else { fail broken("nobody is called $name") }
+    u.set_password(new_password(u)?)
+    u.save()?
+    std.sys.Stdio.eprintln("Changed. $name is logged out everywhere.")
+}
+
+priv fn broken(message: str) -> djugular.Error { .Broken { message: message.clone() } }
+
+fn is_username(name: str) -> bool {
+    for c in name.chars() { if c < 128 && !std.text.is_ascii_alnum(c.to_u8()) && !"@.+-_".contains(std.text.from_scalar(c)) { return false } }
+    !name.is_empty() && name.char_count() <= 150
+}
+
+/// Asks for a password twice, without showing it.
+priv fn new_password(u: User) -> str needs { std.sys.Stdio, std.sys.Tty } fails { djugular.Error } {
+    while true {
+        let first = hidden("Password: ")?
+        let again = hidden("Password again: ")?
+        if first != again { std.sys.Stdio.eprintln("Those aren't the same."); continue }
+        if first.is_empty() { fail broken("nothing was changed") }
+        let wrong = password_problems(first, u)
+        for w in wrong { std.sys.Stdio.eprintln(w) }
+        if wrong.is_empty() || std.text.lower(ask("Use it anyway? [y/N] ")?) == "y" { return first }
+    }
+    ""
+}
+
+priv fn hidden(prompt: str) -> str needs { std.sys.Stdio, std.sys.Tty } fails { djugular.Error } {
+    let typed: std.bytes.Bytes = std.sys.Tty.prompt_no_echo(prompt, 4096) ?? fail broken("there's no terminal to type a password in. Use --noinput, and put it in DJUGULAR_SUPERUSER_PASSWORD")
+    std.text.from_utf8_lossy(typed.view_of())
+}
+
+priv fn ask(prompt: str) -> str needs { std.sys.Stdio } fails { djugular.Error } {
+    let _: Option<()> = try std.sys.Stdio.write_out(prompt)
+    let line: Vec<u8> = []
+    while true {
+        let one = std.bytes.Bytes.new()
+        let got: u64 = std.sys.Stdio.read_in_max(mut one, 1) ?? 0
+        if got == 0 { if line.is_empty() { fail broken("nobody answered") }; break }
+        if one.view_of()[0] == '\n' { break }
+        line.push(one.view_of()[0])
+    }
+    std.text.from_utf8_lossy(line).trim()
+}

@@ -12,15 +12,16 @@ pub fn render<C: templatelet.Context>(name: str, context: C) -> http.Response ne
 
 priv const HTML: str = "text/html; charset=utf-8"
 
-priv fn page(name: str, context: templatelet.Value) -> str needs { Request, templatelet.Templates, Configuration } fails { Error } {
+priv fn page(name: str, context: templatelet.Value) -> str needs { Request, hemorm.Db, templatelet.Templates, Configuration } fails { Error } {
     if Configuration.debug() { templatelet.Templates.forget() }
-    provide { ProjectTemplates } {
+    let plain = if name.starts_with("registration/") { djugular.auth.plain_pages() } else { [] }
+    provide { templatelet.Fallback(plain), ProjectTemplates } {
         try { templatelet.render(name, context)? } catch { e => fail Error.Broken { message: templatelet.Error.message(e) } }
     }
 }
 
 /// The project's templates, with `url`, `static`, the CSRF token and the apps' libraries. They win over what's underneath.
-priv layer ProjectTemplates: templatelet.Templates needs { templatelet.Templates, Configuration, Request } {
+priv layer ProjectTemplates: templatelet.Templates needs { templatelet.Templates, Configuration, Request, hemorm.Db } {
     fn has(kind: templatelet.Kind, name: str) -> bool {
         (kind == .Function && (name == "url" || name == "static")) || Configuration.has(kind, name) || templatelet.Templates.has(kind, name)
     }
@@ -36,16 +37,21 @@ priv layer ProjectTemplates: templatelet.Templates needs { templatelet.Templates
     fn run_test(name: str, value: templatelet.Value, args: templatelet.Args) -> bool {
         if Configuration.has(.Test, name) { Configuration.run_test(name, value, args) } else { templatelet.Templates.run_test(name, value, args) }
     }
-    // Worked out only when a template uses one, because using one gives the visitor a cookie.
+    // Worked out only when a template uses one, because each asks the database something or gives the visitor a cookie.
     fn variable(name: str) -> Option<templatelet.Value> {
         match name {
             "csrf_input" => .Some(templatelet.Context.to_value(templatelet.Safe { html: csrf_input() }))
             "csrf_token" => .Some(templatelet.text(csrf_token()))
+            "user" => .Some(try { djugular.auth.user_value(djugular.auth.user()?) } catch { e => unavailable("user", e) })
+            "messages" => .Some(try { templatelet.Context.to_value(djugular.messages.take()?) } catch { e => unavailable("messages", e) })
             _ => templatelet.Templates.variable(name)
         }
     }
     ..
 }
+
+/// A variable that the database couldn't give us. Looking inside it is an error that says why.
+priv fn unavailable(name: str, e: hemorm.Error) -> templatelet.Value { .Undefined { name: "$name (${hemorm.Error.message(e)})" } }
 
 /// `url("camp:detail", incident.id)`
 priv fn url_for(args: templatelet.Args) -> str needs { Configuration } fails { templatelet.Refused } {

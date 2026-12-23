@@ -7,6 +7,7 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-
 - It is early pre-alpha, with no backward compatibility before 1.0, and its ownership checker has known gaps.
 - **A program can pass `blood check` and then refuse to build,** with `BIR ownership rule UseUninit`. It happens when a block uses a value that's given away later, unless the function that takes the block is `@inline`. *Tested.*
 - **`blood test` sometimes hangs,** waiting to open a file in its cache, when several run at once. Running it again works.
+- **Its server answers one request at a time.** Eight logins at once took eight times as long as one, and a page asked for meanwhile waited for them all. Anything slow in a view holds up the whole site. *Tested.*
 - Its cryptography and TLS are unaudited. Blood's own advice for a production server is to handle TLS in front of it with something like Caddy or nginx. Django's signing, sessions and password hashing would rest on the same cryptography. It does have Argon2 for passwords, marked as not for production.
 
 ## What it gives djugular

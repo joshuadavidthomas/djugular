@@ -1,0 +1,136 @@
+namespace djugular
+
+/// What a request turns out to know about its visitor. It's worked out when something asks, and kept until the page is done.
+pub struct Visit {
+    /// Whether the session has been looked up.
+    loaded: bool = false
+    /// The visitor's key, and the session's row. Empty and 0 when there isn't one.
+    key: str = ""
+    row: i64 = 0
+    data: Vec<(str, str)> = []
+    /// Whether anything read it, so the page isn't the same for everybody.
+    used: bool = false
+    changed: bool = false
+    /// Whether it needs a new key, so that one somebody planted before a login is worth nothing.
+    renew: bool = false
+    user_known: bool = false
+    user: Option<djugular.auth.User> = .None
+    /// Messages that this page has shown.
+    shown: Option<Vec<djugular.messages.Message>> = .None
+}
+
+priv const SESSION_COOKIE: str = "sessionid"
+
+/// What the database keeps instead of the key, so that reading the table doesn't let anybody in.
+fn hashed_key(key: str) -> str { hex(std.crypto.sha256(key)) }
+
+fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes { let (high, low) = ((b / 16).to_u64(), (b % 16).to_u64()); out.push(digits[high..high + 1]); out.push(digits[low..low + 1]) }
+    out
+}
+
+/// The visit, with its session looked up.
+fn opened() -> Visit needs { Request, hemorm.Db, Configuration } fails { hemorm.Error } {
+    let v = Request.visit()
+    v.used = true
+    if !v.loaded {
+        v.loaded = true
+        if secret_in(Request.cookie(SESSION_COOKIE)) is .Some(key) {
+            let now = Configuration.now()
+            let found = djugular.auth.Session.objects().filter { s => s.key.eq(hashed_key(key)).and(s.expires_at.gt(now)) }.first()?
+            if found is .Some(s) {
+                v.key = key
+                v.row = s.id
+                v.data = pairs_from(s.data)
+            }
+        }
+    }
+    Request.keep(v)
+    v
+}
+
+priv fn pairs_from(text: str) -> Vec<(str, str)> {
+    let read: Option<Vec<Kept>> = try std.json.decode<Vec<Kept>>(text)
+    [(k.name.clone(), k.value.clone()) for k in read ?? []]
+}
+fn pairs_text(data: Vec<(str, str)>) -> str { std.json.encode([Kept { name: d.0.clone(), value: d.1.clone() } for d in data]) }
+@derive(std.Json)
+struct Kept { name: str, value: str }
+
+/// Saves the session, if it changed, and gives the visitor its key.
+priv fn with_session(move r: http.Response) -> http.Response needs { Request, hemorm.Db, Configuration } fails { hemorm.Error } {
+    let v = Request.visit()
+    // As in Django, a page that failed doesn't change anything.
+    if !v.changed || r.status >= 500 { return if v.used { varying(r, "Cookie") } else { r } }
+    let secure = if came_by_https(Request.header("X-Forwarded-Proto")) { "; Secure" } else { "" }
+    let gone = "$SESSION_COOKIE=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax$secure"
+    let row = v.row
+    let had_cookie = Request.cookie(SESSION_COOKIE).is_some()
+    if v.data.is_empty() {
+        if row != 0 { let _ = djugular.auth.Session.objects().filter { s => s.id.eq(row) }.delete()? }
+        return varying(if had_cookie { r.with_added_header("Set-Cookie", gone) } else { r }, "Cookie")
+    }
+    let age = Configuration.session_age()
+    let until = std.time.Timestamp { ns: Configuration.now().ns + age.to_i64() * 1000000000 }
+    let key = if v.key.is_empty() || v.renew { Configuration.new_secret() } else { v.key.clone() }
+    if key.is_empty() { fail hemorm.Error.DatabaseError { message: "the computer has no random numbers to make a session with" } }
+    let (hash, text) = (hashed_key(key), pairs_text(v.data))
+    if row == 0 {
+        let _ = djugular.auth.Session.objects().create(djugular.auth.Session { key: hash, data: text, expires_at: until })?
+    } else {
+        let kept = djugular.auth.Session.objects().filter { s => s.id.eq(row) }.update { s => [s.key.set(hash), s.data.set(text), s.expires_at.set(until)] }?
+        // Another request threw it away in the meantime, such as by logging out. It stays thrown away.
+        if kept == 0 { return varying(r.with_added_header("Set-Cookie", gone), "Cookie") }
+    }
+    varying(r.with_added_header("Set-Cookie", "$SESSION_COOKIE=$key; Max-Age=$age; Path=/; HttpOnly; SameSite=Lax$secure"), "Cookie")
+}
+
+/// Says that the answer depends on a header, once.
+priv fn varying(move r: http.Response, name: str) -> http.Response {
+    for line in r.headers.split("\r\n") { if std.text.lower(line) == "vary: ${std.text.lower(name)}" { return r } }
+    r.with_added_header("Vary", name)
+}
+
+namespace djugular.session
+
+/// Text that was kept for this visitor.
+pub fn get(key: str) -> Option<str> needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    for d in djugular.opened()?.data { if d.0 == key { return .Some(d.1.clone()) } }
+    .None
+}
+
+pub fn set(key: str, value: str) needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let v = djugular.opened()?
+    v.data = [d.clone() for d in v.data if d.0 != key]
+    v.data.push((key.clone(), value.clone()))
+    v.changed = true
+    djugular.Request.keep(v)
+}
+
+pub fn delete(key: str) needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let v = djugular.opened()?
+    let left: Vec<(str, str)> = [d.clone() for d in v.data if d.0 != key]
+    if left.len() == v.data.len() { return }
+    v.data = left
+    v.changed = true
+    djugular.Request.keep(v)
+}
+
+/// Forgets everything, and who's logged in.
+pub fn flush() needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let v = djugular.opened()?
+    v.data = []
+    v.changed = true
+    v.renew = true
+    v.user_known = true
+    v.user = .None
+    djugular.Request.keep(v)
+}
+
+/// Removes the sessions that have run out, and says how many there were.
+pub fn clear_old() -> u64 needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let now = djugular.Configuration.now()
+    djugular.auth.Session.objects().filter { s => s.expires_at.lte(now) }.delete()?
+}

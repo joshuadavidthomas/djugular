@@ -101,7 +101,7 @@ fn read_report(text: str) -> Option<IncidentIn> needs { std.sys.Stdio } {
 Make a token for a user:
 
 ```blood
-fn new_token(user: djugular.auth.User) -> str needs { djugular.Web, std.sys.Random } fails { hemorm.Error } {
+fn new_token(user: djugular.auth.User) -> str needs { djugular.Web } fails { hemorm.Error } {
     djugular.api.create_token(user, "the canoe tracker")?
 }
 ```

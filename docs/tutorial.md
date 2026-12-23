@@ -372,7 +372,7 @@ test "an incident needs a title" {
         djugular.testing.create_tables()?
         let robin = djugular.auth.create_user("robin", "robin@example.com", "correct horse")?
         let client = djugular.testing.client()
-        client.login(robin)
+        client.login(robin)?
 
         let bad = client.post("/incidents/new/", [("title", ""), ("report", "There is more under the canoes"), ("status", "Unexplained")])
         assert bad.status == 200

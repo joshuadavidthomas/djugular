@@ -1,7 +1,7 @@
 # Forms
 
 > [!WARNING]
-> intake works. Some of this page's examples use [mail](email.md) and [users](auth.md), which aren't built. Neither are [uploads](files.md).
+> intake works. One of this page's examples uses [mail](email.md), which isn't built. Neither are [uploads](files.md).
 
 intake is forms. A form is a struct with the fields a person fills in. intake shows it, checks what comes back, and gives you the struct when it's right.
 

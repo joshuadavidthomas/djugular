@@ -1,0 +1,90 @@
+namespace djugular.auth
+
+@derive(hemorm.Model)
+@hemorm.Model(display: "username", ordering: "username")
+pub struct User {
+    pub id: i64 = 0
+    @hemorm.Model(max_length: 150, unique: true, help_text: "150 characters or fewer. Letters, digits and @/./+/-/_ only.") pub username: str
+    @hemorm.Model(max_length: 150, blank: true) pub first_name: str = ""
+    @hemorm.Model(max_length: 150, blank: true) pub last_name: str = ""
+    @hemorm.Model(max_length: 254, kind: .Email, blank: true, label: "Email address") pub email: str = ""
+    /// A hash. Set it with `set_password`.
+    @hemorm.Model(max_length: 128, editable: false, secret: true) pub password: str = ""
+    /// Turn this off instead of deleting somebody. They can't log in.
+    pub is_active: bool = true
+    /// Whether they can open the admin.
+    pub is_staff: bool = false
+    /// Whether they can do everything.
+    pub is_superuser: bool = false
+    pub groups: hemorm.ManyToMany<Group> = hemorm.many()
+    pub permissions: hemorm.ManyToMany<Permission> = hemorm.many()
+    @hemorm.Model(editable: false) pub last_login: Option<std.time.Timestamp> = .None
+}
+
+/// People who can do the same things.
+@derive(hemorm.Model)
+@hemorm.Model(display: "name", ordering: "name")
+pub struct Group {
+    pub id: i64 = 0
+    @hemorm.Model(max_length: 150, unique: true) pub name: str
+    pub permissions: hemorm.ManyToMany<Permission> = hemorm.many()
+}
+
+/// Something that not everybody can do, such as `camp.change_incident`.
+@derive(hemorm.Model)
+@hemorm.Model(display: "name", ordering: "app,codename", unique_together: "app,codename")
+pub struct Permission {
+    pub id: i64 = 0
+    @hemorm.Model(max_length: 100) pub app: str
+    @hemorm.Model(max_length: 100) pub codename: str
+    @hemorm.Model(max_length: 255) pub name: str
+}
+
+/// What's kept for one visitor. `key` is a hash of the one in their cookie.
+@derive(hemorm.Model)
+pub struct Session {
+    pub id: i64 = 0
+    @hemorm.Model(max_length: 64, unique: true, secret: true) pub key: str
+    @hemorm.Model(secret: true) pub data: str
+    @hemorm.Model(index: true) pub expires_at: std.time.Timestamp
+}
+
+/// List this in your settings' `apps`, for users and sessions.
+pub fn app() -> djugular.App {
+    djugular.App {
+        name: "auth"
+        models: [Permission.model(), Group.model(), User.model(), Session.model()]
+        migrations: djugular.auth.migrations.all()
+        installed: true
+    }
+}
+
+/// Their first and last names, or nothing.
+pub fn User.full_name(u: User) -> str { "${u.first_name} ${u.last_name}".trim() }
+
+/// Whether somebody may do something, such as `camp.change_incident`.
+pub fn User.has_perm(u: User, permission: str) -> bool needs { hemorm.Db } fails { hemorm.Error } {
+    if !u.is_active { return false }
+    if u.is_superuser { return true }
+    let dot = permission.find(".") ?? return false
+    let (app, codename) = (permission[0..dot].clone(), permission[dot + 1..permission.len()].clone())
+    // Their own, or one of their groups'.
+    let found = hemorm.raw_rows("SELECT p.id FROM auth_permission p WHERE p.app = ? AND p.codename = ? AND (p.id IN (SELECT up.permission_id FROM auth_user_permissions up WHERE up.user_id = ?) OR p.id IN (SELECT gp.permission_id FROM auth_group_permissions gp JOIN auth_user_groups ug ON ug.group_id = gp.group_id WHERE ug.user_id = ?))", [hemorm.value(app), hemorm.value(codename), hemorm.value(u.id), hemorm.value(u.id)])?
+    !found.is_empty()
+}
+
+/// Adds the four permissions of every model that doesn't have them yet.
+pub fn sync_permissions() needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    if !hemorm.table_names()?.contains("auth_permission") { return }
+    let known = ["${p.app}.${p.codename}" for p in Permission.objects().all()?]
+    let new: Vec<Permission> = []
+    for a in djugular.Configuration.migrations() {
+        for m in a.models {
+            for what in ["add", "change", "delete", "view"] {
+                let codename = "${what}_${std.text.lower(m.name)}"
+                if !known.contains("${a.name}.$codename") { new.push(Permission { app: a.name.clone(), codename, name: "Can $what ${std.text.lower(m.name)}" }) }
+            }
+        }
+    }
+    let _ = Permission.objects().bulk_create(new)?
+}

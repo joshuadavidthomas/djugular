@@ -67,6 +67,6 @@ The docs cover the rest of Django under plain names: [views](parts/views.md), us
 - **Names for the rest:** proposed: a part gets one only if the name describes its job, and anything to do with security stays plain. `clot` for the cache fails that, because a clot is what goes wrong. Still ideas: `exsanguinate` for `flush`, `transfusion` for `loaddata`, "next of kin" for the `admins` setting, and releases named after blood types.
 - **Another bloodline:** a [Blood program](https://github.com/evalexpr/bloodline) that replays Git history has the same name. Proposed: keep ours.
 - **The user model:** the docs have one fixed `djugular.auth.User`, with anything more in a model of your own. Django lets a project replace it, and starting without that is hard to undo.
-- **Unaudited cryptography:** logins, sessions and CSRF [rest on it](blood.md#before-relying-on-it). Does djugular ship them with a warning, as the docs do now, or wait?
+- **Unaudited cryptography:** logins, sessions and CSRF [rest on it](blood.md#before-relying-on-it). They're built, with a warning in the docs and the README. Is that enough?
 - **Which Django:** which version is the port written against, and does it follow later releases? Proposed: save results from 6.1.4, the newest release on 2026-12-23, and move to 6.2 LTS, due in April 2027 and supported until April 2030 ([Django's supported versions](raw/2026-12-02-django-6.1.4.md#supported-versions)).
 - **Why Blood:** what does Blood give a web framework that made it the choice?

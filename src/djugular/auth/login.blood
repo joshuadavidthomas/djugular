@@ -1,0 +1,119 @@
+namespace djugular.auth
+
+priv const USER: str = "_auth_user_id"
+priv const HASH: str = "_auth_user_hash"
+
+/// Goes in the session with the user's id. It changes with their password, which logs them out everywhere else.
+priv fn session_hash(u: User) -> str needs { djugular.Configuration } { djugular.Configuration.signed("session", u.password) }
+
+/// Who's asking, or nobody.
+pub fn user() -> Option<User> needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let v = djugular.Request.visit()
+    if v.user_known { return v.user }
+    let found = from_session(djugular.session.get(USER)?, djugular.session.get(HASH)?)?
+    // A session for somebody who's gone, or who has a new password, isn't one.
+    if found is .None && djugular.session.get(USER)?.is_some() { djugular.session.flush()? }
+    let v = djugular.Request.visit()
+    v.user_known = true
+    v.user = found.clone()
+    djugular.Request.keep(v)
+    found
+}
+
+priv fn from_session(id: Option<str>, hash: Option<str>) -> Option<User> needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let n: Option<i64> = try std.num.parse_i64(id ?? "")
+    let .Some(key) = n else { return .None }
+    let .Some(u) = User.objects().filter { u => u.id.eq(key).and(u.is_active.eq(true)) }.first()? else { return .None }
+    if std.crypto.ct_eq(hash ?? "", session_hash(u)) { .Some(u) } else { .None }
+}
+
+/// The user with this name and password. It takes as long for a name that isn't there, so nobody can tell which is wrong.
+pub fn authenticate(username: str, password: str) -> Option<User> needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let .Some(u) = User.objects().filter { u => u.username.eq(username) }.first()? else {
+        let _ = hashed(password, "nobodyisherenow!")
+        return .None
+    }
+    if !u.check_password(password) || !u.is_active { return .None }
+    // The costs went up since they last logged in.
+    if is_old(u.password) {
+        u.set_password(password)
+        u.save()?
+    }
+    .Some(u)
+}
+
+/// Logs somebody in, without asking for a password. The session gets a new key.
+pub fn login(u: User) needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let before = djugular.session.get(USER)?
+    // What somebody else left in the session isn't theirs.
+    if before.is_some() && before != .Some("${u.id}") { djugular.session.flush()? }
+    djugular.session.set(USER, "${u.id}")?
+    djugular.session.set(HASH, session_hash(u))?
+    let now = djugular.Configuration.now()
+    let id = u.id
+    let _ = User.objects().filter { x => x.id.eq(id) }.update { x => [x.last_login.set(now)] }?
+    let me = u.clone()
+    me.last_login = .Some(now)
+    let v = djugular.Request.visit()
+    v.renew = true
+    v.user_known = true
+    v.user = .Some(me)
+    djugular.Request.keep(v)
+    // A form from before the login won't do afterwards.
+    let _ = djugular.Request.csrf(djugular.Configuration.new_secret())
+}
+
+/// Logs them out, and throws the session away.
+pub fn logout() needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } { djugular.session.flush()? }
+
+/// Whoever is logged in. A stranger is sent to log in, and comes back afterwards.
+pub fn login_required() -> User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    if user()? is .Some(u) { return u }
+    let r = djugular.Request.incoming()
+    let here = djugular.escaped_path(r.path)
+    if !r.query.is_empty() { here = "$here?${djugular.encoded(r.query)}" }
+    let url = djugular.Configuration.login_url()
+    fail djugular.Error.Answered { response: djugular.redirect("$url${if url.contains("?") { "&" } else { "?" }}next=${djugular.escaped_path(here)}") }
+}
+
+/// Whoever is logged in, if they may do this. A 403 if not.
+pub fn permission_required(permission: str) -> User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let u = login_required()?
+    if !u.has_perm(permission)? { fail djugular.Error.PermissionDenied }
+    u
+}
+
+/// `user` in a template. A stranger is somebody too, as in Django, so that `user.is_authenticated` always works.
+fn user_value(u: Option<User>) -> templatelet.Value {
+    match u {
+        .Some(u) => {
+            let entries: Vec<templatelet.Entry> = if templatelet.Context.to_value(u) is .Row { entries, .. } { entries.clone() } else { [] }
+            entries.push(templatelet.entry("is_authenticated", true))
+            entries.push(templatelet.entry("is_anonymous", false))
+            entries.push(templatelet.entry("full_name", u.full_name()))
+            .Row { entries, text: u.username.clone(), key: "auth_user:${u.id}" }
+        }
+        .None => .Row {
+            entries: [
+                templatelet.Entry { key: "id", value: .Null }
+                templatelet.entry("username", "")
+                templatelet.entry("full_name", "")
+                templatelet.entry("is_authenticated", false)
+                templatelet.entry("is_anonymous", true)
+                templatelet.entry("is_active", false)
+                templatelet.entry("is_staff", false)
+                templatelet.entry("is_superuser", false)
+            ]
+            text: "AnonymousUser"
+            key: ""
+        }
+    }
+}
+
+/// The key of a new session for somebody, for a test.
+fn session_for(u: User) -> str needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let key = djugular.Configuration.new_secret()
+    let until = std.time.Timestamp { ns: djugular.Configuration.now().ns + 3600000000000 }
+    let _ = Session.objects().create(Session { key: djugular.hashed_key(key), data: djugular.pairs_text([(USER, "${u.id}"), (HASH, session_hash(u))]), expires_at: until })?
+    key
+}

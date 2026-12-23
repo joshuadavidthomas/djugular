@@ -21,8 +21,17 @@ pub fn djugular.Incoming.with_header(move r: djugular.Incoming, name: str, value
     r
 }
 
+/// The same request, from somebody who's logged in.
+pub fn djugular.Incoming.as_user(move r: djugular.Incoming, user: djugular.auth.User) -> djugular.Incoming {
+    r.signed_in = .Some(user.clone())
+    r
+}
+
 /// Creates the tables for every app in the settings.
-pub fn create_tables() needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } { hemorm.create_tables(djugular.Configuration.models())? }
+pub fn create_tables() needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    hemorm.create_tables(djugular.Configuration.models())?
+    djugular.auth.sync_permissions()?
+}
 
 /// Runs every app's migrations instead, for what they put in the tables.
 pub fn run_migrations() needs { hemorm.Db, djugular.Configuration } fails { djugular.Error, hemorm.Error } {
@@ -30,6 +39,7 @@ pub fn run_migrations() needs { hemorm.Db, djugular.Configuration } fails { djug
         bloodline.Error.Stopped { message } => fail djugular.Error.Broken { message }
         e => fail e
     }
+    djugular.auth.sync_permissions()?
 }
 
 /// Visits the whole site, through its URLs and middleware, and keeps cookies between visits.
@@ -42,8 +52,11 @@ pub fn Client.get(mut c: Client, path: str) -> http.Response needs { http.App, d
 pub fn Client.post(mut c: Client, path: str, data: [(str, str)]) -> http.Response needs { http.App, djugular.Configuration } {
     if c.cookie("csrftoken") is .None { c.keep("csrftoken", djugular.Configuration.new_secret()) }
     let token = c.cookie("csrftoken") ?? ""
-    c.visit(.Post, path, "Content-Type: application/x-www-form-urlencoded\r\nX-CSRFToken: $token\r\n", encoded(data))
+    c.visit(.Post, path, "Content-Type: application/x-www-form-urlencoded\r\nX-CSRFToken: $token\r\n", djugular.encoded(data))
 }
+
+/// Logs somebody in, without their password.
+pub fn Client.login(mut c: Client, user: djugular.auth.User) needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } { c.keep("sessionid", djugular.auth.session_for(user)?) }
 
 /// A cookie the site has given it.
 pub fn Client.cookie(c: Client, name: str) -> Option<str> {
@@ -66,18 +79,4 @@ priv fn Client.visit(mut c: Client, method: http.Method, path: str, headers: str
         c.keep(pair[0..at].clone(), if line.contains("Max-Age=0") { "" } else { pair[at + 1..pair.len()].clone() })
     }
     r
-}
-
-/// A form as a browser sends it.
-priv fn encoded(data: [(str, str)]) -> str { std.text.join(["${percent(d.0)}=${percent(d.1)}" for d in data], "&") }
-priv fn percent(text: str) -> str {
-    let out = ""
-    let hex = "0123456789ABCDEF"
-    for i in 0..text.len() {
-        let b = text.byte(i)
-        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' { out.push(std.text.from_scalar(b.to_u32())); continue }
-        let (high, low) = ((b / 16).to_u64(), (b % 16).to_u64())
-        out.push("%${hex[high..high + 1]}${hex[low..low + 1]}")
-    }
-    out
 }

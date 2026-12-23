@@ -1,10 +1,16 @@
 # Users, sessions and permissions
 
 > [!WARNING]
-> Users, sessions and permissions aren't built yet. This page describes the plan.
+> Users, sessions, permissions and messages work. Resetting a forgotten password isn't built, because it needs [mail](email.md), and neither are [logging in with another site](#log-in-with-another-site), [confirming an address](#confirm-an-email-address) and [a second step](#ask-for-a-second-step).
 
 > [!CAUTION]
-> Password hashing will use Blood's Argon2, and signing will use its other cryptography. Blood says neither has been audited and not to use them in production.
+> Passwords are hashed with Blood's Argon2, and sessions are signed with its other cryptography. Blood says nobody has audited either, and not to use them in production. Don't ask real people for a password yet. Nothing slows down somebody who keeps guessing either.
+
+## Set it up
+
+1. Add `djugular.auth.app()` to `apps` in your settings. It has the tables for users, groups, permissions and sessions.
+2. Run `blood run -- migrate`, then `blood run -- createsuperuser`.
+3. [Mount](views.md#mount-an-app) `djugular.auth.Accounts` at `/accounts`, for [the login pages](#login-pages).
 
 ## Who is asking
 
@@ -34,7 +40,22 @@ In a template, `user` is always there:
 
 ## Login pages
 
-[Mount](views.md#mount-an-app) `djugular.auth.Accounts` at `/accounts`, as [the tutorial](tutorial.md#put-it-together) does, and you have pages to log in, log out, change a password and reset a forgotten one. They use the same template names as Django, such as `registration/login.html`, so add yours to change how they look.
+Mount `djugular.auth.Accounts` at `/accounts`, as [the tutorial](tutorial.md#put-it-together) does, and you have pages to log in, log out, change a password and reset a forgotten one. They're plain until you add your own, under the names Django uses:
+
+| Template | Gets |
+|---|---|
+| `registration/login.html` | `form`, `next` |
+| `registration/logged_out.html` | |
+| `registration/password_change_form.html` | `form` |
+| `registration/password_change_done.html` | |
+
+To log out, send a form:
+
+```html
+<form method="post" action="{{ url("accounts:logout") }}">{{ csrf_input }}<button>Log out</button></form>
+```
+
+After logging in, people go back to the page that sent them, or to `login_redirect_url`. If you mount the pages somewhere else, set `login_url` too.
 
 To write your own, there are three functions:
 
@@ -51,7 +72,7 @@ fn log_out() needs { djugular.Web } fails { hemorm.Error } {
 }
 ```
 
-`login` gives the session a new key, and `logout` throws the session away.
+`login` gives the session a new key, and `logout` throws the session away. When somebody changes their password, every other place they were logged in is logged out.
 
 ## Log in with another site
 
@@ -91,7 +112,7 @@ Somebody who hasn't set one up is asked to. Set `admin_second_step: true` to ask
 `blood run -- createsuperuser` makes the first one. In code:
 
 ```blood
-fn register(data: LoginForm) -> djugular.auth.User needs { djugular.Web, std.sys.Random } fails { hemorm.Error } {
+fn register(data: LoginForm) -> djugular.auth.User needs { djugular.Web } fails { hemorm.Error } {
     let user = djugular.auth.create_user(data.username, "robin@example.com", data.password)?
     user.first_name = "Robin"
     user.save()?
@@ -99,7 +120,15 @@ fn register(data: LoginForm) -> djugular.auth.User needs { djugular.Web, std.sys
 }
 ```
 
-`password` holds a hash, never the password. Change it with `user.set_password("..")`, then save.
+`password` holds a hash, never the password, and templates don't get it. Change it with `user.set_password("..")`, then save. `blood run -- changepassword robin` does it from the terminal.
+
+`create_user` takes any password. In a form where people choose their own, ask what's wrong with it first:
+
+```blood
+fn choose(user: djugular.auth.User, password: str) -> Vec<str> { djugular.auth.password_problems(password, user) }
+```
+
+It's Django's rules: at least 8 characters, not only numbers, not one of the common ones, and not too much like the person's name or address. The login pages and `createsuperuser` use it too.
 
 ## Keep more about a user
 
@@ -117,7 +146,7 @@ pub struct Counselor {
 
 ## Permissions
 
-Every model has four, made by `migrate`: `camp.view_incident`, `camp.add_incident`, `camp.change_incident` and `camp.delete_incident`. Give them to a user or a group in the admin. A superuser has them all.
+Every model has four, which `migrate` makes: `camp.view_incident`, `camp.add_incident`, `camp.change_incident` and `camp.delete_incident`. Give them to a user or a group in the admin. A superuser has them all.
 
 ```blood
 fn explain(incident: Incident) needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
@@ -139,7 +168,7 @@ fn pack(item: str) needs { djugular.Web } fails { hemorm.Error } {
 }
 ```
 
-`djugular.session.delete("bag")?` forgets one thing, and `flush()?` forgets everything. Sessions are kept in the database, and last two weeks unless you change `session_cookie_age`. `blood run -- clearsessions` removes the old ones.
+`djugular.session.delete("bag")?` forgets one thing, and `flush()?` forgets everything. A session is saved once, when the page is done, and not if the page failed with a 500. Sessions are kept in the database, and last two weeks unless you change `session_cookie_age`. A visitor whose session is never used doesn't have one, or a cookie. `blood run -- clearsessions` removes the old ones.
 
 ## Messages
 

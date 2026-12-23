@@ -9,6 +9,7 @@ Built, and [the docs](../../docs/hemorm.md) describe it. It's in [src/hemorm/](.
 - **A query is data until the last moment.** `Query` holds conditions, joins and changes, and [sql.blood](../../src/hemorm/sql.blood) turns it into SQL for either database. A layer's `only` is kept as a rule for one table, and the writer applies it wherever that table comes up: the rows, `has`, `any`, `select_related`, `prefetch_related` and counts. It isn't applied inside another rule.
 - **It uses Blood's database clients, not its `sql` package.** `sql` opens the database before anything asks for it, can't be wrapped in one layer that has a name, and drops the database's error message.
 - **One connection for each database.** Blood's server answers one request at a time, so an open transaction belongs to whoever opened it. A program that queries from several tasks at once would share it by mistake.
+- **A row in a template is more than a map.** It prints as its `display`, equals another row by table and id, and leaves out fields marked `secret`, such as a password's hash. templatelet has a kind of value for it.
 - **Deleting is the database's job,** through `ON DELETE`. Django finds the rows itself. It's faster, but a layer doesn't see what goes along.
 - **Speed,** on an M-series Mac in a release build: about 8 µs to insert a row in memory, 19 µs in a file, 6 µs to get one by its id, and 0.4 ms for 1,000 rows with their authors.
 

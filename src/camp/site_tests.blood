@@ -106,7 +106,8 @@ test "hosts, methods and headers" {
             assert r.header("X-Content-Type-Options") == .Some("nosniff")
             assert r.header("Referrer-Policy") == .Some("same-origin")
         }
-        assert ask("/camp/", false)?.response.header("Vary") is .None
+        // The top of every page says who is logged in.
+        assert ask("/camp/", false)?.response.header("Vary") == .Some("Cookie")
     }
 }
 
@@ -119,21 +120,28 @@ test "a link to a view from Blood" {
 test "filing an incident" {
     provide { djugular.Host, djugular.Config(settings(false)), hemorm.Memory, templatelet.Dir("src/camp/templates"), Urls, Site.App, djugular.Middleware() } {
         djugular.testing.run_migrations()?
+        let _ = djugular.auth.create_user("casey", "casey@example.com", "more towels")?
         let client = djugular.testing.client()
-        let page = std.text.from_utf8_lossy(client.get("/camp/incidents/new/").body.as_bytes().to_vec())
-        assert page.contains("name=\"csrfmiddlewaretoken\"") && page.contains("maxlength=\"200\"") && page.contains(">Morgan</option>")
-        let robin = Counselor.objects().filter { c => c.name.eq("Robin") }.get()?
+        let url = "/camp/incidents/new/"
+        assert client.get(url).header("Location") == .Some("/accounts/login/?next=/camp/incidents/new/")
+        assert client.post(url, [("title", "x"), ("report", "y")]).status == 302 && Incident.objects().count()? == 3
+        assert client.post("/accounts/login/", [("username", "casey"), ("password", "more towels"), ("next", url.clone())]).header("Location") == .Some(url.clone())
+        let page = std.text.from_utf8_lossy(client.get(url).body.as_bytes().to_vec())
+        assert page.contains("name=\"csrfmiddlewaretoken\"") && page.contains("maxlength=\"200\"") && page.contains("casey <button>Log out</button>")
 
-        let wrong = client.post("/camp/incidents/new/", [("title", ""), ("report", "<b>Wet</b> footprints."), ("reporter", "99")])
+        let wrong = client.post(url, [("title", ""), ("report", "<b>Wet</b> footprints.")])
         let html = std.text.from_utf8_lossy(wrong.body.as_bytes().to_vec())
-        assert wrong.status == 200 && html.contains("This field is required.") && html.contains("Select a valid choice.") && html.contains("&lt;b&gt;Wet&lt;/b&gt; footprints.")
-        assert Incident.objects().count()? == 3
+        assert wrong.status == 200 && html.contains("This field is required.") && html.contains("&lt;b&gt;Wet&lt;/b&gt; footprints.")
 
-        let filed = client.post("/camp/incidents/new/", [("title", "Footprints"), ("report", "They stop."), ("reporter", "${robin.id}")])
-        assert filed.status == 302 && filed.header("Location") == .Some("/camp/incidents/4/")
-        assert client.get("/camp/incidents/4/").status == 200 && Incident.objects().filter { i => i.reporter.eq(robin.key()) }.count()? == 2
+        assert client.post(url, [("title", "Footprints"), ("report", "They stop.")]).header("Location") == .Some("/camp/incidents/4/")
+        let filed = std.text.from_utf8_lossy(client.get("/camp/incidents/4/").body.as_bytes().to_vec())
+        assert filed.contains("Reported by casey") && filed.contains("Lock your cabin door.")
+        assert !std.text.from_utf8_lossy(client.get("/camp/incidents/4/").body.as_bytes().to_vec()).contains("Lock your cabin door.")
+        // The second report is from the same counselor.
+        let _ = client.post(url, [("title", "More footprints"), ("report", "Closer.")])
+        assert Counselor.objects().count()? == 4 && Incident.objects().count()? == 5
 
         // From another site, there's no token.
-        assert http.call(.Post, "/camp/incidents/new/", "Host: localhost\r\n", "").status == 403
+        assert http.call(.Post, url, "Host: localhost\r\n", "").status == 403
     }
 }

@@ -1,0 +1,113 @@
+namespace djugular.auth
+
+/// The pages to log in, log out and change a password. Mount them at `/accounts`.
+@derive(djugular.Views)
+pub service Accounts {
+    @http.get(path: "/login/")
+    fn login() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.post(path: "/login/")
+    fn log_in() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.post(path: "/logout/")
+    fn logout() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.get(path: "/password_change/")
+    fn password_change() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.post(path: "/password_change/")
+    fn change_password() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.get(path: "/password_change/done/")
+    fn password_change_done() -> http.Response fails { djugular.Error, hemorm.Error }
+}
+
+@derive(intake.Form)
+pub struct LoginForm {
+    @intake.Form(max_length: 150) username: str
+    @intake.Form(widget: .Password) password: str
+}
+
+@derive(intake.Form)
+pub struct PasswordForm {
+    @intake.Form(widget: .Password) old_password: str
+    @intake.Form(widget: .Password, label: "New password") new_password1: str
+    @intake.Form(widget: .Password, label: "New password again") new_password2: str
+}
+
+@derive(templatelet.Context)
+struct LoginPage { form: intake.Bound<LoginForm>, next: str }
+@derive(templatelet.Context)
+struct PasswordPage { form: intake.Bound<PasswordForm> }
+
+pub layer AccountsViews: Accounts needs { djugular.Web } {
+    fn login() -> http.Response fails { djugular.Error, hemorm.Error } {
+        djugular.render("registration/login.html", LoginPage { form: LoginForm.blank(), next: own_address(djugular.Request.get("next")) })?
+    }
+
+    fn log_in() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let sent = djugular.Request.post()
+        let next = own_address(if djugular.last_of(sent, "next") is .Some(n) { .Some(n) } else { djugular.Request.get("next") })
+        let form = LoginForm.bind(sent)
+        if form.clean() is .Some(data) {
+            if authenticate(data.username, data.password)? is .Some(u) {
+                login(u)?
+                return djugular.redirect(if next.is_empty() { djugular.Configuration.login_redirect_url() } else { next })
+            }
+            form.add_error("", "Please enter a correct username and password. Note that both fields may be case-sensitive.")
+        }
+        djugular.render("registration/login.html", LoginPage { form, next })?
+    }
+
+    fn logout() -> http.Response fails { djugular.Error, hemorm.Error } {
+        logout()?
+        djugular.render("registration/logged_out.html", templatelet.Value.Map { entries: [] })?
+    }
+
+    fn password_change() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let _ = login_required()?
+        djugular.render("registration/password_change_form.html", PasswordPage { form: PasswordForm.blank() })?
+    }
+
+    fn change_password() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let u = login_required()?
+        let form = PasswordForm.bind(djugular.Request.post())
+        if form.clean() is .Some(data) {
+            if !u.check_password(data.old_password) { form.add_error("old_password", "Your old password was entered incorrectly. Please enter it again.") }
+            if data.new_password1 != data.new_password2 { form.add_error("new_password2", "The two password fields didn’t match.") } else {
+                for p in password_problems(data.new_password1, u) { form.add_error("new_password2", p) }
+            }
+            if form.errors().is_empty() {
+                u.set_password(data.new_password1)
+                u.save()?
+                // Everywhere else, they have to log in again.
+                login(u)?
+                return djugular.redirect("${djugular.Request.path()}done/")
+            }
+        }
+        djugular.render("registration/password_change_form.html", PasswordPage { form })?
+    }
+
+    fn password_change_done() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let _ = login_required()?
+        djugular.render("registration/password_change_done.html", templatelet.Value.Map { entries: [] })?
+    }
+}
+
+/// An address on this site, or nothing. Anybody can write a link to the login page, and it mustn't send people elsewhere.
+priv fn own_address(next: Option<str>) -> str {
+    let to = next ?? return ""
+    // Browsers read `//` and `/\` as the start of another site's address, and leave out tabs and new lines.
+    if !to.starts_with("/") || to.starts_with("//") { return "" }
+    for c in to.chars() { if c < 32 || c == '\\' || c == 127 { return "" } }
+    to.clone()
+}
+
+// ── The plain pages, until a project has its own ────────────────────────────
+
+priv const START: str = "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<style>:root{color-scheme:light dark}body{max-width:24rem;margin:4rem auto;padding:0 1rem;font:16px/1.5 system-ui,sans-serif}label{display:block;margin-top:1rem;font-weight:600}input{box-sizing:border-box;width:100%;padding:.5rem;font:inherit}button{margin-top:1.5rem;padding:.5rem 1rem;font:inherit}.errorlist{padding:0;list-style:none;color:#b91c1c}</style>\n"
+
+/// Pages that a project gets without writing them.
+fn plain_pages() -> Vec<(str, str)> {
+    [
+        ("registration/login.html", "$START<title>Log in</title>\n<h1>Log in</h1>\n<form method=\"post\">\n{{ csrf_input }}<input type=\"hidden\" name=\"next\" value=\"{{ next }}\">\n{{ form.non_field_errors }}\n{{ form.username.label_tag }}{{ form.username.errors }}<input type=\"text\" name=\"username\" value=\"{{ form.username.value }}\" maxlength=\"150\" autocapitalize=\"none\" autocomplete=\"username\" required autofocus id=\"id_username\">\n{{ form.password.label_tag }}{{ form.password.errors }}<input type=\"password\" name=\"password\" autocomplete=\"current-password\" required id=\"id_password\">\n<button>Log in</button>\n</form>\n</html>\n")
+        ("registration/logged_out.html", "$START<title>Logged out</title>\n<h1>Logged out</h1>\n<p>You're logged out. <a href=\"/\">Go to the front page</a></p>\n</html>\n")
+        ("registration/password_change_form.html", "$START<title>Change your password</title>\n<h1>Change your password</h1>\n<form method=\"post\">\n{{ csrf_input }}\n{{ form }}\n<button>Change it</button>\n</form>\n</html>\n")
+        ("registration/password_change_done.html", "$START<title>Password changed</title>\n<h1>Password changed</h1>\n<p>Everywhere else you were logged in, you'll have to log in again.</p>\n</html>\n")
+    ]
+}

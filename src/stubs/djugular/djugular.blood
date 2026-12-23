@@ -19,77 +19,15 @@ pub layer Cors(move options: CorsOptions): http.App needs { http.App } {
     fn handle(mut req: http.Request) -> http.Response { http.App.handle(mut req).with_header("Access-Control-Allow-Origin", options.origins[0]) }
 }
 
-namespace djugular.session
-// Remembers only who `Incoming.as_user` said was asking.
-pub fn get(key: str) -> Option<str> needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { let _ = djugular.ask(key)?; if key == "user" { djugular.Request.header("X-Stub-User") } else { .None } }
-pub fn set(key: str, value: str) needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { let _ = djugular.ask("${djugular.Request.path()} $key $value")? }
-pub fn delete(key: str) needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { set(key, "")? }
-pub fn flush() needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { set("", "")? }
-
-namespace djugular.messages
-pub fn success(text: str) needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { djugular.session.set("messages", text)? }
-pub fn info(text: str) needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { djugular.session.set("messages", text)? }
-pub fn warning(text: str) needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { djugular.session.set("messages", text)? }
-pub fn error(text: str) needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { djugular.session.set("messages", text)? }
-
 namespace djugular
 pub fn Request.file(name: str) -> Option<djugular.files.Upload> needs { Request } { let _ = Request.get(name); .None }
-pub fn Incoming.user(r: Incoming) -> Option<djugular.auth.User> needs { hemorm.Db } fails { hemorm.Error } {
-    let _ = djugular.ask("user")?
-    for h in r.headers { if h.0 == "X-Stub-User" { return .Some(djugular.auth.User { id: 1, username: h.1.clone() }) } }
-    .None
-}
 pub fn Request.inertia() -> Option<djugular.inertia.Details> needs { Request } { let _ = Request.path(); .None }
 
 namespace djugular.auth
-@derive(hemorm.Model)
-@hemorm.Model(display: "username", ordering: "username")
-pub struct User {
-    pub id: i64 = 0
-    @hemorm.Model(max_length: 150, unique: true) pub username: str
-    pub first_name: str = "", pub last_name: str = ""
-    @hemorm.Model(kind: .Email) pub email: str = ""
-    @hemorm.Model(editable: false) pub password: str = ""
-    pub is_active: bool = true, pub is_staff: bool = false, pub is_superuser: bool = false
-    pub groups: hemorm.ManyToMany<Group> = hemorm.many()
-    pub permissions: hemorm.ManyToMany<Permission> = hemorm.many()
-    pub last_login: Option<std.time.Timestamp> = .None
-}
-@derive(hemorm.Model)
-pub struct Group { pub id: i64 = 0, pub name: str, pub permissions: hemorm.ManyToMany<Permission> = hemorm.many() }
-@derive(hemorm.Model)
-pub struct Permission { pub id: i64 = 0, pub name: str, pub codename: str }
-pub fn app() -> djugular.App { djugular.App { name: "auth", models: [User.model(), Group.model(), Permission.model()] } }
-pub fn user() -> Option<User> needs { djugular.Request, hemorm.Db } fails { hemorm.Error } {
-    match djugular.session.get("user")? { .Some(name) => .Some(User { id: 1, username: name }), .None => .None }
-}
-pub fn login_required() -> User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
-    match user()? { .Some(u) => u, .None => fail djugular.Error.Answered { response: djugular.redirect("/accounts/login/") } }
-}
-pub fn permission_required(permission: str) -> User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
-    let u = login_required()?
-    if !u.has_perm(permission)? { fail djugular.Error.PermissionDenied }
-    u
-}
-pub fn User.has_perm(u: User, permission: str) -> bool needs { hemorm.Db } fails { hemorm.Error } { u.is_superuser || djugular.ask(permission)? > 0 }
-// Only the signatures matter. Nothing here hashes a password or checks a login.
-pub fn User.set_password(mut u: User, raw: str) needs { std.sys.Random } { u.password = raw.clone() }
-pub fn User.check_password(u: User, raw: str) -> bool { u.password == raw }
-pub fn create_user(username: str, email: str, password: str) -> User needs { hemorm.Db, std.sys.Random } fails { hemorm.Error } { let _ = password.len(); User.objects().create(User { username: username.clone(), email: email.clone() })? }
-pub fn authenticate(username: str, password: str) -> Option<User> needs { hemorm.Db } fails { hemorm.Error } { let _ = djugular.ask("$username $password")?; .None }
-pub fn login(u: User) needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { djugular.session.set("user", u.username)? }
-pub fn logout() needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { djugular.session.flush()? }
 pub struct Provider { pub name: str, pub url: str, pub id: str, pub secret: str }
 pub fn openid(name: str, url: str, id: str, secret: str) -> Provider { Provider { name: name.clone(), url: url.clone(), id: id.clone(), secret: secret.clone() } }
 pub fn github(id: str, secret: str) -> Provider { openid("github", "https://github.com", id, secret) }
 pub fn second_step_required() -> User needs { djugular.Web } fails { djugular.Error, hemorm.Error } { login_required()? }
-/// The login, logout and password pages.
-@derive(djugular.Views)
-pub service Accounts {
-    @http.get(path: "/login/") fn login() -> http.Response
-    @http.post(path: "/logout/") fn logout() -> http.Response
-}
-pub layer AccountsViews: Accounts needs { djugular.Web } { fn login() -> http.Response { http.Response.ok("login") } fn logout() -> http.Response { http.Response.ok("logout") } }
 
 namespace djugular.morgue
 /// How the admin shows one model.
@@ -155,7 +93,7 @@ pub fn listing<M, T>(page: djugular.Page<M>, show: |M| -> T) -> Listing<T> { Lis
 pub fn login_required() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
     djugular.auth.user()? ?? fail djugular.Error.Answered { response: http.Response.status(401) }
 }
-pub fn create_token(user: djugular.auth.User, name: str) -> str needs { hemorm.Db, std.sys.Random } fails { hemorm.Error } { let _ = djugular.ask(name)?; user.username.clone() }
+pub fn create_token(user: djugular.auth.User, name: str) -> str needs { hemorm.Db } fails { hemorm.Error } { let _ = djugular.ask(name)?; user.username.clone() }
 pub fn app() -> djugular.App { djugular.App { name: "api" } }
 
 namespace djugular.flags
@@ -198,7 +136,6 @@ pub struct Page { pub url: str, pub changed_at: Option<std.time.Timestamp> = .No
 pub fn sitemap(pages: [Page]) -> http.Response { http.Response.text(200, "${pages.len}") }
 
 namespace djugular.testing
-pub fn djugular.Incoming.as_user(move r: djugular.Incoming, user: djugular.auth.User) -> djugular.Incoming { r.headers.push(("X-Stub-User", user.username.clone())); r }
 /// A visit from a page that's already up, instead of a first load.
 pub fn djugular.Incoming.inertia(move r: djugular.Incoming) -> djugular.Incoming { r.headers.push(("X-Inertia", "true")); r }
 /// Asks for some of a page's props, as `router.reload({ only: [..] })` does.
@@ -225,7 +162,6 @@ pub fn InertiaPage.prop(p: InertiaPage, path: str) -> Option<std.json.Value> {
 pub fn InertiaPage.text(p: InertiaPage, path: str) -> str { match p.prop(path) { .Some(v) => v.as_str() ?? v.encode(), .None => "" } }
 /// A client whose requests come from an Inertia page that is already up.
 pub fn inertia_client() -> Client { client() }
-pub fn Client.login(mut c: Client, user: djugular.auth.User) { let _ = (user.id, c.cookie("sessionid")) }
 
 namespace djugular
 /// Stands in for a query that a part that isn't built would make.

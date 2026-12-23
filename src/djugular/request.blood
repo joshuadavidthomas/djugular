@@ -7,6 +7,8 @@ pub struct Incoming {
     pub query: Vec<(str, str)> = []
     pub post: Vec<(str, str)> = []
     pub headers: Vec<(str, str)> = []
+    /// Who's asking, when that's known already.
+    signed_in: Option<djugular.auth.User> = .None
 }
 
 /// The request a mounted app is about to answer.
@@ -51,7 +53,7 @@ priv fn named(headers: [(str, str)], name: str) -> Option<str> {
 }
 
 /// The last value by that name, as in Django.
-priv fn last_of(pairs: [(str, str)], name: str) -> Option<str> {
+fn last_of(pairs: [(str, str)], name: str) -> Option<str> {
     let at = pairs.len()
     while at > 0 {
         at -= 1
@@ -77,10 +79,13 @@ pub service Request {
     fn varies(yes: bool) -> bool
     /// The CSRF secret that this page used, if it did. Notes a new one if it's given one.
     fn csrf(secret: str) -> str
+    /// What's known about the visitor so far.
+    fn visit() -> Visit
+    fn keep(visit: Visit)
 }
 
 // Blood builds a layer only when its setup is plain function calls.
-priv fn new_note() -> std.sync.Shared<std.sync.Mutex<Note>> { std.sync.Shared.new_mutex(Note {}) }
+priv fn new_note(r: Incoming) -> std.sync.Shared<std.sync.Mutex<Note>> { std.sync.Shared.new_mutex(Note { visit: Visit { user_known: r.signed_in.is_some(), user: r.signed_in.clone() } }) }
 priv fn drop_note(move note: std.sync.Shared<std.sync.Mutex<Note>>) { std.sync.Shared.release_mutex(move note) }
 priv fn noted(note: std.sync.Shared<std.sync.Mutex<Note>>, yes: bool) -> bool {
     std.sync.Shared.with_mutex(note) { mut n =>
@@ -96,10 +101,19 @@ priv fn noted_secret(note: std.sync.Shared<std.sync.Mutex<Note>>, secret: str) -
     }
 }
 /// What the answer turned out to depend on.
-struct Note { htmx: bool = false, secret: str = "" }
+struct Note { htmx: bool = false, secret: str = "", visit: Visit = Visit {} }
+
+priv fn visit_of(note: std.sync.Shared<std.sync.Mutex<Note>>) -> Visit { std.sync.Shared.with_mutex(note) { mut n => n.visit.clone() } }
+priv fn keep_visit(note: std.sync.Shared<std.sync.Mutex<Note>>, visit: Visit) { std.sync.Shared.with_mutex(note) { mut n => n.visit = visit.clone() } }
+/// The request, with who's asking if that's been worked out.
+priv fn with_user(r: Incoming, visit: Visit) -> Incoming {
+    let r = r.clone()
+    if visit.user is .Some(u) { r.signed_in = .Some(u.clone()) }
+    r
+}
 
 pub layer Request.Of(move r: Incoming): Request {
-    let note: std.sync.Shared<std.sync.Mutex<Note>> = new_note()
+    let note: std.sync.Shared<std.sync.Mutex<Note>> = new_note(r)
     defer drop_note(move note)
     fn method() -> http.Method { r.method }
     fn path() -> str { r.path.clone() }
@@ -108,7 +122,9 @@ pub layer Request.Of(move r: Incoming): Request {
     fn post() -> Vec<(str, str)> { r.post.clone() }
     fn header(name: str) -> Option<str> { named(r.headers, name) }
     fn cookie(name: str) -> Option<str> { http.Cookie.get(named(r.headers, "Cookie") ?? "", name) }
-    fn incoming() -> Incoming { r.clone() }
+    fn incoming() -> Incoming { with_user(r, visit_of(note)) }
+    fn visit() -> Visit { visit_of(note) }
+    fn keep(visit: Visit) { keep_visit(note, visit) }
     fn varies(yes: bool) -> bool { noted(note, yes) }
     fn csrf(secret: str) -> str { noted_secret(note, secret) }
 }
@@ -125,6 +141,14 @@ pub layer Request.Empty: Request {
     fn incoming() -> Incoming { Incoming {} }
     fn varies(_yes: bool) -> bool { false }
     fn csrf(secret: str) -> str { secret.clone() }
+    fn visit() -> Visit { Visit { loaded: true, user_known: true } }
+    fn keep(_visit: Visit) { () }
+}
+
+/// Who sent it, for a `Shared` layer, which can't use `djugular.auth.user`.
+pub fn Incoming.user(r: Incoming) -> Option<djugular.auth.User> needs { hemorm.Db, Configuration } fails { hemorm.Error } {
+    if r.signed_in is .Some(u) { return .Some(u.clone()) }
+    provide { Request.Of(r.clone()) } { djugular.auth.user()? }
 }
 
 /// What htmx says about a request.

@@ -88,9 +88,22 @@ Josh put it next ([source](sources/2026-12-23-josh-intake-next.md)):
 - [x] [The example site](../src/camp) has a form.
 - [ ] The same checks for [JSON](../docs/api.md#check-what-comes-in).
 
+## Then: users and sessions
+
+Josh put them next ([source](sources/2026-12-23-josh-users-next.md)):
+
+- [x] Sessions and messages.
+- [x] Users, groups and permissions, with their migration.
+- [x] Pages to log in, log out and change a password.
+- [x] `createsuperuser`, `changepassword` and `clearsessions`.
+- [x] `as_user` and `client.login`, for tests.
+- [x] [The example site](../src/camp) has logins.
+- [ ] Resetting a password and confirming an address, once there's mail.
+- [ ] Other sites' logins, and a second step.
+
 ## Later
 
-Users and Inertia, in an order Josh hasn't set. Then drip, vitals and specimens.
+The admin, mail and Inertia, in an order Josh hasn't set. Then drip, vitals and specimens.
 
 After Django's own parts, [the packages everybody installs](packages.md#first), then [the next ones](packages.md#next), and eventually [a CMS](packages.md#a-cms). Josh hasn't set an order.
 
@@ -99,4 +112,4 @@ After Django's own parts, [the packages everybody installs](packages.md#first), 
 ## Open
 
 - **What the first version holds,** besides leaving out the admin.
-- **What follows intake?** Proposed: users and sessions, which the admin, messages and most sites need. Inertia is smaller, and needs sessions for its errors.
+- **What follows users?** Proposed: mail, which is small and finishes logins, and then the admin, which people will look for first. Josh left [the admin](parts/morgue.md#direction) out of the first version.
