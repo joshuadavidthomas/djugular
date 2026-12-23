@@ -4,7 +4,7 @@ djugular's wiki: what the framework is meant to be, the decisions and ideas behi
 
 ## Two kinds of pages
 
-- **As-built and plan** pages track the live code and what gets built next. There are none yet. When one is added, list it here and in the root [AGENTS.md](../AGENTS.md), and update it in the same commit as the code change; these pages carry no source citations.
+- **As-built and plan** pages track the live code and what gets built next. The [Roadmap](roadmap.md) is the plan, and there are no as-built pages yet. When one is added, list it here and in the root [AGENTS.md](../AGENTS.md). Update these pages in the same commit as the code change; they need no source citations.
 - **Everything else** holds exploration, ideas and references. When a page touches something already built, summarize what exists under **In the framework today** and link to the as-built page instead of repeating implementation detail.
 
 ## Keeping ideas distinct from decisions

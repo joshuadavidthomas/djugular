@@ -14,4 +14,4 @@ Two lines from Josh in an agent conversation, saying what djugular is and naming
 ## What Josh decided
 
 - "we're porting Django to Blood" ([raw](../raw/2026-12-23-josh-porting-django.md#josh))
-- The names "hemorm, templatelet, bloodline (migrations)" ([raw](../raw/2026-12-23-josh-porting-django.md#josh)). He glossed only bloodline.
+- The names "hemorm, templatelet, bloodline (migrations)" ([raw](../raw/2026-12-23-josh-porting-django.md#josh)). Only bloodline came with an explanation.

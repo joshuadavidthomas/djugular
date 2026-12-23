@@ -2,8 +2,18 @@
 
 djugular's wiki: what the framework is meant to be, the decisions and ideas behind it, and references, plus the sources behind them. Editing conventions live in [AGENTS.md](AGENTS.md).
 
+The [Roadmap](roadmap.md) tracks what to build next. Everything else holds decisions, exploration and references.
+
 ## Whole project
 
-- [What djugular is](what-djugular-is.md): a port of Django to Blood, and the names of its parts.
+- [What djugular is](what-djugular-is.md): a port of Django to Blood, the direction Josh agreed to, and the names of its parts.
+- [Roadmap](roadmap.md): what to build next, starting with templatelet.
+- [Testing against Django](testing-against-django.md): how saved results from real Django check the port.
+- [Blood](blood.md): what the language gives djugular, and what works differently from Python.
+- [Other ports](other-ports.md): Laravel Blood, Laravel for Rust, Artery and Django Rusty Templates, and what each chose.
 - [Open questions](open-questions.md): everything unanswered and every contradiction, across all areas.
 - [Sources](sources/README.md): one page per ingested source, saying what it holds and what it fed.
+
+## Areas
+
+- [Parts](parts/README.md): hemorm, templatelet and bloodline, one page each.
