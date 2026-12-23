@@ -1,31 +1,47 @@
 namespace templatelet
 
-/// Filters and tags for templates to load by name.
-pub struct Library {
-    priv filters: Vec<(str, fn(Value, Option<Value>) -> Value)>
-    priv tags: Vec<(str, fn(Vec<Value>) -> Value)>
+/// What a template passes to a filter, a test or a function: `f(1, end="?")`.
+pub struct Args { priv list: Vec<Value>, priv named: Vec<Entry> }
+
+pub fn Args.new(move list: Vec<Value>, move named: Vec<Entry>) -> Args { Args { list, named } }
+
+/// The argument in place `at`, counting from 0, or the one passed by `name`.
+pub fn Args.get(a: Args, at: u64, name: str) -> Option<Value> {
+    if at < a.list.len() { return .Some(a.list[at].clone()) }
+    for e in a.named { if e.key == name { return .Some(e.value.clone()) } }
+    .None
 }
 
-pub fn Library.new() -> Library { Library { filters: [], tags: [] } }
+/// Filters, tests and functions for templates to use.
+pub struct Library {
+    priv filters: Vec<(str, fn(Value, Args) -> Value)>
+    priv functions: Vec<(str, fn(Args) -> Value)>
+    priv tests: Vec<(str, fn(Value, Args) -> bool)>
+}
 
-/// Adds a filter. It gets the value and the argument, if the template gives one.
-pub fn Library.filter(mut l: Library, name: str, f: fn(Value, Option<Value>) -> Value) { l.filters.push((name.clone(), f)) }
+pub fn Library.new() -> Library { Library { filters: [], functions: [], tests: [] } }
 
-/// Adds a tag. It gets its arguments, and what it returns is escaped unless it's `.Safe`.
-pub fn Library.simple_tag(mut l: Library, name: str, f: fn(Vec<Value>) -> Value) { l.tags.push((name.clone(), f)) }
+/// Adds a filter: `{{ value|name(..) }}`.
+pub fn Library.add_filter(mut l: Library, name: str, f: fn(Value, Args) -> Value) { l.filters.push((name.clone(), f)) }
+
+/// Adds a function. What it returns is escaped unless it's `.Safe`.
+pub fn Library.add_function(mut l: Library, name: str, f: fn(Args) -> Value) { l.functions.push((name.clone(), f)) }
+
+/// Adds a test: `{% if value is name %}`.
+pub fn Library.add_test(mut l: Library, name: str, f: fn(Value, Args) -> bool) { l.tests.push((name.clone(), f)) }
 
 /// The names of what's in a library. The functions stay in it: Blood doesn't copy a list of functions.
 pub struct Names { filters: Vec<str>, tags: Vec<str> }
 
-pub fn Library.names(l: Library) -> Names { Names { filters: [f.0.clone() for f in l.filters], tags: [t.0.clone() for t in l.tags] } }
+pub fn Library.names(l: Library) -> Names { Names { filters: [f.0.clone() for f in l.filters], tags: [t.0.clone() for t in l.functions] } }
 
-pub fn Library.run_filter(l: Library, name: str, value: Value, arg: Option<Value>) -> Value {
-    for f in l.filters { if f.0 == name { let run = f.1; return run(value, arg).clone() } }
+pub fn Library.run_filter(l: Library, name: str, value: Value, args: Args) -> Value {
+    for f in l.filters { if f.0 == name { let run = f.1; return run(value, args).clone() } }
     .Null
 }
 
-pub fn Library.run_tag(l: Library, name: str, args: Vec<Value>) -> Value {
-    for t in l.tags { if t.0 == name { let run = t.1; return run(args).clone() } }
+pub fn Library.run_function(l: Library, name: str, args: Args) -> Value {
+    for f in l.functions { if f.0 == name { let run = f.1; return run(args).clone() } }
     .Null
 }
 
@@ -93,7 +109,10 @@ priv fn check_argument(name: str, filter: Filter, given: bool) fails { Problem }
 
 priv fn apply(filter: Filter, value: Value, arg: Option<Value>, autoescape: bool) -> Value needs { Templates } {
     match filter {
-        .Custom { library, name } => Templates.run_filter(library, name, value, arg)
+        .Custom { library, name } => {
+            let list: Vec<Value> = match arg { .Some(a) => [a.clone()], .None => [] }
+            Templates.run_filter(library, name, value, Args.new(list, []))
+        }
         .Default => if value.is_true() { value.clone() } else { arg.clone() ?? .Null }
         .DefaultIfNone => if value is .Null { arg.clone() ?? .Null } else { value.clone() }
         .Escape => .Safe { value: escaped(value) }
