@@ -1,0 +1,88 @@
+// What the docs' examples use without defining it. `check.blood` adds a block to a page's package when
+// the page uses the name the block defines, or one of the words after `also:`. A blank line ends a block.
+
+@derive(hemorm.Model)
+@hemorm.Model(display: "username")
+pub struct User { id: i64 = 0, username: str, email: str, is_active: bool = true }
+
+// also: .Draft .Published
+@derive(Eq, Show, hemorm.Choices)
+pub enum Status { Draft, Published }
+
+// also: .tags
+@derive(hemorm.Model)
+pub struct Tag { id: i64 = 0, name: str }
+
+@derive(hemorm.Model)
+@hemorm.Model(display: "title")
+pub struct Post {
+    id: i64 = 0
+    title: str
+    slug: str = ""
+    body: str = ""
+    status: Status = .Draft
+    votes: i64 = 0
+    published_at: Option<std.time.Timestamp> = .None
+    tags: hemorm.ManyToMany<Tag> = hemorm.many()
+    @hemorm.Model(on_delete: .Cascade) author: hemorm.ForeignKey<djugular.auth.User>
+}
+
+@derive(hemorm.Model)
+pub struct Comment { id: i64 = 0, name: str, body: str, @hemorm.Model(on_delete: .Cascade) post: hemorm.ForeignKey<Post> }
+
+@derive(templatelet.Context)
+struct DetailPage { post: Post }
+
+@derive(forms.Form)
+pub struct PostForm { title: str, body: str }
+
+@derive(templatelet.Context)
+struct PostPage { form: forms.Bound<PostForm> }
+
+@derive(forms.Form)
+pub struct SignUpForm { email: str, password: str, again: str }
+
+@derive(templatelet.Context)
+struct SignUpPage { form: forms.Bound<SignUpForm> }
+
+@derive(forms.Form)
+pub struct MoveForm { author: hemorm.ForeignKey<User> }
+
+@derive(forms.Form)
+pub struct LoginForm { username: str, password: str }
+
+@derive(djugular.Views)
+pub service Blog {
+    @http.get(path: "/posts/{id}/")
+    fn detail(id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.get(path: "/posts/new/")
+    fn new() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.post(path: "/posts/new/")
+    fn create() -> http.Response fails { djugular.Error, hemorm.Error }
+}
+
+pub layer BlogViews: Blog needs { djugular.Web } {
+    fn detail(id: i64) -> http.Response fails { djugular.Error, hemorm.Error } { http.Response.text(200, "post ${id}") }
+    fn new() -> http.Response fails { djugular.Error, hemorm.Error } { let _ = djugular.auth.login_required()?; http.Response.text(200, "new") }
+    fn create() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let _ = djugular.auth.login_required()?
+        let form = PostForm.bind(djugular.Request.post()).model(Post.model())
+        match form.clean() { .Some(_) => djugular.redirect("/"), .None => djugular.render("blog/form.html", PostPage { form })? }
+    }
+}
+
+@derive(http.Api)
+pub service Site {
+    @http.mount(path: "/")
+    fn blog(mut r: http.At<Blog.Routes>) -> http.Response
+}
+
+layer Urls: Site needs { djugular.Project } {
+    fn blog(mut r: http.At<Blog.Routes>) -> http.Response { provide { djugular.Request.Of(djugular.incoming(r)), BlogViews } { djugular.finish(Blog.handle(mut r)) } }
+}
+
+pub fn app() -> djugular.App { djugular.App { name: "blog", models: [Post.model()] } }
+
+pub fn settings() -> djugular.Settings { djugular.Settings { apps: [djugular.auth.app(), app()], urls: Site.contract(), secret_key: "test" } }
+
+fn welcome(email: str) needs { djugular.mail.Mailer } fails { djugular.Error } { djugular.mail.send(djugular.mail.Message { to: [email.clone()], subject: "Welcome", body: "Hello" })? }

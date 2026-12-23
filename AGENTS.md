@@ -4,7 +4,7 @@ An arteries included web framework written in [Blood](https://blood-lang.org).
 
 ## Docs first
 
-The [README](README.md) and [docs/](docs/README.md) describe djugular as it should be, and are written before the code. To change the API, change the docs first, then build to match them. After editing an example, run `python3 stubs/check.py` to check that they all still compile ([stubs/](stubs/README.md)). They are written for people using djugular, so open questions go in the wiki.
+The [README](README.md) and [docs/](docs/README.md) describe djugular as it should be, and are written before the code. To change the API, change the docs first, then build to match them. After editing an example, run `blood run stubs/check.blood` to check that they all still compile ([stubs/](stubs/README.md)). They are written for people using djugular, so open questions go in the wiki.
 
 ## Wiki
 

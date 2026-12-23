@@ -1,0 +1,231 @@
+// Checks that every Blood example in the README and docs compiles. Run it from the top of the project:
+//
+//     blood run stubs/check.blood
+//
+// Each page becomes a package in stubs/build/, next to a copy of the packages the docs describe. Examples are
+// wrapped in a function or a test, and what a page uses without defining comes from fill_in.blood. Then
+// `blood check` runs on the lot.
+
+const BUILD: str = "stubs/build"
+
+struct Example { line: u64, code: str }
+
+/// A definition from fill_in.blood, and the words that say a page uses it.
+struct FillIn { name: str, words: Vec<str>, code: str }
+
+fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists("stubs/fill_in.blood")? {
+        std.sys.Stdio.eprintln("Run this from the top of the project: blood run stubs/check.blood")
+        return 2
+    }
+    clear_build()?
+    let members = copy_packages()?
+    let fill_ins = read_fill_ins(std.sys.Fs.read_text("stubs/fill_in.blood")?)
+
+    let pages: Vec<str> = ["README.md"]
+    let docs = std.sys.Fs.list("docs")?
+    docs.sort_by { a, b => a.name.cmp(b.name) }
+    for file in docs { if file.name.ends_with(".md") { pages.push("docs/${file.name}") } }
+
+    let count: u64 = 0
+    let used: u64 = 0
+    for page in pages {
+        let found = examples(std.sys.Fs.read_text(page)?)
+        if found.is_empty() { continue }
+        let name = if page == "README.md" { "readme" } else { "doc_${page[5..page.len() - 3]}" }
+        write_package(name, page, found, fill_ins)?
+        members.push(name)
+        count = count + found.len()
+        used = used + 1
+    }
+
+    write_workspace(members)?
+    std.sys.Stdio.write_out("$count examples on $used pages\n")?
+    let command = std.sys.command("blood")
+    std.sys.arg(mut command, "check")
+    std.sys.in_dir(mut command, BUILD)
+    let result = std.sys.Process.run_status(command)?
+    std.sys.Stdio.write_out(result.stdout)?
+    std.sys.Stdio.eprintln(std.text.from_utf8_lossy(result.stderr))
+    if result.status is .Code { code: 0 } { 0 } else { 1 }
+}
+
+/// Empties the build folder, except for Blood's cache.
+fn clear_build() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(BUILD)?
+    for old in std.sys.Fs.list(BUILD)? { if old.name != ".blood" { std.sys.Fs.remove_tree("$BUILD/${old.name}")? } }
+}
+
+/// Copies the packages in the project's workspace, without their tests, and says what they're called.
+fn copy_packages() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let names: Vec<str> = []
+    for quoted in members_line(std.sys.Fs.read_text("workspace.blood")?).split("\"") {
+        // Between the quotes are commas and brackets.
+        if quoted.contains("[") || quoted.contains("]") || quoted.contains(",") || quoted == "stubs/tests" { continue }
+        let name = quoted.replace("stubs/", "")
+        std.sys.Fs.make_dir_all("$BUILD/$name")?
+        for file in std.sys.Fs.list(quoted)? {
+            if !file.name.ends_with(".blood") || file.name.ends_with("_tests.blood") { continue }
+            std.sys.write_text("$BUILD/$name/${file.name}", std.sys.Fs.read_text("$quoted/${file.name}")?)?
+        }
+        names.push(name)
+    }
+    names
+}
+
+fn members_line(workspace: str) -> str {
+    for line in workspace.split("\n") { if line.trim().starts_with("members:") { return line.clone() } }
+    ""
+}
+
+/// The project's workspace and lock file, with other members.
+fn write_workspace(members: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let workspace = std.sys.Fs.read_text("workspace.blood")?
+    let quoted = ["\"$m\"" for m in members]
+    std.sys.write_text("$BUILD/workspace.blood", workspace.replace(members_line(workspace), "    members: [${std.text.join(quoted, ", ")}]"))?
+    std.sys.write_text("$BUILD/package.lock", std.sys.Fs.read_text("package.lock")?)?
+}
+
+/// The Blood examples on a page, and the lines they start on.
+fn examples(page: str) -> Vec<Example> {
+    let found: Vec<Example> = []
+    let inside = false
+    let start: u64 = 0
+    let code = ""
+    let number: u64 = 0
+    for line in page.split("\n") {
+        number = number + 1
+        if inside && line.starts_with("```") {
+            found.push(Example { line: start, code: code.clone() })
+            inside = false
+        } else if inside {
+            code.push(line)
+            code.push("\n")
+        } else if line == "```blood" {
+            inside = true
+            start = number + 1
+            code = ""
+        }
+    }
+    found
+}
+
+fn write_package(name: str, page: str, found: Vec<Example>, fill_ins: Vec<FillIn>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let body = ""
+    let migrations = ""
+    let made: Vec<str> = []
+    for e in found {
+        let mark = "// $page:${e.line}\n"
+        let code = without_namespace(e.code.replace("blog.migrations", "$name.migrations"))
+        if code.contains("bloodline.Migration {") {
+            migrations.push("$mark$code\n")
+            for line in code.split("\n") { if line.starts_with("pub fn m") { made.push("${word_at(line, 7)}()") } }
+        } else if is_top_level(code) {
+            body.push("$mark$code\n")
+        } else if code.starts_with("provide") || code.contains("\nprovide") {
+            body.push("${mark}test \"line ${e.line}\" {\n    provide { std.sys.Host } {\n$code}\n}\n\n")
+        } else {
+            body.push("${mark}fn line_${e.line}() needs { djugular.Web } fails { hemorm.Error, templatelet.Error, djugular.Error } {\n$code}\n\n")
+        }
+    }
+
+    // What's filled in can use something else that has to be.
+    let all = body.clone()
+    all.push("// filled in\n")
+    let more = true
+    while more {
+        more = false
+        for f in fill_ins {
+            if defines(all, f.name) { continue }
+            let used = false
+            for w in f.words { if uses(all, w) { used = true } }
+            if used {
+                all.push(f.code)
+                all.push("\n")
+                more = true
+            }
+        }
+    }
+
+    let entry = if body.contains("fn main()") { "entry: \"$name.main\", " } else { "" }
+    let some = "caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]"
+    let deps = "Dep { name: \"djugular\", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio] }, Dep { name: \"templatelet\" }, Dep { name: \"hemorm\", $some }, Dep { name: \"forms\", $some }, Dep { name: \"bloodline\" }, Dep { name: \"http\", source: .Blood, $some }"
+    std.sys.Fs.make_dir_all("$BUILD/$name")?
+    std.sys.write_text("$BUILD/$name/package.blood", "Package { name: \"$name\", ${entry}deps: [$deps] }\n")?
+    std.sys.write_text("$BUILD/$name/main.blood", "namespace $name\n\n$all")?
+    std.sys.write_text("$BUILD/$name/migrations.blood", "namespace $name.migrations\n\n$migrations\npub fn all() -> Vec<bloodline.Migration> { [${std.text.join(made, ", ")}] }\n")?
+}
+
+fn without_namespace(move code: str) -> str {
+    let rest = code
+    if rest.starts_with("namespace") { rest = rest[(rest.find("\n") ?? rest.len() - 1) + 1..rest.len()].clone() }
+    while rest.starts_with("\n") { rest = rest[1..rest.len()].clone() }
+    rest
+}
+
+/// Whether an example is definitions, rather than the inside of a function.
+fn is_top_level(code: str) -> bool {
+    for start in ["@derive", "pub ", "struct ", "fn ", "layer ", "service ", "test ", "impl ", "///"] {
+        if code.starts_with(start) { return true }
+    }
+    false
+}
+
+fn read_fill_ins(file: str) -> Vec<FillIn> {
+    let found: Vec<FillIn> = []
+    for block in file.split("\n\n") {
+        let words: Vec<str> = []
+        let name = ""
+        for line in block.split("\n") {
+            if line.starts_with("// also: ") {
+                let also = line[9..line.len()].clone()
+                for w in also.split(" ") { words.push(w.clone()) }
+            }
+            if name.is_empty() { name = defined_by(line) }
+        }
+        if name.is_empty() { continue }
+        words.push(if block.contains("fn $name(") { "$name(" } else { name.clone() })
+        found.push(FillIn { name, words, code: "$block\n" })
+    }
+    found
+}
+
+/// The name a line defines, if it defines one: `Post` for `pub struct Post {`.
+fn defined_by(line: str) -> str {
+    let at: u64 = if line.starts_with("pub ") { 4 } else { 0 }
+    for kind in ["struct ", "enum ", "service ", "layer ", "fn "] {
+        if !std.text.matches_at(line, at, kind) { continue }
+        let name = word_at(line, at + kind.len())
+        let end = at + kind.len() + name.len()
+        // `fn Post.title(..)` doesn't define `Post`.
+        return if end < line.len() && line.byte(end) == 46u8 { "" } else { name }
+    }
+    ""
+}
+
+fn defines(text: str, name: str) -> bool {
+    for line in text.split("\n") { if defined_by(line) == name { return true } }
+    false
+}
+
+/// Whether `word` is in the text on its own: not inside a longer word, and not after a dot.
+fn uses(text: str, word: str) -> bool {
+    let from: u64 = 0
+    while true {
+        let at = text.find_from(word, from) ?? break
+        let end = at + word.len()
+        let alone_before = at == 0 || (!is_word(text.byte(at - 1)) && text.byte(at - 1) != 46u8) || word.starts_with(".")
+        let alone_after = end == text.len() || !is_word(text.byte(end)) || word.ends_with("(")
+        if alone_before && alone_after { return true }
+        from = at + 1
+    }
+    false
+}
+
+fn word_at(line: str, from: u64) -> str {
+    let end = from
+    while end < line.len() && is_word(line.byte(end)) { end = end + 1 }
+    line[from..end].clone()
+}
+
+fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == 95u8 }
