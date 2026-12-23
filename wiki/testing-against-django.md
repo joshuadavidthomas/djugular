@@ -8,7 +8,7 @@ templatelet has [146 cases as JSON](../templatelet/cases/README.md): 39 from [Dj
 
 ## How it works
 
-Each case holds an input and the result real Django gave. Blood's tests read the files and compare. The project holds only the results, never Python that makes them.
+Each case holds an input and the result real Django gave. Blood's tests read the files and compare. The project holds only the results, never Python that makes them. Whoever needs more runs Django outside the project and commits the JSON, which Josh [agreed to](raw/2026-12-23-josh-django-results.md#josh). The cost is that nobody can remake the files from the project alone.
 
 ## How much can be saved
 
@@ -31,7 +31,3 @@ Nothing similar has been measured for the ORM or migrations. The natural things 
 - **Differences on purpose are listed** in the part's page with a reason. A case that fails and isn't on the list is a bug.
 
 Saved cases copy templates from Django's tests, so they're under [Django's license](what-djugular-is.md#license).
-
-## Open
-
-- **Getting more results from Django** takes Python somewhere, and it can't be in the project. Proposed: whoever needs them runs Django outside it and commits the JSON, as was done for templatelet. The cost is that nobody can remake the files from the project alone.
