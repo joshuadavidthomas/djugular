@@ -122,7 +122,7 @@ Start with [the docs](docs/README.md), or go straight to [coming from Django](do
 
 djugular is licensed under the MIT License. See the [LICENSE](./LICENSE) file for more information.
 
-Anything copied or adapted from Django is under Django's BSD 3-Clause License, in [LICENSE-django](./LICENSE-django). The [test cases](./templatelet/cases/README.md) from Django Rusty Templates are under [the same license from its contributors](./templatelet/cases/LICENSE).
+Anything copied or adapted from Django is under Django's BSD 3-Clause License, in [LICENSE-django](./LICENSE-django). The [test cases](./src/templatelet/cases/README.md) from Django Rusty Templates are under [the same license from its contributors](./src/templatelet/cases/LICENSE).
 
 ---
 

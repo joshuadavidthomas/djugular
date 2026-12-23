@@ -4,7 +4,7 @@ djugular is tested against saved results from real Django, which Josh agreed to 
 
 ## In the framework today
 
-templatelet has [1,399 cases as JSON](../templatelet/cases/README.md), and `blood test` compares them all:
+templatelet has [1,399 cases as JSON](../src/templatelet/cases/README.md), and `blood test` compares them all:
 
 - **1,244 from [Django's own template tests](raw/2026-12-23-django-template-suite-cases.md).** 393 match, 850 need a tag or filter that isn't built, and one differs on purpose. The test holds the number still waiting, so it fails if something that worked stops working.
 - **39 from [Django Rusty Templates (Agentic)](other-ports.md#django-rusty-templates-agentic).**

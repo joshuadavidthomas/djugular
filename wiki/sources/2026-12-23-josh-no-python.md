@@ -13,5 +13,5 @@ Josh agreed to how templatelet starts, and said what kind of port djugular is: a
 
 ## What came out of it
 
-- **The docs checker is a Blood script now,** `blood run stubs/check.blood`. [Stubs](../../stubs/README.md)
+- **The docs checker is a Blood script now,** `blood run src/stubs/check.blood`. [Stubs](../../src/stubs/README.md)
 - **No script to save results from Django.** The wiki had proposed one in Python.
