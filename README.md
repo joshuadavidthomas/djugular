@@ -106,6 +106,16 @@ blood run -- runserver
 
 [The tutorial](docs/tutorial.md) builds the rest of the incident log: the project around it, logging in, and filing and editing reports.
 
+## Try it
+
+[src/camp](src/camp) is a small Camp Redwater that uses only what's built. You need [Blood](https://blood-lang.org) 0.0.19. From the top of this repository:
+
+```sh
+blood run src/camp -- runserver
+```
+
+Then open <http://127.0.0.1:8000/camp/>.
+
 ## What's included
 
 - **[hemorm](docs/hemorm.md)**, the ORM: models and queries, checked when you compile.

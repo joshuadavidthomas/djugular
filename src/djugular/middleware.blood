@@ -1,0 +1,68 @@
+namespace djugular
+
+/// Django's standard middleware. What's built: allowed hosts, static files while `debug` is on, a slash at the end of
+/// an address that needs one, pages for errors, and security headers.
+pub layer Middleware(): http.App needs { http.App, templatelet.Templates, Configuration, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { secured(answered(mut req)) }
+}
+
+priv fn answered(mut req: http.Request) -> http.Response needs { http.App, templatelet.Templates, Configuration, std.sys.Fs } {
+    let method = http.method_name(req.method())
+    let path = decoded_path(req)
+    let host = req.header("Host") ?? ""
+    if !Configuration.allows(host) { return error_page(400, "The site doesn't answer to \"$host\". Add it to `allowed_hosts`.", method, path) }
+    if static_reply(req, path) is .Some(r) { return r }
+
+    // `handle` takes the request, so this has to be found out first.
+    let unmatched = http.unmatched_response(req)
+    let raw = raw_path(req)
+    let query = std.text.from_utf8_lossy(req.query().to_vec())
+    let r = http.App.handle(mut req)
+    let .Some(missed) = unmatched else { return finished(r, method, path) }
+    // Something nearer the views answered.
+    if r.status != missed.status || r.content_type != missed.content_type { return finished(r, method, path) }
+    if missed.status == 405 { return r }
+    if (method == "GET" || method == "HEAD") && !raw.ends_with("/") && Configuration.knows("$path/") {
+        // Two slashes at the start would be another site.
+        let start = raw
+        while start.starts_with("//") { start = start[1..start.len()].clone() }
+        return http.Response.status(301).with_header("Location", if query.is_empty() { "$start/" } else { "$start/?$query" })
+    }
+    error_page(404, "", method, path)
+}
+
+priv const BIGGEST_FILE: u64 = 64_000_000
+
+/// A file from one of the static folders, while `debug` is on.
+priv fn static_reply(req: http.Request, path: str) -> Option<http.Response> needs { Configuration, std.sys.Fs } {
+    let base = Configuration.static_url()
+    if !Configuration.debug() || !base.starts_with("/") || base.len() < 2 || !path.starts_with(base) { return .None }
+    if !(req.method() is .Get | .Head) { return .None }
+    let file = inside(path[base.len()..path.len()].clone())?
+    for dir in Configuration.static_dirs() {
+        let found: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded("$dir/$file", BIGGEST_FILE)
+        if found is .Some(bytes) {
+            let kind = std.mime.from_path(file) ?? "application/octet-stream"
+            let text = kind.starts_with("text/") && !kind.contains("charset")
+            return .Some(http.Response.bytes(200, bytes.view_of().to_vec()).with_content_type(if text { "$kind; charset=utf-8" } else { kind }).with_header("Cache-Control", "no-cache"))
+        }
+    }
+    .None
+}
+
+/// A path that stays inside the folder it's read from, or nothing.
+priv fn inside(move path: str) -> Option<str> {
+    if path.contains("\\") || path.contains("\0") || path.contains(":") { return .None }
+    for part in path.split("/") { if part.is_empty() || part.starts_with(".") { return .None } }
+    .Some(path)
+}
+
+/// Adds the security headers that the answer doesn't have yet.
+priv fn secured(move r: http.Response) -> http.Response needs { Configuration } {
+    let out = r
+    for h in [("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "same-origin"), ("X-Frame-Options", Configuration.frame_options())] {
+        if out.header(h.0) is .None { out = out.with_header(h.0, h.1) }
+    }
+    out
+}

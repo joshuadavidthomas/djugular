@@ -1,0 +1,113 @@
+namespace djugular
+
+/// A request, taken apart.
+pub struct Incoming {
+    pub method: http.Method = http.Method.Get
+    pub path: str = "/"
+    pub query: Vec<(str, str)> = []
+    pub post: Vec<(str, str)> = []
+    pub headers: Vec<(str, str)> = []
+}
+
+/// The request a mounted app is about to answer.
+pub fn incoming<T>(r: http.At<T>) -> Incoming { read_request(r.req) }
+
+priv fn read_request(req: http.Request) -> Incoming {
+    let headers = header_lines(req)
+    let form = std.text.lower(named(headers, "Content-Type") ?? "").starts_with("application/x-www-form-urlencoded")
+    Incoming {
+        method: req.method()
+        path: decoded_path(req)
+        query: http.Form.parse(std.text.from_utf8_lossy(req.query().to_vec()))
+        post: if form { http.Form.parse(std.text.from_utf8_lossy(req.body_bytes().to_vec())) } else { [] }
+        headers
+    }
+}
+
+priv fn raw_path(req: http.Request) -> str { std.text.from_utf8_lossy(req.path().to_vec()) }
+
+priv fn decoded_path(req: http.Request) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, raw_path(req))
+    out
+}
+
+priv fn header_lines(req: http.Request) -> Vec<(str, str)> {
+    let at = req.head.headers.off.to_u64()
+    let block = std.text.from_utf8_lossy(req.rx.view_of()[at..at + req.head.headers.len.to_u64()].to_vec())
+    let out: Vec<(str, str)> = []
+    for line in block.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        out.push((line[0..colon].clone(), line[colon + 1..line.len()].trim()))
+    }
+    out
+}
+
+/// A header's value. Capitals in its name don't matter.
+priv fn named(headers: [(str, str)], name: str) -> Option<str> {
+    let low = std.text.lower(name)
+    for h in headers { if std.text.lower(h.0) == low { return .Some(h.1.clone()) } }
+    .None
+}
+
+/// The last value by that name, as in Django.
+priv fn last_of(pairs: [(str, str)], name: str) -> Option<str> {
+    let at = pairs.len()
+    while at > 0 {
+        at -= 1
+        if pairs[at].0 == name { return .Some(pairs[at].1.clone()) }
+    }
+    .None
+}
+
+/// The request being answered.
+pub service Request {
+    fn method() -> http.Method
+    fn path() -> str
+    /// A value from the query string. The last one, when there's more than one.
+    fn get(name: str) -> Option<str>
+    fn get_all(name: str) -> Vec<str>
+    /// What a form sent.
+    fn post() -> Vec<(str, str)>
+    fn header(name: str) -> Option<str>
+    fn cookie(name: str) -> Option<str>
+    /// All of it.
+    fn incoming() -> Incoming
+}
+
+pub layer Request.Of(move r: Incoming): Request {
+    fn method() -> http.Method { r.method }
+    fn path() -> str { r.path.clone() }
+    fn get(name: str) -> Option<str> { last_of(r.query, name) }
+    fn get_all(name: str) -> Vec<str> { [q.1.clone() for q in r.query if q.0 == name] }
+    fn post() -> Vec<(str, str)> { r.post.clone() }
+    fn header(name: str) -> Option<str> { named(r.headers, name) }
+    fn cookie(name: str) -> Option<str> { http.Cookie.get(named(r.headers, "Cookie") ?? "", name) }
+    fn incoming() -> Incoming { r.clone() }
+}
+
+/// A visit to `/`, for code that runs outside of a request.
+pub layer Request.Empty: Request {
+    fn method() -> http.Method { .Get }
+    fn path() -> str { "/" }
+    fn get(_name: str) -> Option<str> { .None }
+    fn get_all(_name: str) -> Vec<str> { [] }
+    fn post() -> Vec<(str, str)> { [] }
+    fn header(_name: str) -> Option<str> { .None }
+    fn cookie(_name: str) -> Option<str> { .None }
+    fn incoming() -> Incoming { Incoming {} }
+}
+
+/// What htmx says about a request.
+pub struct Htmx { pub target: str, pub trigger: str, pub current_url: str, pub boosted: bool }
+
+/// `None` when htmx didn't send the request.
+pub fn Request.htmx() -> Option<Htmx> needs { Request } {
+    if Request.header("HX-Request") != .Some("true") { return .None }
+    .Some(Htmx {
+        target: Request.header("HX-Target") ?? ""
+        trigger: Request.header("HX-Trigger") ?? ""
+        current_url: Request.header("HX-Current-URL") ?? ""
+        boosted: Request.header("HX-Boosted") == .Some("true")
+    })
+}

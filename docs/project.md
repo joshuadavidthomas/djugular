@@ -1,7 +1,7 @@
 # Project
 
 > [!WARNING]
-> Projects, settings and commands aren't built yet. This page describes the plan.
+> What works: `djugular.manage()` with `runserver`, an app's `name` and `library`, and the settings `apps`, `urls`, `secret_key`, `debug`, `allowed_hosts`, `static_url`, `static_dirs` and `x_frame_options`. Static files are only served with `debug` on. The rest isn't built. [The example site](../src/camp/main.blood) has a `main` that runs.
 
 A djugular project is a Blood program. Its `main` says what to use, and hands over to `djugular.manage()`:
 
@@ -68,7 +68,7 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `urls` | | The project's URLs, as in `ROOT_URLCONF` |
 | `secret_key` | | Signs cookies and tokens. Keep it out of your code |
 | `debug` | `false` | Show [the autopsy](views.md#stop-early) when a view fails, read templates again on every request, and serve static files |
-| `allowed_hosts` | `[]` | The names your site answers to |
+| `allowed_hosts` | `[]` | The names your site answers to. `.example.com` is every name that ends in it, and `*` is any name. With `debug` on and none listed, it answers to your own computer |
 | `static_url`, `static_dirs`, `static_root` | `/static/`, `["static"]`, `staticfiles` | See [static files](#static-files) |
 | `vite_server`, `vite_build` | `http://localhost:5173`, `static/build` | See [Vite](#build-scripts-and-styles-with-vite) |
 | `login_url`, `login_redirect_url` | `/accounts/login/`, `/` | |
@@ -114,7 +114,7 @@ It can also have a `library` of [template filters and functions](templatelet.md#
 
 | Command | What it does |
 |---|---|
-| `runserver` | Serves the site, on port 8000 unless you say |
+| `runserver` | Serves the site to your own computer, on port 8000 unless you say. `runserver 0.0.0.0:8000` lets others in |
 | `makemigrations`, `migrate`, `showmigrations`, `sqlmigrate` | See [migrations](bloodline.md) |
 | `createsuperuser`, `changepassword` | See [users](auth.md) |
 | `check`, `check --deploy` | Looks for mistakes, and for settings that aren't safe in public |

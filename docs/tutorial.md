@@ -1,7 +1,7 @@
 # Tutorial: a summer camp
 
 > [!WARNING]
-> You can't follow this tutorial yet. Most of what it uses isn't built.
+> You can't follow this tutorial yet. Most of what it uses isn't built. [The example site](../src/camp) is a smaller camp that runs.
 
 Welcome to Camp Redwater. The lake is lovely and the campers are all accounted for. The counselors are another matter. You're the third this summer.
 
@@ -270,7 +270,7 @@ pub fn app() -> djugular.App {
     }
 }
 
-@derive(http.Api)
+@derive(djugular.Views)
 pub service Site {
     @http.mount(path: "/")
     fn camp(mut r: http.At<Incidents.Routes>) -> http.Response

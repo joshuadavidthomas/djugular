@@ -1,0 +1,59 @@
+namespace djugular
+
+/// The first word after the program's name.
+pub fn command() -> Option<str> needs { std.sys.Env } { std.sys.Env.arg(0) }
+
+priv const COMMANDS: str = "Commands:\n  runserver [port]            Serve the site, on port 8000 unless you say\n  runserver [address:port]    Serve it to other computers too, with 0.0.0.0\n"
+
+/// Does what the command line says.
+pub fn manage() needs { http.App, Configuration, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    match command() {
+        .Some("runserver") => run_server(std.sys.Env.arg(1) ?? "8000")?
+        .None | .Some("help") => std.sys.Stdio.eprintln(COMMANDS)
+        .Some(other) => fail Error.Broken { message: "there's no command called $other. Run `help` for a list" }
+    }
+}
+
+priv fn run_server(to: str) needs { http.App, Configuration, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let (addr, shown, port) = place_to_listen(to)?
+    std.sys.Stdio.eprintln("Serving at http://$shown:$port/\nPress Control-C to stop.")
+    let options = http.ServeOptions { addr }
+    try {
+        if Configuration.debug() {
+            provide { Logged() } { http.serve_with(port, options, |_ms: u64| -> http.TickAction { .Continue })? }
+        } else {
+            http.serve_with(port, options, |_ms: u64| -> http.TickAction { .Continue })?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.Broken { message: "couldn't serve at $shown:$port: $kind" }
+        e => fail Error.Broken { message: "two views have the same address: ${std.text.show(e)}" }
+    }
+}
+
+/// Reads `8000` or `0.0.0.0:8000`.
+priv fn place_to_listen(to: str) -> (u32, str, u16) fails { Error } {
+    let wrong = "`$to` isn't a port, or an address and a port such as 0.0.0.0:8000"
+    let colon: Option<u64> = try to.find(":")
+    let host = if colon is .Some(at) { to[0..at].clone() } else { "127.0.0.1" }
+    let digits = if colon is .Some(at) { to[at + 1..to.len()].clone() } else { to.clone() }
+    let port: Option<u16> = try std.num.parse_u16(digits)
+    let parts = (if host == "localhost" { "127.0.0.1" } else { host }).split(".")
+    if parts.len() != 4 { fail Error.Broken { message: wrong } }
+    let addr: u32 = 0
+    for p in parts {
+        let n: Option<u8> = try std.num.parse_u8(p)
+        addr = (addr << 8) | (n ?? fail Error.Broken { message: wrong }).to_u32()
+    }
+    (addr, host, port ?? fail Error.Broken { message: wrong })
+}
+
+/// Prints each request, and how it was answered.
+priv layer Logged(): http.App needs { http.App, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let line = "${http.method_name(req.method())} ${raw_path(req)}"
+        let r = http.App.handle(mut req)
+        std.sys.Stdio.eprintln("$line ${r.status}")
+        r
+    }
+}

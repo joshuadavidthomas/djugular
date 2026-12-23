@@ -1,0 +1,113 @@
+namespace djugular
+
+/// What the settings say, for the rest of djugular.
+pub service Configuration {
+    fn debug() -> bool
+    /// Whether the site answers to the name in a `Host` header.
+    fn allows(host: str) -> bool
+    /// The address of a static file.
+    fn static_file(path: str) -> str
+    fn static_url() -> str
+    fn static_dirs() -> Vec<str>
+    fn frame_options() -> str
+    /// The address of a view, such as `camp:detail`.
+    fn url(name: str, args: templatelet.Args) -> str fails { NoAddress }
+    /// Whether some view might answer at this path.
+    fn knows(path: str) -> bool
+    /// Every view's method, path and name.
+    fn urls() -> Vec<(str, str, str)>
+    // What the apps' libraries have. The last app wins.
+    fn has(kind: templatelet.Kind, name: str) -> bool
+    fn run_filter(name: str, value: templatelet.Value, args: templatelet.Args) -> templatelet.Value
+    fn run_function(name: str, args: templatelet.Args) -> templatelet.Value
+    fn run_test(name: str, value: templatelet.Value, args: templatelet.Args) -> bool
+}
+
+pub layer Config(move settings: Settings): Configuration {
+    fn debug() -> bool { settings.debug }
+    fn allows(host: str) -> bool { host_allowed(host, settings.allowed_hosts, settings.debug) }
+    fn static_file(path: str) -> str { static_address(settings.static_url, path) }
+    fn static_url() -> str { settings.static_url.clone() }
+    fn static_dirs() -> Vec<str> { settings.static_dirs.clone() }
+    fn frame_options() -> str { settings.x_frame_options.clone() }
+    fn url(name: str, args: templatelet.Args) -> str fails { NoAddress } { address(settings.urls.endpoints, name, args)? }
+    fn knows(path: str) -> bool {
+        for e in settings.urls.endpoints { if fits(e.path, path) { return true } }
+        false
+    }
+    fn urls() -> Vec<(str, str, str)> { [(http.method_name(e.method), e.path.clone(), e.operation.clone()) for e in settings.urls.endpoints] }
+    fn has(kind: templatelet.Kind, name: str) -> bool { app_with(settings.apps, kind, name).is_some() }
+    fn run_filter(name: str, value: templatelet.Value, args: templatelet.Args) -> templatelet.Value {
+        if app_with(settings.apps, .Filter, name) is .Some(at) { if settings.apps[at].library is .Some(l) { return l.run_filter(name, value, args) } }
+        .Null
+    }
+    fn run_function(name: str, args: templatelet.Args) -> templatelet.Value {
+        if app_with(settings.apps, .Function, name) is .Some(at) { if settings.apps[at].library is .Some(l) { return l.run_function(name, args) } }
+        .Null
+    }
+    fn run_test(name: str, value: templatelet.Value, args: templatelet.Args) -> bool {
+        if app_with(settings.apps, .Test, name) is .Some(at) { if settings.apps[at].library is .Some(l) { return l.run_test(name, value, args) } }
+        false
+    }
+}
+
+/// A project with no apps and no URLs.
+pub layer Config.Default: Configuration {
+    fn debug() -> bool { false }
+    fn allows(host: str) -> bool { host_allowed(host, [], false) }
+    fn static_file(path: str) -> str { static_address("/static/", path) }
+    fn static_url() -> str { "/static/" }
+    fn static_dirs() -> Vec<str> { [] }
+    fn frame_options() -> str { "DENY" }
+    fn url(name: str, args: templatelet.Args) -> str fails { NoAddress } { address([], name, args)? }
+    fn knows(_path: str) -> bool { false }
+    fn urls() -> Vec<(str, str, str)> { [] }
+    fn has(_kind: templatelet.Kind, _name: str) -> bool { false }
+    fn run_filter(_name: str, _value: templatelet.Value, _args: templatelet.Args) -> templatelet.Value { .Null }
+    fn run_function(_name: str, _args: templatelet.Args) -> templatelet.Value { .Null }
+    fn run_test(_name: str, _value: templatelet.Value, _args: templatelet.Args) -> bool { false }
+}
+
+/// The last app whose library has something by that name.
+priv fn app_with(apps: [App], kind: templatelet.Kind, name: str) -> Option<u64> {
+    let at = apps.len()
+    while at > 0 {
+        at -= 1
+        if apps[at].library is .Some(l) { if l.has(kind, name) { return .Some(at) } }
+    }
+    .None
+}
+
+/// The name in a `Host` header, without the port. `None` when it isn't a name.
+priv fn host_name(host: str) -> Option<str> {
+    let end = if host.starts_with("[") { (host.find("]") ?? return .None) + 1 } else { host.find(":") ?? host.len() }
+    let port = host[end..host.len()]
+    if !port.is_empty() && !(port.starts_with(":") && all_digits(port[1..port.len()])) { return .None }
+    let name = std.text.lower(host[0..end])
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' && b != '_' && b != '[' && b != ']' && b != ':' { return .None }
+    }
+    // `example.com.` is the same name.
+    let bare = name.strip_suffix(".") ?? name.clone()
+    if bare.is_empty() { .None } else { .Some(bare) }
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    true
+}
+
+/// With `debug` on and no names listed, the site answers to this computer's own.
+priv fn host_allowed(host: str, allowed: [str], debug: bool) -> bool {
+    let name = host_name(host) ?? return false
+    if allowed.is_empty() && debug {
+        return name == "localhost" || name.ends_with(".localhost") || name == "127.0.0.1" || name == "[::1]"
+    }
+    for a in allowed {
+        let one = std.text.lower(a)
+        if one == "*" || one == name { return true }
+        if one.starts_with(".") && (name.ends_with(one) || name == one[1..one.len()]) { return true }
+    }
+    false
+}

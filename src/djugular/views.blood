@@ -1,0 +1,144 @@
+namespace djugular
+
+pub enum Error { NotFound, PermissionDenied, BadRequest, Answered { response: http.Response }, Broken { message: str } }
+
+/// How an error that a view lists is answered. djugular owns it, so it can cover other packages' errors.
+pub trait Failure { fn answer(e: Self) -> http.Response }
+
+impl Failure for Error {
+    fn answer(e: Self) -> http.Response {
+        match e {
+            .NotFound => unfinished(404, "A view answered with `NotFound`.")
+            .PermissionDenied => unfinished(403, "A view answered with `PermissionDenied`.")
+            .BadRequest => unfinished(400, "A view answered with `BadRequest`.")
+            .Answered { response } => response.clone()
+            .Broken { message } => unfinished(500, message)
+        }
+    }
+}
+
+impl Failure for templatelet.Error {
+    fn answer(e: Self) -> http.Response { unfinished(500, templatelet.Error.message(e)) }
+}
+
+pub fn error_answer<E: Failure>(e: E) -> http.Response { E.answer(e) }
+
+/// Blood's `http.Api` with djugular's own parts where Django does something else:
+///
+/// - Errors are answered through [[Failure]].
+/// - The `/` of an app at `/camp` is `/camp/`. Blood makes it `/camp`.
+/// - A view knows where it's mounted, so its name is `camp:detail`. Blood calls it `detail`.
+///
+/// It relies on names inside `http` that aren't meant for others, so a new Blood can break it, at compile time.
+@deriver(derive_views, outputs: [
+        "struct {T}.Routes",
+        "enum {T}.Route",
+        "struct {T}.Url",
+        "fn {T}.Routes.register",
+        "impl http.ApiTable for {T}.Routes",
+        "fn {T}.Url.of",
+        "fn {T}.contract",
+        "fn {T}.handle",
+        "layer {T}.App",
+        "struct {T}.Client",
+        "fn {T}.Url.{op}",
+        "fn {T}.Client.{op}",
+    ],
+    uses: [http.api, http.get, http.post, http.put, http.patch, http.delete, http.head, http.options, http.query, http.connect, http.trace, http.mount, http.query_params, http.query_struct, http.last_wins, http.headers, http.cookies, http.body, http.form, http.raw_body, http.request, http.ApiTable, http.ApiContract, http.EndpointContract, http.ParamContract, http.ParamIn, http.internal.ParamMode, http.internal.PathMode, http.App, http.At, http.Response, http.Answered, http.RouterBuilder, http.RouteKind, http.ParamEncoding, http.BodyPlan, http.Method, std.Vec, http.internal.query_write_req, http.internal.query_write_opt, http.internal.query_write_vec, http.internal.u32_sat_add, http.internal.u8_sat_add, http.internal.current_param_count, http.internal.require_zero_params, http.internal.register_leaf, http.internal.register_mount, http.internal.layout_mount, http.internal.new_params, http.internal.new_errors, http.internal.push_endpoint, http.internal.push_param, http.internal.push_error, http.internal.mount_endpoints, http.internal.make_contract, http.internal.make_endpoint, http.internal.make_param, http.internal.opt_u64, http.internal.url_new, http.internal.url_lit, http.internal.url_param, http.internal.url_wildcard, http.internal.url_query_struct, http.internal.url_append_query, http.internal.url_join, http.internal.url_join_mount, http.internal.unmatched, http.internal.match_offset, http.internal.in_range, http.internal.take_at, http.internal.unpack_at, http.internal.into_request, http.internal.swap_table, http.internal.req_head, http.internal.req_body_bytes, http.internal.path_param, http.internal.query_pairs, http.internal.query_req, http.internal.query_opt, http.internal.query_vec, http.internal.query_struct, http.internal.header_req, http.internal.header_opt, http.internal.cookie_req, http.internal.cookie_opt, http.internal.body_json, http.internal.body_form, http.internal.body_raw_vec, http.internal.response_empty, http.internal.response_text, http.internal.response_bytes, http.internal.response_json, http.internal.with_empty, http.internal.with_text, http.internal.with_bytes, http.internal.with_json, http.internal.error_response, http.Call, http.ClientRequest, http.ClientResponse, http.internal.client_mount_base, http.internal.client_request, http.internal.client_header_req, http.internal.client_header_opt, http.internal.client_cookie_req, http.internal.client_cookie_opt, http.internal.client_body_json, http.internal.client_body_form, http.internal.client_body_slice, http.internal.client_body_vec, http.internal.client_send, http.internal.client_recv_empty, http.internal.client_recv_text, http.internal.client_recv_bytes, http.internal.client_recv_json, http.internal.client_recv_with_empty, http.internal.client_recv_with_text, http.internal.client_recv_with_bytes, http.internal.client_recv_with_json, error_answer, add_view, add_mount, join_url, join_mounted_url])
+pub trait Views {}
+
+@budget(max_steps: 12000000)
+pub fn derive_views(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { views_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn views_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let swaps = [
+        (std.meta.declared_use(s, "http.internal.error_response")?, std.meta.declared_use(s, "djugular.error_answer")?)
+        (std.meta.declared_use(s, "http.internal.register_leaf")?, std.meta.declared_use(s, "djugular.add_view")?)
+        (std.meta.declared_use(s, "http.internal.url_join")?, std.meta.declared_use(s, "djugular.join_url")?)
+        (std.meta.declared_use(s, "http.internal.url_join_mount")?, std.meta.declared_use(s, "djugular.join_mounted_url")?)
+    ]
+    let mount = std.meta.declared_use(s, "http.internal.mount_endpoints")?
+    let named_mount = std.meta.declared_use(s, "djugular.add_mount")?
+    let names = mount_names(s)?
+    match http.derive_api(s) {
+        .Items { types, pats, exprs, items } => {
+            let out: Vec<std.meta.ExprNode> = []
+            let extra: Vec<std.meta.ExprNode> = []
+            for e in exprs {
+                let .Call { callee, has_member, member, type_args, args } = e else { out.push(e.clone()); continue }
+                let to = callee
+                let given = args.clone()
+                for w in swaps { if callee.id == w.0.id { to = w.1 } }
+                if callee.id == mount.id {
+                    // Mounts come in the order they're written.
+                    if extra.len() >= names.len() { fail std.meta.Refused { field: "", reason: "djugular doesn't know this version of `http`" } }
+                    to = named_mount
+                    given.push(std.meta.CallArg { convention: .Read, value: std.meta.Expr { id: exprs.len() + extra.len() } })
+                    extra.push(.Lit { lit: .Str { value: names[extra.len()].clone() } })
+                }
+                out.push(.Call { callee: to, has_member, member: member.clone(), type_args: type_args.clone(), args: given })
+            }
+            for e in extra { out.push(e.clone()) }
+            .Items { types, pats, exprs: out, items }
+        }
+        other => other
+    }
+}
+
+/// The names of the functions with `@http.mount`, in order.
+priv fn mount_names(s: std.meta.Schema) -> Vec<str> fails { std.meta.Refused } {
+    let mount = std.meta.declared_use(s, "http.mount")?
+    let names: Vec<str> = []
+    if std.meta.def_info(s, s.target).shape is .Service { ops, .. } {
+        for op in ops { for a in op.attrs { if a.by.id == mount.id { names.push(op.sig.name.clone()) } } }
+    }
+    names
+}
+
+/// Adds a view to the router. The `/` of a mounted app keeps its slash.
+pub fn add_view(mut b: http.RouterBuilder, method: http.Method, pattern: str, id: u32, kind: http.RouteKind, encoding: http.ParamEncoding, max_body: Option<u64>, plan: http.BodyPlan) -> u32 fails { http.RouteConflict } {
+    let prefix = b.current_prefix().to_owned()
+    if pattern != "/" || prefix.is_empty() || prefix == "/" { return http.internal.register_leaf(mut b, method, pattern, id, kind, encoding, max_body, plan)? }
+    // The builder joins them without the slash, so for a moment there's no prefix.
+    let was: Vec<str> = []
+    while !b.current_prefix().is_empty() {
+        was.push(b.current_prefix().to_owned())
+        let _ = b.pop_prefix()
+    }
+    let next = http.internal.register_leaf(mut b, method, join_url(prefix, "/"), id, kind, encoding, max_body, plan)?
+    let done = ""
+    while !was.is_empty() {
+        let whole = was[was.len() - 1].clone()
+        was.truncate(was.len() - 1)
+        let added = whole[done.len()..whole.len()].clone()
+        b.push_prefix(if added.is_empty() { "/" } else { added })?
+        done = if whole == "/" { "" } else { whole }
+    }
+    next
+}
+
+/// Lists a mounted app's views, with their whole paths and names such as `camp:detail`.
+pub fn add_mount<R: http.ApiTable>(outer: str, path: str, mut out: Vec<http.EndpointContract>, name: str) {
+    let views: Vec<http.EndpointContract> = []
+    R.push_endpoints("", mut views)
+    let prefix = http.internal.join_path(outer, path)
+    for v in views {
+        let v = v.clone()
+        v.path = join_url(prefix, v.path)
+        v.operation = "$name:${v.operation}"
+        out.push(v)
+    }
+}
+
+pub fn join_url(prefix: str, path: str) -> str {
+    if path != "/" || prefix.is_empty() || prefix == "/" { return http.internal.url_join(prefix, path) }
+    "${http.internal.url_join(prefix, "/")}/"
+}
+
+/// The same, for a path that can have a query string.
+pub fn join_mounted_url(base: str, rest: str) -> str {
+    if base.is_empty() || base == "/" || !(rest == "/" || rest.starts_with("/?") || rest.starts_with("/#")) { return http.internal.url_join_mount(base, rest) }
+    "${join_url(base, "/")}${rest[1..rest.len()]}"
+}

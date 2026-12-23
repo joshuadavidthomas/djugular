@@ -4,7 +4,7 @@ Josh named it and agreed to build it first ([source](../sources/2026-12-23-josh-
 
 ## In the framework today
 
-Built, and [the docs](../../docs/templatelet.md) describe it, apart from what needs the rest of djugular: `url`, `static`, `csrf_input`, `vite_asset`, `{% cache %}`, `{% trans %}`, `_()`, models and forms. It's in [src/templatelet/](../../src/templatelet), and [512 saved cases](../testing-against-django.md#in-the-framework-today) check it.
+Built, and [the docs](../../docs/templatelet.md) describe it, apart from what needs parts of djugular that aren't built: `csrf_input`, `vite_asset`, `{% cache %}`, `{% trans %}`, `_()`, models and forms. It's in [src/templatelet/](../../src/templatelet), and [512 saved cases](../testing-against-django.md#in-the-framework-today) check it.
 
 - **All of Jinja's tags, tests, filters and functions,** apart from `{% trans %}` and what MiniJinja leaves out. `random`, `cycler`, `joiner` and `lipsum` are built in too, though MiniJinja keeps them in a separate package, `minijinja-contrib`. Its `randrange`, `now` and date filters aren't Jinja's, so they're left out. MiniJinja's `bool`, `chain`, `lines`, `split` and `zip` are there too, and 12 filters from Django.
 - **Templates are read once** and shared between renders, unless `debug` is on.
@@ -69,6 +69,6 @@ The template engine is 6,853 lines, 28 built-in tags and 57 built-in filters ([l
 - **`None` in the page:** a missing `Option` prints `None`, as in Jinja and Django. Print nothing instead?
 - **Time zones:** dates are in UTC, and Django shows them in the site's zone. Blood's `Timestamp` has none.
 - **When templates compile:** they're read from disk while running, as in Django. Also build them into the program?
-- **Functions that need a service:** a custom function is a function pointer, so it [can't use the database](../blood.md#what-works-differently-from-python). Is passing the value in from the view enough? `url`, `static` and the others that djugular adds need one too, so they're built in.
+- **Functions that need a service:** a custom function is a function pointer, so it [can't use the database](../blood.md#what-works-differently-from-python). Is passing the value in from the view enough? `url` and `static` need the settings, so djugular [wraps the project's templates](../../src/djugular/response.blood) in a layer that has them.
 - **Extending the template you replace:** in Django, a project's `admin/base_site.html` can [extend the `admin/base_site.html` it replaces](https://docs.djangoproject.com/en/6.1/howto/overriding-templates/#extending-an-overridden-template), to change one block. templatelet finds one template per name, so it can't. People do this to the admin, so [morgue](morgue.md) needs it. Proposed: let a loader look past the templates already in use.
 - **An unloaded relation:** the docs say using one is an error, and the value type has no way to say "not loaded" yet. It's needed when hemorm is built.

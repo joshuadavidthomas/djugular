@@ -4,10 +4,12 @@ namespace templatelet
 pub service Templates {
     /// Finds a template and parses it. Whoever asks for it releases it.
     fn load(name: str) -> Shared<Template> fails { Error }
+    /// Drops the templates it has kept, so the next `load` reads them again.
+    fn forget()
     /// Whether a library has a filter, a function or a test by that name.
     fn has(kind: Kind, name: str) -> bool
     fn run_filter(name: str, value: Value, args: Args) -> Value
-    fn run_function(name: str, args: Args) -> Value
+    fn run_function(name: str, args: Args) -> Value fails { Refused }
     fn run_test(name: str, value: Value, args: Args) -> bool
     /// Whether a variable that isn't there is an error.
     fn strict() -> bool
@@ -17,6 +19,9 @@ pub service Templates {
     fn seed() -> u64
 }
 
+/// Why a function couldn't answer. The template that called it fails with this message.
+pub struct Refused { pub message: str }
+
 /// Templates from a list of names and sources, for tests. It's always the first of January 2026 in them, and
 /// `random` always picks the same, so a test gives the same answer every day.
 pub layer Memory(move files: Vec<(str, str)>): Templates {
@@ -24,9 +29,10 @@ pub layer Memory(move files: Vec<(str, str)>): Templates {
         for f in files { if f.0 == name { return Shared.new(parse(name, f.1)?) } }
         fail Error.TemplateDoesNotExist { name: name.clone() }
     }
+    fn forget() { () }
     fn has(kind: Kind, name: str) -> bool { let _ = (kind, name.len()); false }
     fn run_filter(name: str, value: Value, args: Args) -> Value { .Null }
-    fn run_function(name: str, args: Args) -> Value { .Null }
+    fn run_function(name: str, args: Args) -> Value fails { Refused } { .Null }
     fn run_test(name: str, value: Value, args: Args) -> bool { false }
     fn strict() -> bool { false }
     fn now() -> std.time.Timestamp { std.time.Timestamp { ns: NEW_YEAR } }
@@ -38,9 +44,10 @@ priv const NEW_YEAR: i64 = 1_767_225_600_000_000_000
 /// No templates at all.
 pub layer Empty: Templates {
     fn load(name: str) -> Shared<Template> fails { Error } { fail Error.TemplateDoesNotExist { name: name.clone() } }
+    fn forget() { () }
     fn has(kind: Kind, name: str) -> bool { let _ = (kind, name.len()); false }
     fn run_filter(name: str, value: Value, args: Args) -> Value { .Null }
-    fn run_function(name: str, args: Args) -> Value { .Null }
+    fn run_function(name: str, args: Args) -> Value fails { Refused } { .Null }
     fn run_test(name: str, value: Value, args: Args) -> bool { false }
     fn strict() -> bool { false }
     fn now() -> std.time.Timestamp { std.time.Timestamp { ns: NEW_YEAR } }
@@ -52,9 +59,10 @@ pub layer Dir(dir: str): Templates needs { std.sys.Fs, std.sys.Clock, std.sys.Ra
     let store: Shared<Mutex<Store>> = Shared.new_mutex(new_store())
     defer release_store(move store)
     fn load(name: str) -> Shared<Template> fails { Error } { load_once(store, [dir.clone()], name)? }
+    fn forget() { forget_all(store) }
     fn has(kind: Kind, name: str) -> bool { let _ = (kind, name.len()); false }
     fn run_filter(name: str, value: Value, args: Args) -> Value { .Null }
-    fn run_function(name: str, args: Args) -> Value { .Null }
+    fn run_function(name: str, args: Args) -> Value fails { Refused } { .Null }
     fn run_test(name: str, value: Value, args: Args) -> bool { false }
     fn strict() -> bool { false }
     fn now() -> std.time.Timestamp { std.sys.Clock.wall() }
@@ -79,11 +87,12 @@ pub layer Engine(move options: Options): Templates needs { std.sys.Fs, std.sys.C
         if options.debug { return Shared.new(parse(name, read(options.dirs, name)?)?) }
         load_once(store, options.dirs, name)?
     }
+    fn forget() { forget_all(store) }
     fn has(kind: Kind, name: str) -> bool { library_with(options.libraries, kind, name).is_some() }
     fn run_filter(name: str, value: Value, args: Args) -> Value {
         if library_with(options.libraries, .Filter, name) is .Some(at) { options.libraries[at].run_filter(name, value, args) } else { .Null }
     }
-    fn run_function(name: str, args: Args) -> Value {
+    fn run_function(name: str, args: Args) -> Value fails { Refused } {
         if library_with(options.libraries, .Function, name) is .Some(at) { options.libraries[at].run_function(name, args) } else { .Null }
     }
     fn run_test(name: str, value: Value, args: Args) -> bool {
@@ -133,6 +142,11 @@ priv fn stored(s: Store, name: str) -> Option<Shared<Template>> {
 priv fn keep(mut s: Store, name: str, move t: Shared<Template>) {
     s.names.push(name.clone())
     s.templates.push_linear(move t)
+}
+
+priv fn forget_all(store: Shared<Mutex<Store>>) {
+    let old = Shared.with_mutex(store) { mut s => std.mem.replace(mut s, new_store()) }
+    empty_store(move old)
 }
 
 /// Two renders can both read a template at first. Either will do.

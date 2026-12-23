@@ -1,0 +1,56 @@
+namespace djugular
+
+/// Why `url` can't give an address.
+pub struct NoAddress { pub reason: str }
+
+/// The address of the view called `name`, with `args` in its path by place or by name.
+priv fn address(endpoints: [http.EndpointContract], name: str, args: templatelet.Args) -> str fails { NoAddress } {
+    for e in endpoints { if e.operation == name { return filled_in(e, args)? } }
+    fail NoAddress { reason: "there's no view called $name" }
+}
+
+priv fn filled_in(e: http.EndpointContract, args: templatelet.Args) -> str fails { NoAddress } {
+    let out = ""
+    let place: u64 = 0
+    for part in e.path.split("/") {
+        if !out.is_empty() || place > 0 || !part.is_empty() { out.push("/") }
+        if !part.starts_with("{") && !part.starts_with("*") { out.push(part); continue }
+        let rest = part.starts_with("*")
+        let param = part.replace("{", "").replace("}", "").replace("*", "")
+        let value = args.get(place, param) ?? fail NoAddress { reason: "${e.operation} needs `$param`" }
+        place += 1
+        let text = value.to_text()
+        if value is .Undefined { .. } || value is .Null || text.is_empty() { fail NoAddress { reason: "`$param` is empty, and ${e.operation} needs it" } }
+        if rest { out.push(std.text.join([segment(s) for s in text.split("/")], "/")) } else { out.push(segment(text)) }
+    }
+    if args.list.len() + args.named.len() > place { fail NoAddress { reason: "${e.operation} takes $place, not ${args.list.len() + args.named.len()}" } }
+    if out.is_empty() { "/" } else { out }
+}
+
+/// One part of a path. `.` and `..` would mean another folder.
+priv fn segment(text: str) -> str {
+    if text == "." { return "%2E" }
+    if text == ".." { return "%2E%2E" }
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+priv fn static_address(base: str, path: str) -> str {
+    let kept = path.clone()
+    while kept.starts_with("/") { kept = kept[1..kept.len()].clone() }
+    let start = if base.ends_with("/") { base.clone() } else { "$base/" }
+    "$start${std.text.join([segment(s) for s in kept.split("/")], "/")}"
+}
+
+/// Whether a path could be one of a pattern's. `/incidents/{id}/` fits `/incidents/3/`.
+priv fn fits(pattern: str, path: str) -> bool {
+    let want = pattern.split("/")
+    let got = path.split("/")
+    for i in 0..want.len() {
+        if want[i].starts_with("*") { return i < got.len() }
+        if i >= got.len() { return false }
+        if want[i].starts_with("{") { if got[i].is_empty() { return false } } else if want[i] != got[i] { return false }
+    }
+    want.len() == got.len()
+}

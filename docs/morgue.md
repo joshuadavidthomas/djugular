@@ -138,7 +138,7 @@ The admin records who added, changed or deleted what, and shows it on each row's
 Permissions say who may open a model. To limit which of its rows they see, put [a rule](hemorm.md#show-people-only-whats-theirs) around the database where you mount the admin:
 
 ```blood
-@derive(http.Api)
+@derive(djugular.Views)
 pub service Office {
     @http.mount(path: "/admin")
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response

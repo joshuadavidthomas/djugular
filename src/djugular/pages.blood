@@ -1,0 +1,76 @@
+namespace djugular
+
+// An error leaves its view as an answer that says only what went wrong. `finish` and `Middleware` make it a page.
+priv const UNFINISHED: str = "text/x-djugular-error"
+
+priv fn unfinished(status: u16, detail: str) -> http.Response { http.Response.text(status, detail.clone()).with_content_type(UNFINISHED) }
+
+/// The last step of a mounted app's answer: errors become pages.
+pub fn finish(move r: http.Response) -> http.Response needs { Request, templatelet.Templates, Configuration } {
+    let done = finished(move r, http.method_name(Request.method()), Request.path())
+    // The same address can have a piece of a page for htmx, and a cache has to keep the two apart.
+    if done.content_type.starts_with("text/html") { done.with_added_header("Vary", "HX-Request") } else { done }
+}
+
+priv fn finished(move r: http.Response, method: str, path: str) -> http.Response needs { templatelet.Templates, Configuration } {
+    // When something in the path has the wrong type, `http` says so in JSON.
+    let from_http = r.content_type == http.PROBLEM_MEDIA_TYPE && (r.status == 404 || r.status == 400)
+    if r.content_type != UNFINISHED && !from_http { return r }
+    let detail = if from_http { "" } else { std.text.from_utf8_lossy(r.body.as_bytes().to_vec()) }
+    error_page(r.status, detail, method, path)
+}
+
+/// The page for an error: what happened with `debug` on, and otherwise the project's own, such as `404.html`.
+priv fn error_page(status: u16, detail: str, method: str, path: str) -> http.Response needs { templatelet.Templates, Configuration } {
+    let html = if Configuration.debug() { debug_page(status, detail, method, path) } else { own_page(status) }
+    http.Response.text(status, html).with_content_type(HTML)
+}
+
+priv fn own_page(status: u16) -> str needs { templatelet.Templates, Configuration } {
+    let own: Option<str> = try page("$status.html", .Map { entries: [] })
+    own ?? "<!doctype html>\n<html lang=\"en\">\n<title>${title(status)}</title>\n<h1>${title(status)}</h1>\n</html>\n"
+}
+
+priv fn title(status: u16) -> str {
+    match status {
+        400 => "Bad Request"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        500 => "Server Error"
+        _ => "Error $status"
+    }
+}
+
+priv fn debug_page(status: u16, detail: str, method: str, path: str) -> str needs { Configuration } {
+    let b = http.HtmlBuf.new()
+    b.raw("<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<title>")
+    b.text("${title(status)} at $path")
+    b.raw("</title>\n<style>$STYLE</style>\n<header><h1>")
+    b.text(title(status))
+    b.raw("</h1><p>")
+    b.text("$method $path")
+    b.raw("</p></header>\n<main>\n")
+    if !detail.is_empty() {
+        b.raw("<h2>What happened</h2>\n<pre>")
+        b.text(detail)
+        b.raw("</pre>\n")
+    }
+    if status == 404 {
+        b.raw("<h2>The site's URLs</h2>\n<table><tr><th>Method<th>Path<th>Name\n")
+        for u in Configuration.urls() {
+            b.raw("<tr><td>")
+            b.text(u.0)
+            b.raw("<td><code>")
+            b.text(u.1)
+            b.raw("</code><td>")
+            b.text(u.2)
+            b.raw("\n")
+        }
+        b.raw("</table>\n")
+    }
+    b.raw("<p class=\"note\">You see this because <code>debug</code> is on. Turn it off before anyone else visits.</p>\n</main>\n</html>\n")
+    http.SafeHtml.into_str(b.finish())
+}
+
+priv const STYLE: str = "body{margin:0;font:16px/1.5 system-ui,sans-serif;color:#1c1917;background:#faf7f2}header{padding:2rem;color:#fff;background:#7f1d1d}h1{margin:0}header p{margin:.25rem 0 0;font-family:ui-monospace,monospace;overflow-wrap:anywhere}main{padding:1rem 2rem 2rem;max-width:60rem}pre{padding:1rem;white-space:pre-wrap;overflow-wrap:anywhere;background:#fff;border-left:4px solid #b91c1c}table{border-collapse:collapse}th,td{padding:.25rem 1.5rem .25rem 0;text-align:left}.note{margin-top:2rem;color:#57534e}"

@@ -12,7 +12,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **What the first version holds,** besides leaving out the admin. → [Roadmap](roadmap.md#open)
 - **Which Django:** the version to follow. Proposed: 6.1.4 now, 6.2 LTS in April 2027. → [What djugular is](what-djugular-is.md#open)
 - **Why Blood:** what made it the choice. → [What djugular is](what-djugular-is.md#open)
-- **What follows templatelet:** hemorm, or enough HTTP to serve a page. → [Roadmap](roadmap.md#open)
+- **What follows serving a page:** Inertia or hemorm. → [Roadmap](roadmap.md#open)
 - **Which Blood version to pin,** and how often to move. → [Blood](blood.md#open)
 
 ## Packages
@@ -52,7 +52,8 @@ Everything unanswered across the project, and every contradiction, by area, with
 
 - **A shorter mount:** whether a derive could write the four lines each app needs. → [Views](parts/views.md#open)
 - **Where a session lives** during a request: in memory, or written on each change. → [Views](parts/views.md#open)
-- **Asking Blood for a default error status,** which could replace most of `djugular.Views`. → [Views](parts/views.md#open)
+- **Asking Blood for a default error status,** which could replace part of `djugular.Views`. → [Views](parts/views.md#open)
+- **A session in a `Mutex`:** a probe says yes, and views inside a mount say no. → [Views](parts/views.md#tensions)
 - **A form field its model doesn't have:** whether `check` reports it. → [intake](parts/intake.md#open)
 - **Login pages as components.** Proposed: templates, and a guide to replacing them. → [Inertia](parts/inertia.md#open)
 - **Every message for a field, through Inertia.** Proposed: only the first, until somebody needs more. → [Inertia](parts/inertia.md#open)

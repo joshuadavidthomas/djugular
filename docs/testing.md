@@ -1,7 +1,7 @@
 # Testing
 
 > [!WARNING]
-> The testing tools aren't built yet. This page describes the plan.
+> You can [test a view](#test-a-view) with `djugular.testing.get` and `djugular.testing.post`. For the whole site, use Blood's `http.call`, as [the example site](../src/camp/site_tests.blood) does. The client and everything that needs a database aren't built.
 
 Tests are Blood tests, run with `blood test`. There's no test database to set up: provide `hemorm.Memory`, and each test has its own.
 

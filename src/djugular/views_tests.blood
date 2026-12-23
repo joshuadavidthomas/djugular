@@ -1,0 +1,174 @@
+namespace djugular
+
+@derive(Views)
+pub service Lodge {
+    @http.get(path: "/")
+    fn index() -> http.Response fails { Error }
+    @http.get(path: "/{cabin}/beds/{bed}/")
+    fn bed(cabin: str, bed: i64) -> http.Response fails { Error }
+    @http.get(path: "/ask/")
+    fn asked() -> http.Response fails { Error }
+    @http.post(path: "/ask/")
+    fn answer() -> http.Response fails { Error }
+    @http.get(path: "/fail/{how}/")
+    fn failing(how: str) -> http.Response fails { Error }
+}
+
+@derive(templatelet.Context, std.Json, Copy)
+struct Nothing { n: i64 }
+
+layer LodgeViews: Lodge needs { Web } {
+    fn index() -> http.Response fails { Error } { render("index.html", Nothing { n: 7 })? }
+    fn bed(cabin: str, bed: i64) -> http.Response fails { Error } { http.Response.ok("$cabin $bed") }
+    fn asked() -> http.Response fails { Error } {
+        let all = std.text.join(Request.get_all("w"), "+")
+        let htmx = if Request.htmx() is .Some(h) { h.target } else { "no" }
+        http.Response.ok("${http.method_name(Request.method())} ${Request.path()} ${Request.get("w") ?? "-"} $all ${Request.header("x-lantern") ?? "-"} ${Request.cookie("theme") ?? "-"} $htmx")
+    }
+    fn answer() -> http.Response fails { Error } { http.Response.ok(std.text.join(["${p.0}=${p.1}" for p in Request.post()], ",")) }
+    fn failing(how: str) -> http.Response fails { Error } {
+        match how {
+            "denied" => fail Error.PermissionDenied
+            "bad" => fail Error.BadRequest
+            "answered" => fail Error.Answered { response: redirect("/elsewhere/") }
+            "broken" => fail Error.Broken { message: "the <lantern> went out" }
+            "status" => http.Response.status(404)
+            _ => json(Nothing { n: 2 })
+        }
+    }
+}
+
+@derive(Views)
+pub service Wing {
+    @http.mount(path: "/lodge")
+    fn lodge(mut r: http.At<Lodge.Routes>) -> http.Response
+}
+layer Wings: Wing needs { Project } {
+    fn lodge(mut r: http.At<Lodge.Routes>) -> http.Response { provide { Request.Of(incoming(r)), LodgeViews } { finish(Lodge.handle(mut r)) } }
+}
+
+@derive(Views)
+pub service Everything {
+    @http.mount(path: "/")
+    fn top(mut r: http.At<Lodge.Routes>) -> http.Response
+    @http.mount(path: "/east")
+    fn east(mut r: http.At<Wing.Routes>) -> http.Response
+    @http.get(path: "/health/")
+    fn health() -> http.Response
+}
+layer All: Everything needs { Project } {
+    fn top(mut r: http.At<Lodge.Routes>) -> http.Response { provide { Request.Of(incoming(r)), LodgeViews } { finish(Lodge.handle(mut r)) } }
+    fn east(mut r: http.At<Wing.Routes>) -> http.Response { provide { Wings } { Wing.handle(mut r) } }
+    fn health() -> http.Response { http.Response.ok("alive") }
+}
+
+layer Visitors: Shared { fn context(request: Incoming) -> Vec<templatelet.Entry> fails { Error } { [templatelet.entry("n", 1i64), templatelet.entry("where", request.path)] } }
+
+fn ask(target: str, index: str = "", debug: bool = false, method: http.Method = http.Method.Get, headers: str = "", body: str = "") -> http.Response needs { std.sys.Fs } {
+    let settings = Settings { apps: [], urls: Everything.contract(), secret_key: "test", allowed_hosts: ["localhost"], debug, static_dirs: [] }
+    provide { Config(settings), templatelet.Memory([("index.html", index.clone()), ("500.html", "Something is wrong at camp.")]), Visitors, All, Everything.App, Middleware() } {
+        http.call(method, target, headers, body)
+    }
+}
+fn body(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes().to_vec()) }
+
+test "each view is found where it's mounted, twice over" {
+    provide { std.sys.Host } {
+        assert body(ask("/", "top")) == "top"
+        assert body(ask("/east/lodge/", "east")) == "east"
+        assert ask("/east/lodge").header("Location") == .Some("/east/lodge/")
+        assert body(ask("/east/lodge/oak/beds/4/")) == "oak 4"
+        assert body(ask("/oak/beds/4/")) == "oak 4"
+        assert body(ask("/health/")) == "alive"
+    }
+}
+
+test "each view has a name, and url finds it" {
+    provide { std.sys.Host } {
+        assert [e.operation.clone() for e in Everything.contract().endpoints] == ["top:index", "top:bed", "top:asked", "top:answer", "top:failing", "east:lodge:index", "east:lodge:bed", "east:lodge:asked", "east:lodge:answer", "east:lodge:failing", "health"]
+        for (source, wanted) in [
+            ("{{ url('top:index') }} {{ url('east:lodge:index') }} {{ url('health') }}", "/ /east/lodge/ /health/")
+            ("{{ url('top:bed', 'oak', 4) }}", "/oak/beds/4/")
+            ("{{ url('top:bed', bed=4, cabin='oak') }}", "/oak/beds/4/")
+            ("{{ url('top:bed', 'a/b c?', 4) }}", "/a%2Fb%20c%3F/beds/4/")
+            ("{{ url('top:bed', '..', 4) }}", "/%2E%2E/beds/4/")
+            ("{{ static('a b/c.css') }} {{ static('/d.css') }}", "/static/a%20b/c.css /static/d.css")
+            ("{{ n }} {{ where }}", "7 /")
+        ] {
+            let r = ask("/", source)
+            assert body(r) == wanted
+        }
+    }
+}
+
+test "a bad link is an error that says why" {
+    provide { std.sys.Host } {
+        for (source, why) in [
+            ("{{ url('top:gone') }}", "there&#39;s no view called top:gone")
+            ("{{ url('top:bed', 'oak') }}", "top:bed needs `bed`")
+            ("{{ url('top:bed', 'oak', gone) }}", "`bed` is empty")
+            ("{{ url('health', 1) }}", "health takes 0, not 1")
+            ("{{ url() }}", "url needs the name of a view")
+            ("{{ static() }}", "static needs the path of one file")
+            ("{% include 'gone.html' %}", "There&#39;s no template called gone.html.")
+            ("one\n{{ gone.x }}", "index.html, line 2: `gone` is undefined")
+        ] {
+            let page = ask("/", source, true)
+            assert page.status == 500
+            assert body(page).contains(why)
+            // Nobody else gets to see it.
+            assert body(ask("/", source)) == "Something is wrong at camp."
+        }
+    }
+}
+
+test "views can read the request" {
+    provide { std.sys.Host } {
+        assert body(ask("/ask/?w=oar&w=rope%21")) == "GET /ask/ rope! oar+rope! - - no"
+        assert body(ask("/ask/", "", false, .Get, "X-Lantern: lit\r\nCookie: a=b; theme=dark\r\nHX-Request: true\r\nHX-Target: board\r\n")) == "GET /ask/ -  lit dark board"
+        assert body(ask("/ask/", "", false, .Post, "Content-Type: application/x-www-form-urlencoded\r\n", "a=1&b=two+words")) == "a=1,b=two words"
+        assert body(ask("/ask/", "", false, .Post, "Content-Type: text/plain\r\n", "a=1")) == ""
+    }
+}
+
+test "how each error is answered" {
+    provide { std.sys.Host } {
+        assert ask("/fail/denied/").status == 403
+        assert ask("/fail/bad/").status == 400
+        assert ask("/fail/answered/").status == 302
+        assert ask("/fail/answered/").header("Location") == .Some("/elsewhere/")
+        assert ask("/fail/broken/").status == 500
+        assert !body(ask("/fail/broken/")).contains("lantern")
+        assert body(ask("/fail/broken/", "", true)).contains("the &lt;lantern&gt; went out")
+        // A view's own answer is left alone.
+        assert body(ask("/fail/status/")).trim() == "Not Found"
+        assert body(ask("/fail/json/")) == "{\"n\":2}"
+        assert ask("/oak/beds/four/").status == 404
+    }
+}
+
+test "a view without a server" {
+    provide { templatelet.Memory([("index.html", "{{ n }}")]), Config.Default, NoShared, Request.Of(djugular.testing.get("/ask/?w=oar")), LodgeViews } {
+        assert body(Lodge.index()?) == "7"
+        assert body(Lodge.asked()?) == "GET /ask/ oar oar - - no"
+    }
+}
+
+test "hosts" {
+    assert host_allowed("example.com:8000", ["example.com"], false)
+    assert host_allowed("EXAMPLE.com.", ["example.com"], false)
+    assert host_allowed("a.example.com", [".example.com"], false) && host_allowed("example.com", [".example.com"], false)
+    assert host_allowed("anything", ["*"], false) && host_allowed("[::1]:8000", [], true)
+    for host in ["", "evil.com", "notexample.com", "example.com.evil.com", "example.com@evil.com", "example.com:80:80", "example.com/a", "[::1"] {
+        assert !host_allowed(host, ["example.com", ".example.com"], false)
+    }
+    assert !host_allowed("localhost", [], false) && !host_allowed("evil.com", [], true)
+}
+
+test "where to listen" {
+    let (addr, _, port) = place_to_listen("0.0.0.0:80")?
+    assert addr == 0 && port == 80
+    let (own, _, other) = place_to_listen("8001")?
+    assert own == http.LOOPBACK && other == 8001
+    for wrong in ["", "camp", "1.2.3:80", "1.2.3.400:80", "99999", "::1:80"] { assert (try place_to_listen(wrong)) is .Err(_) }
+}

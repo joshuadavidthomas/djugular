@@ -1,0 +1,57 @@
+namespace djugular
+
+/// Renders a template. It gets `context`, and what the project gives every template.
+pub fn render<C: templatelet.Context>(name: str, context: C) -> http.Response needs { Web } fails { Error } {
+    let values = shared_context(Request.incoming())?
+    if templatelet.Context.to_value(context) is .Map { entries } {
+        // The view's own values win, because the last one by a name does.
+        for e in entries { values = [v.clone() for v in values if v.key != e.key]; values.push(e.clone()) }
+    }
+    http.Response.text(200, page(name, .Map { entries: values })?).with_content_type(HTML)
+}
+
+priv const HTML: str = "text/html; charset=utf-8"
+
+priv fn page(name: str, context: templatelet.Value) -> str needs { templatelet.Templates, Configuration } fails { Error } {
+    if Configuration.debug() { templatelet.Templates.forget() }
+    provide { ProjectTemplates } {
+        try { templatelet.render(name, context)? } catch { e => fail Error.Broken { message: templatelet.Error.message(e) } }
+    }
+}
+
+/// The project's templates, with `url`, `static` and the apps' libraries. They win over what's underneath.
+priv layer ProjectTemplates: templatelet.Templates needs { templatelet.Templates, Configuration } {
+    fn has(kind: templatelet.Kind, name: str) -> bool {
+        (kind == .Function && (name == "url" || name == "static")) || Configuration.has(kind, name) || templatelet.Templates.has(kind, name)
+    }
+    fn run_filter(name: str, value: templatelet.Value, args: templatelet.Args) -> templatelet.Value {
+        if Configuration.has(.Filter, name) { Configuration.run_filter(name, value, args) } else { templatelet.Templates.run_filter(name, value, args) }
+    }
+    fn run_function(name: str, args: templatelet.Args) -> templatelet.Value fails { templatelet.Refused } {
+        if Configuration.has(.Function, name) { return Configuration.run_function(name, args) }
+        if name == "url" { return templatelet.text(url_for(args)?) }
+        if name == "static" { return templatelet.text(static_for(args)?) }
+        templatelet.Templates.run_function(name, args)?
+    }
+    fn run_test(name: str, value: templatelet.Value, args: templatelet.Args) -> bool {
+        if Configuration.has(.Test, name) { Configuration.run_test(name, value, args) } else { templatelet.Templates.run_test(name, value, args) }
+    }
+    ..
+}
+
+/// `url("camp:detail", incident.id)`
+priv fn url_for(args: templatelet.Args) -> str needs { Configuration } fails { templatelet.Refused } {
+    if args.list.is_empty() { fail templatelet.Refused { message: "url needs the name of a view" } }
+    let rest = templatelet.Args.new(args.list[1..args.list.len()].to_vec(), args.named.clone())
+    try { Configuration.url(args.list[0].to_text(), rest)? } catch { NoAddress { reason } => fail templatelet.Refused { message: "url: $reason" } }
+}
+
+/// `static("camp/style.css")`
+priv fn static_for(args: templatelet.Args) -> str needs { Configuration } fails { templatelet.Refused } {
+    if args.list.len() != 1 || !args.named.is_empty() || args.list[0].to_text().is_empty() { fail templatelet.Refused { message: "static needs the path of one file" } }
+    Configuration.static_file(args.list[0].to_text())
+}
+
+pub fn redirect(to: str) -> http.Response { http.Response.status(302).with_header("Location", to) }
+
+pub fn json<T: std.Json>(value: T) -> http.Response { http.Response.text(200, std.json.encode(value)).with_content_type("application/json") }

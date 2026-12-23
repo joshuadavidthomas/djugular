@@ -1,6 +1,6 @@
 # Blood
 
-The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-23, a day after v0.0.19. Blood is changing daily, so check a fact here against the pinned version before relying on it. Most of this comes from [Blood's docs and source](raw/2026-12-23-blood.md). Bullets marked *tested* were compiled with 0.0.19 ([first set](raw/2026-12-23-blood-api-probes.md#results), [second set](raw/2026-12-23-blood-api-probes-2.md#results), [building templatelet](raw/2026-12-23-templatelet-first-slice.md#blood)).
+The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-23, a day after v0.0.19. Blood is changing daily, so check a fact here against the pinned version before relying on it. Most of this comes from [Blood's docs and source](raw/2026-12-23-blood.md). Bullets marked *tested* were compiled with 0.0.19 ([first set](raw/2026-12-23-blood-api-probes.md#results), [second set](raw/2026-12-23-blood-api-probes-2.md#results), [building templatelet](raw/2026-12-23-templatelet-first-slice.md#blood)), or came up in building [src/](../src).
 
 ## Before relying on it
 
@@ -22,6 +22,11 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-
 - **A service is fixed where it's provided.** Code that's given its services in `main` doesn't see one that middleware swaps in later. To give views something for one request, provide the views inside that request. *Tested.*
 - **Layers keep their order only when written with parentheses.** The last listed is outermost. *Tested.*
 - **A layer can't change its own values,** so state that changes needs a `Mutex`: `let store: Shared<Mutex<Store>> = Shared.new_mutex(..)` in the layer, with a `defer` that releases it. *Tested.*
+- **A layer provided inside another layer's function can't hold a `Mutex` or an `Atomic`.** Blood refuses it with `unsupported construct: layer_step`. A request's layer is one of these. *Tested.*
+- **A layer in another package can't write a service's function that returns a `Shared<T>`.** It can pass it through with `..`. *Tested.*
+- **A function that provides a layer has to hold what the layer needs,** unless it's `main` or a test. *Tested.*
+- **A function can be named under a service,** such as `Request.htmx()`, and used by whoever holds it. *Tested.*
+- **`http` says little about where a view is.** Its contract names a view only by its function, and the `/` of an app mounted at `/camp` is `/camp`, with no slash. *Tested.*
 - **A `priv` method can only be called in its own file,** while a `priv` function works across its package. *Tested.*
 - **Traits have no associated types,** and one can't extend another. Default methods work. *Tested.*
 - **No inheritance, and no taking in another struct's fields.** A derive can read a nested struct's fields, but it can't add one to the struct it's on, or write a service. Services can't be generic. [What hemorm does instead](parts/hemorm.md#what-replaces-inheritance). *Tested.*
