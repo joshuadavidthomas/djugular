@@ -17,11 +17,11 @@ Everything unanswered across the project, and every contradiction, by area, with
 
 ## Packages
 
-- **The order of [the first group](packages.md#first),** and whether the first version has any of it. Proposed: serialization, then JSON APIs, with CORS, schedules and htmx whenever, because they're small. → [Packages](packages.md#open)
-- **In the box, or beside it.** → [Packages](packages.md#open)
-- **Where checking lives:** in intake, or in a part of its own that forms and APIs share. Proposed: its own. → [Packages](packages.md#open)
-- **A name for JSON APIs,** and for the checking if it's a part of its own. → [Packages](packages.md#open)
-- **CSP is missing from the docs,** and Django has it built in since 6.0. → [Packages](packages.md#open)
+- **The order of [the packages](packages.md#first),** and which the first version has. Proposed: `.env` files, static files and CORS in the first. → [Packages](packages.md#open)
+- **Where checking lives.** Proposed: in intake, for forms and JSON both. → [Packages](packages.md#open)
+- **In the box, or beside it.** Proposed: in the box, except the CMS and payments. → [Packages](packages.md#open)
+- **Whether feature flags are djugular's job or Blood's.** Proposed: djugular's. → [Packages](packages.md#open)
+- **Names:** `corpus` for the CMS and `tourniquet` for flags are proposals, and JSON APIs have none. → [Packages](packages.md#open)
 
 ## templatelet
 

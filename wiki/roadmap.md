@@ -10,6 +10,7 @@ Josh wants the API right in the README and docs before any code ([source](source
 - [x] Draft the rest: a [tutorial](../docs/tutorial.md), views, middleware, forms, users, the admin, projects, testing and the smaller parts. Josh [agreed to the main choices](sources/2026-12-23-josh-whole-framework.md#what-josh-decided).
 - [x] Move the README and tutorial to [the summer camp](what-djugular-is.md#theme).
 - [x] Move the other pages, and make all of them [darker](sources/2026-12-23-josh-dark-and-intake.md).
+- [x] Draft [the first packages](packages.md#first): [JSON APIs](../docs/api.md), [feature flags](../docs/flags.md), `.env` files, CORS, static files, social login, cloud storage, schedules and htmx.
 - [x] Name the admin [morgue](../docs/morgue.md) and background tasks [drip](../docs/drip.md), and draft [vitals](../docs/vitals.md) and [specimens](../docs/specimens.md).
 - [ ] Josh reviews the API.
 
@@ -34,7 +35,7 @@ Josh agreed to start here ([source](sources/2026-12-23-josh-port-shape.md)). The
 
 hemorm, bloodline, intake and views, in an order Josh hasn't set. Then drip, vitals and specimens. bloodline compares models, so it needs at least hemorm's model definitions.
 
-After Django's own parts, [the packages everybody installs](packages.md#first). Josh agreed to the first group, without an order.
+After Django's own parts, [the packages everybody installs](packages.md#first), then [the next ones](packages.md#next), and eventually [a CMS](packages.md#a-cms). Josh hasn't set an order.
 
 [The admin](parts/morgue.md) comes after the first version. Josh hasn't said what else that version leaves out.
 

@@ -1,6 +1,6 @@
 # Packages
 
-Django packages that nearly everybody installs, and so should come with djugular. Josh asked for [the list](sources/2026-12-23-josh-packages.md) and agreed to [what comes first](sources/2026-12-23-josh-packages-picked.md). The rest is an agent's proposals. Usage figures are from [two surveys and PyPI](raw/2026-12-23-django-package-use.md).
+Django packages that nearly everybody installs, and so should come with djugular. Josh asked for [the list](sources/2026-12-23-josh-packages.md) agreed to [what comes first](sources/2026-12-23-josh-packages-picked.md), and then asked for [more ambition](sources/2026-12-23-josh-be-ambitious.md): this is what djugular will do, not what it might. The rest is an agent's proposals. Usage figures are from [two surveys and PyPI](raw/2026-12-23-django-package-use.md).
 
 ## How Plain got there
 
@@ -18,27 +18,29 @@ By something in djugular's docs, or by Blood:
 | factory_boy, model-bakery | [specimens](parts/specimens.md) |
 | Celery, django-tasks, for queueing | [drip](../docs/drip.md), though not [on a schedule](#first) |
 | django-redis | [`djugular.cache.Redis`](../docs/cache.md) |
-| dj-database-url, django-environ | `hemorm.Postgres(url)` and [`djugular.env`](../docs/project.md) |
+| django-environ, python-dotenv, dj-database-url | [`djugular.Env` and `.env` files](../docs/project.md#settings-from-the-environment), on Blood's [`config`](raw/2026-12-23-blood-for-packages.md) |
+| django-csp | [`csp` in the settings](../docs/middleware.md#content-security-policy), as in Django since 6.0 |
 | django-template-partials | `{% partialdef %}`, one of [Django's own tags](parts/templatelet.md) since 6.0 |
 | pytest-django | `blood test`, with [`djugular.testing`](../docs/testing.md) |
 | django-stubs | The compiler |
 
 ## First
 
-Things most sites need, that djugular has no answer for. Josh [agreed to these](sources/2026-12-23-josh-packages-picked.md) and added serialization. The reasons and the sizes are the agent's:
+Things most sites need, that djugular has no answer for. Josh [agreed to these](sources/2026-12-23-josh-packages-picked.md) and added serialization. Feature flags are [Josh's too](sources/2026-12-23-josh-be-ambitious.md). All of them have docs, which an agent drafted. The reasons and the sizes are the agent's:
 
 | What | Packages | Why | What it takes |
 |---|---|---|---|
-| **JSON APIs** | djangorestframework, django-ninja, drf-spectacular, django-filter | The favorite package in both surveys. 73% build APIs with REST framework and 17% with Ninja | The biggest of these. Closer to Ninja: a struct for what comes in and one for what goes out, like [intake](parts/intake.md). Blood's `http` can write an OpenAPI document of the routes, but [not of what goes in and out](raw/2026-12-23-serialization-probe.md#blood-0019) |
-| **Serialization and checking** | pydantic, and REST framework's serializers | Josh's addition. JSON APIs stand on it, and settings, webhooks and other services' answers need it too | Medium. [More below](#serialization-and-checking) |
-| **CORS** | django-cors-headers | First, at 52%, when people were asked what belongs in Django | Small. A few settings, and Blood's `http` does the rest |
-| **Serving static files** | whitenoise | 28% wanted it in Django, and 31% use it in production | Small to medium. The docs send people to nginx or a CDN, which is odd for a program that's otherwise one file |
-| **Social login, email confirmation and two-factor** | django-allauth, django-otp | Second favorite in 2026 | Large, and it adds to [cryptography nobody has audited](blood.md#before-relying-on-it) |
-| **Cloud storage** | django-storages | 32% serve static files from cloud storage and a CDN | Medium. `djugular.files.S3(..)` next to `Dir`. Blood has no S3 client |
-| **Tasks on a schedule** | django-celery-beat | Most sites end up with something to run every night, and drip only runs what a view queues | Small, on top of drip. Blood has a `schedule` package |
-| **htmx** | django-htmx | From 5% to 34% of people in five years | Small: `djugular.Request.htmx()`, and rendering one partial of a template |
+| **[JSON APIs](../docs/api.md)** | djangorestframework, django-ninja, drf-spectacular, django-filter | The favorite package in both surveys. 73% build APIs with REST framework and 17% with Ninja | Medium. Blood's `http` [has the typed endpoints](raw/2026-12-23-blood-for-packages.md) and a client. djugular adds the checking, tokens, pages, and a description of [what goes in and out](raw/2026-12-23-serialization-probe.md#blood-0019) |
+| **[Serialization and checking](../docs/api.md#check-what-comes-in)** | pydantic, and REST framework's serializers | JSON APIs stand on it, and webhooks and other services' answers need it too | Medium. [More below](#serialization-and-checking) |
+| **[Feature flags](../docs/flags.md)** | django-waffle | Plain has them. An enum fits: delete a flag, and the code that still asks about it stops compiling | Small. A table, a page in the admin, and a hash to pick a share of visitors |
+| **[CORS](../docs/middleware.md#let-other-sites-in)** | django-cors-headers | First, at 52%, when people were asked what belongs in Django | Small. A few settings, and Blood's `http` does the rest |
+| **[Serving static files](../docs/project.md#static-files)** | whitenoise | 28% wanted it in Django, and 31% use it in production | Small to medium: hashed names, compressed copies and long caching |
+| **[Social login](../docs/auth.md#log-in-with-another-site), email confirmation and two-factor** | django-allauth, django-otp | Second favorite in 2026 | Large, and it adds to [cryptography nobody has audited](blood.md#before-relying-on-it) |
+| **[Cloud storage](../docs/files.md#keep-them-in-the-cloud)** | django-storages | 32% serve static files from cloud storage and a CDN | Medium. Blood has no S3 client, so djugular writes one |
+| **[Tasks on a schedule](../docs/drip.md#run-one-on-a-schedule)** | django-celery-beat | Most sites end up with something to run every night | Small, on top of drip. Blood's `schedule` reads cron expressions |
+| **[htmx](../docs/views.md#answer-htmx)** | django-htmx | From 5% to 34% of people in five years | Small, once templatelet has partials |
 
-CORS, schedules and htmx are small, and none of them has to wait for the others. JSON APIs matter most, and need serialization first.
+CORS, flags, schedules and htmx are small, and none of them has to wait for the others. JSON APIs matter most, and need the checking first.
 
 ### Serialization and checking
 
@@ -48,34 +50,60 @@ Blood does the first half: `@derive(std.Json)` turns a struct into JSON and back
 - **Every error at once, each with its place.** Blood stops at the first, and calls it `number` where `bed.number` was wrong. An API has to tell people everything that's wrong with what they sent.
 - **A schema,** so the OpenAPI document can say what a body looks like.
 
-intake's docs already have the first two for forms: `max_length`, `kind: .Email`, and errors by field. An agent proposes one set of rules under both, so a length means the same in a form and in an API, and only the way in differs: a posted form or JSON. On the way out, a struct lists the fields to show, as a form's struct lists the ones to fill in. A new field on a model is then never published by accident.
+intake's docs already had the first two for forms: `max_length`, `kind: .Email`, and errors by field. So [the draft](../docs/api.md#check-what-comes-in) puts the checking in intake: `intake.Form` for what a person types, `intake.Data` for JSON, and the same rules under both. An agent first proposed a part of its own, so that reading JSON wouldn't bring in forms and their HTML. Two derives do that too, without another name to learn, and taking things in and checking them is what an intake desk does.
+
+On the way out, a struct lists the fields to show, as a form's struct lists the ones to fill in. A new field on a model is then never published by accident.
 
 Django's own serializers are something else. They move rows between databases, for `dumpdata` and `loaddata`, and Django's docs say not to use them for an API.
 
-## Maybe later
+## Next
 
-Common, but not something everybody needs:
+An agent's proposals, in no order. Each is something people add to most sites that last:
 
-- **For the admin:** django-import-export, django-simple-history, django-unfold (a new look) and django-hijack (log in as somebody else).
-- **For models:** django-taggit, django-model-utils and django-guardian (permissions on one row).
-- **For running a site:** django-health-check, django-axes and django-ratelimit (slow down guessing), django-anymail (mail services' APIs) and django-waffle (feature flags).
-- **For forms:** django-crispy-forms and django-widget-tweaks.
-- **WebSockets:** channels. Blood's `http` has them.
-- **django-extensions:** 38% wanted it in Django, but it's a bag of commands, and the best known, `shell_plus`, needs a prompt Blood doesn't have. Go through it for the ones that still make sense, such as `show_urls`.
+| What | Packages | What it could be |
+|---|---|---|
+| **History** | django-simple-history, django-reversion | Every version of a row, who changed it, and a way back. A CMS needs it, and so does anybody who's asked who changed this |
+| **Search** | django-haystack, `django.contrib.postgres.search` | Full-text search on Postgres and SQLite, through one API |
+| **A better admin** | django-unfold, django-import-export, django-hijack | Not an add-on: morgue looks good from the start, imports and exports CSV, and lets staff see the site as somebody else, on the record |
+| **Pages that update themselves** | channels | WebSockets and server-sent events are in Blood's `http`. A view that sends a partial whenever a row changes would go well with htmx |
+| **Permissions on one row** | django-guardian, django-rules | "The person who reported it can edit it", checked where the row is loaded |
+| **Slowing down guesses** | django-axes, django-ratelimit | On for the login page from the start. Blood has `ratelimit` |
+| **Watching a live site** | django-health-check, django-prometheus, Sentry's SDK | A health page, metrics, traces, and errors grouped in the admin. vitals, for a site that's running. Blood has `metrics` and `otel` |
+| **Mail services** | django-anymail | Send through their APIs, and hear about bounces |
+| **Pictures** | sorl-thumbnail, easy-thumbnails | The right size for each place, made once. Blood has `image`. A CMS needs it |
+| **Tags, trees and sorted lists** | django-taggit, django-treebeard, django-model-utils | Kinds of field for hemorm. A CMS needs trees |
+| **Form layout** | django-crispy-forms, django-widget-tweaks | Enough in intake that nobody misses them |
+| **Reloading as you work** | django-browser-reload, watchfiles | Save a file, and the browser shows it. Blood has `watch` |
+| **Payments** | dj-stripe | Customers, subscriptions and webhooks, with the checking from JSON APIs |
+| **The good parts of django-extensions** | django-extensions | `show_urls`, a drawing of the models, and whatever else is still missing. Not `shell_plus`, because Blood has no prompt |
+
+## A CMS
+
+Josh wants one [eventually](sources/2026-12-23-josh-be-ambitious.md): [Wagtail](https://wagtail.org), "or a CMS more specifically". What follows is an agent's proposal.
+
+It would be built on djugular, for the people who write the pages:
+
+- **A tree of pages.** Each kind of page is a model, and its place in the tree is its URL.
+- **A body made of blocks.** Wagtail calls it a StreamField: a heading, then a paragraph, then a picture, in any order. In Blood a block is an enum with a struct in each variant, so a template that forgets a kind of block can be caught.
+- **Drafts, previews and history.** Write now, show it to somebody, publish on Friday, and go back on Monday.
+- **An editor people like.** This is most of the work, and the reason people choose Wagtail.
+- **Pictures and documents** in a library, cut to size around the part that matters.
+- **Content as JSON,** for a site that draws its own pages.
+
+It needs morgue, uploads, history, search, pictures, trees and drip's schedule. That's why those are under "Next": each is useful by itself, and together they're most of a CMS.
 
 ## Left out
 
-- **Wagtail and other content management systems.** They're built with a framework and aren't part of one.
-- **Anything that fixes Python,** such as type stubs.
+Only what fixes Python, such as type stubs.
 
 ## Licenses
 
-Every package named under "First" is BSD, MIT or [in the public domain](raw/2026-12-23-django-package-use.md#licenses), pydantic included. A port that copies text, templates or test cases has to keep the package's copyright notice, as [LICENSE-django](../LICENSE-django) does for Django.
+Every package named under "First" is BSD, MIT or [in the public domain](raw/2026-12-23-django-package-use.md#licenses), pydantic included. So is Wagtail, which is BSD. The licenses under "Next" that aren't in that list need checking before anything is copied. A port that copies text, templates or test cases has to keep the package's copyright notice, as [LICENSE-django](../LICENSE-django) does for Django.
 
 ## Open
 
-- **In what order,** and whether the first version has any of them.
-- **Where the checking lives:** in intake, with APIs using it, or in a part of its own that intake uses too. Proposed: a part of its own, because reading JSON shouldn't bring in forms and their HTML.
-- **In the box, or beside it:** part of djugular, or packages of their own that djugular's makers keep up, as Plain does.
-- **Names:** JSON APIs are big enough for one, and so is the checking if it's a part of its own. [The test](what-djugular-is.md#open) is whether it describes the job.
-- **CSP isn't a package any more.** Django 6.0 has it built in, and [the middleware docs](../docs/middleware.md#security-headers) don't mention it. That's a gap in the port itself.
+- **In what order,** and which the first version has. Proposed: `.env` files, static files and CORS in the first, because a site is awkward without them. Then checking and JSON APIs, then flags, schedules and htmx.
+- **Where the checking lives.** Proposed: [in intake](#serialization-and-checking).
+- **In the box, or beside it:** part of djugular, or packages of their own that djugular's makers keep up, as Plain does. Proposed: all of it in the box, except the CMS and payments, which not every site wants.
+- **Are flags for djugular or for Blood?** Josh said they "feel like a blood thing". Blood could drop the code for a flag that's off when it compiles. Turning one on for 10% of visitors needs users, a database and an admin, so the draft puts that in djugular.
+- **Names.** None of these is adopted: `corpus` for the CMS, a body of writing made of parts, and `tourniquet` for flags, which stop something quickly. [The test](what-djugular-is.md#open) is whether a name describes the job. The docs say "feature flags" and `djugular.flags` until then. Nothing yet for JSON APIs.
