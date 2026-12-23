@@ -19,7 +19,7 @@ djugular's wiki: what the framework is meant to be, the decisions and ideas behi
 - Read [README.md](README.md) first to orient.
 - Each area's `README.md` owns the one-line summary of every page in it. Pages open however their subject needs, without repeating that line.
 - `sources/` holds one summary page per ingested source; `sources/README.md` describes the folder rather than listing files.
-- `raw/` holds immutable source material. The only edit after saving is rewriting image links to local copies in `raw/assets/`. Files too large for git stay external, with a stub `.md` in `raw/` and sampled images (~800 px) in `raw/assets/`.
+- `raw/` holds immutable source material. After saving, edit only links: point image links to local copies in `raw/assets/`, and fix links into this repo when a file moves. Files too large for git stay external, with a stub `.md` in `raw/` and sampled images (~800 px) in `raw/assets/`.
 - One subject per page, organized however the subject wants. Common sections: **In the framework today**, **Tensions** (conflicts with other pages or the code) and **Open** (unanswered questions); Tensions and Open are mirrored in [open questions](open-questions.md).
 - Plain, concrete prose. Write for Josh, who knows the project.
 - Use only Markdown that renders where Josh reads the wiki: standard GitHub-flavored Markdown. Put side-by-side images in a Markdown table.
