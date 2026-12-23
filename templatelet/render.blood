@@ -12,15 +12,19 @@ pub enum Error {
 
 /// Renders the template called `name`.
 pub fn render<C: Context>(name: str, context: C) -> str needs { Templates } fails { Error } {
+    render_value(name, Context.to_value(context), true)?
+}
+
+priv fn render_value(name: str, context: Value, autoescape: bool) -> str needs { Templates } fails { Error } {
     let vars: Vec<Entry> = [
         Entry { key: "True", value: .Bool { value: true } }
         Entry { key: "False", value: .Bool { value: false } }
         Entry { key: "None", value: .Null }
     ]
-    if Context.to_value(context) is .Map { entries } { for e in entries { vars.push(e.clone()) } }
+    if context is .Map { entries } { for e in entries { vars.push(e.clone()) } }
     let template = parse(name, Templates.source(name)?)?
     let out = ""
-    render_template(template, [], mut vars, Frame { block: .None, level: 0, autoescape: true, depth: 0, scope: 3 }, mut out)?
+    render_template(template, [], mut vars, Frame { block: .None, level: 0, autoescape, depth: 0, scope: 3 }, mut out)?
     out
 }
 
@@ -118,7 +122,7 @@ priv fn render_nodes(nodes: [Node], own: Template, chain: [Level], mut vars: Vec
                     fail Error.TemplateSyntaxError { template: own.name.clone(), line: name.line, message: "Templates include each other more than $MAX_DEPTH deep." }
                 }
                 let wanted = evaluate(name, own, chain, mut vars, frame, .None)?
-                let template = first_of(wanted)?
+                let template = included(wanted, own, name.line)?
                 let found = evaluate_bindings(bindings, own, chain, mut vars, frame)?
                 let inside = Frame { depth: frame.depth + 1, scope: if only { 3 } else { depth }, ..frame }
                 if only {
@@ -283,8 +287,9 @@ priv fn forloop(i: u64, len: u64, parent: Value) -> Value {
     ] }
 }
 
-/// Loads the template a value names. A list names several, and the first that exists is used.
-priv fn first_of(names: Value) -> Template needs { Templates } fails { Error } {
+/// Loads the template that `{% include %}` names. A list names several, and the first that exists is used.
+priv fn included(names: Value, own: Template, line: u64) -> Template needs { Templates } fails { Error } {
+    if !names.is_true() { fail Error.TemplateDoesNotExist { name: "No template names provided" } }
     if names is .List { items } {
         for item in items {
             let name = item.to_text()
@@ -297,6 +302,12 @@ priv fn first_of(names: Value) -> Template needs { Templates } fails { Error } {
         fail Error.TemplateDoesNotExist { name: std.text.join([x.to_text() for x in items], ", ") }
     }
     let name = names.to_text()
+    // As in Django, a relative name in a variable works, one in a list doesn't, and neither can name its own template.
+    if is_relative(name) {
+        name = try { full_name(name, own.name, name, false)? } catch {
+            Problem { message } => fail Error.TemplateSyntaxError { template: own.name.clone(), line, message }
+        }
+    }
     parse(name, Templates.source(name)?)?
 }
 

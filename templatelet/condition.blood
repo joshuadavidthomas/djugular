@@ -12,7 +12,8 @@ priv enum Part {
 @derive(Copy, Eq, Show)
 priv enum Op { Or, And, In, NotIn, Is, IsNot, Equal, NotEqual, Greater, GreaterOrEqual, Less, LessOrEqual }
 
-priv struct ConditionParser { words: Vec<str>, at: u64, line: u64, parts: Vec<Part> }
+/// `terms` has the place in `parts` of each word that's a value.
+priv struct ConditionParser { words: Vec<str>, terms: Vec<u64>, at: u64, parts: Vec<Part> }
 
 priv fn parse_condition(words: [str], line: u64, known: Known) -> Condition fails { Problem } {
     let joined: Vec<str> = []
@@ -27,25 +28,31 @@ priv fn parse_condition(words: [str], line: u64, known: Known) -> Condition fail
             i = i + 1
         }
     }
-    let p = ConditionParser { words: joined, at: 0, line, parts: [] }
-    let root = parse_part(mut p, 0, known)?
+    // As in Django, a word that can't be read comes before one in the wrong place.
+    let parts: Vec<Part> = []
+    let terms: Vec<u64> = []
+    for word in joined {
+        terms.push(parts.len())
+        if word != "not" && operator(word).is_none() { parts.push(.Term { value: parse_expression(word, line, known)? }) }
+    }
+    let p = ConditionParser { words: joined, terms, at: 0, parts }
+    let root = parse_part(mut p, 0)?
     if p.at < p.words.len() { fail Problem { message: "Unused '${p.words[p.at]}' at end of if expression." } }
     Condition { parts: p.parts, root }
 }
 
 /// Reads as far as the operators bind tighter than `power`.
-priv fn parse_part(mut p: ConditionParser, power: u64, known: Known) -> u64 fails { Problem } {
+priv fn parse_part(mut p: ConditionParser, power: u64) -> u64 fails { Problem } {
     if p.at >= p.words.len() { fail Problem { message: "Unexpected end of expression in if tag." } }
     let word = p.words[p.at].clone()
     p.at = p.at + 1
     let left = if word == "not" {
-        let a = parse_part(mut p, 8, known)?
+        let a = parse_part(mut p, 8)?
         add(mut p, .Not { a })
     } else if operator(word).is_some() {
         fail Problem { message: "Not expecting '$word' in this position in if tag." }
     } else {
-        let value = parse_expression(word, p.line, known)?
-        add(mut p, .Term { value })
+        p.terms[p.at - 1]
     }
     while p.at < p.words.len() {
         let next = p.words[p.at].clone()
@@ -53,7 +60,7 @@ priv fn parse_part(mut p: ConditionParser, power: u64, known: Known) -> u64 fail
         let op = operator(next) ?? fail Problem { message: "Unused '$next' at end of if expression." }
         if strength(op) <= power { return left }
         p.at = p.at + 1
-        let b = parse_part(mut p, strength(op), known)?
+        let b = parse_part(mut p, strength(op))?
         left = add(mut p, .Pair { op, a: left, b })
     }
     left
