@@ -1,3 +1,5 @@
+![A weary camp counselor holding a mug of coffee, a bloody machete beside their slashed neck, the blood spraying out to spell djugular](assets/banner.webp)
+
 # djugular
 
 An arteries included web framework written in [Blood](https://blood-lang.org).
