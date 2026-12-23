@@ -1,7 +1,7 @@
 # Forms
 
 > [!WARNING]
-> intake isn't built yet. This page describes the plan.
+> intake works. Some of this page's examples use [mail](email.md) and [users](auth.md), which aren't built. Neither are [uploads](files.md).
 
 intake is forms. A form is a struct with the fields a person fills in. intake shows it, checks what comes back, and gives you the struct when it's right.
 
@@ -17,18 +17,20 @@ pub struct WaiverForm {
 }
 ```
 
-Every field is required unless its type is `Option<T>` or `bool`.
+Every field is required unless its type is `Option<T>` or `bool`. A field's default is what a blank form starts with.
 
 | Type | Input |
 |---|---|
 | `str` | Text |
-| `i64`, `f64` | Number |
+| `i64`, `i32`, `i16`, `f64` | Number |
 | `bool` | Checkbox |
-| `std.time.Timestamp` | Date and time |
-| An enum that derives `hemorm.Choices` | Menu |
+| `std.time.Timestamp` | Date and time, in UTC |
+| An enum that derives `hemorm.Choices` | Menu. `StillMissing` is shown as "Still Missing" |
 | `hemorm.ForeignKey<T>` | Menu, with [the choices you give it](#choose-from-rows) |
 
-Options go in `@intake.Form(..)`: `label`, `help_text`, `min_length`, `max_length`, `min`, `max`, `kind` (`.Email`, `.Url` or `.Slug`) and `widget` (`.Textarea`, `.Password`, `.Hidden`, `.Radio` and so on).
+Options go in `@intake.Form(..)`: `label`, `help_text`, `min_length`, `max_length`, `min`, `max`, `kind` (`.Email`, `.Url` or `.Slug`) and `widget`: `.Text`, `.Textarea`, `.Password`, `.Hidden`, `.Checkbox`, `.Select`, `.Radio`, `.Number`, `.Date` or `.DateTime`.
+
+Spaces around what somebody typed are taken off, except in a `.Password`.
 
 ## Show it and check it
 
@@ -86,7 +88,7 @@ pub layer WaiverViews: Waiver needs { djugular.Web, djugular.mail.Mailer } {
 </form>
 ```
 
-`{{ form }}` is the whole form, in the same HTML Django writes. For more control, use the same names as in Django:
+`{{ form }}` is the whole form, in the same HTML Django writes. The one exception is a date and time, which gets the browser's own picker. For more control, use the same names as in Django:
 
 ```html
 {{ form.non_field_errors }}
@@ -95,6 +97,10 @@ pub layer WaiverViews: Waiver needs { djugular.Web, djugular.mail.Mailer } {
 {{ form.next_of_kin.help_text }}
 {{ form.next_of_kin.errors }}
 ```
+
+Loop over `form` to do the same to every field. `form.hidden_fields` and `form.visible_fields` have the two kinds apart. Each field also has `label`, `name`, `value`, `id_for_label` and `is_hidden`.
+
+`help_text` is HTML, as in Django, so don't put anything in it that a visitor wrote.
 
 ## Add your own checks
 
@@ -131,8 +137,8 @@ pub struct IncidentForm {
 
 fn update(id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
     let incident = djugular.get_object_or_404(Incident.objects().filter { i => i.id.eq(id) })?
-    let form = IncidentForm.bind(djugular.Request.post()).model(Incident.model())
-    match form.clean() {
+    let form = IncidentForm.bind(djugular.Request.post()).row(incident)
+    match form.clean_unique()? {
         .Some(data) => {
             incident.title = data.title
             incident.report = data.report
@@ -144,7 +150,14 @@ fn update(id: i64) -> http.Response needs { djugular.Web } fails { djugular.Erro
 }
 ```
 
-`model` takes the label, help text, length and kind from the model's field with the same name, so you don't write them twice. It also checks `unique` fields.
+| Use | For |
+|---|---|
+| `form.row(incident)` | Changing a row you have |
+| `form.model(Incident.model())` | A new one |
+
+Both take the label, help text, length and kind from the model's field with the same name, so you don't write them twice. A field with `blank: true` isn't required.
+
+`clean_unique` also looks in the database for another row with the same value in a `unique` field, or the same set in `unique_together`. `clean_with` does it too. `clean` can't, because it doesn't use the database.
 
 There's no way to ask for every field. When you add `killer` to `Incident`, nobody can fill it in until you put it in a form.
 
@@ -160,4 +173,4 @@ fn night_watch() -> intake.Bound<NightWatchForm> needs { hemorm.Db } fails { hem
 }
 ```
 
-Only counselors who are still active are in this one. Each is shown by its model's `display` field. Anything not in the list is refused.
+Only counselors who are still active are in this one. Each is shown by its model's `display` field. Anything not in the list is refused, so give the form its choices before you `clean` it.

@@ -1,7 +1,7 @@
 # templatelet
 
 > [!WARNING]
-> templatelet works, by itself, with [models](hemorm.md) and in [views](views.md). [Forms](intake.md) aren't built, and of [what djugular adds](#what-djugular-adds), only `url` and `static` are.
+> templatelet works, by itself, with [models](hemorm.md) and [forms](intake.md), and in [views](views.md). Of [what djugular adds](#what-djugular-adds), `url`, `static`, `csrf_input` and `csrf_token` are built.
 
 templatelet is [Jinja](https://jinja.palletsprojects.com/en/stable/templates/), written in Blood. Jinja's guide to writing templates applies here too, apart from [what depends on Python](#differences-from-jinja). This page covers the rest: how you give a template its values, what djugular adds, and how you add your own.
 

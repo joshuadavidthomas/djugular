@@ -1,0 +1,81 @@
+namespace intake
+
+@budget(max_steps: 2000000)
+pub fn derive_form(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { form_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn no(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+priv fn param_sig(name: str, ty: std.meta.Ty, convention: std.meta.Convention) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty, convention, attrs: [], refined: .None }
+}
+
+priv fn method(name: str, params: Vec<std.meta.ParamSig>, return_type: std.meta.Ty, body: std.meta.Expr) -> std.meta.Item {
+    .Fn { name: name.clone(), params: params.clone(), return_type, needs: [], overflow: .Default, body }
+}
+
+priv fn impl_fn(name: str, body: std.meta.Expr) -> std.meta.ImplFn { std.meta.ImplFn { name: name.clone(), overflow: .Default, body } }
+
+/// The option as text, or nothing if it isn't there: 0 is a limit too.
+priv fn limit(attrs: Vec<std.meta.AttrArg>, key: str) -> str fails { std.meta.Refused } { if std.meta.has_attr(attrs, key)? { "${std.meta.attr_int(attrs, key, 0)?}" } else { "" } }
+
+priv fn form_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields: Vec<std.meta.Field> = match info.shape {
+        .Struct { fields, .. } => fields
+        _ => fail no("", "derive intake.Form on a struct")
+    }
+    let bound_def = std.meta.declared_use(s, "intake.Bound")?
+    let options_def = std.meta.declared_use(s, "intake.Options")?
+    let blank_fn = std.meta.declared_use(s, "intake.blank")?
+    let bind_fn = std.meta.declared_use(s, "intake.bind")?
+    let initial_fn = std.meta.declared_use(s, "intake.initial")?
+    let take_fn = std.meta.declared_use(s, "intake.take")?
+    let field_fn = std.meta.declared_use(s, "intake.field")?
+    let value_fn = std.meta.declared_use(s, "hemorm.value")?
+    let sample_fn = std.meta.declared_use(s, "hemorm.sample")?
+    let vec_def = std.meta.declared_use(s, "std.Vec")?
+    let b = std.meta.builder(s)
+    let me = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let form_ty = std.meta.push_ty(mut b, .Named { def: bound_def, args: [me] })
+    let text = std.meta.push_ty(mut b, .Str)
+    let pair = std.meta.push_ty(mut b, .Tuple { items: [text, text] })
+    let pairs = std.meta.push_ty(mut b, .Named { def: vec_def, args: [pair] })
+    let first = std.meta.param(mut b, 0)
+
+    let specs: Vec<std.meta.Expr> = []
+    let values: Vec<std.meta.Expr> = []
+    let reads: Vec<std.meta.FieldInit> = []
+    let samples: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let name = f.name
+        let label = std.meta.attr_str(f.attrs, "label", "")?
+        let help_text = std.meta.attr_str(f.attrs, "help_text", "")?
+        let kind = std.meta.attr_variant(f.attrs, "kind")? ?? "Plain"
+        let widget = std.meta.attr_variant(f.attrs, "widget")? ?? "Auto"
+        let min_length = std.meta.attr_int(f.attrs, "min_length", 0)?.to_u64()
+        let max_length = std.meta.attr_int(f.attrs, "max_length", 0)?.to_u64()
+        let min = limit(f.attrs, "min")?
+        let max = limit(f.attrs, "max")?
+        let defaulted = !(f.default is .Required)
+        specs.push(quote { $(field_fn)::<$(f.ty)>($name, $(options_def) { label: $label, help_text: $help_text, kind: $kind, widget: $widget, min_length: $min_length, max_length: $max_length, min: $min, max: $max }, $defaulted) })
+        values.push(quote { $(value_fn)::<$(f.ty)>($first.$(name)) })
+        reads.push(std.meta.FieldInit { name: name.clone(), value: quote { $(take_fn)::<$(f.ty)>($first, $i)? } })
+        if !defaulted { samples.push(std.meta.FieldInit { name: name.clone(), value: quote { $(sample_fn)::<$(f.ty)>($name, 0u64) } }) }
+    }
+    let t = info.name
+    let items: Vec<std.meta.Item> = [
+        .Impl { trait_def: s.trait_def, self_type: me, fns: [
+            impl_fn("fields", quote { [..$specs] })
+            impl_fn("example", quote { $(s.target) { ..$samples } })
+            impl_fn("values", quote { [..$values] })
+            impl_fn("read", quote { std.Option.Some { value: $(s.target) { ..$reads } } })
+        ] }
+        method("$t.blank", [], form_ty, quote { $(blank_fn)::<$(me)>() })
+        method("$t.bind", [param_sig("data", pairs, .Move)], form_ty, quote { $(bind_fn)::<$(me)>(move $first) })
+        method("$t.initial", [param_sig("value", me, .Read)], form_ty, quote { $(initial_fn)::<$(me)>($first) })
+    ]
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}

@@ -5,6 +5,12 @@ pub service Incidents {
     @http.get(path: "/")
     fn index() -> http.Response fails { djugular.Error, hemorm.Error }
 
+    @http.get(path: "/incidents/new/")
+    fn new() -> http.Response fails { djugular.Error, hemorm.Error }
+
+    @http.post(path: "/incidents/new/")
+    fn create() -> http.Response fails { djugular.Error, hemorm.Error }
+
     @http.get(path: "/incidents/{id}/")
     fn detail(id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
 }
@@ -15,6 +21,24 @@ struct IndexPage { incidents: djugular.Page<Incident>, search: str }
 @derive(templatelet.Context)
 struct DetailPage { incident: Incident }
 
+/// What a counselor may fill in.
+@derive(intake.Form)
+pub struct IncidentForm {
+    title: str
+    @intake.Form(widget: .Textarea, help_text: "What you saw, and who was with you when you saw it.") report: str
+    @intake.Form(label: "Your name") reporter: hemorm.ForeignKey<Counselor>
+}
+
+@derive(templatelet.Context)
+struct FormPage { form: intake.Bound<IncidentForm> }
+
+/// Every counselor who might be reporting something.
+fn with_counselors(move form: intake.Bound<IncidentForm>) -> intake.Bound<IncidentForm> needs { hemorm.Db } fails { hemorm.Error } {
+    let form = form.model(Incident.model())
+    form.choices("reporter", Counselor.objects().order_by { c => [c.name.asc()] }.all()?)
+    form
+}
+
 pub layer IncidentViews: Incidents needs { djugular.Web } {
     fn index() -> http.Response fails { djugular.Error, hemorm.Error } {
         let search = djugular.Request.get("q") ?? ""
@@ -23,6 +47,21 @@ pub layer IncidentViews: Incidents needs { djugular.Web } {
             .select_related { i => i.reporter }
             .prefetch_related { i => i.weapons }
         djugular.render("camp/index.html", IndexPage { incidents: djugular.paginate(found, 10)?, search })?
+    }
+
+    fn new() -> http.Response fails { djugular.Error, hemorm.Error } {
+        djugular.render("camp/form.html", FormPage { form: with_counselors(IncidentForm.blank())? })?
+    }
+
+    fn create() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let form = with_counselors(IncidentForm.bind(djugular.Request.post()))?
+        match form.clean() {
+            .Some(data) => {
+                let filed = Incident.objects().create(Incident { title: data.title, report: data.report, reporter: data.reporter })?
+                djugular.redirect("/camp/incidents/${filed.id}/")
+            }
+            .None => djugular.render("camp/form.html", FormPage { form })?
+        }
     }
 
     fn detail(id: i64) -> http.Response fails { djugular.Error, hemorm.Error } {

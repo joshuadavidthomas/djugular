@@ -1,0 +1,285 @@
+namespace intake
+
+pub enum Widget { Auto, Text, Textarea, Password, Hidden, Checkbox, Select, Radio, Number, Date, DateTime }
+
+/// Options for a field: `@intake.Form(max_length: 100)`.
+pub struct FormAttrs {
+    pub max_length: i64 = 0, pub min_length: i64 = 0, pub min: i64 = 0, pub max: i64 = 0
+    pub label: str = "", pub help_text: str = "", pub kind: hemorm.Kind = hemorm.Kind.Plain, pub widget: Widget = Widget.Auto
+}
+
+/// The same options, once the program runs. `min` and `max` are empty when there's no limit.
+pub struct Options {
+    pub label: str = "", pub help_text: str = "", pub kind: str = "Plain", pub widget: str = "Auto"
+    pub min_length: u64 = 0, pub max_length: u64 = 0, pub min: str = "", pub max: str = ""
+}
+
+/// One field of a form.
+pub struct Field {
+    pub name: str
+    priv options: Options
+    /// What hemorm calls the type, such as `str` or `key`.
+    priv kind: str
+    priv required: bool
+    /// What it starts with.
+    priv start: str = ""
+    priv has_start: bool = false
+    /// Values, and what they're shown as.
+    priv choices: Vec<(str, str)> = []
+}
+
+/// What was wrong, by field. "" is the form as a whole.
+pub struct Errors { priv items: Vec<(str, str)> = [] }
+pub fn Errors.add(mut e: Errors, field: str, message: str) { e.items.push((field.clone(), message.clone())) }
+pub fn Errors.is_empty(e: Errors) -> bool { e.items.is_empty() }
+
+/// A struct that's a form. `@derive(intake.Form)` writes all of this.
+@deriver(derive_form, attrs: FormAttrs, outputs: ["default", "fn {T}.blank", "fn {T}.bind", "fn {T}.initial"], uses: [Bound, Options, blank, bind, initial, take, field, hemorm.value, hemorm.sample, std.Vec])
+pub trait Form {
+    fn fields() -> Vec<Field>
+    /// A form with its defaults, and anything at all in the fields that have none.
+    fn example() -> Self
+    /// One value for each field.
+    fn values(f: Self) -> Vec<hemorm.Val>
+    /// The struct, from text that has been checked.
+    fn read(texts: Vec<str>) -> Option<Self>
+}
+
+/// A form with what was typed, and what was wrong with it.
+pub struct Bound<T> {
+    priv fields: Vec<Field>
+    priv data: Vec<(str, str)> = []
+    priv is_bound: bool = false
+    priv errors: Errors = Errors {}
+    priv model: Option<hemorm.ModelInfo> = .None
+    /// The row it changes, or 0 for a new one.
+    priv row: i64 = 0
+}
+
+// For the derive.
+pub fn field<V: hemorm.Column>(name: str, move options: Options, defaulted: bool) -> Field {
+    let kind = hemorm.Column.kind<V>()
+    Field { name: name.clone(), options, kind: kind.clone(), required: kind != "bool" && !hemorm.Column.is_optional<V>(), has_start: defaulted, choices: [(c.clone(), words(c)) for c in hemorm.Column.choices<V>()] }
+}
+pub fn take<V: hemorm.FromText>(texts: Vec<str>, at: u64) -> Option<V> { hemorm.FromText.from_text<V>(texts[at]) }
+
+/// `StillMissing` is "Still Missing".
+priv fn words(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        if c >= 'A' && c <= 'Z' && !out.is_empty() { out.push(" ") }
+        out.push(std.text.from_scalar(c))
+    }
+    out
+}
+
+/// `next_of_kin` is "Next of kin".
+priv fn label_from(name: str) -> str {
+    if name.is_empty() { return "" }
+    let spaced = name.replace("_", " ")
+    "${std.text.upper(spaced[0..1])}${spaced[1..spaced.len()]}"
+}
+
+/// A value as an input shows it.
+priv fn shown(v: hemorm.Val, kind: str) -> str {
+    match v {
+        .Null | .Now => ""
+        .Bool { value } => if value { "on" } else { "" }
+        .Int { value } => if kind == "key" && value == 0 { "" } else { "$value" }
+        .Float { value } => { let text = "$value"; text.strip_suffix(".0") ?? text.clone() }
+        .Text { value } => value.clone()
+        .Time { value } => {
+            // What a browser's date and time picker wants. Seconds only when there are some.
+            let text = hemorm.time_text(value).replace(" ", "T")
+            if text[16..19] == ":00" { text[0..16].clone() } else { text[0..19].clone() }
+        }
+    }
+}
+
+pub fn blank<T: Form>() -> Bound<T> { started(Form.example<T>(), false) }
+pub fn initial<T: Form>(value: T) -> Bound<T> { started(value, true) }
+
+priv fn started<T: Form>(value: T, all: bool) -> Bound<T> {
+    let fields = Form.fields<T>()
+    let vals = Form.values(value)
+    for i in 0..fields.len() { if all || fields[i].has_start { fields[i].start = shown(vals[i], fields[i].kind) } }
+    Bound { fields }
+}
+
+pub fn bind<T: Form>(move data: Vec<(str, str)>) -> Bound<T> {
+    let f: Bound<T> = started(Form.example<T>(), false)
+    f.data = data
+    f.is_bound = true
+    f
+}
+
+/// Takes labels, help, lengths and kinds from the model's fields with the same names.
+pub fn Bound.model<T>(move f: Bound<T>, model: hemorm.ModelInfo) -> Bound<T> {
+    for i in 0..f.fields.len() {
+        for m in model.fields {
+            if m.name != f.fields[i].name { continue }
+            let o = f.fields[i].options.clone()
+            if o.label.is_empty() { o.label = m.options.label.clone() }
+            if o.help_text.is_empty() { o.help_text = m.options.help_text.clone() }
+            if o.max_length == 0 { o.max_length = m.options.max_length }
+            if o.kind == "Plain" { o.kind = m.options.kind.clone() }
+            f.fields[i].options = o
+            if m.options.blank { f.fields[i].required = false }
+        }
+    }
+    f.model = .Some(model.clone())
+    f
+}
+
+/// The same as [[Bound.model]], for changing a row that's there already.
+pub fn Bound.row<T, M: hemorm.Model>(move f: Bound<T>, row: M) -> Bound<T> {
+    f.row = hemorm.Model.id_of(row)
+    f.model(hemorm.Model.info<M>())
+}
+
+/// The rows somebody can pick from.
+pub fn Bound.choices<T, M: hemorm.Model>(mut f: Bound<T>, field: str, rows: [M]) {
+    for i in 0..f.fields.len() { if f.fields[i].name == field { f.fields[i].choices = [("${hemorm.Model.id_of(r)}", hemorm.label(r)) for r in rows] } }
+}
+
+pub fn Bound.add_error<T>(mut f: Bound<T>, field: str, message: str) { f.errors.add(field, message) }
+/// What was wrong, by field.
+pub fn Bound.errors<T>(f: Bound<T>) -> Vec<(str, str)> { f.errors.items.clone() }
+
+/// What was typed. The last one, when there's more than one.
+priv fn typed(data: Vec<(str, str)>, name: str) -> str {
+    let found = ""
+    for d in data { if d.0 == name { found = d.1.clone() } }
+    found
+}
+
+// ── Checking ────────────────────────────────────────────────────────────────
+
+/// The struct, if every field is right. If not, the form has what was wrong.
+pub fn Bound.clean<T: Form>(mut f: Bound<T>) -> Option<T> {
+    f.errors = Errors {}
+    let texts: Vec<str> = []
+    for field in f.fields {
+        let (text, wrong) = field.checked(typed(f.data, field.name))
+        for w in wrong { f.errors.add(field.name, w) }
+        texts.push(text)
+    }
+    if !f.errors.is_empty() { return .None }
+    Form.read<T>(texts)
+}
+
+/// `clean`, and then a look in the database for a row that already has a `unique` value.
+pub fn Bound.clean_unique<T: Form>(mut f: Bound<T>) -> Option<T> needs { hemorm.Db } fails { hemorm.Error } {
+    let out = f.clean()
+    if out is .Some(value) { check_unique(mut f, Form.values(value))? }
+    if f.errors.is_empty() { out } else { .None }
+}
+
+/// `clean_unique`, and then a check of your own, once every field is right.
+@inline
+pub fn Bound.clean_with<T: Form>(mut f: Bound<T>, check: |T, mut Errors| -> () fails E) -> Option<T> needs { hemorm.Db } fails { hemorm.Error, E } {
+    let out = f.clean()
+    let errors = Errors {}
+    if out is .Some(value) {
+        check_unique(mut f, Form.values(value))?
+        check(value, mut errors)?
+    }
+    for e in errors.items { f.errors.add(e.0, e.1) }
+    if f.errors.is_empty() { out } else { .None }
+}
+
+priv fn check_unique<T>(mut f: Bound<T>, vals: Vec<hemorm.Val>) needs { hemorm.Db } fails { hemorm.Error } {
+    let .Some(m) = f.model.clone() else { return }
+    let title = label_from(std.text.lower(words(m.name)))
+    let names: Vec<str> = []
+    let columns: Vec<str> = []
+    for i in 0..f.fields.len() {
+        let column = ""
+        for x in m.fields { if x.name == f.fields[i].name && x.kind != "many" { column = x.column.clone(); if x.options.unique && is_taken(m, f.row, [x.column.clone()], [vals[i].clone()])? { f.errors.add(x.name, "$title with this ${f.fields[i].label()} already exists.") } } }
+        names.push(f.fields[i].label())
+        columns.push(column)
+    }
+    if m.unique_together.is_empty() { return }
+    let set: Vec<hemorm.Val> = []
+    let labels: Vec<str> = []
+    // A set that the form has only part of can't be checked here. Saving still does.
+    for c in m.unique_together { for i in 0..columns.len() { if columns[i] == c { set.push(vals[i].clone()); labels.push(names[i].clone()) } } }
+    if set.len() != m.unique_together.len() { return }
+    if is_taken(m, f.row, m.unique_together, set)? { f.errors.add("", "$title with this ${and_list(labels)} already exists.") }
+}
+
+/// `A, B and C`
+priv fn and_list(all: Vec<str>) -> str {
+    if all.len() < 2 { return std.text.join(all, "") }
+    "${std.text.join(all[0..all.len() - 1].to_vec(), ", ")} and ${all[all.len() - 1]}"
+}
+
+/// Whether another row has these values. It looks past layers that hide rows, because the database will too.
+priv fn is_taken(m: hemorm.ModelInfo, row: i64, columns: Vec<str>, vals: Vec<hemorm.Val>) -> bool needs { hemorm.Db } fails { hemorm.Error } {
+    // Two rows with nothing there aren't the same.
+    for v in vals { if v is .Null { return false } }
+    let params = vals.clone()
+    params.push(.Int { value: row })
+    let same = std.text.join(["${hemorm.quoted(c)} = ?" for c in columns], " AND ")
+    !hemorm.raw_rows("SELECT \"id\" FROM ${hemorm.quoted(m.table)} WHERE $same AND \"id\" <> ? LIMIT 1", params)?.is_empty()
+}
+
+fn Field.label(f: Field) -> str { if f.options.label.is_empty() { label_from(f.name) } else { f.options.label.clone() } }
+
+/// The text that `read` gets, and everything that's wrong with it, in Django's words.
+fn Field.checked(f: Field, typed: str) -> (str, Vec<str>) {
+    if f.kind == "bool" { return (if typed.is_empty() || typed == "false" || typed == "False" || typed == "0" { "" } else { "true" }, []) }
+    let text = if f.options.widget == "Password" { typed.clone() } else { typed.trim() }
+    if f.kind == "str" && f.options.kind == "Url" { text = with_scheme(text) }
+    if text.is_empty() { return ("", if f.required { ["This field is required."].to_vec() } else { [] }) }
+    if text.contains("\0") { return ("", ["Null characters are not allowed."]) }
+    let wrong: Vec<str> = []
+    match f.kind {
+        "i64" | "i32" | "i16" => {
+            // `1.00` is a whole number too.
+            let dot = text.find(".") ?? text.len()
+            let whole = if dot < text.len() && text[dot + 1..text.len()].clone().replace("0", "").is_empty() { text[0..dot].clone() } else { text.clone() }
+            let n: Option<i64> = try std.num.parse_i64(whole.strip_prefix("+") ?? whole.clone())
+            let .Some(value) = n else { return ("", ["Enter a whole number."]) }
+            let (low, high): (i64, i64) = match f.kind { "i32" => (-2147483648, 2147483647), "i16" => (-32768, 32767), _ => (std.i64.MIN, std.i64.MAX) }
+            let min: i64 = std.num.parse_i64(f.options.min) ?? low
+            let max: i64 = std.num.parse_i64(f.options.max) ?? high
+            if value < min { wrong.push("Ensure this value is greater than or equal to $min.") }
+            if value > max { wrong.push("Ensure this value is less than or equal to $max.") }
+            text = "$value"
+        }
+        "f64" => {
+            let n: Option<f64> = try std.num.parse_f64(text.strip_prefix("+") ?? text.clone())
+            let .Some(value) = n else { return ("", ["Enter a number."]) }
+            if !value.is_finite() { return ("", ["Enter a number."]) }
+            let min: Option<f64> = try std.num.parse_f64(f.options.min)
+            let max: Option<f64> = try std.num.parse_f64(f.options.max)
+            if min is .Some(m) { if value < m { wrong.push("Ensure this value is greater than or equal to ${f.options.min}.") } }
+            if max is .Some(m) { if value > m { wrong.push("Ensure this value is less than or equal to ${f.options.max}.") } }
+            text = "$value"
+        }
+        "timestamp" => if hemorm.FromText.from_text<std.time.Timestamp>(text) is .None { wrong.push("Enter a valid date/time.") }
+        "choice" | "key" => {
+            let known = false
+            for c in f.choices { if c.0 == text { known = true } }
+            if !known { wrong.push(if f.kind == "key" { "Select a valid choice. That choice is not one of the available choices." } else { "Select a valid choice. $text is not one of the available choices." }) }
+        }
+        _ => {
+            match f.options.kind {
+                "Email" => if !is_email(text) { wrong.push("Enter a valid email address.") }
+                "Url" => if !is_url(text) { wrong.push("Enter a valid URL.") }
+                "Slug" => if !is_slug(text) { wrong.push("Enter a valid “slug” consisting of letters, numbers, underscores or hyphens.") }
+                _ => ()
+            }
+            let n = text.char_count()
+            let least = f.options.min_length
+            let most = f.most()
+            if n < least { wrong.push("Ensure this value has at least $least character${if least == 1 { "" } else { "s" }} (it has $n).") }
+            if most > 0 && n > most { wrong.push("Ensure this value has at most $most character${if most == 1 { "" } else { "s" }} (it has $n).") }
+        }
+    }
+    (text, wrong)
+}
+
+/// The longest it can be, or 0. An email address has a limit of its own.
+fn Field.most(f: Field) -> u64 { if f.options.max_length == 0 && f.options.kind == "Email" { 320 } else { f.options.max_length } }

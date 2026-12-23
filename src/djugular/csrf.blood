@@ -1,0 +1,121 @@
+namespace djugular
+
+// Django's CSRF protection. A secret is kept in a cookie, and every form has to send it back, which another site can't
+// do because it can't read the cookie. The token in a form is the secret under a mask that's different each time, so
+// that nobody can work it out from the size of a compressed page.
+
+priv const COOKIE: str = "csrftoken"
+priv const FIELD: str = "csrfmiddlewaretoken"
+priv const ALPHABET: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+priv const SECRET_LENGTH: u64 = 32
+/// 52 weeks, in seconds.
+priv const COOKIE_AGE: u64 = 31449600
+
+/// Letters and numbers that nobody can guess. Empty if the computer has no random numbers to give, and an empty secret
+/// never matches.
+priv fn random_secret() -> str needs { std.sys.Random } {
+    let out = ""
+    while out.len() < SECRET_LENGTH {
+        let some: Vec<u8> = std.sys.Random.bytes(48) ?? return ""
+        // 248 is the most that 62 goes into evenly. Using the rest would make some letters more likely.
+        for b in some { if b < 248 && out.len() < SECRET_LENGTH { let at = (b % 62).to_u64(); out.push(ALPHABET[at..at + 1]) } }
+    }
+    out
+}
+
+priv fn letter_at(b: u8) -> Option<u64> {
+    if b >= 'a' && b <= 'z' { return .Some((b - 'a').to_u64()) }
+    if b >= 'A' && b <= 'Z' { return .Some((b - 'A').to_u64() + 26) }
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64() + 52) }
+    .None
+}
+
+/// The secret in a cookie, if it could be one of ours.
+priv fn secret_in(cookie: Option<str>) -> Option<str> {
+    let text = cookie ?? return .None
+    if text.len() != SECRET_LENGTH { return .None }
+    for i in 0..text.len() { if letter_at(text.byte(i)) is .None { return .None } }
+    .Some(text.clone())
+}
+
+priv fn masked(secret: str, mask: str) -> str {
+    if mask.len() != SECRET_LENGTH || secret.len() != SECRET_LENGTH { return "" }
+    let out = mask.clone()
+    for i in 0..SECRET_LENGTH {
+        let at = ((letter_at(secret.byte(i)) ?? 0) + (letter_at(mask.byte(i)) ?? 0)) % 62
+        out.push(ALPHABET[at..at + 1])
+    }
+    out
+}
+
+/// The secret in a token, which can be under a mask or, from JavaScript, the cookie itself.
+priv fn unmasked(token: str) -> Option<str> {
+    if token.len() == SECRET_LENGTH { return secret_in(.Some(token.clone())) }
+    if token.len() != SECRET_LENGTH * 2 { return .None }
+    let out = ""
+    for i in 0..SECRET_LENGTH {
+        let at = (62 + letter_at(token.byte(SECRET_LENGTH + i))? - letter_at(token.byte(i))?) % 62
+        out.push(ALPHABET[at..at + 1])
+    }
+    .Some(out)
+}
+
+/// A token for the page that's being made. Asking for one gives the visitor the cookie.
+pub fn csrf_token() -> str needs { Request, Configuration } {
+    let secret = Request.csrf("")
+    if secret.is_empty() {
+        secret = secret_in(Request.cookie(COOKIE)) ?? Configuration.new_secret()
+        let _ = Request.csrf(secret)
+    }
+    masked(secret, Configuration.new_secret())
+}
+
+priv fn csrf_input() -> str needs { Request, Configuration } { "<input type=\"hidden\" name=\"$FIELD\" value=\"${csrf_token()}\">" }
+
+/// Gives the visitor the secret that the page used.
+priv fn with_csrf_cookie(move r: http.Response) -> http.Response needs { Request } {
+    let secret = Request.csrf("")
+    if secret.is_empty() { return r }
+    let secure = if came_by_https(Request.header("X-Forwarded-Proto")) { "; Secure" } else { "" }
+    r.with_added_header("Set-Cookie", "$COOKIE=$secret; Max-Age=$COOKIE_AGE; Path=/; SameSite=Lax$secure").with_added_header("Vary", "Cookie")
+}
+
+/// What a server in front says about how the browser reached it. Another site can't make a browser send this header.
+priv fn came_by_https(proto: Option<str>) -> bool { std.text.lower((proto ?? "").split(",")[0].trim()) == "https" }
+
+/// Why a request can't be trusted, if it can't. `r` is the whole of it, with what the form sent.
+priv fn csrf_problem(r: Incoming) -> Option<str> needs { Configuration } {
+    if r.method is .Get | .Head | .Options | .Trace || Configuration.csrf_exempt(r.path) { return .None }
+    let host = std.text.lower(named(r.headers, "Host") ?? "")
+    let https = came_by_https(named(r.headers, "X-Forwarded-Proto"))
+    match named(r.headers, "Origin") {
+        .Some(origin) => if !is_own(std.text.lower(origin), host, https) { return .Some("The form came from \"$origin\", and this is \"$host\". If that's a site of yours, add it to `csrf_trusted_origins`.") }
+        // Old browsers leave it out. Over plain HTTP there's nothing better to go by than the token.
+        .None => if https {
+            let from = std.text.lower(named(r.headers, "Referer") ?? "")
+            if !is_own(origin_of(from), host, https) { return .Some("The request doesn't say which site it came from. It has no `Origin`, and its `Referer` isn't this site.") }
+        }
+    }
+    let .Some(secret) = secret_in(last_cookie(r.headers)) else { return .Some("There's no CSRF cookie. The page with the form needs `{{ csrf_input }}`, and the browser has to accept cookies.") }
+    let token = last_of(r.post, FIELD) ?? ""
+    if token.is_empty() { token = named(r.headers, "X-CSRFToken") ?? "" }
+    if token.is_empty() { return .Some("The CSRF token is missing. Put `{{ csrf_input }}` in the form, or send `{{ csrf_token }}` in an `X-CSRFToken` header.") }
+    if !std.crypto.ct_eq(unmasked(token) ?? "", secret) { return .Some("The CSRF token is wrong. The page may have been open since before you logged in, or in another browser. Load it again.") }
+    .None
+}
+
+priv fn last_cookie(headers: [(str, str)]) -> Option<str> { http.Cookie.get(named(headers, "Cookie") ?? "", COOKIE) }
+
+/// `https://example.com` from an address.
+priv fn origin_of(address: str) -> str {
+    let at = address.find("://") ?? return ""
+    let rest = address[at + 3..address.len()]
+    "${address[0..at + 3]}${rest[0..rest.find("/") ?? rest.len()]}"
+}
+
+/// Whether a page at `origin` is this site's. The plain HTTP version of an HTTPS site isn't: anybody on the way could
+/// have written it.
+priv fn is_own(origin: str, host: str, https: bool) -> bool needs { Configuration } {
+    if host.is_empty() || origin.is_empty() { return false }
+    origin == "https://$host" || (!https && origin == "http://$host") || Configuration.csrf_trusts(origin)
+}

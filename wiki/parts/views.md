@@ -7,14 +7,16 @@ URLs, the request, middleware and sessions: Django's `urls`, `http`, `views`, `m
 Enough to serve a page, in [src/djugular/](../../src/djugular). [src/camp/](../../src/camp) is a site that uses all of it.
 
 - **[Views](../../docs/views.md):** the request, `render`, `redirect`, `json`, errors, mounts, names such as `camp:detail`, and htmx.
-- **[Middleware](../../docs/middleware.md):** allowed hosts, static files while `debug` is on, the missing slash, error pages and three security headers.
+- **[Middleware](../../docs/middleware.md):** allowed hosts, static files while `debug` is on, the missing slash, CSRF, error pages and three security headers.
 - **[Projects](../../docs/project.md):** the settings those need, `Shared`, `runserver`, and [bloodline's commands](bloodline.md).
 - **With a database:** `get_object_or_404`, `paginate`, and pages for hemorm's errors.
 
-Not built: CSRF, sessions, users, `collectstatic`, and the other commands. Without CSRF, a site shouldn't take a real `POST`.
+Not built: sessions, users, `collectstatic`, and the other commands.
 
 - **`djugular.Views` changes four of `http.Api`'s calls,** not only the one for errors. Blood turns the `/` of an app at `/camp` into `/camp`, and drops the mount's name from its views' names, so a project's own URLs derive `djugular.Views` too.
 - **An error leaves its view as an unfinished answer,** and `djugular.finish` or the middleware makes it a page. A derive can only turn an error into a response, without the templates or settings a page needs.
+- **CSRF is Django's,** with a secret in a cookie and a masked copy of it in each form, and `Origin` checked too. It differs where Django needs settings to work behind a proxy: djugular compares the name in `Origin` with `Host`, and takes `X-Forwarded-Proto` at its word when it says HTTPS. Another site can't make a browser send that header, and it only ever makes the check stricter.
+- **`csrf_input` is worked out only when a template uses it,** through templatelet's `variable`. `user` and `messages` can come the same way, so a page that doesn't show them won't query.
 - **`debug` pages say what happened and list the site's URLs.** They don't show the source or what the page did before.
 
 ## Direction

@@ -24,7 +24,7 @@ Josh agreed to start here ([source](sources/2026-12-23-josh-port-shape.md)). The
 - [ ] Pin Blood's version.
 - [x] Start the tests with [39 saved cases](testing-against-django.md#after-the-move-to-jinja). Josh [agreed to these](sources/2026-12-23-josh-no-python.md), and to no Python in the project.
 - [x] Save cases [from Django's own template tests](testing-against-django.md#how-much-can-be-saved), by [running Django outside the project](testing-against-django.md#how-it-works).
-- [ ] As each real package is built, check the docs' examples against it and delete [its stub](../src/stubs/README.md). Done for templatelet, hemorm and bloodline, and for the parts of djugular that are built.
+- [ ] As each real package is built, check the docs' examples against it and delete [its stub](../src/stubs/README.md). Done for templatelet, hemorm, bloodline and the forms in intake, and for the parts of djugular that are built.
 - [x] Lexer and parser: text, `{{ }}`, `{% %}`, `{# #}`, and syntax errors with a line number.
 - [x] The [value type](parts/templatelet.md#what-blood-changes), variable lookups, autoescaping and the first few filters.
 - [x] `if`, `for`, `with` and `comment`.
@@ -39,7 +39,8 @@ Josh agreed to start here ([source](sources/2026-12-23-josh-port-shape.md)). The
 - [x] Delete what only Django's language needs.
 - [x] Keep parsed templates when `debug` is off.
 - [x] `url` and `static`.
-- [ ] `csrf_input`, `{% cache %}` and `{% trans %}`, once the parts of djugular they need are there.
+- [x] `csrf_input` and `csrf_token`.
+- [ ] `{% cache %}` and `{% trans %}`, once the parts of djugular they need are there.
 
 ## Then: serve a page
 
@@ -49,7 +50,7 @@ Josh agreed to build enough HTTP for this before the ORM ([source](sources/2026-
 - [x] `Settings`, `manage()` and `runserver`.
 - [x] `djugular.Middleware()`, as far as it goes without a database, and static files with `debug` on.
 - [x] [An example site](../src/camp) that runs.
-- [ ] CSRF, before any site takes a real `POST`.
+- [x] CSRF.
 - [ ] `collectstatic`, and static files with `debug` off.
 
 ## Then: hemorm
@@ -76,9 +77,20 @@ Josh put it next ([source](sources/2026-12-23-josh-bloodline-next.md)):
 - [x] [The example site](../src/camp) has migrations, one of them for data.
 - [ ] A lock, so two servers can't migrate at once.
 
+## Then: intake, with CSRF
+
+Josh put it next ([source](sources/2026-12-23-josh-intake-next.md)):
+
+- [x] The derive, the widgets, and Django's checks and wording.
+- [x] Forms for a model, with `unique`, and menus of rows.
+- [x] CSRF, and a test client that can send forms.
+- [x] Compare it with [Django's own results](testing-against-django.md#in-the-framework-today).
+- [x] [The example site](../src/camp) has a form.
+- [ ] The same checks for [JSON](../docs/api.md#check-what-comes-in).
+
 ## Later
 
-intake, users and Inertia, in an order Josh hasn't set. Then drip, vitals and specimens.
+Users and Inertia, in an order Josh hasn't set. Then drip, vitals and specimens.
 
 After Django's own parts, [the packages everybody installs](packages.md#first), then [the next ones](packages.md#next), and eventually [a CMS](packages.md#a-cms). Josh hasn't set an order.
 
@@ -87,4 +99,4 @@ After Django's own parts, [the packages everybody installs](packages.md#first), 
 ## Open
 
 - **What the first version holds,** besides leaving out the admin.
-- **What follows bloodline?** Proposed: intake, with CSRF. Users need login forms, and nothing should take a `POST` without it.
+- **What follows intake?** Proposed: users and sessions, which the admin, messages and most sites need. Inertia is smaller, and needs sessions for its errors.

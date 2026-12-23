@@ -31,3 +31,53 @@ pub fn run_migrations() needs { hemorm.Db, djugular.Configuration } fails { djug
         e => fail e
     }
 }
+
+/// Visits the whole site, through its URLs and middleware, and keeps cookies between visits.
+pub struct Client { priv cookies: Vec<(str, str)> = [] }
+pub fn client() -> Client { Client {} }
+
+pub fn Client.get(mut c: Client, path: str) -> http.Response needs { http.App, djugular.Configuration } { c.visit(.Get, path, "", "") }
+
+/// Sends a form, with a CSRF token.
+pub fn Client.post(mut c: Client, path: str, data: [(str, str)]) -> http.Response needs { http.App, djugular.Configuration } {
+    if c.cookie("csrftoken") is .None { c.keep("csrftoken", djugular.Configuration.new_secret()) }
+    let token = c.cookie("csrftoken") ?? ""
+    c.visit(.Post, path, "Content-Type: application/x-www-form-urlencoded\r\nX-CSRFToken: $token\r\n", encoded(data))
+}
+
+/// A cookie the site has given it.
+pub fn Client.cookie(c: Client, name: str) -> Option<str> {
+    for k in c.cookies { if k.0 == name { return .Some(k.1.clone()) } }
+    .None
+}
+
+priv fn Client.keep(mut c: Client, name: str, value: str) {
+    c.cookies = [k.clone() for k in c.cookies if k.0 != name]
+    if !value.is_empty() { c.cookies.push((name.clone(), value.clone())) }
+}
+
+priv fn Client.visit(mut c: Client, method: http.Method, path: str, headers: str, body: str) -> http.Response needs { http.App, djugular.Configuration } {
+    let cookies = if c.cookies.is_empty() { "" } else { "Cookie: ${std.text.join(["${k.0}=${k.1}" for k in c.cookies], "; ")}\r\n" }
+    let r = http.call(method, path, "Host: ${djugular.Configuration.a_host()}\r\n$cookies$headers", body)
+    for line in r.headers.split("\r\n") {
+        if !std.text.lower(line).starts_with("set-cookie:") { continue }
+        let pair = line[11..line.len()].clone().split(";")[0].trim()
+        let at = pair.find("=") ?? continue
+        c.keep(pair[0..at].clone(), if line.contains("Max-Age=0") { "" } else { pair[at + 1..pair.len()].clone() })
+    }
+    r
+}
+
+/// A form as a browser sends it.
+priv fn encoded(data: [(str, str)]) -> str { std.text.join(["${percent(d.0)}=${percent(d.1)}" for d in data], "&") }
+priv fn percent(text: str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' { out.push(std.text.from_scalar(b.to_u32())); continue }
+        let (high, low) = ((b / 16).to_u64(), (b % 16).to_u64())
+        out.push("%${hex[high..high + 1]}${hex[low..low + 1]}")
+    }
+    out
+}

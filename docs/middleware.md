@@ -1,10 +1,7 @@
 # Middleware
 
 > [!WARNING]
-> `djugular.Middleware()` checks `allowed_hosts`, serves static files with `debug` on, adds a missing slash to an address, shows pages for errors, and sends the first three [security headers](#security-headers). Writing your own works, and so does [giving every template a value](#give-every-template-a-value). The rest isn't built.
-
-> [!CAUTION]
-> CSRF protection isn't built, so any other site can send forms to yours. Don't put a form that changes something where people can reach it.
+> `djugular.Middleware()` checks `allowed_hosts`, serves static files with `debug` on, adds a missing slash to an address, checks [CSRF tokens](#csrf), shows pages for errors, and sends the first three [security headers](#security-headers). Writing your own works, and so does [giving every template a value](#give-every-template-a-value). The rest isn't built.
 
 `djugular.Middleware()` is Django's standard middleware in Django's order: security, sessions, common, CSRF, authentication, messages and clickjacking. Put it in `main`, after your URLs, and you have all of it. Its options are in [settings](project.md#settings).
 
@@ -86,7 +83,13 @@ It works as in Django. Put `csrf_input` in every form that posts to your site:
 
 A `POST`, `PUT`, `PATCH` or `DELETE` without the right token is a 403. From JavaScript, send the token in an `X-CSRFToken` header. It's `{{ csrf_token }}` in a template. [Inertia](inertia.md#forms) sends it by itself.
 
-For something like a webhook, which can't send a token, name the path in `csrf_exempt` in the settings, and check the sender another way.
+The token is worked out only when a template uses it. That's also when the page gets its cookie, so your other pages can still be cached.
+
+For something like a webhook, which can't send a token, name the path in `csrf_exempt` in the settings, and check the sender another way. A `*` at the end is everything under it, such as `/hooks/*`.
+
+A form has to come from your own site, by the name in the `Host` header. If another of your sites posts to this one, list it in `csrf_trusted_origins`, such as `https://office.example.com`.
+
+Behind a server that handles HTTPS, have it send `X-Forwarded-Proto`, as Caddy does by itself. Then djugular marks the cookie `Secure`, and refuses a form from the `http://` version of your site.
 
 ## Let other sites in
 

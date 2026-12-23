@@ -1,0 +1,211 @@
+namespace intake
+
+@derive(Eq, Show, hemorm.Choices)
+pub enum Missing { Unexplained, StillMissing }
+
+@derive(hemorm.Model)
+@hemorm.Model(display: "name")
+pub struct Cabin { id: i64 = 0, @hemorm.Model(max_length: 50, unique: true, label: "Cabin name", help_text: "Painted over the door.") name: str, @hemorm.Model(kind: .Slug) sign: str = "" }
+
+/// The same form as the one in cases/html.json.
+@derive(Form)
+pub struct Waiver {
+    @Form(max_length: 100) name: str
+    nickname: Option<str>
+    @Form(kind: .Email, help_text: "We'll only write to them <once>.") next_of_kin: str
+    @Form(kind: .Url, label: "Web <site>") site: Option<str>
+    @Form(kind: .Slug, min_length: 3, max_length: 9) code: str
+    @Form(widget: .Textarea, max_length: 500) last_words: str
+    @Form(widget: .Password) secret: str
+    @Form(widget: .Hidden) token: str
+    @Form(min: 13, max: 99) age: i64
+    weight: Option<f64>
+    can_swim: bool = false
+    status: Missing
+    @Form(widget: .Radio) mood: Missing
+    seen: Option<Missing>
+    cabin: hemorm.ForeignKey<Cabin>
+}
+
+fn cabins() -> Vec<Cabin> { [Cabin { id: 1, name: "Heron" }, Cabin { id: 2, name: "Otter & <Pike>" }] }
+
+fn saved(file: str) -> std.json.Value needs { std.sys.Fs } {
+    let v: Option<std.json.Value> = try std.json.Value.parse(std.sys.Fs.read_text("src/intake/cases/$file") ?? "")
+    v ?? std.json.Value.Null
+}
+fn part(v: std.json.Value, name: str) -> std.json.Value { v.get(name) ?? std.json.Value.Null }
+fn words_at(v: std.json.Value, name: str) -> str { part(v, name).as_str() ?? "" }
+fn pairs(v: std.json.Value) -> Vec<(str, str)> { if v is .Object { keys, values } { [(keys[i].clone(), values[i].as_str() ?? "") for i in 0..keys.len()] } else { [] } }
+
+/// HTML without the spaces that don't matter.
+fn squashed(html: str) -> str {
+    let out = ""
+    let space = false
+    for c in html.chars() {
+        if c == ' ' || c == '\n' { space = true; continue }
+        if space && c != '<' && !out.ends_with(">") && !out.is_empty() { out.push(" ") }
+        space = false
+        out.push(std.text.from_scalar(c))
+    }
+    out
+}
+
+fn compare(what: str, form: Bound<Waiver>, want: std.json.Value) -> Vec<str> {
+    let wrong: Vec<str> = []
+    let v = templatelet.Context.to_value(form)
+    let (a, b) = (squashed(v.to_text()), squashed(words_at(want, "form")))
+    if a != b { wrong.push("$what\n$a\n$b") }
+    let (a, b) = (squashed(v.get("errors").to_text()), squashed(words_at(want, "errors")))
+    if a != b { wrong.push("$what errors\n$a\n$b") }
+    if v.get("non_field_errors").to_text() != words_at(want, "non_field_errors") { wrong.push("$what non_field_errors") }
+    let fields = part(want, "fields")
+    if fields is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let own = v.get(keys[i])
+            let (a, b) = (squashed(own.to_text()), squashed(words_at(part(fields, keys[i]), "widget")))
+            if a != b { wrong.push("$what ${keys[i]}\n$a\n$b") }
+            for x in ["label_tag", "label", "help_text", "errors", "id_for_label"] {
+                let (a, b) = (own.get(x).to_text(), words_at(part(fields, keys[i]), x))
+                if a != b { wrong.push("$what ${keys[i]}.$x\n$a\n$b") }
+            }
+        }
+    }
+    wrong
+}
+
+test "the same HTML as Django" {
+    provide { std.sys.Host } {
+        let all = saved("html.json")
+        let cases = part(all, "cases")
+        let blank = Waiver.blank()
+        blank.choices("cabin", cabins())
+        let filled = Waiver.initial(Waiver { name: "Robin \"R\"", nickname: .None, next_of_kin: "kin@example.com", site: .None, code: "abc", last_words: "Tell <them>", secret: "hush", token: "t0k", age: 17, weight: .Some(61.5), can_swim: true, status: .StillMissing, mood: .Unexplained, seen: .None, cabin: hemorm.key(1) })
+        filled.choices("cabin", cabins())
+        let good = Waiver.bind(pairs(part(all, "good")))
+        good.choices("cabin", cabins())
+        assert good.clean() is .Some(w) && w.name == "Robin" && w.status == .StillMissing && w.cabin.id == 2 && w.can_swim && w.weight == .Some(61.5) && w.nickname is .None && w.seen is .None && w.secret == "hush"
+        let bad = Waiver.bind(pairs(part(all, "bad")))
+        bad.choices("cabin", cabins())
+        assert bad.clean() is .None
+        let empty = Waiver.bind([])
+        empty.choices("cabin", cabins())
+        assert empty.clean() is .None
+        let odd = Waiver.bind(pairs(part(all, "good")))
+        odd.choices("cabin", cabins())
+        odd.add_error("", "You can't <leave>.")
+        odd.add_error("name", "That's not your name.")
+        let wrong: Vec<str> = []
+        for (name, form) in [("blank", blank), ("initial", filled), ("good", good), ("bad", bad), ("empty", empty), ("odd", odd)] { for w in compare(name, form, part(cases, name)) { wrong.push(w.clone()) } }
+        assert std.text.join(wrong, "\n\n") == ""
+    }
+}
+
+/// Where we don't agree with Django, and why.
+fn on_purpose(value: str) -> str {
+    match value {
+        "१२" | "1_000" | "1_0" => "Python reads other scripts' digits, and underscores"
+        "http://example.com:65536" => "there's no such port"
+        "9223372036854775808" => "it doesn't fit in the field"
+        _ => ""
+    }
+}
+
+test "the same judgement as Django" {
+    provide { std.sys.Host } {
+        let all = saved("checks.json")
+        let wrong: Vec<str> = []
+        let seen: u64 = 0
+        for (list, kind, form_kind) in [("email", "str", "Email"), ("url", "str", "Url"), ("slug", "str", "Slug"), ("i64", "i64", "Plain"), ("f64", "f64", "Plain")] {
+            let f = Field { name: "x", options: Options { kind: form_kind.clone() }, kind: kind.clone(), required: true }
+            if part(all, list) is .List { items: cases } {
+                for n in 0..cases.len() {
+                    let c = cases[n].clone()
+                    if c is .List { items: three } {
+                        let (value, message, clean) = (three[0].as_str() ?? "", three[1].as_str() ?? "", three[2].as_str() ?? "")
+                        seen += 1
+                        let (text, why) = f.checked(value)
+                        let got = if why.is_empty() { "" } else { why[0].clone() }
+                        if !on_purpose(value).is_empty() { continue }
+                        if got != message { wrong.push("$list ${std.text.show(value)}: \"$got\", not \"$message\"") }
+                        if got.is_empty() && message.is_empty() && text != clean { wrong.push("$list $value became $text, not $clean") }
+                    }
+                }
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+        assert seen == 224
+    }
+}
+
+@derive(Form)
+pub struct CabinForm { name: str, sign: str }
+
+fn model_form() needs { hemorm.Db } fails { hemorm.Error } {
+    hemorm.create_tables([Cabin.model()])?
+    let heron = Cabin.objects().create(Cabin { name: "Heron" })?
+    let blank = CabinForm.blank().model(Cabin.model())
+    let html = blank.html()
+    assert html.contains("Cabin name:</label>") && html.contains("Painted over the door.") && html.contains("maxlength=\"50\"")
+    let twice = CabinForm.bind([("name", " Heron "), ("sign", "a-b")]).model(Cabin.model())
+    assert twice.clean_unique()? is .None && twice.errors() == [("name", "Cabin with this Cabin name already exists.")]
+    // It isn't its own twin.
+    let same = CabinForm.bind([("name", "Heron"), ("sign", "a-b")]).row(heron)
+    assert same.clean_unique()? is .Some(c) && c.name == "Heron"
+    let slug = CabinForm.bind([("name", "Otter"), ("sign", "a b")]).model(Cabin.model())
+    assert slug.clean() is .None && slug.errors()[0].0 == "sign"
+    let own = CabinForm.bind([("name", "Otter"), ("sign", "ab")]).model(Cabin.model())
+    let none = own.clean_with(|data, mut errors| {
+        if data.name == "Otter" && Cabin.objects().count()? == 1 { errors.add("", "One is enough.") }
+    })?
+    assert none is .None && own.errors() == [("", "One is enough.")]
+    assert hemorm.label(heron) == "Heron"
+}
+test "a form for a model" { provide { hemorm.Memory } { model_form()? } }
+
+@derive(hemorm.Model)
+@hemorm.Model(unique_together: "cabin,night")
+pub struct NightWatch { id: i64 = 0, @hemorm.Model(on_delete: .Cascade) cabin: hemorm.ForeignKey<Cabin>, night: i64 }
+@derive(Form)
+pub struct WatchForm { cabin: hemorm.ForeignKey<Cabin>, @Form(min: -5) night: i64 = 3, @Form(widget: .Date) until: std.time.Timestamp = std.time.Timestamp { ns: 329702400000000000 }, at: std.time.Timestamp = std.time.Timestamp { ns: 329702405000000000 } }
+
+fn sets_and_menus() needs { hemorm.Db } fails { hemorm.Error } {
+    hemorm.create_tables([Cabin.model(), NightWatch.model()])?
+    let heron = Cabin.objects().create(Cabin { name: "Heron" })?
+    let _ = NightWatch.objects().create(NightWatch { cabin: heron.key(), night: 1 })?
+    let sent = [("cabin", "1"), ("night", "1"), ("until", "1980-06-13"), ("at", "1980-06-13T00:00")]
+    let f = WatchForm.bind(sent.to_vec()).model(NightWatch.model())
+    f.choices("cabin", Cabin.objects().all()?)
+    assert f.clean_unique()? is .None && f.errors() == [("", "Night watch with this Cabin and Night already exists.")]
+    let g = WatchForm.bind([("cabin", "1"), ("night", "-6"), ("until", "Friday"), ("at", "")]).model(NightWatch.model())
+    assert g.clean() is .None
+    assert [e.1.clone() for e in g.errors()] == ["Select a valid choice. That choice is not one of the available choices.", "Ensure this value is greater than or equal to -5.", "Enter a valid date/time.", "This field is required."]
+    let html = WatchForm.blank().html()
+    assert html.contains("name=\"night\" value=\"3\"") && html.contains("type=\"date\" name=\"until\" value=\"1980-06-13\"") && html.contains("type=\"datetime-local\" name=\"at\" value=\"1980-06-13T00:00:05\"")
+}
+test "sets that are unique, menus of rows, and dates" { provide { hemorm.Memory } { sets_and_menus()? } }
+
+@derive(templatelet.Context)
+struct Shown { form: Bound<Waiver> }
+
+test "a form in a template" {
+    provide { templatelet.Memory([("a.html", "{{ form.name.label }} {% if form.name.errors %}{{ form.name.errors }}{% endif %}{% for f in form.hidden_fields %}{{ f }}{% endfor %}{% for f in form %}{{ f.name }} {% endfor %}{{ form.name.value }}{% if form.errors %} wrong{% endif %}")]) } {
+        let f = Waiver.bind([("name", "<b>"), ("name", "<i>")])
+        assert templatelet.render("a.html", Shown { form: f.clone() })? == "Name <input type=\"hidden\" name=\"token\" id=\"id_token\">name nickname next_of_kin site code last_words secret token age weight can_swim status mood seen cabin &lt;i&gt;"
+        let _ = f.clean()
+        assert templatelet.render("a.html", Shown { form: f })?.ends_with(" wrong")
+    }
+}
+
+/// Needs a PostgreSQL with nothing in it worth keeping, as hemorm's tests do.
+test "forms for a model on PostgreSQL" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("HEMORM_TEST_POSTGRES") ?? ""
+        if url.is_empty() { return }
+        provide { hemorm.Postgres(url) } {
+            for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? }
+            model_form()?
+            for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? }
+            sets_and_menus()?
+        }
+    }
+}

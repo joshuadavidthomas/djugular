@@ -10,11 +10,13 @@ templatelet has [512 cases as JSON](../src/templatelet/cases/README.md), and `bl
 - **198 from [Django's own template tests](raw/2026-12-23-django-template-suite-cases.md),** for the 12 filters that come from Django, rewritten in Jinja. One differs on purpose.
 - **102 that an agent wrote,** and ran through Jinja 3.1.6.
 
+intake has [two more files](../src/intake/cases/README.md), made by running Django 6.1.4's forms outside the project: the HTML of one form in six states, and Django's answer to 224 values.
+
 ## After the move to Jinja
 
 Templates [are Jinja now](sources/2026-12-23-josh-jinja.md), so most of the 1,399 cases saved before tested a language djugular doesn't have. They're gone, along with the ones from [Django Rusty Templates (Agentic)](other-ports.md#django-rusty-templates-agentic). [MiniJinja's](raw/2026-12-23-jinja-and-minijinja.md#tests) took their place, as [Josh agreed](sources/2026-12-23-josh-template-api.md). They're Apache-2.0, and [the license](../src/templatelet/cases/LICENSE-minijinja) is beside them.
 
-Testing against real Django still holds for the ORM, migrations and forms.
+Testing against real Django still holds for the ORM and migrations, which don't have saved cases yet.
 
 ## How it works
 

@@ -10,6 +10,13 @@ pub service Configuration {
     fn static_url() -> str
     fn static_dirs() -> Vec<str>
     fn frame_options() -> str
+    fn csrf_exempt(path: str) -> bool
+    /// Whether a page at `origin`, in small letters, may post to this site.
+    fn csrf_trusts(origin: str) -> bool
+    /// 32 letters and numbers that nobody can guess.
+    fn new_secret() -> str
+    /// A name the site answers to.
+    fn a_host() -> str
     /// Every app's models, in order.
     fn models() -> Vec<hemorm.ModelInfo>
     /// What bloodline needs to know about each app.
@@ -27,13 +34,17 @@ pub service Configuration {
     fn run_test(name: str, value: templatelet.Value, args: templatelet.Args) -> bool
 }
 
-pub layer Config(move settings: Settings): Configuration {
+pub layer Config(move settings: Settings): Configuration needs { std.sys.Random } {
     fn debug() -> bool { settings.debug }
     fn allows(host: str) -> bool { host_allowed(host, settings.allowed_hosts, settings.debug) }
     fn static_file(path: str) -> str { static_address(settings.static_url, path) }
     fn static_url() -> str { settings.static_url.clone() }
     fn static_dirs() -> Vec<str> { settings.static_dirs.clone() }
     fn frame_options() -> str { settings.x_frame_options.clone() }
+    fn csrf_exempt(path: str) -> bool { path_listed(path, settings.csrf_exempt) }
+    fn csrf_trusts(origin: str) -> bool { origin_listed(origin, settings.csrf_trusted_origins) }
+    fn new_secret() -> str { random_secret() }
+    fn a_host() -> str { first_host(settings.allowed_hosts) }
     fn models() -> Vec<hemorm.ModelInfo> { all_models(settings.apps) }
     fn migrations() -> Vec<bloodline.App> { [bloodline.App { name: a.name.clone(), folder: a.folder.clone(), models: a.models.clone(), migrations: a.migrations.clone() } for a in settings.apps] }
     fn url(name: str, args: templatelet.Args) -> str fails { NoAddress } { address(settings.urls.endpoints, name, args)? }
@@ -65,6 +76,11 @@ pub layer Config.Default: Configuration {
     fn static_url() -> str { "/static/" }
     fn static_dirs() -> Vec<str> { [] }
     fn frame_options() -> str { "DENY" }
+    fn csrf_exempt(_path: str) -> bool { false }
+    fn csrf_trusts(_origin: str) -> bool { false }
+    // Always the same, because only tests use this layer.
+    fn new_secret() -> str { "abcdefghijklmnopqrstuvwxyz012345" }
+    fn a_host() -> str { "localhost" }
     fn models() -> Vec<hemorm.ModelInfo> { [] }
     fn migrations() -> Vec<bloodline.App> { [] }
     fn url(name: str, args: templatelet.Args) -> str fails { NoAddress } { address([], name, args)? }
@@ -124,4 +140,25 @@ priv fn host_allowed(host: str, allowed: [str], debug: bool) -> bool {
         if one.starts_with(".") && (name.ends_with(one) || name == one[1..one.len()]) { return true }
     }
     false
+}
+
+priv fn path_listed(path: str, listed: [str]) -> bool {
+    for one in listed { if one == path || (one.ends_with("*") && path.starts_with(one[0..one.len() - 1])) { return true } }
+    false
+}
+
+priv fn origin_listed(origin: str, listed: [str]) -> bool {
+    for one in listed {
+        let own = std.text.lower(one.strip_suffix("/") ?? one.clone())
+        if own == origin { return true }
+        // `https://*.example.com` is every name that ends in `.example.com`.
+        let star = own.find("://*.") ?? continue
+        if origin.starts_with(own[0..star + 3]) && origin.ends_with(own[star + 4..own.len()]) && !origin[star + 3..origin.len()].contains("/") { return true }
+    }
+    false
+}
+
+priv fn first_host(allowed: [str]) -> str {
+    for a in allowed { if a != "*" { return a.strip_prefix(".") ?? a.clone() } }
+    "localhost"
 }

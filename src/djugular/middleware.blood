@@ -1,35 +1,42 @@
 namespace djugular
 
 /// Django's standard middleware. What's built: allowed hosts, static files while `debug` is on, a slash at the end of
-/// an address that needs one, pages for errors, and security headers.
+/// an address that needs one, CSRF, pages for errors, and security headers.
 pub layer Middleware(): http.App needs { http.App, templatelet.Templates, Configuration, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
-    fn handle(mut req: http.Request) -> http.Response { secured(answered(mut req)) }
+    fn handle(mut req: http.Request) -> http.Response {
+        // What an error page might ask about. The form isn't in it.
+        let seen = Incoming { method: req.method(), path: decoded_path(req), headers: header_lines(req) }
+        let r = answered(mut req, seen)
+        secured(completed(move seen, move r))
+    }
 }
 
-priv fn answered(mut req: http.Request) -> http.Response needs { http.App, templatelet.Templates, Configuration, std.sys.Fs } {
-    let method = http.method_name(req.method())
-    let path = decoded_path(req)
+/// The last step outside of a view: errors become pages.
+priv fn completed(move seen: Incoming, move r: http.Response) -> http.Response needs { templatelet.Templates, Configuration } { provide { Request.Of(seen) } { finish(r) } }
+
+priv fn answered(mut req: http.Request, seen: Incoming) -> http.Response needs { http.App, Configuration, std.sys.Fs } {
     let host = req.header("Host") ?? ""
-    if !Configuration.allows(host) { return error_page(400, "The site doesn't answer to \"$host\". Add it to `allowed_hosts`.", method, path) }
-    if static_reply(req, path) is .Some(r) { return r }
+    if !Configuration.allows(host) { return unfinished(400, "The site doesn't answer to \"$host\". Add it to `allowed_hosts`.") }
+    if static_reply(req, seen.path) is .Some(r) { return r }
 
     // `handle` takes the request, so this has to be found out first.
     let unmatched = http.unmatched_response(req)
     let raw = raw_path(req)
     let query = std.text.from_utf8_lossy(req.query().to_vec())
+    if unmatched is .None { if csrf_problem(if req.method() is .Get | .Head { seen.clone() } else { read_request(req) }) is .Some(why) { return unfinished(403, why) } }
     let r = http.App.handle(mut req)
-    let .Some(missed) = unmatched else { return finished(r, method, path) }
+    let .Some(missed) = unmatched else { return r }
     // Something nearer the views answered.
-    if r.status != missed.status || r.content_type != missed.content_type { return finished(r, method, path) }
+    if r.status != missed.status || r.content_type != missed.content_type { return r }
     if missed.status == 405 { return r }
-    if (method == "GET" || method == "HEAD") && !raw.ends_with("/") && Configuration.knows("$path/") {
+    if seen.method is .Get | .Head && !raw.ends_with("/") && Configuration.knows("${seen.path}/") {
         // Two slashes at the start would be another site.
         let start = raw
         while start.starts_with("//") { start = start[1..start.len()].clone() }
         return http.Response.status(301).with_header("Location", if query.is_empty() { "$start/" } else { "$start/?$query" })
     }
-    error_page(404, "", method, path)
+    unfinished(404, "")
 }
 
 priv const BIGGEST_FILE: u64 = 64_000_000

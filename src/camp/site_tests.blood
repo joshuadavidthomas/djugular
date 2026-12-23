@@ -115,3 +115,25 @@ test "a link to a view from Blood" {
     assert Incidents.Url { prefix: "/camp" }.index() == "/camp/"
     assert Incidents.Url {}.index() == "/"
 }
+
+test "filing an incident" {
+    provide { djugular.Host, djugular.Config(settings(false)), hemorm.Memory, templatelet.Dir("src/camp/templates"), Urls, Site.App, djugular.Middleware() } {
+        djugular.testing.run_migrations()?
+        let client = djugular.testing.client()
+        let page = std.text.from_utf8_lossy(client.get("/camp/incidents/new/").body.as_bytes().to_vec())
+        assert page.contains("name=\"csrfmiddlewaretoken\"") && page.contains("maxlength=\"200\"") && page.contains(">Morgan</option>")
+        let robin = Counselor.objects().filter { c => c.name.eq("Robin") }.get()?
+
+        let wrong = client.post("/camp/incidents/new/", [("title", ""), ("report", "<b>Wet</b> footprints."), ("reporter", "99")])
+        let html = std.text.from_utf8_lossy(wrong.body.as_bytes().to_vec())
+        assert wrong.status == 200 && html.contains("This field is required.") && html.contains("Select a valid choice.") && html.contains("&lt;b&gt;Wet&lt;/b&gt; footprints.")
+        assert Incident.objects().count()? == 3
+
+        let filed = client.post("/camp/incidents/new/", [("title", "Footprints"), ("report", "They stop."), ("reporter", "${robin.id}")])
+        assert filed.status == 302 && filed.header("Location") == .Some("/camp/incidents/4/")
+        assert client.get("/camp/incidents/4/").status == 200 && Incident.objects().filter { i => i.reporter.eq(robin.key()) }.count()? == 2
+
+        // From another site, there's no token.
+        assert http.call(.Post, "/camp/incidents/new/", "Host: localhost\r\n", "").status == 403
+    }
+}

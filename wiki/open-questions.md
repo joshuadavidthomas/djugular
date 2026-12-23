@@ -12,7 +12,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **What the first version holds,** besides leaving out the admin. → [Roadmap](roadmap.md#open)
 - **Which Django:** the version to follow. Proposed: 6.1.4 now, 6.2 LTS in April 2027. → [What djugular is](what-djugular-is.md#open)
 - **Why Blood:** what made it the choice. → [What djugular is](what-djugular-is.md#open)
-- **What follows bloodline:** intake, users or Inertia. → [Roadmap](roadmap.md#open)
+- **What follows intake:** users or Inertia. → [Roadmap](roadmap.md#open)
 - **Which Blood version to pin,** and how often to move. → [Blood](blood.md#open)
 
 ## Packages
@@ -64,6 +64,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **Uploads through Inertia,** which wait for multipart in Blood's `http`. → [Inertia](parts/inertia.md#open)
 - **Names in TypeScript.** Proposed: the same as in Blood. → [Inertia](parts/inertia.md#open)
 - **Formsets:** only for the admin, or for everyone. → [intake](parts/intake.md#open)
+- **Many-to-many fields in a form:** the docs have no widget for one. → [intake](parts/intake.md#open)
 - **An admin without functions:** whether it's enough, now that a rule can limit rows by who is asking. → [morgue](parts/morgue.md#open)
 - **The admin's templates and CSS:** reuse Django's or not. → [morgue](parts/morgue.md#open)
 - **How vitals hears about a query,** and whether Blood can say which line ran it. → [vitals](parts/vitals.md#open)

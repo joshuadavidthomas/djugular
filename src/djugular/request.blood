@@ -75,21 +75,31 @@ pub service Request {
     fn incoming() -> Incoming
     /// Notes that the answer depends on htmx, and says whether it was noted before.
     fn varies(yes: bool) -> bool
+    /// The CSRF secret that this page used, if it did. Notes a new one if it's given one.
+    fn csrf(secret: str) -> str
 }
 
 // Blood builds a layer only when its setup is plain function calls.
-priv fn new_note() -> std.sync.Shared<std.sync.Mutex<bool>> { std.sync.Shared.new_mutex(false) }
-priv fn drop_note(move note: std.sync.Shared<std.sync.Mutex<bool>>) { std.sync.Shared.release_mutex(move note) }
-priv fn noted(note: std.sync.Shared<std.sync.Mutex<bool>>, yes: bool) -> bool {
-    std.sync.Shared.with_mutex(note) { mut seen =>
-        let before = seen
-        if yes { seen = true }
+priv fn new_note() -> std.sync.Shared<std.sync.Mutex<Note>> { std.sync.Shared.new_mutex(Note {}) }
+priv fn drop_note(move note: std.sync.Shared<std.sync.Mutex<Note>>) { std.sync.Shared.release_mutex(move note) }
+priv fn noted(note: std.sync.Shared<std.sync.Mutex<Note>>, yes: bool) -> bool {
+    std.sync.Shared.with_mutex(note) { mut n =>
+        let before = n.htmx
+        if yes { n.htmx = true }
         before
     }
 }
+priv fn noted_secret(note: std.sync.Shared<std.sync.Mutex<Note>>, secret: str) -> str {
+    std.sync.Shared.with_mutex(note) { mut n =>
+        if !secret.is_empty() { n.secret = secret.clone() }
+        n.secret.clone()
+    }
+}
+/// What the answer turned out to depend on.
+struct Note { htmx: bool = false, secret: str = "" }
 
 pub layer Request.Of(move r: Incoming): Request {
-    let note: std.sync.Shared<std.sync.Mutex<bool>> = new_note()
+    let note: std.sync.Shared<std.sync.Mutex<Note>> = new_note()
     defer drop_note(move note)
     fn method() -> http.Method { r.method }
     fn path() -> str { r.path.clone() }
@@ -100,6 +110,7 @@ pub layer Request.Of(move r: Incoming): Request {
     fn cookie(name: str) -> Option<str> { http.Cookie.get(named(r.headers, "Cookie") ?? "", name) }
     fn incoming() -> Incoming { r.clone() }
     fn varies(yes: bool) -> bool { noted(note, yes) }
+    fn csrf(secret: str) -> str { noted_secret(note, secret) }
 }
 
 /// A visit to `/`, for code that runs outside of a request.
@@ -113,6 +124,7 @@ pub layer Request.Empty: Request {
     fn cookie(_name: str) -> Option<str> { .None }
     fn incoming() -> Incoming { Incoming {} }
     fn varies(_yes: bool) -> bool { false }
+    fn csrf(secret: str) -> str { secret.clone() }
 }
 
 /// What htmx says about a request.

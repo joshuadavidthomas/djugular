@@ -1,0 +1,147 @@
+namespace intake
+
+// What Django's validators do, without its regular expressions.
+
+/// A letter as Django counts one in a domain name: a to z, or anything from `¡` up.
+priv fn is_domain_letter(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= 0xA1 && c <= 0xFFFF) }
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+/// One part of a domain name: letters, digits and dashes, and no dash at either end.
+priv fn is_domain_part(part: str, least: u64) -> bool {
+    let n = part.char_count()
+    if n < least || n > 63 || part.starts_with("-") || part.ends_with("-") { return false }
+    for c in part.chars() { if !is_domain_letter(c) && !is_digit(c) && c != '-' { return false } }
+    true
+}
+
+/// `example.com`. The last part has no digits, unless it's an encoded one that starts with `xn--`.
+priv fn is_domain(name: str) -> bool {
+    let parts = name.split(".")
+    if parts.len() < 2 { return false }
+    for i in 0..parts.len() - 1 { if !is_domain_part(parts[i], 1) { return false } }
+    let last = parts[parts.len() - 1]
+    if !is_domain_part(last, 2) { return false }
+    if std.text.lower(last).starts_with("xn--") { return last.len() > 4 && last.is_ascii() && !last[4..last.len()].contains("-") }
+    for c in last.chars() { if is_digit(c) { return false } }
+    true
+}
+
+priv fn is_ipv4(text: str) -> bool {
+    let parts = text.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts {
+        if p.is_empty() || p.len() > 3 || (p.len() > 1 && p.starts_with("0")) { return false }
+        for c in p.chars() { if !is_digit(c) { return false } }
+        let n: Option<u8> = try std.num.parse_u8(p)
+        if n is .None { return false }
+    }
+    true
+}
+
+priv fn is_ipv6(text: str) -> bool {
+    if text.contains(":::") { return false }
+    let halves = text.split("::")
+    if halves.len() > 2 { return false }
+    let count: u64 = 0
+    for h in 0..halves.len() {
+        if halves[h].is_empty() { continue }
+        let groups = halves[h].split(":")
+        for g in 0..groups.len() {
+            // The end can be written as an IPv4 address.
+            if h == halves.len() - 1 && g == groups.len() - 1 && groups[g].contains(".") {
+                if !is_ipv4(groups[g]) { return false }
+                count += 2
+                continue
+            }
+            if groups[g].is_empty() || groups[g].len() > 4 { return false }
+            for c in groups[g].chars() { if !is_digit(c) && !(c >= 'a' && c <= 'f') && !(c >= 'A' && c <= 'F') { return false } }
+            count += 1
+        }
+    }
+    if halves.len() == 2 { count < 8 } else { count == 8 }
+}
+
+/// Whether it's `[..]` around an IP address.
+priv fn is_in_brackets(host: str, four: bool) -> bool {
+    if host.len() < 2 || !host.starts_with("[") || !host.ends_with("]") { return false }
+    let inside = host[1..host.len() - 1]
+    is_ipv6(inside) || (four && is_ipv4(inside))
+}
+
+pub fn is_email(text: str) -> bool {
+    if text.char_count() > 320 { return false }
+    let at = text.rfind("@") ?? return false
+    let (user, domain) = (text[0..at].clone(), text[at + 1..text.len()].clone())
+    is_mailbox(user) && (domain == "localhost" || is_domain(domain) || is_in_brackets(domain, true))
+}
+
+priv fn is_mailbox(user: str) -> bool {
+    if user.len() >= 2 && user.starts_with("\"") && user.ends_with("\"") { return is_quoted(user[1..user.len() - 1]) }
+    for part in user.split(".") {
+        if part.is_empty() { return false }
+        for c in part.chars() { if c > 127 || !(std.text.is_ascii_alnum(c.to_u8()) || "-!#$$%&'*+/=?^_`{}|~".contains(std.text.from_scalar(c))) { return false } }
+    }
+    true
+}
+
+/// What can go between quotes, before the `@`.
+priv fn is_quoted(text: str) -> bool {
+    let after = false
+    for c in text.chars() {
+        if c == 0 || c == 10 || c == 13 || c > 127 { return false }
+        if after { after = false; continue }
+        if c == '\\' { after = true; continue }
+        if c == '"' || c == ' ' || c == '\t' { return false }
+    }
+    !after
+}
+
+pub fn is_slug(text: str) -> bool {
+    for c in text.chars() { if c > 127 || !(std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_') { return false } }
+    !text.is_empty()
+}
+
+/// Adds `https://` to an address that was typed without it, as Django does.
+priv fn with_scheme(text: str) -> str {
+    if text.is_empty() || text.contains("://") { return text.clone() }
+    if text.starts_with("//") { return "https:$text" }
+    let end = text.len()
+    for stop in ["/", "?", "#"] { let at = text.find(stop) ?? text.len(); if at < end { end = at } }
+    // `mailto:somebody` has a scheme already.
+    if text[0..end].contains(":") { return text.clone() }
+    "https://$text"
+}
+
+pub fn is_url(text: str) -> bool {
+    if text.char_count() > 2048 { return false }
+    for c in text.chars() { if c <= 32 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 { return false } }
+    let at = text.find("://") ?? return false
+    let scheme = std.text.lower(text[0..at])
+    if scheme != "http" && scheme != "https" && scheme != "ftp" && scheme != "ftps" { return false }
+    let rest = text[at + 3..text.len()]
+    let end = rest.len()
+    for stop in ["/", "?", "#"] { let i = rest.find(stop) ?? rest.len(); if i < end { end = i } }
+    let host = rest[0..end].clone()
+    let host_at: Option<u64> = try host.find("@")
+    if host_at is .Some(i) {
+        // A name, or a name and a password.
+        let who = host[0..i].clone().split(":")
+        if who[0].is_empty() || who.len() > 2 { return false }
+        host = host[i + 1..host.len()].clone()
+        if host.contains("@") { return false }
+    }
+    let colon: Option<u64> = try host.rfind(":")
+    if colon is .Some(i) {
+        if !host.ends_with("]") {
+            let port = host[i + 1..host.len()]
+            if port.is_empty() || port.len() > 5 { return false }
+            for c in port.chars() { if !is_digit(c) { return false } }
+            let n: Option<u16> = try std.num.parse_u16(port)
+            if n is .None { return false }
+            host = host[0..i].clone()
+        }
+    }
+    if host.len() > 253 { return false }
+    let bare = host.strip_suffix(".") ?? host.clone()
+    std.text.lower(host) == "localhost" || is_ipv4(host) || is_in_brackets(host, false) || is_domain(bare)
+}

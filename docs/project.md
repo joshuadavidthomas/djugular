@@ -1,7 +1,7 @@
 # Project
 
 > [!WARNING]
-> What works: `djugular.manage()` with `runserver` and the [migration commands](bloodline.md), an app's `name`, `models`, `migrations`, `folder` and `library`, databases, and the settings `apps`, `urls`, `secret_key`, `debug`, `allowed_hosts`, `static_url`, `static_dirs` and `x_frame_options`. Static files are only served with `debug` on. The rest isn't built. [The example site](../src/camp/main.blood) has a `main` that runs.
+> What works: `djugular.manage()` with `runserver` and the [migration commands](bloodline.md), an app's `name`, `models`, `migrations`, `folder` and `library`, databases, and the settings `apps`, `urls`, `secret_key`, `debug`, `allowed_hosts`, `static_url`, `static_dirs`, `x_frame_options`, `csrf_exempt` and `csrf_trusted_origins`. Static files are only served with `debug` on. The rest isn't built. [The example site](../src/camp/main.blood) has a `main` that runs.
 
 A djugular project is a Blood program. Its `main` says what to use, and hands over to `djugular.manage()`:
 
@@ -75,7 +75,7 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `session_cookie_age` | `1209600` | Two weeks, in seconds |
 | `x_frame_options`, `ssl_redirect`, `hsts_seconds` | `DENY`, `false`, `0` | See [security headers](middleware.md#security-headers) |
 | `csp`, `csp_report_only` | `[]` | See [Content Security Policy](middleware.md#content-security-policy) |
-| `csrf_exempt` | `[]` | Paths that don't need a [CSRF token](middleware.md#csrf) |
+| `csrf_exempt`, `csrf_trusted_origins` | `[]` | Paths that don't need a [CSRF token](middleware.md#csrf), and other sites that may post to yours |
 | `time_zone`, `language`, `languages`, `locale_dirs` | `UTC`, `en`, `["en"]`, `["locale"]` | See [translation](i18n.md) |
 | `internal_ips` | `["127.0.0.1", "::1"]` | Who sees [the debug toolbar](vitals.md) when `debug` is on |
 | `admins`, `from_email` | `[]`, `webmaster@localhost` | Who hears about errors, and who mail comes from |

@@ -1,7 +1,7 @@
 # Testing
 
 > [!WARNING]
-> You can [test a view](#test-a-view) with `djugular.testing.get` and `djugular.testing.post`. For the whole site, use Blood's `http.call`, as [the example site](../src/camp/site_tests.blood) does. `hemorm.Memory`, `create_tables` and `run_migrations` work too. The client, users and specimens aren't built, and neither is what else you can provide.
+> You can [test a view](#test-a-view) with `djugular.testing.get` and `djugular.testing.post`. `hemorm.Memory`, `create_tables` and `run_migrations` work too. So does the client, apart from `login`. Users and specimens aren't built, and neither is what else you can provide.
 
 Tests are Blood tests, run with `blood test`. There's no test database to set up: provide `hemorm.Memory`, and each test has its own.
 
@@ -56,7 +56,7 @@ test "strangers are sent to log in" {
 }
 ```
 
-`client.login(user)` skips the login page. The client sends a CSRF token for you.
+`client.post(path, [("title", "Lights under the lake")])` sends a form, with a CSRF token. `client.login(user)` skips the login page.
 
 For a React, Vue or Svelte page, [`djugular.testing.inertia`](inertia.md#test-it) reads its props.
 
