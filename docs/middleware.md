@@ -85,6 +85,43 @@ A `POST`, `PUT`, `PATCH` or `DELETE` without the right token is a 403. From Java
 
 For something like a webhook, which can't send a token, name the path in `csrf_exempt` in the settings, and check the sender another way.
 
+## Let other sites in
+
+A browser won't let a script on another site read your answers. `djugular.Cors` makes exceptions, which is what django-cors-headers does:
+
+```blood
+fn serve_api() needs { djugular.Host } fails { djugular.Error } {
+    provide {
+        djugular.Config(settings())
+        hemorm.Sqlite("camp.db")
+        templatelet.Dir("templates")
+        Urls
+        Site.App
+        djugular.Middleware()
+        djugular.Cors(djugular.CorsOptions { origins: ["https://parents.example.com"], paths: ["/api/"] })
+    } {
+        djugular.manage()?
+    }
+}
+```
+
+Put it after `djugular.Middleware()`. Name each site in full. `"*"` lets in everybody, but never with cookies: for those, set `credentials: true` and list the sites.
+
 ## Security headers
 
 With no settings at all you get `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`. Turn on `ssl_redirect` and `hsts_seconds` once your site works over HTTPS. `blood run -- check --deploy` tells you what's left.
+
+## Content Security Policy
+
+A policy tells the browser where scripts, styles and images may come from, so one that somebody slips into a page doesn't run. It's off until you write one:
+
+```blood
+fn strict() -> djugular.Settings {
+    djugular.Settings {
+        csp: [("default-src", "'self'"), ("script-src", "'self' 'nonce'"), ("img-src", "'self' https:")]
+        ..settings()
+    }
+}
+```
+
+`'nonce'` allows the scripts you mark with `<script nonce="{{ csp_nonce }}">`, and it's different on every request. Start with `csp_report_only`, which takes the same list and blocks nothing: the browser's console says what it would have stopped.

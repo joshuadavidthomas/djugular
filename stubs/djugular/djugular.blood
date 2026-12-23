@@ -3,7 +3,7 @@ namespace djugular
 pub enum Error { NotFound, PermissionDenied, BadRequest, Answered { response: http.Response }, Broken { message: str } }
 
 // ── Settings ────────────────────────────────────────────────────────────────
-pub struct App { pub name: str, pub models: Vec<hemorm.ModelInfo> = [], pub migrations: Vec<bloodline.Migration> = [], pub admin: Vec<djugular.morgue.ModelAdmin> = [], pub library: Option<templatelet.Library> = .None }
+pub struct App { pub name: str, pub models: Vec<hemorm.ModelInfo> = [], pub migrations: Vec<bloodline.Migration> = [], pub admin: Vec<djugular.morgue.ModelAdmin> = [], pub library: Option<templatelet.Library> = .None, pub schedule: Vec<djugular.drip.Scheduled> = [] }
 pub struct Settings {
     pub apps: Vec<App>, pub urls: http.ApiContract, pub secret_key: str
     pub debug: bool = false, pub allowed_hosts: Vec<str> = []
@@ -12,18 +12,33 @@ pub struct Settings {
     pub login_url: str = "/accounts/login/", pub login_redirect_url: str = "/"
     pub session_cookie_age: u64 = 1209600, pub x_frame_options: str = "DENY", pub ssl_redirect: bool = false, pub hsts_seconds: u64 = 0
     pub time_zone: str = "UTC", pub language: str = "en", pub languages: Vec<str> = ["en"], pub locale_dirs: Vec<str> = ["locale"]
+    pub csp: Vec<(str, str)> = [], pub csp_report_only: Vec<(str, str)> = []
+    pub login_with: Vec<djugular.auth.Provider> = [], pub confirm_email: bool = false, pub admin_second_step: bool = false
     pub csrf_exempt: Vec<str> = [], pub admins: Vec<str> = [], pub internal_ips: Vec<str> = ["127.0.0.1", "::1"], pub from_email: str = "webmaster@localhost"
 }
 pub service Configuration { fn debug() -> bool; fn login_url() -> str }
 pub layer Config(move settings: Settings): Configuration { fn debug() -> bool { settings.debug } fn login_url() -> str { settings.login_url.clone() } }
 pub layer Config.Default: Configuration { fn debug() -> bool { true } fn login_url() -> str { "/accounts/login/" } }
 pub fn env(name: str) -> str needs { std.sys.Env } fails { Error } { std.sys.Env.var(name) ?? fail Error.Broken { message: "$name isn't set" } }
+/// Fills a struct in from the environment and `.env`.
+@deriver(derive_marker, outputs: ["default"])
+pub trait Env { fn count() -> u64 }
+pub fn read_env<T: Env>() -> T needs { std.sys.Env, std.sys.Fs } fails { Error } { let _ = std.sys.Fs.exists(".env") ?? false; fail Error.Broken { message: "${Env.count<T>()} values" } }
+/// A derive for a trait that only says a type has it.
+pub fn derive_marker(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let me = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+    let n = std.meta.u64_lit(mut b, 1)
+    let items: Vec<std.meta.Item> = [std.meta.Item.Impl { trait_def: s.trait_def, self_type: me, fns: [std.meta.ImplFn { name: "count", overflow: .Default, body: n }] }]
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
 /// What a program's `main` needs from the machine.
 pub bundle Host = { std.sys.Host, NoShared, djugular.drip.NoTasks }
 
 // ── Request ─────────────────────────────────────────────────────────────────
 pub struct Incoming { pub method: http.Method = http.Method.Get, pub path: str = "/", pub query: Vec<(str, str)> = [], pub post: Vec<(str, str)> = [], pub session: Option<str> = .None }
 pub fn incoming<T>(r: http.At<T>) -> Incoming { let _ = r.route_id(); Incoming {} }
+pub struct Htmx { pub target: str, pub trigger: str, pub current_url: str, pub boosted: bool }
 pub service Request {
     fn method() -> http.Method
     fn path() -> str
@@ -32,6 +47,7 @@ pub service Request {
     fn post() -> Vec<(str, str)>
     fn header(name: str) -> Option<str>
     fn cookie(name: str) -> Option<str>
+    fn htmx() -> Option<Htmx>
     fn file(name: str) -> Option<djugular.files.Upload>
     fn session_get(key: str) -> Option<str> fails { hemorm.Error }
     fn session_set(key: str, value: str) fails { hemorm.Error }
@@ -44,6 +60,7 @@ pub layer Request.Of(move r: Incoming): Request needs { hemorm.Db } {
     fn post() -> Vec<(str, str)> { r.post.clone() }
     fn header(_name: str) -> Option<str> { .None }
     fn cookie(_name: str) -> Option<str> { .None }
+    fn htmx() -> Option<Htmx> { .None }
     fn file(_name: str) -> Option<djugular.files.Upload> { .None }
     fn session_get(key: str) -> Option<str> fails { hemorm.Error } { let _ = hemorm.Db.run(key)?; if key == "user" { r.session.clone() } else { .None } }
     fn session_set(key: str, value: str) fails { hemorm.Error } { let _ = hemorm.Db.run("$key $value")? }
@@ -56,6 +73,7 @@ pub layer Request.Empty: Request {
     fn post() -> Vec<(str, str)> { [] }
     fn header(_name: str) -> Option<str> { .None }
     fn cookie(_name: str) -> Option<str> { .None }
+    fn htmx() -> Option<Htmx> { .None }
     fn file(_name: str) -> Option<djugular.files.Upload> { .None }
     fn session_get(_key: str) -> Option<str> fails { hemorm.Error } { .None }
     fn session_set(_key: str, _value: str) fails { hemorm.Error } { () }
@@ -89,6 +107,12 @@ pub fn paginate<M: hemorm.Model, F>(q: hemorm.QuerySet<M, F>, per_page: u64) -> 
 pub layer Middleware(): http.App needs { http.App, Configuration, hemorm.Db } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response { http.App.handle(mut req).with_header("X-Frame-Options", if Configuration.debug() { "SAMEORIGIN" } else { "DENY" }) }
+}
+
+pub struct CorsOptions { pub origins: Vec<str>, pub paths: Vec<str> = ["/"], pub credentials: bool = false }
+pub layer Cors(move options: CorsOptions): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { http.App.handle(mut req).with_header("Access-Control-Allow-Origin", options.origins[0]) }
 }
 
 // ── Commands ────────────────────────────────────────────────────────────────
@@ -149,6 +173,10 @@ pub fn create_user(username: str, email: str, password: str) -> User needs { hem
 pub fn authenticate(username: str, password: str) -> Option<User> needs { hemorm.Db } fails { hemorm.Error } { let _ = hemorm.Db.run("$username $password")?; .None }
 pub fn login(u: User) needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { djugular.Request.session_set("user", u.username)? }
 pub fn logout() needs { djugular.Request } fails { hemorm.Error } { djugular.session.flush()? }
+pub struct Provider { pub name: str, pub url: str, pub id: str, pub secret: str }
+pub fn openid(name: str, url: str, id: str, secret: str) -> Provider { Provider { name: name.clone(), url: url.clone(), id: id.clone(), secret: secret.clone() } }
+pub fn github(id: str, secret: str) -> Provider { openid("github", "https://github.com", id, secret) }
+pub fn second_step_required() -> User needs { djugular.Web } fails { djugular.Error, hemorm.Error } { login_required()? }
 /// The login, logout and password pages.
 @derive(http.Api)
 pub service Accounts {
@@ -210,6 +238,27 @@ pub layer Immediate: Queue needs { Runner } { fn push(t: str) -> () fails { djug
 pub fn enqueue<T: std.Json>(task: T) needs { Queue } fails { djugular.Error } { Queue.push(std.json.encode(task))? }
 pub fn read<T: std.Json>(task: str) -> T fails { djugular.Error } { try { std.json.decode<T>(task)? } catch { _ => fail djugular.Error.Broken { message: "task" } } }
 
+pub struct Scheduled { pub name: str, pub when: str, pub task: str }
+pub fn cron<T: std.Json>(name: str, when: str, task: T) -> Scheduled { Scheduled { name: name.clone(), when: when.clone(), task: std.json.encode(task) } }
+
+namespace djugular.api
+@derive(std.Json)
+pub struct Listing<T> { pub count: u64, pub next: Option<str> = .None, pub previous: Option<str> = .None, pub results: Vec<T> }
+@inline
+pub fn listing<M, T>(page: djugular.Page<M>, show: |M| -> T) -> Listing<T> { Listing { count: page.object_list.len(), results: [show(m) for m in page.object_list] } }
+pub fn login_required() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    djugular.auth.user()? ?? fail djugular.Error.Answered { response: http.Response.status(401) }
+}
+pub fn create_token(user: djugular.auth.User, name: str) -> str needs { hemorm.Db, std.sys.Random } fails { hemorm.Error } { let _ = hemorm.Db.run(name)?; user.username.clone() }
+pub fn app() -> djugular.App { djugular.App { name: "api" } }
+
+namespace djugular.flags
+pub service Switches { fn on(flag: str) -> bool fails { hemorm.Error } }
+pub layer Database: Switches needs { hemorm.Db, djugular.Request } { fn on(flag: str) -> bool fails { hemorm.Error } { let _ = djugular.Request.path(); hemorm.Db.run(flag)? > 0 } }
+pub layer On(move names: Vec<str>): Switches { fn on(flag: str) -> bool fails { hemorm.Error } { for n in names { if flag.ends_with(n) { return true } }; false } }
+pub fn is_on<F: hemorm.Choices + std.Show>(flag: F) -> bool needs { Switches } fails { hemorm.Error } { Switches.on("$flag")? }
+pub fn app<F: hemorm.Choices>() -> djugular.App { let _ = hemorm.Choices.count<F>(); djugular.App { name: "flags" } }
+
 namespace djugular.vitals
 /// The debug toolbar. Passes everything through when `debug` is off.
 pub layer Monitor(): http.App needs { http.App, djugular.Configuration } {
@@ -225,6 +274,8 @@ namespace djugular.files
 pub struct Upload { pub name: str, pub content_type: str, pub size: u64 }
 pub service Storage { fn save(folder: str, upload: Upload) -> str fails { djugular.Error }; fn url(path: str) -> str }
 pub layer Dir(dir: str): Storage needs { std.sys.Fs } { fn save(folder: str, upload: Upload) -> str fails { djugular.Error } { "$dir/$folder${upload.name}" } fn url(path: str) -> str { "/media/$path" } }
+pub struct Bucket { pub name: str, pub location: str, pub key: str, pub secret: str, pub endpoint: str = "", pub private: bool = false }
+pub layer S3(move bucket: Bucket): Storage needs { std.sys.Net } { fn save(folder: str, upload: Upload) -> str fails { djugular.Error } { "${bucket.name}/$folder${upload.name}" } fn url(path: str) -> str { "/$path" } }
 pub layer Memory: Storage { fn save(folder: str, upload: Upload) -> str fails { djugular.Error } { "$folder${upload.name}" } fn url(path: str) -> str { "/media/$path" } }
 pub fn save(folder: str, upload: Upload) -> str needs { Storage } fails { djugular.Error } { Storage.save(folder, upload)? }
 

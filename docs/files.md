@@ -47,6 +47,25 @@ With `kind: .Image` or `.File`, the admin shows an upload button. In a template,
 | Provide | Kept in |
 |---|---|
 | `djugular.files.Dir("media")` | A folder |
+| `djugular.files.S3(..)` | Amazon S3, or anything that speaks it, such as Cloudflare R2 |
 | `djugular.files.Memory` | Nowhere, for [tests](testing.md) |
 
 With `debug` on, djugular serves the folder at `/media/`. For your real site, have your web server do it, ideally from another domain.
+
+## Keep them in the cloud
+
+```blood
+fn evidence_room() -> djugular.files.Bucket needs { djugular.Host } fails { djugular.Error } {
+    djugular.files.Bucket {
+        name: "redwater-evidence"
+        location: "us-east-1"
+        key: djugular.env("S3_KEY")?
+        secret: djugular.env("S3_SECRET")?
+        private: true
+    }
+}
+```
+
+Provide `djugular.files.S3(evidence_room()?)` in place of `Dir`. For a service other than Amazon's, set `endpoint` as well.
+
+With `private: true`, `{{ evidence.photo.url }}` is a link that works for an hour, and nobody can open a file without one. Otherwise anybody with the address can.

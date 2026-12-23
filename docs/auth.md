@@ -53,6 +53,39 @@ fn log_out() needs { djugular.Web } fails { hemorm.Error } {
 
 `login` gives the session a new key, and `logout` throws the session away.
 
+## Log in with another site
+
+List the sites in your settings, and the login page gets a button for each:
+
+```blood
+fn with_github() -> djugular.Settings needs { djugular.Host } fails { djugular.Error } {
+    djugular.Settings {
+        login_with: [djugular.auth.github(djugular.env("GITHUB_ID")?, djugular.env("GITHUB_SECRET")?)]
+        ..settings()
+    }
+}
+```
+
+There's `github`, `google`, `gitlab`, `apple` and `microsoft`, and `openid(name, url, id, secret)` for any other that speaks OpenID Connect. Give the site this address to send people back to: `/accounts/github/callback/`.
+
+A newcomer gets an account. Somebody whose address already has one has to log in the old way first and connect the two from their account page. Otherwise, anybody who could claim that address on another site could take the account.
+
+## Confirm an email address
+
+Set `confirm_email: true`, and people who sign up can't log in until they open the link they're sent. It works for three days, and only once. Without it, treat `user.email` as something a stranger typed.
+
+## Ask for a second step
+
+People can add an authenticator app or a passkey from their account page, and get ten recovery codes to print. To insist on it, for one view:
+
+```blood
+fn personnel_files() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    djugular.auth.second_step_required()?
+}
+```
+
+Somebody who hasn't set one up is asked to. Set `admin_second_step: true` to ask it of everyone who opens the admin.
+
 ## Make a user
 
 `blood run -- createsuperuser` makes the first one. In code:

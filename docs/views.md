@@ -152,3 +152,24 @@ The name of the function, `camp`, is the name `{% url %}` uses.
 ## Split into pages
 
 `djugular.paginate(incidents, 20)?` reads `?page=` and fetches that page. In the template it works as Django's `page_obj` does: loop over it, and use `has_next`, `has_previous`, `number` and `paginator.num_pages`.
+
+## Answer htmx
+
+[htmx](https://htmx.org) asks for a piece of a page instead of the whole thing. Mark the piece with Django's `{% partialdef %}`:
+
+```html
+{% partialdef noticeboard inline %}
+<ul>{% for incident in incidents %}<li>{{ incident.title }}</li>{% endfor %}</ul>
+{% endpartialdef %}
+```
+
+Then answer with that piece, by adding `#` and its name:
+
+```blood
+fn noticeboard(page: IndexPage) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let template = if djugular.Request.htmx() is .Some(_) { "camp/index.html#noticeboard" } else { "camp/index.html" }
+    djugular.render(template, page)?
+}
+```
+
+`djugular.Request.htmx()` also says what htmx sent: `target`, `trigger`, `current_url` and `boosted`. djugular adds `Vary: HX-Request` once you ask, so a cache keeps the two apart.

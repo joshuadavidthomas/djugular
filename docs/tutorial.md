@@ -335,12 +335,14 @@ More in [project](project.md).
 ## Run it
 
 ```sh
-export SECRET_KEY=only-for-development
+echo SECRET_KEY=only-for-development > .env
 blood run -- makemigrations
 blood run -- migrate
 blood run -- createsuperuser
 blood run -- runserver
 ```
+
+`.env` is for [settings that stay on your computer](project.md#settings-from-the-environment). Don't commit it.
 
 Log in at <http://localhost:8000/admin/>, then report something at <http://localhost:8000/incidents/new/>.
 

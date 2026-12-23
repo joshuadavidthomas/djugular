@@ -6,18 +6,25 @@
 A djugular project is a Blood program. Its `main` says what to use, and hands over to `djugular.manage()`:
 
 ```blood
+@derive(djugular.Env)
+struct Env {
+    secret_key: str
+    database_url: str = "postgres://localhost/camp"
+    debug: bool = false
+}
+
 pub fn main() needs { djugular.Host } fails { djugular.Error } {
-    let debug = djugular.env("DEBUG") ?? "0"
+    let env: Env = djugular.read_env()?
     let settings = djugular.Settings {
         apps: [djugular.auth.app(), djugular.morgue.app(), app()]
         urls: Site.contract()
-        secret_key: djugular.env("SECRET_KEY")?
-        debug: debug == "1"
+        secret_key: env.secret_key.clone()
+        debug: env.debug
         allowed_hosts: ["example.com"]
     }
     provide {
         djugular.Config(settings)
-        hemorm.Postgres("postgres://localhost/camp")
+        hemorm.Postgres(env.database_url)
         templatelet.Dir("templates")
         Urls
         Site.App
@@ -29,6 +36,27 @@ pub fn main() needs { djugular.Host } fails { djugular.Error } {
 ```
 
 `djugular.Host` is the computer it runs on: files, the network, the clock and random numbers.
+
+## Settings from the environment
+
+Keep passwords, and anything that changes from one computer to the next, out of your code. A struct that derives `djugular.Env` says what your program needs, and `djugular.read_env()?` fills it in. `secret_key` comes from `SECRET_KEY`.
+
+While you work on your site, put them in a file called `.env`, next to `package.blood`:
+
+```sh
+SECRET_KEY=only-for-development
+DEBUG=true
+```
+
+- **The real environment wins** over `.env`, so a server doesn't need the file.
+- **A field without a default is required.** If some are missing or wrong, the program stops before it starts, and lists them all.
+- **Values are never in the error,** only the names, and where each one came from.
+- **Types are checked.** A field can be a `str`, `bool`, `i64`, `u64`, `Option<T>`, or a `Vec<str>` with commas between.
+
+> [!CAUTION]
+> Don't commit `.env`. Add it to `.gitignore`, and commit a `.env.example` with the names and no values.
+
+For only one value, there's `djugular.env("SECRET_KEY")?`. It reads `.env` too.
 
 ## Settings
 
@@ -45,6 +73,7 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `login_url`, `login_redirect_url` | `/accounts/login/`, `/` | |
 | `session_cookie_age` | `1209600` | Two weeks, in seconds |
 | `x_frame_options`, `ssl_redirect`, `hsts_seconds` | `DENY`, `false`, `0` | See [security headers](middleware.md#security-headers) |
+| `csp`, `csp_report_only` | `[]` | See [Content Security Policy](middleware.md#content-security-policy) |
 | `csrf_exempt` | `[]` | Paths that don't need a [CSRF token](middleware.md#csrf) |
 | `time_zone`, `language`, `languages`, `locale_dirs` | `UTC`, `en`, `["en"]`, `["locale"]` | See [translation](i18n.md) |
 | `internal_ips` | `["127.0.0.1", "::1"]` | Who sees [the debug toolbar](vitals.md) when `debug` is on |
@@ -59,7 +88,7 @@ What Django puts in settings as a class name, you provide:
 | `EMAIL_BACKEND` | `djugular.mail.Smtp(..)`, `.Console`, `.Memory` |
 | `CACHES` | `djugular.cache.Memory`, `.Database`, `.Redis(..)` |
 | `TASKS` | `djugular.drip.Database`, `.Immediate` |
-| `STORAGES` | `djugular.files.Dir(..)`, `.Memory` |
+| `STORAGES` | `djugular.files.Dir(..)`, `.S3(..)`, `.Memory` |
 
 If a view needs one and `main` doesn't provide it, the program doesn't compile.
 
@@ -90,7 +119,8 @@ It can also have a `library` of [template filters and tags](templatelet.md#write
 | `check`, `check --deploy` | Looks for mistakes, and for settings that aren't safe in public |
 | `collectstatic` | See [static files](#static-files) |
 | `dumpdata`, `loaddata`, `flush` | Save rows as JSON, load them, or delete them all |
-| `runworker` | Runs [background tasks](drip.md) |
+| `runworker` | Runs [background tasks](drip.md), and queues the ones on a schedule |
+| `flag` | Turns [a feature flag](flags.md) on or off |
 | `clearsessions` | Removes old sessions |
 | `makemessages`, `compilemessages` | See [translation](i18n.md) |
 | `sendtestemail` | Checks that [mail](email.md) works |
@@ -119,7 +149,11 @@ Put CSS, scripts and images in `static/`, and link to them with Django's tag:
 <link rel="stylesheet" href="{% static "camp/style.css" %}">
 ```
 
-With `debug` on, djugular serves them. For your real site, `collectstatic` copies them all to `static_root`, the admin's included, for your web server or CDN to serve.
+With `debug` on, djugular serves them from where they are. For your real site, `collectstatic` copies them all to `static_root`, the admin's included, and djugular serves them from there. You don't need another web server for them.
+
+`collectstatic` also puts a hash of the file in its name, such as `style.55e7cbb9ba48.css`, and makes a compressed copy. `{% static %}` knows the new name. Because a file with that name never changes, browsers are told to keep it for good.
+
+To use a CDN, set `static_url` to its address and have it fetch from your site.
 
 ## Deploy
 
@@ -130,6 +164,6 @@ blood build camp.main -o camp-site
 ./camp-site runserver 8000
 ```
 
-The program is one file, but it reads `templates/` and `migrate` needs the database. Put a server such as Caddy or nginx in front, to handle HTTPS and static files. Blood's own TLS hasn't been audited.
+The program is one file, but it reads `templates/` and `migrate` needs the database. Put a server such as Caddy or nginx in front, to handle HTTPS. Blood's own TLS hasn't been audited.
 
 Unlike Django's, `runserver` is the real server. There's no Gunicorn to add.

@@ -56,3 +56,21 @@ Provide `CampTasks` and a queue in `main`:
 | `djugular.drip.Immediate` | They run right away, while you work on your site and in tests |
 
 Queue a task inside `hemorm.atomic`, and it's queued only if the transaction is saved. A task that fails is tried again, so write each one so that running it twice does no harm.
+
+## Run one on a schedule
+
+Give your app a list of tasks and when to queue them:
+
+```blood
+pub fn app() -> djugular.App {
+    djugular.App {
+        name: "camp"
+        models: [Incident.model()]
+        schedule: [djugular.drip.cron("head_count", "0 21 * * *", Task.BuryTheRest)]
+    }
+}
+```
+
+That's nine every night, in the `time_zone` from your settings. The times are written as cron does: minute, hour, day, month, weekday.
+
+`runworker` queues them. You can run several workers, and each task is still queued once. If none was running at nine, the task is queued once when one starts, however many nights it missed. The admin shows when each last ran, and has a button to run it now.

@@ -11,6 +11,7 @@ New here? Start with [the tutorial](tutorial.md), and bring a flashlight. The ex
 - [Models and queries](hemorm.md), with hemorm
 - [Migrations](bloodline.md), with bloodline
 - [Views](views.md): URLs, requests and responses
+- [JSON APIs](api.md)
 - [Templates](templatelet.md), with templatelet
 - [Forms](intake.md), with intake
 - [Testing](testing.md), and [sample rows](specimens.md), with specimens
@@ -27,6 +28,7 @@ New here? Start with [the tutorial](tutorial.md), and bring a flashlight. The ex
 - [Email](email.md)
 - [Caching](cache.md)
 - [Background tasks](drip.md), with drip
+- [Feature flags](flags.md)
 - [Uploaded files](files.md)
 - [Translation](i18n.md)
 - [Feeds and sitemaps](feeds.md)
