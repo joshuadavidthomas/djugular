@@ -21,14 +21,14 @@ Josh agreed to start here ([source](sources/2026-12-23-josh-port-shape.md)). The
 - [x] Set up the project so `blood test` runs.
 - [ ] Pin Blood's version.
 - [x] Start the tests with [39 saved cases](testing-against-django.md#in-the-framework-today). Josh [agreed to these](sources/2026-12-23-josh-no-python.md), and to no Python in the project.
-- [ ] Save cases [from Django's own template tests](testing-against-django.md#how-much-can-be-saved), by [running Django outside the project](testing-against-django.md#how-it-works).
+- [x] Save cases [from Django's own template tests](testing-against-django.md#in-the-framework-today), by [running Django outside the project](testing-against-django.md#how-it-works).
 - [ ] As each real package is built, check the docs' examples against it and delete [its stub](../stubs/README.md). Done for templatelet.
 - [x] Lexer and parser: text, `{{ }}`, `{% %}`, `{# #}`, and syntax errors with a line number.
 - [x] The [value type](parts/templatelet.md#what-blood-changes), variable lookups, autoescaping and the first few filters.
 - [x] `if`, `for`, `with` and `comment`.
 - [x] `include`, `extends` and `block`, with a file loader.
 - [ ] Keep parsed templates when `debug` is off.
-- [ ] The remaining built-in tags and filters. `url`, `csrf_token` and `csp_nonce_attr` wait for the parts of djugular they need.
+- [ ] The remaining built-in tags and filters, [the ones with the most cases waiting](parts/templatelet.md#in-the-framework-today) first. `url`, `csrf_token` and `csp_nonce_attr` wait for the parts of djugular they need.
 
 ## Later
 

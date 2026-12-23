@@ -28,6 +28,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **When templates compile:** while running, or also into the program. Proposed: while running. → [templatelet](parts/templatelet.md#open)
 - **Python-only filters:** match `stringformat` and `pprint`, or leave them out. Proposed: leave them out. → [templatelet](parts/templatelet.md#open)
 - **Tags that need a service,** such as the database. → [templatelet](parts/templatelet.md#open)
+- **Extending the template you replace,** as people do to the admin's. Proposed: let a loader look past the templates already in use. → [templatelet](parts/templatelet.md#open)
 - **An unloaded relation:** how a template value says it isn't loaded. → [templatelet](parts/templatelet.md#open)
 
 ## hemorm

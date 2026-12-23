@@ -4,7 +4,11 @@ djugular is tested against saved results from real Django, which Josh agreed to 
 
 ## In the framework today
 
-templatelet has [146 cases as JSON](../templatelet/cases/README.md): 39 from [Django Rusty Templates (Agentic)](other-ports.md#django-rusty-templates-agentic), and 107 that an agent [wrote and ran through Django 6.1.4](raw/2026-12-23-templatelet-first-slice.md#results-from-django). `blood test` compares them.
+templatelet has [1,399 cases as JSON](../templatelet/cases/README.md), and `blood test` compares them all:
+
+- **1,244 from [Django's own template tests](raw/2026-12-23-django-template-suite-cases.md).** 393 match, 850 need a tag or filter that isn't built, and one differs on purpose. The test holds the number still waiting, so it fails if something that worked stops working.
+- **39 from [Django Rusty Templates (Agentic)](other-ports.md#django-rusty-templates-agentic).**
+- **116 that an agent wrote** and [ran through Django 6.1.4](raw/2026-12-23-templatelet-first-slice.md#results-from-django).
 
 ## How it works
 
@@ -13,6 +17,8 @@ Each case holds an input and the result real Django gave. Blood's tests read the
 ## How much can be saved
 
 For templates, most of it. An agent ran Django 6.1.4's own template tests and recorded every template render: of 950 distinct ones, **776 (82%) use only plain data**, so they can be saved as JSON. The commonest thing in the other 174 is a date or time (up to 85 of them), which a saved case can write as tagged text. The rest use Python objects made for the test, such as a class whose `__getitem__` raises. ([Measurement, its limits and the script](raw/2026-12-23-django-template-suite-measurement.md))
+
+The [recording](raw/2026-12-23-django-template-suite-cases.md#what-was-saved) that followed kept 1,244 cases, because it also saves direct calls to filters. It has dates and times as tagged text, and leaves out whatever depends on the clock, on chance or on the test project's URLs.
 
 That count is only from `template_tests`. [Django Rusty Templates (Agentic)](raw/2026-12-21-django-rusty-templates-agentic.md#djangos-own-tests) also runs Django's admin, forms and contrib suites, which render templates too, so recording those would give more cases. Nobody has measured how many of them are plain data.
 
