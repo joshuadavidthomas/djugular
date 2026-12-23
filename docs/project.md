@@ -47,6 +47,7 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `x_frame_options`, `ssl_redirect`, `hsts_seconds` | `DENY`, `false`, `0` | See [security headers](middleware.md#security-headers) |
 | `csrf_exempt` | `[]` | Paths that don't need a [CSRF token](middleware.md#csrf) |
 | `time_zone`, `language`, `languages`, `locale_dirs` | `UTC`, `en`, `["en"]`, `["locale"]` | See [translation](i18n.md) |
+| `internal_ips` | `["127.0.0.1", "::1"]` | Who sees [the debug toolbar](vitals.md) when `debug` is on |
 | `admins`, `from_email` | `[]`, `webmaster@localhost` | Who hears about errors, and who mail comes from |
 
 What Django puts in settings as a class name, you provide:

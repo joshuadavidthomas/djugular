@@ -71,6 +71,9 @@ priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let infos: Vec<std.meta.Expr> = []
     let has_id = false
     let columns: Vec<str> = []
+    let sample_fn = std.meta.declared_use(s, "hemorm.sample")?
+    let number = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: .U64 })
+    let samples: Vec<std.meta.FieldInit> = []
     for f in fields {
         if f.name == "id" { has_id = true }
         let name = f.name
@@ -82,6 +85,8 @@ priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         struct_fields.push(std.meta.StructField { name: name.clone(), ty: handle })
         inits.push(std.meta.FieldInit { name: name.clone(), value: quote { $(field_fn)::<$(me), $(inner)>($at) } })
         again.push(std.meta.FieldInit { name: name.clone(), value: quote { $(field_fn)::<$(me), $(inner)>($at) } })
+        // A field with a default keeps it.
+        if f.default is .Required { samples.push(std.meta.FieldInit { name: name.clone(), value: quote { $(sample_fn)::<$(f.ty)>($name, $(std.meta.param(mut b, 0))) } }) }
         entries.push(quote { $(entry_fn)::<$(f.ty)>($name, $(std.meta.param(mut b, 0)).$(f.name)) })
         let options = "${std.meta.attr_int(f.attrs, "max_length", 0)?}"
         infos.push(quote { $(field_info_fn)::<$(f.ty)>($name, $options) })
@@ -101,6 +106,7 @@ priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         method("$target.save", [param_sig("row", me, .Inout)], unit_ty, quote { $(save_fn)::<$(me)>(mut $row)? })
         method("$target.delete", [param_sig("row", me, .Read)], unit_ty, quote { $(delete_fn)::<$(me)>($row)? })
         method("$target.key", [param_sig("row", me, .Read)], key_ty, quote { $(key_fn)::<$(me)>($row.id) })
+        method("$target.specimen", [param_sig("n", number, .Read)], me, quote { $(s.target) { ..$samples } })
         std.meta.Item.Impl { trait_def: context, self_type: me, fns: [
             std.meta.ImplFn { name: "to_value", overflow: .Default, body: quote { $(value_def).Map { entries: [..$entries] } } }
         ] }
@@ -121,6 +127,10 @@ priv fn choices_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     let me = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
     let text_fn = std.meta.declared_use(s, "templatelet.text")?
     let n = std.meta.u64_lit(mut b, 1)
+    let first = match std.meta.def_info(s, s.target).shape {
+        .Enum { variants, .. } => std.meta.enum_unit(mut b, s.target, variants[0].name)
+        _ => fail no("", "derive hemorm.Choices on an enum")
+    }
     let items: Vec<std.meta.Item> = [
         std.meta.Item.Impl { trait_def: s.trait_def, self_type: me, fns: [std.meta.ImplFn { name: "count", overflow: .Default, body: n }] }
         std.meta.Item.Impl { trait_def: std.meta.declared_use(s, "hemorm.Column")?, self_type: me, fns: [
@@ -128,6 +138,7 @@ priv fn choices_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
             std.meta.ImplFn { name: "kind", overflow: .Default, body: quote { "choice" } }
         ] }
         std.meta.Item.Impl { trait_def: std.meta.declared_use(s, "hemorm.FromText")?, self_type: me, fns: [std.meta.ImplFn { name: "from_text", overflow: .Default, body: quote { std.Option.None } }] }
+        std.meta.Item.Impl { trait_def: std.meta.declared_use(s, "hemorm.Sample")?, self_type: me, fns: [std.meta.ImplFn { name: "sample", overflow: .Default, body: first }] }
         std.meta.Item.Impl { trait_def: std.meta.declared_use(s, "templatelet.Context")?, self_type: me, fns: [std.meta.ImplFn { name: "to_value", overflow: .Default, body: quote { $(text_fn)("choice") } }] }
     ]
     std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }

@@ -13,7 +13,8 @@ New here? Start with [the tutorial](tutorial.md), and bring a flashlight. The ex
 - [Views](views.md): URLs, requests and responses
 - [Templates](templatelet.md), with templatelet
 - [Forms](intake.md), with intake
-- [Testing](testing.md)
+- [Testing](testing.md), and [sample rows](specimens.md), with specimens
+- [Debug toolbar](vitals.md), with vitals
 
 **People and security**
 

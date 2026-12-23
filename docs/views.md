@@ -97,7 +97,7 @@ fn explained(id: i64) -> Incident needs { djugular.Web } fails { djugular.Error,
 }
 ```
 
-A `hemorm.Error` that reaches the end of a view is a 500. With `debug` on you get the autopsy, a page with the error and the request that caused it. Otherwise people get your own `500.html`. Add `404.html`, `403.html` and `400.html` for the others.
+A `hemorm.Error` that reaches the end of a view is a 500. With `debug` on you get the autopsy, a page with the error, the request that caused it, and [what the page did before it died](vitals.md#read-it). Otherwise people get your own `500.html`. Add `404.html`, `403.html` and `400.html` for the others.
 
 Your own errors can have answers too:
 

@@ -56,6 +56,16 @@ test "strangers are sent to log in" {
 
 `client.login(user)` skips the login page. The client sends a CSRF token for you.
 
+## Fill the database
+
+When a test needs a row and doesn't care what's in it, use [a specimen](specimens.md):
+
+```blood
+fn an_incident() -> Incident needs { hemorm.Db } fails { hemorm.Error } {
+    djugular.specimens.create(Incident.specimen(1))?
+}
+```
+
 ## Test what a view does elsewhere
 
 Provide something that remembers instead of acting:

@@ -110,6 +110,8 @@ blood run -- runserver
 - **[Users, sessions and permissions](docs/auth.md)**, with login pages.
 - **[morgue](docs/morgue.md)**, the admin: built from your models, and staff only.
 - **[drip](docs/drip.md)**, background tasks: a little at a time, after the response.
+- **[vitals](docs/vitals.md)**, a debug toolbar: check it while the page is alive.
+- **[specimens](docs/specimens.md)**, sample rows for your tests.
 - [Email](docs/email.md), [caching](docs/cache.md), [uploads](docs/files.md), [translation](docs/i18n.md), and [feeds and sitemaps](docs/feeds.md).
 
 Start with [the docs](docs/README.md), or go straight to [coming from Django](docs/README.md#coming-from-django).
