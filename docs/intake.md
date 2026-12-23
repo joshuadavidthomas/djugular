@@ -1,18 +1,18 @@
 # Forms
 
 > [!WARNING]
-> This describes forms as they should be. None of it is built yet.
+> This describes intake as it should be. None of it is built yet.
 
-A form is a struct with the fields a person fills in. djugular shows it, checks what comes back, and gives you the struct when it's right.
+intake is forms. A form is a struct with the fields a person fills in. intake shows it, checks what comes back, and gives you the struct when it's right.
 
 ## Define a form
 
 ```blood
-@derive(forms.Form)
+@derive(intake.Form)
 pub struct ContactForm {
-    @forms.Form(max_length: 100) name: str
-    @forms.Form(kind: .Email, help_text: "We'll only use this to reply.") email: str
-    @forms.Form(widget: .Textarea) message: str
+    @intake.Form(max_length: 100) name: str
+    @intake.Form(kind: .Email, help_text: "We'll only use this to reply.") email: str
+    @intake.Form(widget: .Textarea) message: str
     copy_me: bool = false
 }
 ```
@@ -28,7 +28,7 @@ Every field is required unless its type is `Option<T>` or `bool`.
 | An enum that derives `hemorm.Choices` | Menu |
 | `hemorm.ForeignKey<T>` | Menu, with [the choices you give it](#choose-from-rows) |
 
-Options go in `@forms.Form(..)`: `label`, `help_text`, `min_length`, `max_length`, `min`, `max`, `kind` (`.Email`, `.Url` or `.Slug`) and `widget` (`.Textarea`, `.Password`, `.Hidden`, `.Radio` and so on).
+Options go in `@intake.Form(..)`: `label`, `help_text`, `min_length`, `max_length`, `min`, `max`, `kind` (`.Email`, `.Url` or `.Slug`) and `widget` (`.Textarea`, `.Password`, `.Hidden`, `.Radio` and so on).
 
 ## Show it and check it
 
@@ -44,7 +44,7 @@ pub service Contact {
 }
 
 @derive(templatelet.Context)
-struct ContactPage { form: forms.Bound<ContactForm> }
+struct ContactPage { form: intake.Bound<ContactForm> }
 
 pub layer ContactViews: Contact needs { djugular.Web, djugular.mail.Mailer } {
     fn show() -> http.Response fails { djugular.Error, hemorm.Error } {
@@ -123,7 +123,7 @@ It runs once every field is right on its own. Use `""` as the name for an error 
 Write a struct with the fields people may change, and tell it which model they belong to:
 
 ```blood
-@derive(forms.Form)
+@derive(intake.Form)
 pub struct PostForm {
     title: str
     body: str
@@ -153,7 +153,7 @@ There's no way to ask for every field. When you add `is_featured` to `Post`, nob
 A menu of rows needs the rows:
 
 ```blood
-fn move_form() -> forms.Bound<MoveForm> needs { hemorm.Db } fails { hemorm.Error } {
+fn move_form() -> intake.Bound<MoveForm> needs { hemorm.Db } fails { hemorm.Error } {
     let form = MoveForm.blank()
     form.choices("author", User.objects().filter { u => u.is_active.eq(true) }.all()?)
     form

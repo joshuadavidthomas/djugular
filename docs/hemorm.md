@@ -90,7 +90,7 @@ post.delete()?
 
 `create` gives you the saved row, with its `id`. `ada.key()` is a foreign key to Ada. If you only have an id, use `hemorm.key(id)`.
 
-Saving doesn't check `max_length` and the like. As in Django, that's the job of [a form](forms.md).
+Saving doesn't check `max_length` and the like. As in Django, that's the job of [a form](intake.md).
 
 ```blood
 let tags = Tag.objects().bulk_create([Tag { name: "blood" }, Tag { name: "web" }])?

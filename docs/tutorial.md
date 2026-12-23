@@ -92,15 +92,15 @@ In `forms.blood`:
 ```blood
 namespace camp
 
-@derive(forms.Form)
+@derive(intake.Form)
 pub struct IncidentForm {
     title: str
-    @forms.Form(widget: .Textarea) report: str
+    @intake.Form(widget: .Textarea) report: str
     status: Status
 }
 ```
 
-These are the fields a counselor may change. `reporter` isn't one, so nobody can file a report as somebody else. More in [forms](forms.md).
+These are the fields a counselor may change. `reporter` isn't one, so nobody can file a report as somebody else. More in [forms](intake.md).
 
 ## Write the views
 
@@ -139,7 +139,7 @@ struct IndexPage { incidents: djugular.Page<Incident> }
 struct DetailPage { incident: Incident }
 
 @derive(templatelet.Context)
-struct FormPage { form: forms.Bound<IncidentForm> }
+struct FormPage { form: intake.Bound<IncidentForm> }
 ```
 
 And the views:

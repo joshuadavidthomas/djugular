@@ -12,7 +12,7 @@ New here? Start with [the tutorial](tutorial.md).
 - [Migrations](bloodline.md), with bloodline
 - [Views](views.md): URLs, requests and responses
 - [Templates](templatelet.md), with templatelet
-- [Forms](forms.md)
+- [Forms](intake.md), with intake
 - [Testing](testing.md)
 
 **People and security**
@@ -47,7 +47,7 @@ Most of what you know carries over. This is what looks different, and why.
 | `request.user` | `djugular.auth.user()?` | It can query, so it's a call. |
 | `@login_required` | `djugular.auth.login_required()?` | Blood has no decorators. |
 | `render(request, "post.html", {"post": post})` | `djugular.render("post.html", PostDetail { post })?` | Blood can't look up a field by name while running, so a template's context is a struct. |
-| `class PostForm(ModelForm)` | `@derive(forms.Form) struct PostForm` | |
+| `class PostForm(ModelForm)` | `@derive(intake.Form) struct PostForm` | |
 | `form.is_valid()` and `form.cleaned_data["title"]` | `match form.clean()` and `data.title` | You can't read the data without checking the form. |
 | `admin.site.register(Post, PostAdmin)` | A `djugular.admin.ModelAdmin` in the app's `admin` list | |
 | `settings.py` | A function that returns `djugular.Settings` | |

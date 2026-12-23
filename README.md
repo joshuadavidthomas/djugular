@@ -105,7 +105,7 @@ blood run -- runserver
 - **[hemorm](docs/hemorm.md)**, the ORM: models and queries, checked when you compile.
 - **[bloodline](docs/bloodline.md)**, migrations: change a model, and it writes the migration.
 - **[templatelet](docs/templatelet.md)**, templates: Django's template language.
-- **[Forms](docs/forms.md)**, from a struct, with errors people can fix.
+- **[intake](docs/intake.md)**, forms: made from a struct, with errors people can fix.
 - **[Views](docs/views.md)** and **[middleware](docs/middleware.md)**, on Blood's own HTTP server.
 - **[Users, sessions and permissions](docs/auth.md)**, with login pages.
 - **[The admin](docs/admin.md)**, built from your models.

@@ -48,7 +48,7 @@ pub layer BlogViews: Blog needs { djugular.Web } {
 | `request.method`, `request.path` | `djugular.Request.method()`, `.path()` |
 | `request.GET.get("q")` | `djugular.Request.get("q")` |
 | `request.GET.getlist("tag")` | `djugular.Request.get_all("tag")` |
-| `request.POST` | `djugular.Request.post()`, for [a form](forms.md) |
+| `request.POST` | `djugular.Request.post()`, for [a form](intake.md) |
 | `request.FILES["photo"]` | `djugular.Request.file("photo")`, see [uploaded files](files.md) |
 | `request.headers["Accept"]` | `djugular.Request.header("Accept")` |
 | `request.COOKIES["theme"]` | `djugular.Request.cookie("theme")` |

@@ -45,7 +45,7 @@ fn post_page() -> str needs { templatelet.Templates } fails { templatelet.Error 
 {% for tag in tags %}<a href="/tags/{{ tag|urlencode }}/">{{ tag }}</a>{% endfor %}
 ```
 
-A field can be a `bool`, a number, a `str`, a `std.time.Timestamp`, a [model](hemorm.md), a [form](forms.md), another struct that derives `templatelet.Context`, or a `Vec` or `Option` of any of those. `.None` in Blood is `None` in the template.
+A field can be a `bool`, a number, a `str`, a `std.time.Timestamp`, a [model](hemorm.md), a [form](intake.md), another struct that derives `templatelet.Context`, or a `Vec` or `Option` of any of those. `.None` in Blood is `None` in the template.
 
 A template never runs a query. `{{ post.author.username }}` works when the view loaded the author with [`select_related`](hemorm.md#follow-a-foreign-key), and is an error when it didn't. `{{ post.author_id }}` always works.
 
