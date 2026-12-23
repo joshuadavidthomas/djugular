@@ -2,6 +2,10 @@
 
 An arteries included web framework written in [Blood](https://blood-lang.org).
 
+## Docs first
+
+The [README](README.md) and [docs/](docs/README.md) describe djugular as it should be, and are written before the code. To change the API, change the docs first, then build to match them. They are written for people using djugular, so open questions go in the wiki.
+
 ## Wiki
 
 - **Direction:** read [wiki/what-djugular-is.md](wiki/what-djugular-is.md) before designing or building a part, then the part's page in [wiki/parts/](wiki/parts/README.md) and [wiki/blood.md](wiki/blood.md).
