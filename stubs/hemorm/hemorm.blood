@@ -1,13 +1,26 @@
 namespace hemorm
 
-/// The database.
-pub service Db { fn run(sql: str) -> u64 fails { Error } }
-pub layer Memory: Db { fn run(_sql: str) -> u64 fails { Error } { 0 } }
-pub layer Sqlite(path: str): Db needs { std.sys.Fs } { fn run(_sql: str) -> u64 fails { Error } { path.len() } }
-pub layer Postgres(url: str): Db needs { std.sys.Net } { fn run(_sql: str) -> u64 fails { Error } { url.len() } }
+/// The database. Every query goes through `run`, so a layer around it sees them all.
+pub service Db { fn run(query: Query) -> Answer fails { Error } }
+pub layer Memory: Db { fn run(_query: Query) -> Answer fails { Error } { Answer {} } }
+pub layer Sqlite(path: str): Db needs { std.sys.Fs } { fn run(_query: Query) -> Answer fails { Error } { Answer { rows: path.len() } } }
+pub layer Postgres(url: str): Db needs { std.sys.Net } { fn run(_query: Query) -> Answer fails { Error } { Answer { rows: url.len() } } }
+
+pub struct Query { priv sql: str, pub kind: QueryKind = QueryKind.Select, pub everything: bool = false }
+@derive(Copy, Eq, Show)
+pub enum QueryKind { Select, Insert, Update, Delete }
+pub struct Answer { priv rows: u64 = 0 }
+pub fn ask(sql: str) -> u64 needs { Db } fails { Error } { Db.run(Query { sql: sql.clone() })?.rows }
+pub fn Query.is_for(q: Query, model: ModelInfo) -> bool { q.sql.contains(model.name) }
+pub fn Query.only<M: Model>(mut q: Query, by: Q<M>) { q.sql.push(" AND ${Model.table<M>()}.${by.sql}") }
+pub fn Query.update_instead<M: Model>(mut q: Query, sets: [Set<M>]) { q.kind = QueryKind.Update; q.sql.push("${sets.len}") }
+/// The rows an insert is adding.
+pub fn Query.new_rows<M: Model>(q: Query) -> Vec<M> { let _ = q.sql.len(); [] }
+/// The rows a query is about to touch, as they are now.
+pub fn matching<M: Model>(q: Query) -> Vec<M> needs { Db } fails { Error } { let _ = Db.run(q)?; [] }
 
 @derive(Eq, Show)
-pub enum Error { DoesNotExist, MultipleObjectsReturned, IntegrityError { message: str }, DatabaseError { message: str } }
+pub enum Error { DoesNotExist, MultipleObjectsReturned, IntegrityError { message: str }, DatabaseError { message: str }, Refused { message: str } }
 
 /// One column of `M`, holding a `V`. A position, so it can be copied out of a closure.
 @derive(Copy)
@@ -27,9 +40,9 @@ pub struct ModelAttrs {
     // on a field
     pub max_length: i64 = 0, pub unique: bool = false, pub index: bool = false, pub column: str = "", pub on_delete: OnDelete = OnDelete.DoNothing
     pub kind: Kind = Kind.Plain, pub label: str = "", pub help_text: str = "", pub blank: bool = false, pub editable: bool = true
-    pub auto_now: bool = false, pub auto_now_add: bool = false
+    pub auto_now: bool = false, pub auto_now_add: bool = false, pub include: bool = false
     // on the model
-    pub table: str = "", pub ordering: str = "", pub unique_together: str = "", pub display: str = "", pub plural: str = ""
+    pub table: str = "", pub ordering: str = "", pub unique_together: str = "", pub display: str = "", pub plural: str = "", pub hooks: bool = false
 }
 /// What migrations read.
 @derive(Eq, Show)
@@ -37,12 +50,19 @@ pub struct ModelInfo { pub name: str, pub fields: Vec<FieldInfo> }
 @derive(Eq, Show)
 pub struct FieldInfo { pub name: str, pub kind: str, pub options: str }
 
-@deriver(derive_model, attrs: ModelAttrs, outputs: ["default", "struct {T}.Fields", "fn {T}.fields", "fn {T}.objects", "fn {T}.model", "fn {T}.save", "fn {T}.delete", "fn {T}.key", "fn {T}.specimen", "impl templatelet.Context for {T}"], uses: [Field, QuerySet, ModelInfo, FieldInfo, field, objects, field_info, save, delete, key_of, ForeignKey, templatelet.Context, templatelet.Value, templatelet.entry, Db, sample])
+@deriver(derive_model, attrs: ModelAttrs, outputs: ["default", "struct {T}.Fields", "fn {T}.fields", "fn {T}.objects", "fn {T}.model", "fn {T}.save", "fn {T}.delete", "fn {T}.key", "fn {T}.specimen", "impl templatelet.Context for {T}"], uses: [Field, QuerySet, ModelInfo, FieldInfo, field, objects, field_info, save, delete, key_of, ForeignKey, templatelet.Context, templatelet.Value, templatelet.entry, Db, sample, tidy])
 pub trait Model {
     fn table() -> str
     fn columns() -> str
     fn set_id(mut m: Self, id: i64)
+    fn tidied(mut m: Self)
 }
+/// Changes to a row before it's saved, for a model with `hooks: true`.
+pub trait Hooks { fn before_save(mut row: Self) }
+pub fn tidy<M: Hooks>(mut row: M) { Hooks.before_save(mut row) }
+/// Fields to include in other models.
+@deriver(derive_mixin, attrs: ModelAttrs, outputs: ["default"])
+pub trait Mixin { fn count() -> u64 }
 pub trait Column { fn sql(v: Self) -> str
  fn kind() -> str }
 /// Reads a value typed into a form.
@@ -71,10 +91,10 @@ impl<T> Sample for Option<T> { fn sample(_name: str, _n: u64) -> Self { .None } 
 pub struct ManyToMany<T> { pub owner: i64 = 0, priv loaded: Vec<T> = [] }
 impl<T> templatelet.Context for ManyToMany<T> { fn to_value(c: Self) -> templatelet.Value { .Int { value: c.owner } } }
 impl<T> Column for ManyToMany<T> { fn sql(v: Self) -> str { "${v.owner}" } fn kind() -> str { "many" } }
-pub fn ManyToMany.all<T>(m: ManyToMany<T>) -> Vec<T> needs { Db } fails { Error } { let _ = Db.run("${m.owner}")?; [] }
-pub fn ManyToMany.add<T: Model>(m: ManyToMany<T>, row: T) needs { Db } fails { Error } { let _ = row; let _ = Db.run("${m.owner}")? }
-pub fn ManyToMany.remove<T: Model>(m: ManyToMany<T>, row: T) needs { Db } fails { Error } { let _ = row; let _ = Db.run("${m.owner}")? }
-pub fn ManyToMany.set<T: Model>(m: ManyToMany<T>, rows: [T]) needs { Db } fails { Error } { let _ = rows.len; let _ = Db.run("${m.owner}")? }
+pub fn ManyToMany.all<T>(m: ManyToMany<T>) -> Vec<T> needs { Db } fails { Error } { let _ = ask("${m.owner}")?; [] }
+pub fn ManyToMany.add<T: Model>(m: ManyToMany<T>, row: T) needs { Db } fails { Error } { let _ = row; let _ = ask("${m.owner}")? }
+pub fn ManyToMany.remove<T: Model>(m: ManyToMany<T>, row: T) needs { Db } fails { Error } { let _ = row; let _ = ask("${m.owner}")? }
+pub fn ManyToMany.set<T: Model>(m: ManyToMany<T>, rows: [T]) needs { Db } fails { Error } { let _ = rows.len; let _ = ask("${m.owner}")? }
 /// An enum stored by its name.
 @deriver(derive_choices, outputs: ["default", "impl hemorm.Column for {T}", "impl hemorm.FromText for {T}", "impl hemorm.Sample for {T}", "impl templatelet.Context for {T}"], uses: [Column, FromText, Sample, templatelet.Context, templatelet.Value, templatelet.text])
 pub trait Choices { fn count() -> u64 }
@@ -134,40 +154,41 @@ pub fn QuerySet.exclude<M, F>(move q: QuerySet<M, F>, by: F -> Q<M>) -> QuerySet
 pub fn QuerySet.order_by<M, F>(move q: QuerySet<M, F>, by: F -> Vec<Order<M>>) -> QuerySet<M, F> { for o in by(q.f) { q.orders.push(o.sql.clone()) }; q }
 pub fn QuerySet.limit<M, F>(move q: QuerySet<M, F>, n: u64) -> QuerySet<M, F> { q.limit = .Some(n); q }
 pub fn QuerySet.offset<M, F>(move q: QuerySet<M, F>, n: u64) -> QuerySet<M, F> { q.wheres.push("OFFSET $n"); q }
+pub fn QuerySet.everything<M, F>(move q: QuerySet<M, F>) -> QuerySet<M, F> { q }
 pub fn QuerySet.distinct<M, F>(move q: QuerySet<M, F>) -> QuerySet<M, F> { q }
 pub fn QuerySet.select_for_update<M, F>(move q: QuerySet<M, F>) -> QuerySet<M, F> { q }
 pub fn QuerySet.select_related<M: Model, F, T>(move q: QuerySet<M, F>, by: F -> Field<M, ForeignKey<T>>) -> QuerySet<M, F> { let _ = by(q.f).name().len(); q }
 pub fn QuerySet.prefetch_related<M: Model, F, T>(move q: QuerySet<M, F>, by: F -> Field<M, ManyToMany<T>>) -> QuerySet<M, F> { let _ = by(q.f).name().len(); q }
 pub fn QuerySet.sql<M: Model, F>(q: QuerySet<M, F>) -> str { "FROM ${Model.table<M>()} ${std.text.join(q.wheres, " AND ")} ${std.text.join(q.orders, ", ")}" }
-pub fn QuerySet.all<M: Model, F>(q: QuerySet<M, F>) -> Vec<M> needs { Db } fails { Error } { let _ = Db.run(q.sql())?; [] }
-pub fn QuerySet.first<M: Model, F>(q: QuerySet<M, F>) -> Option<M> needs { Db } fails { Error } { let _ = Db.run(q.sql())?; .None }
-pub fn QuerySet.last<M: Model, F>(q: QuerySet<M, F>) -> Option<M> needs { Db } fails { Error } { let _ = Db.run(q.sql())?; .None }
-pub fn QuerySet.get<M: Model, F>(q: QuerySet<M, F>) -> M needs { Db } fails { Error } { let _ = Db.run(q.sql())?; fail .DoesNotExist }
-pub fn QuerySet.count<M: Model, F>(q: QuerySet<M, F>) -> u64 needs { Db } fails { Error } { Db.run(q.sql())? }
-pub fn QuerySet.exists<M: Model, F>(q: QuerySet<M, F>) -> bool needs { Db } fails { Error } { Db.run(q.sql())? > 0 }
-pub fn QuerySet.values_list<M: Model, F, V>(q: QuerySet<M, F>, by: F -> Field<M, V>) -> Vec<V> needs { Db } fails { Error } { let _ = by(q.f).name().len(); let _ = Db.run(q.sql())?; [] }
-pub fn QuerySet.aggregate<M: Model, F, V>(q: QuerySet<M, F>, by: F -> Aggregate<M, V>) -> Option<V> needs { Db } fails { Error } { let _ = by(q.f).sql.len(); let _ = Db.run(q.sql())?; .None }
-pub fn QuerySet.with_count<M: Model, F>(q: QuerySet<M, F>, of: Related<M>) -> Vec<(M, u64)> needs { Db } fails { Error } { let _ = of.sql.len(); let _ = Db.run(q.sql())?; [] }
-pub fn QuerySet.update<M: Model, F>(q: QuerySet<M, F>, by: F -> Vec<Set<M>>) -> u64 needs { Db } fails { Error } { let _ = by(q.f).len(); Db.run(q.sql())? }
-pub fn QuerySet.delete<M: Model, F>(q: QuerySet<M, F>) -> u64 needs { Db } fails { Error } { Db.run(q.sql())? }
-pub fn QuerySet.create<M: Model, F>(q: QuerySet<M, F>, move row: M) -> M needs { Db } fails { Error } { let _ = Db.run(q.sql())?; row.set_id(1); row }
-pub fn QuerySet.get_or_create<M: Model, F>(q: QuerySet<M, F>, move row: M) -> (M, bool) needs { Db } fails { Error } { let _ = Db.run(q.sql())?; row.set_id(1); (row, true) }
-pub fn QuerySet.bulk_create<M: Model, F>(q: QuerySet<M, F>, move rows: Vec<M>) -> Vec<M> needs { Db } fails { Error } { let _ = Db.run(q.sql())?; rows }
-pub fn raw<M: Model>(sql: str, params: [Param]) -> Vec<M> needs { Db } fails { Error } { let _ = params.len; let _ = Db.run(sql)?; [] }
+pub fn QuerySet.all<M: Model, F>(q: QuerySet<M, F>) -> Vec<M> needs { Db } fails { Error } { let _ = ask(q.sql())?; [] }
+pub fn QuerySet.first<M: Model, F>(q: QuerySet<M, F>) -> Option<M> needs { Db } fails { Error } { let _ = ask(q.sql())?; .None }
+pub fn QuerySet.last<M: Model, F>(q: QuerySet<M, F>) -> Option<M> needs { Db } fails { Error } { let _ = ask(q.sql())?; .None }
+pub fn QuerySet.get<M: Model, F>(q: QuerySet<M, F>) -> M needs { Db } fails { Error } { let _ = ask(q.sql())?; fail .DoesNotExist }
+pub fn QuerySet.count<M: Model, F>(q: QuerySet<M, F>) -> u64 needs { Db } fails { Error } { ask(q.sql())? }
+pub fn QuerySet.exists<M: Model, F>(q: QuerySet<M, F>) -> bool needs { Db } fails { Error } { ask(q.sql())? > 0 }
+pub fn QuerySet.values_list<M: Model, F, V>(q: QuerySet<M, F>, by: F -> Field<M, V>) -> Vec<V> needs { Db } fails { Error } { let _ = by(q.f).name().len(); let _ = ask(q.sql())?; [] }
+pub fn QuerySet.aggregate<M: Model, F, V>(q: QuerySet<M, F>, by: F -> Aggregate<M, V>) -> Option<V> needs { Db } fails { Error } { let _ = by(q.f).sql.len(); let _ = ask(q.sql())?; .None }
+pub fn QuerySet.with_count<M: Model, F>(q: QuerySet<M, F>, of: Related<M>) -> Vec<(M, u64)> needs { Db } fails { Error } { let _ = of.sql.len(); let _ = ask(q.sql())?; [] }
+pub fn QuerySet.update<M: Model, F>(q: QuerySet<M, F>, by: F -> Vec<Set<M>>) -> u64 needs { Db } fails { Error } { let _ = by(q.f).len(); ask(q.sql())? }
+pub fn QuerySet.delete<M: Model, F>(q: QuerySet<M, F>) -> u64 needs { Db } fails { Error } { ask(q.sql())? }
+pub fn QuerySet.create<M: Model, F>(q: QuerySet<M, F>, move row: M) -> M needs { Db } fails { Error } { row.tidied(); let _ = ask(q.sql())?; row.set_id(1); row }
+pub fn QuerySet.get_or_create<M: Model, F>(q: QuerySet<M, F>, move row: M) -> (M, bool) needs { Db } fails { Error } { let _ = ask(q.sql())?; row.set_id(1); (row, true) }
+pub fn QuerySet.bulk_create<M: Model, F>(q: QuerySet<M, F>, move rows: Vec<M>) -> Vec<M> needs { Db } fails { Error } { let _ = ask(q.sql())?; rows }
+pub fn raw<M: Model>(sql: str, params: [Param]) -> Vec<M> needs { Db } fails { Error } { let _ = params.len; let _ = ask(sql)?; [] }
 pub struct Param { priv sql: str }
 pub fn value<V: Column>(v: V) -> Param { Param { sql: Column.sql(v) } }
-pub fn ForeignKey.get<T: Model + std.Clone>(k: ForeignKey<T>) -> T needs { Db } fails { Error } { if k.loaded.len() == 1 { return k.loaded[0].clone() }; let _ = Db.run("${k.id}")?; fail .DoesNotExist }
+pub fn ForeignKey.get<T: Model + std.Clone>(k: ForeignKey<T>) -> T needs { Db } fails { Error } { if k.loaded.len() == 1 { return k.loaded[0].clone() }; let _ = ask("${k.id}")?; fail .DoesNotExist }
 pub fn key_of<T>(id: i64) -> ForeignKey<T> { ForeignKey { id } }
-pub fn save<M: Model>(mut row: M) needs { Db } fails { Error } { let _ = Db.run("save")?; row.set_id(1) }
-pub fn delete<M: Model>(row: M) needs { Db } fails { Error } { let _ = row; let _ = Db.run("delete")? }
-pub fn create_tables(models: [ModelInfo]) needs { Db } fails { Error } { let _ = Db.run("${models.len}")? }
+pub fn save<M: Model>(mut row: M) needs { Db } fails { Error } { row.tidied(); let _ = ask("save")?; row.set_id(1) }
+pub fn delete<M: Model>(row: M) needs { Db } fails { Error } { let _ = row; let _ = ask("delete")? }
+pub fn create_tables(models: [ModelInfo]) needs { Db } fails { Error } { let _ = ask("${models.len}")? }
 @inline
 pub fn atomic<T>(body: || -> T from { body } fails E) -> T needs { Db } fails { Error, E } {
-    let _ = Db.run("BEGIN")?
+    let _ = ask("BEGIN")?
     let done = false
-    defer { if !done { let _ = (try Db.run("ROLLBACK")).ok() } }
+    defer { if !done { let _ = (try ask("ROLLBACK")).ok() } }
     let out = body()?
-    let _ = Db.run("COMMIT")?
+    let _ = ask("COMMIT")?
     done = true
     out
 }

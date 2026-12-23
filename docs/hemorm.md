@@ -60,6 +60,7 @@ For one-to-one, use a `ForeignKey` with `unique: true`.
 | `on_delete` | Required on a `ForeignKey`: `.Cascade`, `.Protect`, `.Restrict`, `.SetNull` or `.DoNothing` |
 | `kind` | `.Email`, `.Url`, `.Slug`, `.Image` or `.File`. Forms and the admin check the value and pick an input |
 | `auto_now`, `auto_now_add` | Set the time on every save, or on the first |
+| `include` | Add [another struct's fields](#share-fields-between-models) to this model |
 | `label`, `help_text`, `blank`, `editable` | For forms and the admin. `label` is Django's `verbose_name` |
 
 ### Model options
@@ -73,8 +74,46 @@ These go above the struct, and do the job of Django's `class Meta`:
 | `table` | The table's name |
 | `unique_together` | Fields that are unique as a set, such as `"reporter,slug"` |
 | `plural` | The model's name for more than one |
+| `hooks` | Run [`before_save`](#tidy-a-row-before-its-saved) |
 
 A name that isn't one of the model's fields doesn't compile.
+
+### Share fields between models
+
+In Django you'd write an abstract model or a mixin. Here you put the fields in a struct, and include it:
+
+```blood
+@derive(hemorm.Mixin)
+pub struct Stamps {
+    @hemorm.Mixin(auto_now_add: true) created_at: Option<std.time.Timestamp> = .None
+    @hemorm.Mixin(auto_now: true) updated_at: Option<std.time.Timestamp> = .None
+}
+
+pub fn Stamps.was_edited(s: Stamps) -> bool { s.created_at != s.updated_at }
+
+@derive(hemorm.Model)
+pub struct Rumor {
+    id: i64 = 0
+    text: str
+    @hemorm.Model(include: true) stamps: Stamps = Stamps {}
+}
+
+fn latest() -> Option<Rumor> needs { hemorm.Db } fails { hemorm.Error } {
+    Rumor.objects().order_by { r => [r.created_at.desc()] }.first()?
+}
+```
+
+`created_at` and `updated_at` are columns of the table like any other. Queries, templates, forms and the admin use those names. Only in Blood do you go through the struct: `rumor.stamps.created_at`, and `rumor.stamps.was_edited()`.
+
+Include as many as you like. Two fields with the same name don't compile, so there's no order to remember.
+
+### Add a method
+
+A function named after the model is a method on it:
+
+```blood
+pub fn Incident.is_loud(incident: Incident) -> bool { incident.screams >= 10 }
+```
 
 ## Create, change and delete
 
@@ -98,6 +137,25 @@ let (weapon, created) = Weapon.objects()
     .filter { w => w.name.eq("rope") }
     .get_or_create(Weapon { name: "rope" })?
 ```
+
+### Tidy a row before it's saved
+
+With `hooks: true`, hemorm calls your `before_save` each time it saves a row, whether that's from `create`, `save` or the admin:
+
+```blood
+@derive(hemorm.Model)
+@hemorm.Model(hooks: true)
+pub struct Cabin { id: i64 = 0, name: str, slug: str = "" }
+
+impl hemorm.Hooks for Cabin {
+    fn before_save(mut row: Self) {
+        row.name = row.name.trim().clone()
+        if row.slug.is_empty() { row.slug = row.name.lower().replace(" ", "-") }
+    }
+}
+```
+
+It can change the row and nothing else. For anything that needs the database, mail or the person asking, [put a layer around the database](#rules-for-every-query).
 
 ## Query
 
@@ -242,6 +300,108 @@ hemorm.atomic(|| {
 
 If anything in the block fails, none of it is saved. To lock rows until the end of the block, use `select_for_update()`.
 
+## Rules for every query
+
+Everything hemorm does goes through one function, `hemorm.Db.run`. Put a layer around it, and you have a rule nothing in your code can forget, whether it's reading, counting, changing or deleting. It's [middleware](middleware.md) for rows, and it does the job of Django's signals, of overriding `save()`, and of a custom default manager.
+
+### Hide rows
+
+People keep seeing something in the lake. When they delete a sighting, it stays in the table, and nobody sees it again:
+
+```blood
+@derive(hemorm.Model)
+pub struct Sighting {
+    id: i64 = 0
+    what: str
+    buried: bool = false
+    @hemorm.Model(on_delete: .Cascade) reporter: hemorm.ForeignKey<djugular.auth.User>
+}
+
+pub layer Buried(): hemorm.Db needs { hemorm.Db } {
+    fn run(query: hemorm.Query) -> hemorm.Answer fails { hemorm.Error } {
+        if query.everything { return hemorm.Db.run(query)? }
+        let query = query.clone()
+        query.only(Sighting.fields().buried.eq(false))
+        if query.is_for(Sighting.model()) && query.kind == .Delete {
+            query.update_instead([Sighting.fields().buried.set(true)])
+        }
+        hemorm.Db.run(query)?
+    }
+}
+```
+
+`only` adds a condition for one model, wherever the query uses it: in a `filter`, inside `has`, or in rows loaded by `select_related`. It leaves other models alone.
+
+To dig them up, ask for `Sighting.objects().everything()`. That does nothing by itself. It sets `query.everything`, and each layer decides whether to care.
+
+Provide it after the database:
+
+```blood
+fn serve() needs { djugular.Host } fails { djugular.Error } {
+    provide {
+        djugular.Config(settings())
+        hemorm.Sqlite("camp.db")
+        Buried()
+        templatelet.Dir("templates")
+        Urls
+        Site.App
+        djugular.Middleware()
+    } {
+        djugular.manage()?
+    }
+}
+```
+
+As with middleware, the last one is the outermost, and you always write the parentheses.
+
+### Show people only what's theirs
+
+A layer that needs the request goes where you [mount the app](views.md#mount-an-app), in a `provide` inside the request's, [as here](morgue.md#limit-who-sees-which-rows). This one also refuses to add a row in somebody else's name:
+
+```blood
+pub layer OwnSightings(): hemorm.Db needs { hemorm.Db, djugular.Request } {
+    fn run(query: hemorm.Query) -> hemorm.Answer fails { hemorm.Error } {
+        let user = djugular.auth.user()? ?? fail hemorm.Error.Refused { message: "Log in first." }
+        if user.is_superuser { return hemorm.Db.run(query)? }
+
+        if query.is_for(Sighting.model()) && query.kind == .Insert {
+            let added: Vec<Sighting> = query.new_rows()
+            for sighting in added {
+                if sighting.reporter.id != user.id { fail hemorm.Error.Refused { message: "That isn't your name." } }
+            }
+        }
+        let query = query.clone()
+        query.only(Sighting.fields().reporter.eq(user.key()))
+        hemorm.Db.run(query)?
+    }
+}
+```
+
+Around the admin, it's what `get_queryset` does in Django. `Refused` is a 403.
+
+> [!CAUTION]
+> `only` can't narrow an insert, because there's nothing there yet. Check the new rows yourself, as above. Nor does a layer see inside [SQL you write](#write-sql), or cover an app you mount without it.
+
+### Do something after a save
+
+```blood
+pub layer Alarm(): hemorm.Db needs { hemorm.Db, djugular.drip.Queue } {
+    fn run(query: hemorm.Query) -> hemorm.Answer fails { hemorm.Error } {
+        let answer = hemorm.Db.run(query)?
+        if query.is_for(Incident.model()) && query.kind == .Insert {
+            let _ = try djugular.drip.enqueue(Task.BuryTheRest)
+        }
+        answer
+    }
+}
+```
+
+Your views don't change, because they still only need `hemorm.Db`. Only `main` knows what else happens.
+
+**Queue a task,** rather than sending mail from the layer. If the transaction fails, the row is gone and so is the task, but mail can't be taken back.
+
+To see the rows a query is about to change, call `hemorm.matching(query)?` before you run it. A layer's own queries go to the layers inside it, so it never calls itself.
+
 ## Write SQL
 
 ```blood
@@ -263,7 +423,7 @@ let incident = try { Incident.objects().filter { i => i.id.eq(1) }.get()? } catc
 }
 ```
 
-The others are `MultipleObjectsReturned`, from `get`; `IntegrityError`, when a constraint says no; and `DatabaseError`, for the rest.
+The others are `MultipleObjectsReturned`, from `get`; `IntegrityError`, when a constraint says no; `Refused`, from [a rule of yours](#rules-for-every-query); and `DatabaseError`, for the rest.
 
 ## Connect to a database
 

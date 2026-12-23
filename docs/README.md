@@ -42,6 +42,8 @@ Most of what you know carries over. This is what looks different, and why.
 | `class Incident(models.Model)` | `@derive(hemorm.Model) struct Incident` | Blood has structs, not classes. |
 | `class Meta` | `@hemorm.Model(..)` above the struct | |
 | `Incident.objects.filter(title__icontains="x")` | `Incident.objects().filter { i => i.title.icontains("x") }` | Field names and types are checked when you compile. |
+| An abstract model, or a mixin | A struct that you [include](hemorm.md#share-fields-between-models) | Blood has no inheritance. |
+| Overriding `save()`, a default manager, or signals | A [layer around the database](hemorm.md#rules-for-every-query) | One place that sees every query, and `main` lists them all. |
 | `F("screams") + 1` | `i.screams.add(1)` | Blood has no operator overloading. |
 | `incident.reporter.name` runs a query | `incident.reporter.get()?.name` | Blood functions say when they use the database. Nothing queries behind your back. |
 | `urlpatterns` and view functions | A service that derives `djugular.Views`, and a layer with the views | A Blood list can't hold functions that use the database. |
@@ -60,7 +62,7 @@ Most of what you know carries over. This is what looks different, and why.
 
 ## Not included
 
-- **Signals.** Blood can't keep a list of functions that use the database. Call the function yourself where you save the row, or [queue a task](drip.md).
+- **Signals.** Put [a layer around the database](hemorm.md#rules-for-every-query) instead. It sees every change, and you can tell from `main` that it's there.
 - **Class-based views.** Blood has no inheritance. Write a function and call it from each view that needs it.
 - **`RunPython` in migrations.** See [changing data](bloodline.md#change-data).
 - **MySQL and Oracle.** Blood has no driver for either.

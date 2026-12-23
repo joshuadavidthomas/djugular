@@ -52,6 +52,7 @@ priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let field_info_fn = std.meta.declared_use(s, "hemorm.field_info")?
     let save_fn = std.meta.declared_use(s, "hemorm.save")?
     let delete_fn = std.meta.declared_use(s, "hemorm.delete")?
+    let tidy_fn = std.meta.declared_use(s, "hemorm.tidy")?
     let b = std.meta.builder(s)
     let me = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
     let handles = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 0 })
@@ -74,7 +75,25 @@ priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let sample_fn = std.meta.declared_use(s, "hemorm.sample")?
     let number = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: .U64 })
     let samples: Vec<std.meta.FieldInit> = []
+    let hooks = std.meta.has_attr(std.meta.def_attrs(s, s.target), "hooks")?
     for f in fields {
+        if std.meta.has_attr(f.attrs, "include")? {
+            // Its fields join the model's: in the table, in queries and in templates.
+            for g in mixin_fields(s, f)? {
+                let name = g.name
+                let at = struct_fields.len()
+                if columns.contains(name) { fail no(name, "the model already has this field") }
+                columns.push(name.clone())
+                let inner = unwrapped(s, g.ty)
+                let handle = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: field_ty_def, args: [me, inner] })
+                struct_fields.push(std.meta.StructField { name: name.clone(), ty: handle })
+                inits.push(std.meta.FieldInit { name: name.clone(), value: quote { $(field_fn)::<$(me), $(inner)>($at) } })
+                again.push(std.meta.FieldInit { name: name.clone(), value: quote { $(field_fn)::<$(me), $(inner)>($at) } })
+                entries.push(quote { $(entry_fn)::<$(g.ty)>($name, $(std.meta.param(mut b, 0)).$(f.name).$(g.name)) })
+                infos.push(quote { $(field_info_fn)::<$(g.ty)>($name, "") })
+            }
+            continue
+        }
         if f.name == "id" { has_id = true }
         let name = f.name
         let at = struct_fields.len()
@@ -113,9 +132,24 @@ priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         std.meta.Item.Impl { trait_def: s.trait_def, self_type: me, fns: [
             std.meta.ImplFn { name: "table", overflow: .Default, body: quote { $table } }
             std.meta.ImplFn { name: "columns", overflow: .Default, body: quote { $column_list } }
+            std.meta.ImplFn { name: "tidied", overflow: .Default, body: if hooks { quote { $(tidy_fn)::<$(me)>(mut $row) } } else { quote { () } } }
             std.meta.ImplFn { name: "set_id", overflow: .Default, body: quote { $row.id = $id_value } }
         ] }
     ]
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+priv fn mixin_fields(s: std.meta.Schema, f: std.meta.Field) -> Vec<std.meta.Field> fails { std.meta.Refused } {
+    if s.types[f.ty.id] is .Named { def, .. } {
+        if std.meta.def_info(s, def).shape is .Struct { fields, .. } { return fields.clone() }
+    }
+    fail no(f.name, "`include` is for a struct that derives hemorm.Mixin")
+}
+pub fn derive_mixin(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let me = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+    let n = std.meta.u64_lit(mut b, 1)
+    let items: Vec<std.meta.Item> = [std.meta.Item.Impl { trait_def: s.trait_def, self_type: me, fns: [std.meta.ImplFn { name: "count", overflow: .Default, body: n }] }]
     std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
 }
 

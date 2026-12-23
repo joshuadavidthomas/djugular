@@ -42,3 +42,33 @@ test "fields" {
         assert "$v".contains("title")
     }
 }
+@derive(hemorm.Mixin)
+pub struct Stamps { made: i64 = 0, changed: i64 = 0 }
+@derive(hemorm.Model)
+@hemorm.Model(hooks: true)
+pub struct Note { id: i64 = 0, title: str, @hemorm.Model(include: true) stamps: Stamps = Stamps {} }
+impl hemorm.Hooks for Note { fn before_save(mut row: Self) { row.title = row.title.trim().clone(); row.stamps.changed = 5 } }
+test "included fields join the model's" {
+    assert std.text.join([f.name.clone() for f in Note.model().fields], ",") == "id,title,made,changed"
+    assert Note.fields().changed.name() == "changed"
+    let v = templatelet.Context.to_value(Note { title: "x", stamps: Stamps { made: 3 } })
+    assert v.get("made").to_text() == "3"
+}
+test "a row is tidied before it's saved" {
+    provide { hemorm.Memory } {
+        let note = Note.objects().filter { n => n.made.gte(1) }.create(Note { title: " x " })?
+        assert note.title == "x" && note.stamps.changed == 5
+        note.title = " y "
+        note.save()?
+        assert note.title == "y"
+    }
+}
+/// Lets only `n` rows through, by who's asking.
+layer Asked(): hemorm.Db needs { hemorm.Db, Who } { fn run(query: hemorm.Query) -> hemorm.Answer fails { hemorm.Error } { if Who.name() == "" { fail hemorm.Error.Refused { message: "who?" } }; hemorm.Db.run(query)? } }
+service Who { fn name() -> str }
+/// Like a request, this needs the database to say who's asking.
+layer Session(name: str): Who needs { hemorm.Db } { fn name() -> str { let n = User.objects().count() ?? 1; if n == 0 { name.clone() } else { "" } } }
+test "a rule inside the request, whose user is looked up outside the rule" {
+    provide { hemorm.Memory, Session("robin") } { provide { Asked() } { assert Note.objects().count()? == 0 } }
+    provide { hemorm.Memory, Session("") } { provide { Asked() } { assert (try Note.objects().count()).ok() is .None } }
+}

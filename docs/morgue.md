@@ -133,11 +133,37 @@ pub fn incident_with_witnesses() -> djugular.morgue.ModelAdmin {
 
 The admin records who added, changed or deleted what, and shows it on each row's History page.
 
+## Limit who sees which rows
+
+Permissions say who may open a model. To limit which of its rows they see, put [a rule](hemorm.md#show-people-only-whats-theirs) around the database where you mount the admin:
+
+```blood
+@derive(http.Api)
+pub service Office {
+    @http.mount(path: "/admin")
+    fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
+}
+
+pub layer OfficeUrls: Office needs { djugular.Project } {
+    fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
+        provide { djugular.Request.Of(djugular.incoming(r)) } {
+            provide { OwnSightings(), djugular.morgue.AdminViews } {
+                djugular.finish(djugular.morgue.Admin.handle(mut r))
+            }
+        }
+    }
+}
+```
+
+The rule has a `provide` of its own, inside the request's, because it has to know who's asking first.
+
+The lists, the counts, the search and the menus all go through it, and so does saving. A row somebody can't see is a 404, even if they know its address.
+
 ## Change how it looks
 
 It uses Django's template names. Put your own `admin/base_site.html` in your templates to change the title and colors, or `admin/camp/incident/change_form.html` for one model.
 
 ## Differences from Django
 
-- **Options are data.** There are no methods to override, such as `save_model` or `get_queryset`. Blood can't keep a list of functions that use the database.
+- **Options are data.** There are no methods to override, such as `save_model` or `get_queryset`, because Blood can't keep a list of functions that use the database. A [rule](#limit-who-sees-which-rows) does what most people override them for.
 - **It isn't for your visitors.** That's Django's advice too, but here you'll meet the limit sooner. When an option isn't enough, write a view.
