@@ -15,7 +15,14 @@ Josh agreed to these when an agent proposed them together ([Josh, 2026-12-23](ra
 - **Test it against saved results from real Django.** See [Testing against Django](testing-against-django.md).
 - **Start with templatelet.** See the [roadmap](roadmap.md).
 
-Josh then put the docs before all of it: "write down the docs/ first", "get the API right then we can just work backwards from there" ([Josh, 2026-12-23](raw/2026-12-23-josh-docs-first.md#josh)). The drafts are an agent's, and Josh hasn't reviewed the API in them.
+Josh then put the docs before all of it: "write down the docs/ first", "get the API right then we can just work backwards from there" ([Josh, 2026-12-23](raw/2026-12-23-josh-docs-first.md#josh)).
+
+After the first drafts, Josh agreed to these for the rest ([source](sources/2026-12-23-josh-whole-framework.md#what-josh-decided)):
+
+- **The request is a service,** views derive `djugular.Views`, and a form page is a `GET` view and a `POST` view. See [Views](parts/views.md#direction).
+- **The admin is documented now and built after the first version.** See [the admin](parts/admin.md#direction).
+
+Everything else in the docs is an agent's proposal that Josh hasn't reviewed.
 
 ## Parts
 
@@ -27,9 +34,13 @@ Josh named three ([Josh, 2026-12-23](raw/2026-12-23-josh-porting-django.md#josh)
 | [templatelet](parts/templatelet.md) | The template engine (`django.template`) |
 | [bloodline](parts/bloodline.md) | Migrations (`django.db.migrations`) |
 
+The docs cover the rest of Django under plain names: [views](parts/views.md), [forms](parts/forms.md), [the admin](parts/admin.md), users and permissions, middleware, email, caching, background tasks, uploads, translation, feeds, and the commands. They leave out signals, class-based views, `RunPython`, MySQL, Oracle, GeoDjango and a few small `contrib` apps, [each with a reason](../docs/README.md#not-included) or because few sites use them.
+
 ## Open
 
-- **What else is in:** Django also has URL routing, views, forms, the admin, auth, sessions, middleware, settings and management commands. Which of them does djugular port, and what are they called?
+- **Names:** hemorm, templatelet and bloodline have names of their own. Do forms, the admin and the others get them too?
+- **The user model:** the docs have one fixed `djugular.auth.User`, with anything more in a model of your own. Django lets a project replace it, and starting without that is hard to undo.
+- **Unaudited cryptography:** logins, sessions and CSRF [rest on it](blood.md#before-relying-on-it). Does djugular ship them with a warning, as the docs do now, or wait?
 - **Which Django:** which version is the port written against, and does it follow later releases? Proposed: save results from 6.1.4, the newest release on 2026-12-23, and move to 6.2 LTS, due in April 2027 and supported until April 2030 ([Django's supported versions](raw/2026-12-02-django-6.1.4.md#supported-versions)).
 - **Why Blood:** what does Blood give a web framework that made it the choice?
 - **Django's license:** Django is BSD 3-Clause, which requires copies and modified versions of its source to keep its copyright notice and license text ([license](raw/2026-12-02-django-6.1.4.md#license)). djugular's [LICENSE](../LICENSE) is MIT and has only Josh's copyright. This comes up with the first saved test case, since the templates in Django's tests are Django's source too. Proposed: add Django's license to the repository as its own file, and say in the README which files come from Django.

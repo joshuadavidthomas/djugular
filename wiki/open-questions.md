@@ -4,8 +4,11 @@ Everything unanswered across the project, and every contradiction, by area, with
 
 ## The port
 
-- **The API in the drafted docs:** Josh hasn't reviewed it. → [Roadmap](roadmap.md)
-- **What else is in:** which parts of Django beyond the three named ones, and what they're called. → [What djugular is](what-djugular-is.md#open)
+- **The API in the drafted docs:** Josh [agreed to the main choices](sources/2026-12-23-josh-whole-framework.md#what-josh-decided) and hasn't reviewed the rest. → [Roadmap](roadmap.md)
+- **Names:** whether forms, the admin and the others get names of their own. → [What djugular is](what-djugular-is.md#open)
+- **The user model:** fixed, or one a project can replace. Proposed in the docs: fixed. → [What djugular is](what-djugular-is.md#open)
+- **Unaudited cryptography:** ship logins with a warning, or wait. Proposed in the docs: a warning. → [What djugular is](what-djugular-is.md#open)
+- **What the first version holds,** besides leaving out the admin. → [Roadmap](roadmap.md#open)
 - **Which Django:** the version to follow. Proposed: 6.1.4 now, 6.2 LTS in April 2027. → [What djugular is](what-djugular-is.md#open)
 - **Why Blood:** what made it the choice. → [What djugular is](what-djugular-is.md#open)
 - **Django's license:** where its notice goes. Needed before the first saved test case. → [What djugular is](what-djugular-is.md#open), [Testing against Django](testing-against-django.md#open)
@@ -24,10 +27,21 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **On Blood's `sql` package or not.** → [hemorm](parts/hemorm.md#open)
 - **Lookup style:** typed columns, or closer to `title__contains`. Proposed: typed columns with Django's names. → [hemorm](parts/hemorm.md#open)
 - **Lazy relations:** an error, or a query. Proposed: a query you ask for. → [hemorm](parts/hemorm.md#open)
-- **Depending on `http`,** so views can pass on its errors. → [hemorm](parts/hemorm.md#open)
+- **Where the shared value type lives:** in templatelet, or a package of its own. → [hemorm](parts/hemorm.md#open)
+- **Dates and decimals:** field types the docs don't have. → [hemorm](parts/hemorm.md#open)
 
 ## bloodline
 
 - **Reversing:** both ways, or only forward. Proposed: both ways. → [bloodline](parts/bloodline.md#open)
 - **What a migration file is:** Blood, SQL or data. Proposed: Blood. → [bloodline](parts/bloodline.md#open)
 - **Listing the models:** by hand, or by a tool. Proposed: by hand. → [bloodline](parts/bloodline.md#open)
+
+## Views, forms and the admin
+
+- **A shorter mount:** whether a derive could write the four lines each app needs. → [Views](parts/views.md#open)
+- **Where a session lives** during a request: in memory, or written on each change. → [Views](parts/views.md#open)
+- **Asking Blood for a default error status,** which could replace most of `djugular.Views`. → [Views](parts/views.md#open)
+- **A form field its model doesn't have:** whether `check` reports it. → [Forms](parts/forms.md#open)
+- **Formsets:** only for the admin, or for everyone. → [Forms](parts/forms.md#open)
+- **An admin without functions:** whether it's enough, with no way to limit rows by who is asking. → [The admin](parts/admin.md#open)
+- **The admin's templates and CSS:** reuse Django's or not. → [The admin](parts/admin.md#open)
