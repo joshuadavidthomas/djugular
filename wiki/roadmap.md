@@ -2,13 +2,22 @@
 
 What to build next. Update it in the same commit as the code.
 
-## Now: templatelet
+## Now: the docs
+
+Josh wants the API right in the README and docs before any code ([source](sources/2026-12-23-josh-docs-first.md)).
+
+- [x] Draft the [README](../README.md) and the docs for [templatelet](../docs/templatelet.md), [hemorm](../docs/hemorm.md) and [bloodline](../docs/bloodline.md), with every example type-checked.
+- [ ] Josh reviews the API.
+- [ ] Draft docs for views, forms and whatever else [the port includes](what-djugular-is.md#open).
+
+## Next: templatelet
 
 Josh agreed to start here ([source](sources/2026-12-23-josh-port-shape.md)). The steps are an agent's proposal:
 
 - [ ] Settle where [Django's license](what-djugular-is.md#open) goes. The next steps copy templates out of Django's tests.
-- [ ] Install Blood, pin its version, and set up the project so `blood test` runs.
+- [ ] Pin Blood's version, and set up the project so `blood test` runs.
 - [ ] Write the script that [saves results from Django](testing-against-django.md#proposed-setup).
+- [ ] Check the docs' examples against the real packages in the tests, replacing [the stubs](raw/2026-12-23-blood-api-probes.md#how-the-docs-were-checked).
 - [ ] Lexer and parser: text, `{{ }}`, `{% %}`, `{# #}`, and syntax errors with a line number.
 - [ ] The [value type](parts/templatelet.md#what-blood-changes), variable lookups, autoescaping and the first few filters.
 - [ ] `if`, `for`, `with` and `comment`.

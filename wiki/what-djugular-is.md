@@ -4,7 +4,7 @@ djugular is a port of Django to [Blood](blood.md). In Josh's words: "we're porti
 
 ## In the framework today
 
-Nothing is built yet.
+Nothing is built yet. The [README](../README.md) and [docs/](../docs/README.md) describe it as it should be.
 
 ## Direction
 
@@ -14,6 +14,8 @@ Josh agreed to these when an agent proposed them together ([Josh, 2026-12-23](ra
 - **Give it an API that suits Blood,** rather than copying Python's.
 - **Test it against saved results from real Django.** See [Testing against Django](testing-against-django.md).
 - **Start with templatelet.** See the [roadmap](roadmap.md).
+
+Josh then put the docs before all of it: "write down the docs/ first", "get the API right then we can just work backwards from there" ([Josh, 2026-12-23](raw/2026-12-23-josh-docs-first.md#josh)). The drafts are an agent's, and Josh hasn't reviewed the API in them.
 
 ## Parts
 

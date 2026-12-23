@@ -1,6 +1,6 @@
 # Blood
 
-The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-23, a day after v0.0.19. Blood is changing daily, so check a fact here against the pinned version before relying on it. Everything comes from [Blood's docs and source](raw/2026-12-23-blood.md) unless a bullet says otherwise. Nothing on this page has been compiled yet.
+The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-23, a day after v0.0.19. Blood is changing daily, so check a fact here against the pinned version before relying on it. Most of this comes from [Blood's docs and source](raw/2026-12-23-blood.md). Bullets marked *tested* were [compiled with 0.0.19](raw/2026-12-23-blood-api-probes.md#results).
 
 ## Before relying on it
 
@@ -10,7 +10,7 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-
 ## What it gives djugular
 
 - **Declared effects.** A function that uses the database says `needs { sql.Db }`, and a test provides a different database. Django does this with settings and test database setup.
-- **Code generation from a struct.** `@derive` runs an ordinary Blood function at compile time, and outside packages can write their own. This is how a model or a template context can know its fields.
+- **Code generation from a struct.** `@derive` runs an ordinary Blood function at compile time, and outside packages can write their own. This is how a model or a template context can know its fields. *Tested* for both.
 - **SQL.** The `sql` package has SQLite and PostgreSQL adapters, transactions, bound parameters and typed columns. There is no MySQL or Oracle.
 - **HTTP.** The `http` package has a server, routing, forms, cookies and an escaped-HTML type.
 
@@ -18,6 +18,8 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-
 
 - **No looking up a field by name while running.** Reflection happens only at compile time. Django's templates and ORM both do this constantly.
 - **Closures can't be kept.** They can only be passed straight to a call. A function pointer, `fn(A) -> B`, can be stored in a struct field.
+- **A function pointer can't use a service** such as the database, and neither can a trait's function. So Django's `urlpatterns`, a list of views, isn't possible. Blood's `http.Api` derive makes routes from a service instead. *Tested.*
+- **Only the package that owns an error can say its HTTP status,** and a service that derives `http.Api` needs a status for every error it declares. *Tested.*
 - **Trait objects are doubtful.** The parser accepts `dyn Trait`, but the docs don't explain it and Blood's own packages don't use it.
 - **A derive sees one type and what it refers to,** not every type in the program. Something has to list a project's models.
 - **No arithmetic operator overloading,** so expressions like Django's `F("votes") + 1` become method calls.
@@ -25,7 +27,7 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-
 ## Where to look things up
 
 - [Guides and reference, by topic](raw/2026-12-23-blood.md#language)
-- `blood guide <topic>` prints the guides offline, once Blood is installed.
+- `blood guide <topic>` prints the guides offline.
 - [Artery's porting playbook](raw/2026-12-23-artery-porting-playbook.md) lists pitfalls its author ran into with 0.0.19.
 
 ## Open

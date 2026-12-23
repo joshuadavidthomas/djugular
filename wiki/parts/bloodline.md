@@ -4,7 +4,7 @@ Migrations, as Josh named and described it ([source](../sources/2026-12-23-josh-
 
 ## In the framework today
 
-Nothing is built yet.
+Nothing is built yet. [docs/bloodline.md](../../docs/bloodline.md) drafts the API.
 
 ## In Django
 
@@ -22,6 +22,6 @@ Both [Laravel for Rust](../raw/2026-12-22-laravel-rust.md#migrations) and [Arter
 
 ## Open
 
-- **Reversing:** support it as Django does, or only go forward as Blood and both ports do?
-- **What a migration file is:** Blood code, SQL, or a data file the tool reads?
-- **Listing the models:** by hand, or by a tool that reads the source?
+- **Reversing:** support it as Django does, or only go forward as Blood and both ports do? Proposed in the docs: both ways.
+- **What a migration file is:** Blood code, SQL, or a data file the tool reads? Proposed in the docs: a Blood file holding a list of Django's operations, with `RunSql` and no `RunPython`.
+- **Listing the models:** by hand, or by a tool that reads the source? Proposed in the docs: by hand, in `djugular.App`.

@@ -4,7 +4,7 @@ Josh named it and agreed to build it first ([source](../sources/2026-12-23-josh-
 
 ## In the framework today
 
-Nothing is built yet.
+Nothing is built yet. [docs/templatelet.md](../../docs/templatelet.md) drafts the API.
 
 ## In Django
 
@@ -20,7 +20,7 @@ The template engine is 6,853 lines, 28 built-in tags and 57 built-in filters ([l
 
 The syntax doesn't depend on Python, but the values do. `{{ article.section }}` tries a dictionary key, then an attribute, then a list index, and calls the result if it can be called. Blood can't [look up a field by name](../blood.md#what-works-differently-from-python) while running.
 
-- **Values.** Proposed: a templatelet value type (null, bool, number, text, safe text, date, list, map) that every context is turned into, with a derive that converts a struct. `std.json.Value` has a similar shape.
+- **Values.** Proposed, and [tried](../raw/2026-12-23-blood-api-probes.md#results): a templatelet value type (null, bool, number, text, safe text, date, list, map) that every context is turned into, with a derive that converts a struct. `std.json.Value` has a similar shape.
 - **Methods.** `{{ user.get_full_name }}` works in Django because templates call methods. Here the value would have to be worked out before rendering, or offered by the derive.
 - **Tags and filters.** A registry can hold function pointers, not closures. Proposed: built-in tags as an enum, and custom ones as function pointers.
 - **Python's own formatting.** `stringformat` uses Python's `%` formatting, `pprint` prints Python values, and floats print Python's way. Each needs matching or a listed difference.
@@ -32,6 +32,7 @@ The syntax doesn't depend on Python, but the values do. `{{ article.section }}` 
 
 ## Open
 
-- **Calling methods:** does templatelet support `{{ user.get_full_name }}`, and how?
-- **When templates compile:** read from disk while running, as Django does, or also built into the program?
-- **Python-only filters:** match `stringformat` and `pprint`, or leave them out?
+- **Calling methods:** does templatelet support `{{ user.get_full_name }}`, and how? Proposed in the docs: no. Put the value in the context struct.
+- **When templates compile:** read from disk while running, as Django does, or also built into the program? Proposed in the docs: from disk.
+- **Python-only filters:** match `stringformat` and `pprint`, or leave them out? Proposed in the docs: leave them out.
+- **Tags that need a service:** a custom tag is a function pointer, so it [can't use the database](../blood.md#what-works-differently-from-python). Django's `inclusion_tag`s often do. Is passing the value in from the view enough?
