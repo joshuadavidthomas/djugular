@@ -5,7 +5,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 ## The port
 
 - **The API in the drafted docs:** Josh [agreed to the main choices](sources/2026-12-23-josh-whole-framework.md#what-josh-decided) and hasn't reviewed the rest. → [Roadmap](roadmap.md)
-- **Names for the admin and the rest:** proposed: plain ones. → [What djugular is](what-djugular-is.md#open)
+- **Names for the rest:** proposed: only one that describes the job, and nothing for security. → [What djugular is](what-djugular-is.md#open)
 - **Another bloodline:** another Blood project has the name. Proposed: keep ours. → [What djugular is](what-djugular-is.md#open)
 - **The user model:** fixed, or one a project can replace. Proposed in the docs: fixed. → [What djugular is](what-djugular-is.md#open)
 - **Unaudited cryptography:** ship logins with a warning, or wait. Proposed in the docs: a warning. → [What djugular is](what-djugular-is.md#open)
@@ -37,12 +37,16 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **What a migration file is:** Blood, SQL or data. Proposed: Blood. → [bloodline](parts/bloodline.md#open)
 - **Listing the models:** by hand, or by a tool. Proposed: by hand. → [bloodline](parts/bloodline.md#open)
 
-## Views, forms and the admin
+## The other parts
 
 - **A shorter mount:** whether a derive could write the four lines each app needs. → [Views](parts/views.md#open)
 - **Where a session lives** during a request: in memory, or written on each change. → [Views](parts/views.md#open)
 - **Asking Blood for a default error status,** which could replace most of `djugular.Views`. → [Views](parts/views.md#open)
 - **A form field its model doesn't have:** whether `check` reports it. → [intake](parts/intake.md#open)
 - **Formsets:** only for the admin, or for everyone. → [intake](parts/intake.md#open)
-- **An admin without functions:** whether it's enough, with no way to limit rows by who is asking. → [The admin](parts/admin.md#open)
-- **The admin's templates and CSS:** reuse Django's or not. → [The admin](parts/admin.md#open)
+- **An admin without functions:** whether it's enough, with no way to limit rows by who is asking. → [morgue](parts/morgue.md#open)
+- **The admin's templates and CSS:** reuse Django's or not. → [morgue](parts/morgue.md#open)
+- **How vitals hears about a query,** and whether Blood can say which line ran it. → [vitals](parts/vitals.md#open)
+- **Counting queries in a test.** → [vitals](parts/vitals.md#open)
+- **Which number a blank foreign key's specimen gets.** → [specimens](parts/specimens.md#open)
+- **A command that fills a site with specimens.** → [specimens](parts/specimens.md#open)

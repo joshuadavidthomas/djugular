@@ -22,7 +22,7 @@ Josh then put the docs before all of it: "write down the docs/ first", "get the 
 After the first drafts, Josh agreed to these for the rest ([source](sources/2026-12-23-josh-whole-framework.md#what-josh-decided)):
 
 - **The request is a service,** views derive `djugular.Views`, and a form page is a `GET` view and a `POST` view. See [Views](parts/views.md#direction).
-- **The admin is documented now and built after the first version.** See [the admin](parts/admin.md#direction).
+- **The admin is documented now and built after the first version.** See [the admin](parts/morgue.md#direction).
 
 Everything else in the docs is an agent's proposal that Josh hasn't reviewed.
 
@@ -43,7 +43,7 @@ djugular is MIT. Anything copied or adapted from Django, such as a template save
 
 ## Parts
 
-Josh named the first three ([Josh, 2026-12-23](raw/2026-12-23-josh-porting-django.md#josh)). Josh said what bloodline is, and agreed to a proposal that calls templatelet the template language. hemorm's meaning is read from its name. An agent proposed intake, as in the form you fill in at a hospital, and [Josh agreed](sources/2026-12-23-josh-dark-and-intake.md).
+Josh named the first three ([Josh, 2026-12-23](raw/2026-12-23-josh-porting-django.md#josh)). Josh said what bloodline is, and agreed to a proposal that calls templatelet the template language. hemorm's meaning is read from its name. An agent proposed intake, as in the form you fill in at a hospital, and [Josh agreed](sources/2026-12-23-josh-dark-and-intake.md). The last four came from [Josh asking for more names](sources/2026-12-23-josh-more-names.md).
 
 | Part | Django counterpart |
 |---|---|
@@ -51,12 +51,18 @@ Josh named the first three ([Josh, 2026-12-23](raw/2026-12-23-josh-porting-djang
 | [templatelet](parts/templatelet.md) | The template engine (`django.template`) |
 | [bloodline](parts/bloodline.md) | Migrations (`django.db.migrations`) |
 | [intake](parts/intake.md) | Forms (`django.forms`) |
+| [morgue](parts/morgue.md) | The admin (`django.contrib.admin`) |
+| [drip](../docs/drip.md) | Background tasks (`django.tasks`) |
+| [vitals](parts/vitals.md) | None: a debug toolbar |
+| [specimens](parts/specimens.md) | None: made-up rows for tests |
 
-The docs cover the rest of Django under plain names: [views](parts/views.md), [the admin](parts/admin.md), users and permissions, middleware, email, caching, background tasks, uploads, translation, feeds, and the commands. They leave out signals, class-based views, `RunPython`, MySQL, Oracle, GeoDjango and a few small `contrib` apps, [each with a reason](../docs/README.md#not-included) or because few sites use them.
+Wherever a name comes up in the docs, the plain word comes with it, as in "hemorm, the ORM". That's why a name doesn't have to be something people would search for.
+
+The docs cover the rest of Django under plain names: [views](parts/views.md), users and permissions, middleware, email, caching, uploads, translation, feeds, and the commands. They leave out signals, class-based views, `RunPython`, MySQL, Oracle, GeoDjango and a few small `contrib` apps, [each with a reason](../docs/README.md#not-included) or because few sites use them.
 
 ## Open
 
-- **Names for the admin and the rest:** proposed: plain ones, because people search for them. Only the parts that are packages of their own have names.
+- **Names for the rest:** proposed: a part gets one only if the name describes its job, and anything to do with security stays plain. `clot` for the cache fails that, because a clot is what goes wrong. Still ideas: `exsanguinate` for `flush`, `transfusion` for `loaddata`, "next of kin" for the `admins` setting, and releases named after blood types.
 - **Another bloodline:** a [Blood program](https://github.com/evalexpr/bloodline) that replays Git history has the same name. Proposed: keep ours.
 - **The user model:** the docs have one fixed `djugular.auth.User`, with anything more in a model of your own. Django lets a project replace it, and starting without that is hard to undo.
 - **Unaudited cryptography:** logins, sessions and CSRF [rest on it](blood.md#before-relying-on-it). Does djugular ship them with a warning, as the docs do now, or wait?
