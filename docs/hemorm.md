@@ -9,30 +9,30 @@ hemorm is the ORM. A struct is a table, a query is built a step at a time, and t
 
 ```blood
 @derive(Eq, Show, hemorm.Choices)
-pub enum Status { Draft, Published }
+pub enum Status { Unexplained, Explained }
 
 @derive(hemorm.Model)
-pub struct Tag {
+pub struct Weapon {
     id: i64 = 0
     @hemorm.Model(max_length: 50, unique: true) name: str
 }
 
 @derive(hemorm.Model)
-@hemorm.Model(ordering: "-published_at", display: "title")
-pub struct Post {
+@hemorm.Model(ordering: "-explained_at", display: "title")
+pub struct Incident {
     id: i64 = 0
     @hemorm.Model(max_length: 200) title: str
     @hemorm.Model(max_length: 200, unique: true, kind: .Slug) slug: str = ""
-    body: str = ""
-    status: Status = .Draft
-    votes: i64 = 0
-    published_at: Option<std.time.Timestamp> = .None
-    tags: hemorm.ManyToMany<Tag> = hemorm.many()
-    @hemorm.Model(on_delete: .Cascade) author: hemorm.ForeignKey<User>
+    report: str = ""
+    status: Status = .Unexplained
+    screams: i64 = 0
+    explained_at: Option<std.time.Timestamp> = .None
+    weapons: hemorm.ManyToMany<Weapon> = hemorm.many()
+    @hemorm.Model(on_delete: .Cascade) reporter: hemorm.ForeignKey<User>
 }
 ```
 
-`id` is the primary key, and `0` means the row isn't saved yet. The table is named after the app and the model, so `Post` in `blog` is `blog_post`. A field with a default can be left out when you make one.
+`id` is the primary key, and `0` means the row isn't saved yet. The table is named after the app and the model, so `Incident` in `camp` is `camp_incident`. A field with a default can be left out when you make one.
 
 When you add or change a model, [make a migration](bloodline.md).
 
@@ -68,10 +68,10 @@ These go above the struct, and do the job of Django's `class Meta`:
 
 | Option | What it does |
 |---|---|
-| `ordering` | The order when a query doesn't say, such as `"-published_at"` |
+| `ordering` | The order when a query doesn't say, such as `"-explained_at"` |
 | `display` | The field that stands for the row in the admin and in menus. This is `__str__` |
 | `table` | The table's name |
-| `unique_together` | Fields that are unique as a set, such as `"author,slug"` |
+| `unique_together` | Fields that are unique as a set, such as `"reporter,slug"` |
 | `plural` | The model's name for more than one |
 
 A name that isn't one of the model's fields doesn't compile.
@@ -79,36 +79,36 @@ A name that isn't one of the model's fields doesn't compile.
 ## Create, change and delete
 
 ```blood
-let ada = User.objects().create(User { username: "ada", email: "ada@example.com" })?
-let post = Post.objects().create(Post { title: "Hello", author: ada.key() })?
+let robin = User.objects().create(User { username: "robin", email: "robin@example.com" })?
+let incident = Incident.objects().create(Incident { title: "Blood in the boathouse", report: "It isn't mine.", reporter: robin.key() })?
 
-post.title = "Hello, Blood"
-post.save()?
+incident.title = "More blood in the boathouse"
+incident.save()?
 
-post.delete()?
+incident.delete()?
 ```
 
-`create` gives you the saved row, with its `id`. `ada.key()` is a foreign key to Ada. If you only have an id, use `hemorm.key(id)`.
+`create` gives you the saved row, with its `id`. `robin.key()` is a foreign key to Robin. If you only have an id, use `hemorm.key(id)`.
 
 Saving doesn't check `max_length` and the like. As in Django, that's the job of [a form](intake.md).
 
 ```blood
-let tags = Tag.objects().bulk_create([Tag { name: "blood" }, Tag { name: "web" }])?
-let (tag, created) = Tag.objects()
-    .filter { t => t.name.eq("orm") }
-    .get_or_create(Tag { name: "orm" })?
+let weapons = Weapon.objects().bulk_create([Weapon { name: "machete" }, Weapon { name: "canoe paddle" }])?
+let (weapon, created) = Weapon.objects()
+    .filter { w => w.name.eq("rope") }
+    .get_or_create(Weapon { name: "rope" })?
 ```
 
 ## Query
 
-`Post.objects()` is every post. Narrow it down with a block that gets the model's fields:
+`Incident.objects()` is every incident, explained or not. Narrow it down with a block that gets the model's fields:
 
 ```blood
-let popular = Post.objects()
-    .filter { p => p.status.eq(.Published) }
-    .filter { p => p.title.icontains("blood").or(p.votes.gte(10)) }
-    .exclude { p => p.published_at.is_null() }
-    .order_by { p => [p.votes.desc(), p.title.asc()] }
+let loudest = Incident.objects()
+    .filter { i => i.status.eq(.Explained) }
+    .filter { i => i.title.icontains("blood").or(i.screams.gte(10)) }
+    .exclude { i => i.explained_at.is_null() }
+    .order_by { i => [i.screams.desc(), i.title.asc()] }
     .limit(10)
     .all()?
 ```
@@ -120,7 +120,7 @@ Nothing runs until you ask for a result:
 | Every row | `all()?` |
 | The first or last row, if there is one | `first()?`, `last()?` |
 | Exactly one row | `get()?` |
-| One column | `values_list { p => p.title }?` |
+| One column | `values_list { i => i.title }?` |
 | How many | `count()?` |
 | Whether there are any | `exists()?` |
 
@@ -129,14 +129,14 @@ Nothing runs until you ask for a result:
 A field knows its model and its type. These don't compile:
 
 ```text
-Post.objects().filter { p => p.titel.eq("Hello") }   // no such field
-Post.objects().filter { p => p.votes.eq("ten") }     // votes is a number
+Incident.objects().filter { i => i.titel.eq("Blood") }    // no such field
+Incident.objects().filter { i => i.screams.eq("ten") }    // screams is a number
 ```
 
 **In an `if`,** give the query a name first. Blood doesn't allow a block in a condition:
 
 ```blood
-let taken = Post.objects().filter { p => p.slug.eq("hello") }.exists()?
+let taken = Incident.objects().filter { i => i.slug.eq("boathouse") }.exists()?
 if taken { return }
 ```
 
@@ -145,69 +145,69 @@ if taken { return }
 A function that returns a query does the job of a custom manager. It can be narrowed further like any other:
 
 ```blood
-pub fn Post.published() -> hemorm.QuerySet<Post, Post.Fields> {
-    Post.objects().filter { p => p.status.eq(.Published) }
+pub fn Incident.explained() -> hemorm.QuerySet<Incident, Incident.Fields> {
+    Incident.objects().filter { i => i.status.eq(.Explained) }
 }
 
-pub fn User.posts(user: User) -> hemorm.QuerySet<Post, Post.Fields> {
-    Post.objects().filter { p => p.author.eq(user.key()) }
+pub fn User.incidents(user: User) -> hemorm.QuerySet<Incident, Incident.Fields> {
+    Incident.objects().filter { i => i.reporter.eq(user.key()) }
 }
 ```
 
-`ada.posts().limit(5).all()?` is how you go from a user to their posts. Django makes `user.post_set` for you. Here you write it, with the name you want.
+`robin.incidents().limit(5).all()?` is how you go from a user to their incidents. Django makes `user.incident_set` for you. Here you write it, with the name you want.
 
 ## Follow a foreign key
 
 `get` loads the row on the other side:
 
 ```blood
-let post = Post.objects().get()?
-let author = post.author.get()?
+let incident = Incident.objects().get()?
+let reporter = incident.reporter.get()?
 ```
 
-That's one query each time. To load authors along with the posts, use `select_related`, and `get` won't need a query:
+That's one query each time. To load reporters along with the incidents, use `select_related`, and `get` won't need a query:
 
 ```blood
 let bylines: Vec<str> = []
-let posts = Post.objects().select_related { p => p.author }.all()?
-for post in posts {
-    let author = post.author.get()?
-    bylines.push("${post.title} by ${author.username}")
+let incidents = Incident.objects().select_related { i => i.reporter }.all()?
+for incident in incidents {
+    let reporter = incident.reporter.get()?
+    bylines.push("${incident.title} by ${reporter.username}")
 }
 ```
 
-A template can read `{{ post.author.username }}` only if the author was loaded this way. Otherwise it's an error, so a page never runs a query for each row by accident.
+A template can read `{{ incident.reporter.username }}` only if the reporter was loaded this way. Otherwise it's an error, so a page never runs a query for each row by accident.
 
-Use `has` to filter on the other side. This is Django's `author__username="ada"`:
+Use `has` to filter on the other side. This is Django's `reporter__username="robin"`:
 
 ```blood
-let by_ada = Post.objects()
-    .filter { p => p.author.has(User.fields().username.eq("ada")) }
+let by_robin = Incident.objects()
+    .filter { i => i.reporter.has(User.fields().username.eq("robin")) }
     .all()?
 ```
 
 ## Many to many
 
 ```blood
-let post = Post.objects().get()?
-let blood = Tag.objects().filter { t => t.name.eq("blood") }.get()?
+let incident = Incident.objects().get()?
+let paddle = Weapon.objects().filter { w => w.name.eq("canoe paddle") }.get()?
 
-post.tags.add(blood)?
-let tags = post.tags.all()?
-post.tags.remove(blood)?
-post.tags.set([blood])?
+incident.weapons.add(paddle)?
+let weapons = incident.weapons.all()?
+incident.weapons.remove(paddle)?
+incident.weapons.set([paddle])?
 
-let tagged = Post.objects()
-    .filter { p => p.tags.any(Tag.fields().name.eq("blood")) }
-    .prefetch_related { p => p.tags }
+let paddled = Incident.objects()
+    .filter { i => i.weapons.any(Weapon.fields().name.eq("canoe paddle")) }
+    .prefetch_related { i => i.weapons }
     .all()?
 ```
 
 ## Count and add up
 
 ```blood
-let most: Option<i64> = Post.objects().aggregate { p => p.votes.max() }?
-let mean: Option<f64> = Post.objects().aggregate { p => p.votes.avg() }?
+let most: Option<i64> = Incident.objects().aggregate { i => i.screams.max() }?
+let mean: Option<f64> = Incident.objects().aggregate { i => i.screams.avg() }?
 ```
 
 There's `sum`, `avg`, `min` and `max`. The answer is `.None` when there are no rows.
@@ -215,28 +215,28 @@ There's `sum`, `avg`, `min` and `max`. The answer is `.None` when there are no r
 To count the rows pointing at each row, use `with_count`:
 
 ```blood
-let busiest: Vec<str> = []
-for (user, posts) in User.objects().with_count(Post.fields().author.count())? {
-    if posts > 100 { busiest.push(user.username.clone()) }
+let jumpiest: Vec<str> = []
+for (user, incidents) in User.objects().with_count(Incident.fields().reporter.count())? {
+    if incidents > 100 { jumpiest.push(user.username.clone()) }
 }
 ```
 
 ## Change many rows
 
 ```blood
-let changed = Post.objects().filter { p => p.votes.lt(0) }.update { p => [p.votes.set(0)] }?
-let _ = Post.objects().filter { p => p.id.eq(1) }.update { p => [p.votes.add(1)] }?
-let gone = Post.objects().filter { p => p.status.eq(.Draft) }.delete()?
+let changed = Incident.objects().filter { i => i.screams.lt(0) }.update { i => [i.screams.set(0)] }?
+let _ = Incident.objects().filter { i => i.id.eq(1) }.update { i => [i.screams.add(1)] }?
+let buried = Incident.objects().filter { i => i.status.eq(.Unexplained) }.delete()?
 ```
 
-`add` happens in the database, like Django's `F("votes") + 1`, so two requests at once both count.
+`add` happens in the database, like Django's `F("screams") + 1`, so two screams at once both count.
 
 ## Transactions
 
 ```blood
 hemorm.atomic(|| {
-    let ada = User.objects().create(User { username: "ada", email: "ada@example.com" })?
-    let _ = Post.objects().create(Post { title: "Hello", author: ada.key() })?
+    let robin = User.objects().create(User { username: "robin", email: "robin@example.com" })?
+    let _ = Incident.objects().create(Incident { title: "Blood in the boathouse", report: "It isn't mine.", reporter: robin.key() })?
 })?
 ```
 
@@ -245,9 +245,9 @@ If anything in the block fails, none of it is saved. To lock rows until the end 
 ## Write SQL
 
 ```blood
-let long: i64 = 1000
-let posts: Vec<Post> = hemorm.raw(
-    "SELECT * FROM blog_post WHERE length(body) > ?",
+let long: i64 = 10000
+let incidents: Vec<Incident> = hemorm.raw(
+    "SELECT * FROM camp_incident WHERE length(report) > ?",
     [hemorm.value(long)],
 )?
 ```
@@ -257,7 +257,7 @@ let posts: Vec<Post> = hemorm.raw(
 Queries fail with a `hemorm.Error`:
 
 ```blood
-let post = try { Post.objects().filter { p => p.id.eq(1) }.get()? } catch {
+let incident = try { Incident.objects().filter { i => i.id.eq(1) }.get()? } catch {
     hemorm.Error.DoesNotExist => return
     e => fail e
 }
@@ -271,27 +271,27 @@ Any function that queries says `needs { hemorm.Db }`. Provide it once, in `main`
 
 | Provide | For |
 |---|---|
-| `hemorm.Sqlite("blog.db")` | A SQLite file |
-| `hemorm.Postgres("postgres://localhost/blog")` | PostgreSQL |
+| `hemorm.Sqlite("camp.db")` | A SQLite file |
+| `hemorm.Postgres("postgres://localhost/camp")` | PostgreSQL |
 | `hemorm.Memory` | An empty SQLite database in memory, for tests |
 
 ```blood
-fn popular_count() -> u64 needs { hemorm.Db } fails { hemorm.Error } {
-    Post.objects().filter { p => p.votes.gte(10) }.count()?
+fn loud_nights() -> u64 needs { hemorm.Db } fails { hemorm.Error } {
+    Incident.objects().filter { i => i.screams.gte(10) }.count()?
 }
 
-test "nothing is popular at first" {
+test "the first night is quiet" {
     provide { hemorm.Memory } {
-        hemorm.create_tables([User.model(), Tag.model(), Post.model()])?
-        assert popular_count()? == 0
+        hemorm.create_tables([User.model(), Weapon.model(), Incident.model()])?
+        assert loud_nights()? == 0
     }
 }
 ```
 
 ## Look at a model while running
 
-`Post.model()` describes the model: its name, and each field's name, type, label and options. Migrations, forms and [the admin](admin.md) are built on it, and yours can be too:
+`Incident.model()` describes the model: its name, and each field's name, type, label and options. Migrations, forms and [the admin](admin.md) are built on it, and yours can be too:
 
 ```blood
-let names = [f.name.clone() for f in Post.model().fields]
+let names = [f.name.clone() for f in Incident.model().fields]
 ```

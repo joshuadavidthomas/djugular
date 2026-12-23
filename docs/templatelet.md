@@ -18,36 +18,36 @@ A template's values come from a struct that derives `templatelet.Context`:
 
 ```blood
 @derive(templatelet.Context)
-struct Author {
+struct Counselor {
     name: str
 }
 
 @derive(templatelet.Context)
-struct PostDetail {
+struct IncidentDetail {
     title: str
-    author: Author
-    tags: Vec<str>
-    subtitle: Option<str> = .None
+    reporter: Counselor
+    weapons: Vec<str>
+    explanation: Option<str> = .None
 }
 
-fn post_page() -> str needs { templatelet.Templates } fails { templatelet.Error } {
-    templatelet.render("blog/post_detail.html", PostDetail {
-        title: "Hello"
-        author: Author { name: "Ada" }
-        tags: ["blood", "web"]
+fn incident_page() -> str needs { templatelet.Templates } fails { templatelet.Error } {
+    templatelet.render("camp/incident_detail.html", IncidentDetail {
+        title: "Blood in the boathouse"
+        reporter: Counselor { name: "Robin" }
+        weapons: ["canoe paddle", "rope"]
     })?
 }
 ```
 
 ```html
 <h1>{{ title }}</h1>
-<p>by {{ author.name }}</p>
-{% for tag in tags %}<a href="/tags/{{ tag|urlencode }}/">{{ tag }}</a>{% endfor %}
+<p>Reported by {{ reporter.name }}</p>
+{% for weapon in weapons %}<a href="/weapons/{{ weapon|urlencode }}/">{{ weapon }}</a>{% endfor %}
 ```
 
 A field can be a `bool`, a number, a `str`, a `std.time.Timestamp`, a [model](hemorm.md), a [form](intake.md), another struct that derives `templatelet.Context`, or a `Vec` or `Option` of any of those. `.None` in Blood is `None` in the template.
 
-A template never runs a query. `{{ post.author.username }}` works when the view loaded the author with [`select_related`](hemorm.md#follow-a-foreign-key), and is an error when it didn't. `{{ post.author_id }}` always works.
+A template never runs a query. `{{ incident.reporter.username }}` works when the view loaded the reporter with [`select_related`](hemorm.md#follow-a-foreign-key), and is an error when it didn't. `{{ incident.reporter_id }}` always works.
 
 Values are escaped, as in Django. For HTML you trust, use the `safe` filter in the template or a `templatelet.Safe` field in the struct.
 
@@ -57,7 +57,7 @@ Values are escaped, as in Django. For HTML you trust, use the `safe` filter in t
 
 ```blood
 provide { templatelet.Dir("templates") } {
-    let html = post_page()?
+    let html = incident_page()?
 }
 ```
 
@@ -66,12 +66,12 @@ For more control, use the options Django's `Engine` takes:
 ```blood
 let options = templatelet.Options {
     dirs: ["templates", "vendor/templates"]
-    libraries: [("blog_extras", blog_extras())]
+    libraries: [("camp_extras", camp_extras())]
     string_if_invalid: "MISSING"
     debug: true
 }
 provide { templatelet.Engine(options) } {
-    let html = post_page()?
+    let html = incident_page()?
 }
 ```
 
@@ -82,8 +82,8 @@ With `debug` on, templates are read again on every render, so you see your edits
 A filter is a function that takes the value and the optional argument:
 
 ```blood
-/// `{{ name|shout:"?" }}`
-fn shout(value: templatelet.Value, arg: Option<templatelet.Value>) -> templatelet.Value {
+/// `{{ name|scream:"?" }}`
+fn scream(value: templatelet.Value, arg: Option<templatelet.Value>) -> templatelet.Value {
     let end = match arg {
         .Some(a) => a.to_text()
         .None => "!"
@@ -91,21 +91,21 @@ fn shout(value: templatelet.Value, arg: Option<templatelet.Value>) -> templatele
     .Str { value: "${value.to_text()}$end" }
 }
 
-pub fn blog_extras() -> templatelet.Library {
+pub fn camp_extras() -> templatelet.Library {
     let library = templatelet.Library.new()
-    library.filter("shout", shout)
+    library.filter("scream", scream)
     library.simple_tag("greeting", greeting)
     library
 }
 ```
 
-In a djugular project, give the library to your app instead of `libraries`: put `library: blog_extras()` in [`djugular.App`](project.md#apps), and it's loaded by the app's name.
+In a djugular project, give the library to your app instead of `libraries`: put `library: camp_extras()` in [`djugular.App`](project.md#apps), and it's loaded by the app's name.
 
 Load it in a template:
 
 ```html
-{% load blog_extras %}
-{{ name|shout }}
+{% load camp_extras %}
+{{ name|scream }}
 ```
 
 ## Write a tag
@@ -116,7 +116,7 @@ A simple tag takes its arguments as values, and its result is escaped unless it 
 /// `{% greeting user.name %}`
 fn greeting(args: Vec<templatelet.Value>) -> templatelet.Value {
     let name = args.get(0) ?? .Str { value: "you" }
-    .Str { value: "Hello, ${name.to_text()}" }
+    .Str { value: "Hello, ${name.to_text()}. We found your flashlight." }
 }
 ```
 
@@ -127,7 +127,7 @@ Filters and tags can't use the database, the clock or anything else a function h
 `render` fails with a `templatelet.Error`:
 
 ```blood
-let html = try { post_page()? } catch {
+let html = try { incident_page()? } catch {
     templatelet.Error.TemplateDoesNotExist { name } => "no template called $name"
     templatelet.Error.TemplateSyntaxError { template, line, message } => "$template, line $line: $message"
     templatelet.Error.VariableDoesNotExist { name } => "$name isn't there"
@@ -142,9 +142,9 @@ A variable that isn't there usually isn't an error. As in Django, it renders as 
 Provide templates from memory, and no files are needed:
 
 ```blood
-test "the title is escaped" {
-    provide { templatelet.Memory([("post.html", "<h1>{{ name }}</h1>")]) } {
-        assert templatelet.render("post.html", Author { name: "<Ada>" })? == "<h1>&lt;Ada&gt;</h1>"
+test "names are escaped" {
+    provide { templatelet.Memory([("incident.html", "<h1>{{ name }}</h1>")]) } {
+        assert templatelet.render("incident.html", Counselor { name: "<Robin>" })? == "<h1>&lt;Robin&gt;</h1>"
     }
 }
 ```

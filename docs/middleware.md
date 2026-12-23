@@ -21,9 +21,9 @@ pub layer ServedBy(name: str): http.App needs { http.App } {
 It can also answer without asking the app:
 
 ```blood
-pub layer Maintenance(): http.App needs { http.App } {
+pub layer Lockdown(): http.App needs { http.App } {
     fn handle(mut req: http.Request) -> http.Response {
-        if req.header("X-Staff") is .None { return http.Response.text(503, "Back soon") }
+        if req.header("X-Staff") is .None { return http.Response.text(503, "The camp is closed. Stay in your cabins.") }
         http.App.handle(mut req)
     }
     ..
@@ -38,12 +38,12 @@ Add it to `main`:
 fn serve() needs { djugular.Host } fails { djugular.Error } {
     provide {
         djugular.Config(settings())
-        hemorm.Sqlite("blog.db")
+        hemorm.Sqlite("camp.db")
         templatelet.Dir("templates")
         Urls
         Site.App
         djugular.Middleware()
-        Maintenance()
+        Lockdown()
         ServedBy("web-1")
     } {
         djugular.manage()?
@@ -63,15 +63,15 @@ Middleware can't use `djugular.Request`, which exists only once a view is chosen
 This is Django's context processors. Write a layer for `djugular.Shared`, and list it in `main`:
 
 ```blood
-pub layer Sidebar: djugular.Shared needs { hemorm.Db } {
+pub layer MissingPosters: djugular.Shared needs { hemorm.Db } {
     fn context(_request: djugular.Incoming) -> Vec<templatelet.Entry> fails { hemorm.Error } {
-        let recent = Post.objects().limit(5).all()?
-        [templatelet.entry("recent_posts", recent)]
+        let missing = User.objects().filter { u => u.is_active.eq(false) }.all()?
+        [templatelet.entry("missing", missing)]
     }
 }
 ```
 
-Every template now has `{{ recent_posts }}`, the login page and the admin included. If a view gives the same name, the view's value wins.
+Every template now has `{{ missing }}`, the login page and the admin included. If a view gives the same name, the view's value wins.
 
 ## CSRF
 

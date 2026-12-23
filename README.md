@@ -5,11 +5,11 @@ An arteries included web framework written in [Blood](https://blood-lang.org).
 > [!WARNING]
 > Almost none of this works yet. We wrote the docs first, to get the API right, and now we're building what they describe. So far that's [part of templatelet](docs/templatelet.md).
 
-djugular is a port of [Django](https://www.djangoproject.com). If you know Django, you should feel at home: models, migrations, templates, forms, the admin, and one command to manage them. Only the lighting has changed. Where Python and Blood pull in different directions, djugular goes with Blood.
+djugular is a port of [Django](https://www.djangoproject.com). If you know Django, you should feel at home: models, migrations, templates, forms, the admin, and one command to manage them. Don't mind the dripping. Where Python and Blood pull in different directions, djugular goes with Blood.
 
 ## A taste
 
-Camp Redwater is a summer camp where things keep happening. Management wants them logged.
+Camp Redwater has a lake, eleven cabins and trouble keeping counselors. Management wants every incident logged.
 
 A model is a struct:
 

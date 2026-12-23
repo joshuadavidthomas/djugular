@@ -10,19 +10,19 @@ Tests are Blood tests, run with `blood test`. There's no test database to set up
 You don't need a URL or a server. Say what the request is, and call the view:
 
 ```blood
-test "a post needs a title" {
+test "an incident needs a title" {
     provide {
         djugular.Host
         djugular.Config(settings())
         hemorm.Memory
-        templatelet.Memory([("blog/form.html", "{{ form.title.errors }}")])
+        templatelet.Memory([("camp/form.html", "{{ form.title.errors }}")])
     } {
         djugular.testing.create_tables()?
-        let ada = djugular.auth.create_user("ada", "ada@example.com", "correct horse")?
-        let request = djugular.testing.post("/posts/new/", [("title", "")]).as_user(ada)
+        let robin = djugular.auth.create_user("robin", "robin@example.com", "correct horse")?
+        let request = djugular.testing.post("/incidents/new/", [("title", "")]).as_user(robin)
 
-        provide { djugular.Request.Of(request), BlogViews } {
-            let page = Blog.create()?
+        provide { djugular.Request.Of(request), IncidentViews } {
+            let page = Incidents.create()?
             assert page.status == 200
         }
     }
@@ -47,9 +47,9 @@ test "strangers are sent to log in" {
         djugular.testing.create_tables()?
         let client = djugular.testing.client()
 
-        let page = client.get("/posts/new/")
+        let page = client.get("/incidents/new/")
         assert page.status == 302
-        assert page.header("Location") == .Some("/accounts/login/?next=/posts/new/")
+        assert page.header("Location") == .Some("/accounts/login/?next=/incidents/new/")
     }
 }
 ```
@@ -68,9 +68,9 @@ Provide something that remembers instead of acting:
 | `djugular.files.Memory` | The name you got back |
 
 ```blood
-test "signing up sends a welcome" {
+test "new counselors get a welcome" {
     provide { djugular.mail.Memory } {
-        welcome("ada@example.com")?
+        welcome("robin@example.com")?
         assert djugular.mail.outbox()[0].subject == "Welcome"
     }
 }

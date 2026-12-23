@@ -20,9 +20,9 @@ fn greeting() -> str needs { djugular.Web } fails { hemorm.Error } {
 To insist on somebody, use `login_required`. A stranger is sent to log in, and brought back afterwards:
 
 ```blood
-fn my_drafts() -> Vec<Post> needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+fn my_reports() -> Vec<Incident> needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
     let user = djugular.auth.login_required()?
-    Post.objects().filter { p => p.author.eq(user.key()) }.all()?
+    Incident.objects().filter { i => i.reporter.eq(user.key()) }.all()?
 }
 ```
 
@@ -59,8 +59,8 @@ fn log_out() needs { djugular.Web } fails { hemorm.Error } {
 
 ```blood
 fn register(data: LoginForm) -> djugular.auth.User needs { djugular.Web, std.sys.Random } fails { hemorm.Error } {
-    let user = djugular.auth.create_user(data.username, "ada@example.com", data.password)?
-    user.first_name = "Ada"
+    let user = djugular.auth.create_user(data.username, "robin@example.com", data.password)?
+    user.first_name = "Robin"
     user.save()?
     user
 }
@@ -74,38 +74,39 @@ fn register(data: LoginForm) -> djugular.auth.User needs { djugular.Web, std.sys
 
 ```blood
 @derive(hemorm.Model)
-pub struct Profile {
+pub struct Counselor {
     id: i64 = 0
     @hemorm.Model(on_delete: .Cascade, unique: true) user: hemorm.ForeignKey<djugular.auth.User>
-    bio: str = ""
+    cabin: str = ""
+    last_seen: Option<std.time.Timestamp> = .None
 }
 ```
 
 ## Permissions
 
-Every model has four, made by `migrate`: `blog.view_post`, `blog.add_post`, `blog.change_post` and `blog.delete_post`. Give them to a user or a group in the admin. A superuser has them all.
+Every model has four, made by `migrate`: `camp.view_incident`, `camp.add_incident`, `camp.change_incident` and `camp.delete_incident`. Give them to a user or a group in the admin. A superuser has them all.
 
 ```blood
-fn publish(post: Post) needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
-    let _ = djugular.auth.permission_required("blog.change_post")?
-    let _ = Post.objects().filter { p => p.id.eq(post.id) }.update { p => [p.status.set(.Published)] }?
+fn explain(incident: Incident) needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let _ = djugular.auth.permission_required("camp.change_incident")?
+    let _ = Incident.objects().filter { i => i.id.eq(incident.id) }.update { i => [i.status.set(.Explained)] }?
 }
 ```
 
-Without the permission it's a 403. To ask instead of insist, use `user.has_perm("blog.change_post")?`.
+Without the permission it's a 403. To ask instead of insist, use `user.has_perm("camp.change_incident")?`.
 
 ## Sessions
 
 A session keeps text for one visitor between requests:
 
 ```blood
-fn add_to_cart(item: str) needs { djugular.Web } fails { hemorm.Error } {
-    let cart = djugular.session.get("cart")? ?? ""
-    djugular.session.set("cart", "$cart,$item")?
+fn pack(item: str) needs { djugular.Web } fails { hemorm.Error } {
+    let bag = djugular.session.get("bag")? ?? ""
+    djugular.session.set("bag", "$bag,$item")?
 }
 ```
 
-`djugular.session.delete("cart")?` forgets one thing, and `flush()?` forgets everything. Sessions are kept in the database, and last two weeks unless you change `session_cookie_age`. `blood run -- clearsessions` removes the old ones.
+`djugular.session.delete("bag")?` forgets one thing, and `flush()?` forgets everything. Sessions are kept in the database, and last two weeks unless you change `session_cookie_age`. `blood run -- clearsessions` removes the old ones.
 
 ## Messages
 
@@ -113,7 +114,7 @@ A message is shown once, on the next page the visitor sees:
 
 ```blood
 fn saved() -> http.Response needs { djugular.Web } fails { hemorm.Error } {
-    djugular.messages.success("Your post is saved.")?
+    djugular.messages.success("Your report is filed. Lock your cabin door.")?
     djugular.redirect("/")
 }
 ```

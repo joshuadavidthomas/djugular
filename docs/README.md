@@ -3,7 +3,7 @@
 > [!WARNING]
 > These docs describe djugular as it should be. None of it is built yet.
 
-New here? Start with [the tutorial](tutorial.md).
+New here? Start with [the tutorial](tutorial.md), and bring a flashlight. The examples on the other pages come from the same summer camp.
 
 **The basics**
 
@@ -36,20 +36,20 @@ Most of what you know carries over. This is what looks different, and why.
 
 | Django | djugular | Why |
 |---|---|---|
-| `class Post(models.Model)` | `@derive(hemorm.Model) struct Post` | Blood has structs, not classes. |
+| `class Incident(models.Model)` | `@derive(hemorm.Model) struct Incident` | Blood has structs, not classes. |
 | `class Meta` | `@hemorm.Model(..)` above the struct | |
-| `Post.objects.filter(title__icontains="x")` | `Post.objects().filter { p => p.title.icontains("x") }` | Field names and types are checked when you compile. |
-| `F("votes") + 1` | `p.votes.add(1)` | Blood has no operator overloading. |
-| `post.author.name` runs a query | `post.author.get()?.name` | Blood functions say when they use the database. Nothing queries behind your back. |
+| `Incident.objects.filter(title__icontains="x")` | `Incident.objects().filter { i => i.title.icontains("x") }` | Field names and types are checked when you compile. |
+| `F("screams") + 1` | `i.screams.add(1)` | Blood has no operator overloading. |
+| `incident.reporter.name` runs a query | `incident.reporter.get()?.name` | Blood functions say when they use the database. Nothing queries behind your back. |
 | `urlpatterns` and view functions | A service that derives `djugular.Views`, and a layer with the views | A Blood list can't hold functions that use the database. |
 | `if request.method == "POST"` | A view for `GET` and another for `POST`, on the same path | Each route has one method. |
 | `def view(request, id)` | `djugular.Request.get("page")`, from anywhere a view calls | A view says `needs { djugular.Web }` instead of taking `request`. |
 | `request.user` | `djugular.auth.user()?` | It can query, so it's a call. |
 | `@login_required` | `djugular.auth.login_required()?` | Blood has no decorators. |
-| `render(request, "post.html", {"post": post})` | `djugular.render("post.html", PostDetail { post })?` | Blood can't look up a field by name while running, so a template's context is a struct. |
-| `class PostForm(ModelForm)` | `@derive(intake.Form) struct PostForm` | |
+| `render(request, "incident.html", {"incident": incident})` | `djugular.render("incident.html", IncidentDetail { incident })?` | Blood can't look up a field by name while running, so a template's context is a struct. |
+| `class IncidentForm(ModelForm)` | `@derive(intake.Form) struct IncidentForm` | |
 | `form.is_valid()` and `form.cleaned_data["title"]` | `match form.clean()` and `data.title` | You can't read the data without checking the form. |
-| `admin.site.register(Post, PostAdmin)` | A `djugular.admin.ModelAdmin` in the app's `admin` list | |
+| `admin.site.register(Incident, IncidentAdmin)` | A `djugular.admin.ModelAdmin` in the app's `admin` list | |
 | `settings.py` | A function that returns `djugular.Settings` | |
 | `DATABASES`, `EMAIL_BACKEND`, `CACHES` | `provide { hemorm.Sqlite(..), djugular.mail.Smtp(..) }` | In a test, provide something else. |
 | `python manage.py migrate` | `blood run -- migrate` | Your program is its own `manage.py`. |

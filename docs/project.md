@@ -17,7 +17,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error } {
     }
     provide {
         djugular.Config(settings)
-        hemorm.Postgres("postgres://localhost/blog")
+        hemorm.Postgres("postgres://localhost/camp")
         templatelet.Dir("templates")
         Urls
         Site.App
@@ -69,10 +69,10 @@ An app is a function that says what it has:
 ```blood
 pub fn app() -> djugular.App {
     djugular.App {
-        name: "blog"
-        models: [Post.model()]
-        migrations: blog.migrations.all()
-        admin: [.{ model: Post.model() }]
+        name: "camp"
+        models: [Incident.model()]
+        migrations: camp.migrations.all()
+        admin: [.{ model: Incident.model() }]
     }
 }
 ```
@@ -99,8 +99,8 @@ To add one, look at the command before `manage` does:
 ```blood
 fn run() needs { djugular.Host, djugular.Project, http.App } fails { djugular.Error, hemorm.Error } {
     match djugular.command() {
-        .Some("publish_all") => {
-            let _ = Post.objects().update { p => [p.status.set(.Published)] }?
+        .Some("explain_all") => {
+            let _ = Incident.objects().update { i => [i.status.set(.Explained)] }?
         }
         _ => djugular.manage()?
     }
@@ -115,7 +115,7 @@ Put CSS, scripts and images in `static/`, and link to them with Django's tag:
 
 ```html
 {% load static %}
-<link rel="stylesheet" href="{% static "blog/style.css" %}">
+<link rel="stylesheet" href="{% static "camp/style.css" %}">
 ```
 
 With `debug` on, djugular serves them. For your real site, `collectstatic` copies them all to `static_root`, the admin's included, for your web server or CDN to serve.
@@ -123,10 +123,10 @@ With `debug` on, djugular serves them. For your real site, `collectstatic` copie
 ## Deploy
 
 ```sh
-blood build blog.main -o blog-site
-./blog-site migrate
-./blog-site collectstatic
-./blog-site runserver 8000
+blood build camp.main -o camp-site
+./camp-site migrate
+./camp-site collectstatic
+./camp-site runserver 8000
 ```
 
 The program is one file, but it reads `templates/` and `migrate` needs the database. Put a server such as Caddy or nginx in front, to handle HTTPS and static files. Blood's own TLS hasn't been audited.

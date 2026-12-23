@@ -3,9 +3,9 @@
 > [!WARNING]
 > This describes djugular as it should be. None of it is built yet.
 
-Welcome to Camp Redwater. The lake is lovely, the campers are all accounted for, and the counselors keep hearing something in the boathouse.
+Welcome to Camp Redwater. The lake is lovely and the campers are all accounted for. The counselors are another matter. You're the third this summer.
 
-Management would like that written down. You'll build the incident log: counselors log in, file reports and edit their own. An incident goes on the public noticeboard once somebody has explained it, and until then it didn't happen.
+Management would like things written down. You'll build the incident log: counselors log in, file reports and edit their own. An incident goes on the public noticeboard once somebody has explained it, and until then it didn't happen.
 
 This uses most of djugular, and each step links to the page with the details.
 
@@ -100,7 +100,7 @@ pub struct IncidentForm {
 }
 ```
 
-These are the fields a counselor may change. `reporter` isn't one, so nobody can file a report as somebody else. More in [forms](intake.md).
+These are the fields a counselor may change. `reporter` isn't one, so nobody can file a report as somebody else, living or not. More in [forms](intake.md).
 
 ## Write the views
 
@@ -174,7 +174,7 @@ pub layer IncidentViews: Incidents needs { djugular.Web } {
                     status: data.status
                     reporter: user.key()
                 })?
-                djugular.messages.success("Your report is filed. Please go back to your cabin.")?
+                djugular.messages.success("Your report is filed. Lock your cabin door.")?
                 djugular.redirect(Incidents.Url {}.edit(incident.id))
             }
             .None => djugular.render("camp/form.html", FormPage { form })?
@@ -364,11 +364,11 @@ test "an incident needs a title" {
         let client = djugular.testing.client()
         client.login(robin)
 
-        let bad = client.post("/incidents/new/", [("title", ""), ("report", "It was behind the canoes"), ("status", "Unexplained")])
+        let bad = client.post("/incidents/new/", [("title", ""), ("report", "There is more under the canoes"), ("status", "Unexplained")])
         assert bad.status == 200
         assert Incident.objects().count()? == 0
 
-        let good = client.post("/incidents/new/", [("title", "Noise in the boathouse"), ("report", "It was behind the canoes"), ("status", "Unexplained")])
+        let good = client.post("/incidents/new/", [("title", "Blood in the boathouse"), ("report", "There is more under the canoes"), ("status", "Unexplained")])
         assert good.status == 302
         assert Incident.objects().count()? == 1
     }
@@ -376,3 +376,5 @@ test "an incident needs a title" {
 ```
 
 More in [testing](testing.md).
+
+That's the whole log. The next counselor starts on Monday.

@@ -9,11 +9,11 @@ intake is forms. A form is a struct with the fields a person fills in. intake sh
 
 ```blood
 @derive(intake.Form)
-pub struct ContactForm {
+pub struct WaiverForm {
     @intake.Form(max_length: 100) name: str
-    @intake.Form(kind: .Email, help_text: "We'll only use this to reply.") email: str
-    @intake.Form(widget: .Textarea) message: str
-    copy_me: bool = false
+    @intake.Form(kind: .Email, help_text: "We'll only write to them once.") next_of_kin: str
+    @intake.Form(widget: .Textarea) last_words: str
+    can_swim: bool = false
 }
 ```
 
@@ -36,33 +36,33 @@ One view shows the form, and another takes what was posted:
 
 ```blood
 @derive(djugular.Views)
-pub service Contact {
-    @http.get(path: "/contact/")
+pub service Waiver {
+    @http.get(path: "/waiver/")
     fn show() -> http.Response fails { djugular.Error, hemorm.Error }
-    @http.post(path: "/contact/")
+    @http.post(path: "/waiver/")
     fn send() -> http.Response fails { djugular.Error, hemorm.Error }
 }
 
 @derive(templatelet.Context)
-struct ContactPage { form: intake.Bound<ContactForm> }
+struct WaiverPage { form: intake.Bound<WaiverForm> }
 
-pub layer ContactViews: Contact needs { djugular.Web, djugular.mail.Mailer } {
+pub layer WaiverViews: Waiver needs { djugular.Web, djugular.mail.Mailer } {
     fn show() -> http.Response fails { djugular.Error, hemorm.Error } {
-        djugular.render("contact.html", ContactPage { form: ContactForm.blank() })?
+        djugular.render("waiver.html", WaiverPage { form: WaiverForm.blank() })?
     }
 
     fn send() -> http.Response fails { djugular.Error, hemorm.Error } {
-        let form = ContactForm.bind(djugular.Request.post())
+        let form = WaiverForm.bind(djugular.Request.post())
         match form.clean() {
             .Some(data) => {
                 djugular.mail.send(djugular.mail.Message {
-                    to: ["hello@example.com"]
-                    subject: "From ${data.name}"
-                    body: data.message
+                    to: ["office@example.com"]
+                    subject: "Waiver: ${data.name}"
+                    body: data.last_words
                 })?
-                djugular.redirect("/thanks/")
+                djugular.redirect("/cabins/")
             }
-            .None => djugular.render("contact.html", ContactPage { form })?
+            .None => djugular.render("waiver.html", WaiverPage { form })?
         }
     }
 }
@@ -70,11 +70,11 @@ pub layer ContactViews: Contact needs { djugular.Web, djugular.mail.Mailer } {
 
 | Make a form | For |
 |---|---|
-| `ContactForm.blank()` | An empty form |
-| `ContactForm.initial(ContactForm { .. })` | A form filled in already, such as for editing |
-| `ContactForm.bind(djugular.Request.post())` | Checking what was posted |
+| `WaiverForm.blank()` | An empty form |
+| `WaiverForm.initial(WaiverForm { .. })` | A form filled in already, such as for editing |
+| `WaiverForm.bind(djugular.Request.post())` | Checking what was posted |
 
-`clean` gives you a `ContactForm` or nothing. When it's nothing, `form` holds what was typed and what was wrong, so rendering it again shows both.
+`clean` gives you a `WaiverForm` or nothing. When it's nothing, `form` holds what was typed and what was wrong, so rendering it again shows both.
 
 ## Put it in a template
 
@@ -82,7 +82,7 @@ pub layer ContactViews: Contact needs { djugular.Web, djugular.mail.Mailer } {
 <form method="post">
   {% csrf_token %}
   {{ form }}
-  <button>Send</button>
+  <button>Sign</button>
 </form>
 ```
 
@@ -90,10 +90,10 @@ pub layer ContactViews: Contact needs { djugular.Web, djugular.mail.Mailer } {
 
 ```html
 {{ form.non_field_errors }}
-{{ form.email.label_tag }}
-{{ form.email }}
-{{ form.email.help_text }}
-{{ form.email.errors }}
+{{ form.next_of_kin.label_tag }}
+{{ form.next_of_kin }}
+{{ form.next_of_kin.help_text }}
+{{ form.next_of_kin.errors }}
 ```
 
 ## Add your own checks
@@ -124,40 +124,40 @@ Write a struct with the fields people may change, and tell it which model they b
 
 ```blood
 @derive(intake.Form)
-pub struct PostForm {
+pub struct IncidentForm {
     title: str
-    body: str
+    report: str
 }
 
 fn update(id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
-    let post = djugular.get_object_or_404(Post.objects().filter { p => p.id.eq(id) })?
-    let form = PostForm.bind(djugular.Request.post()).model(Post.model())
+    let incident = djugular.get_object_or_404(Incident.objects().filter { i => i.id.eq(id) })?
+    let form = IncidentForm.bind(djugular.Request.post()).model(Incident.model())
     match form.clean() {
         .Some(data) => {
-            post.title = data.title
-            post.body = data.body
-            post.save()?
-            djugular.redirect("/posts/${post.id}/")
+            incident.title = data.title
+            incident.report = data.report
+            incident.save()?
+            djugular.redirect("/incidents/${incident.id}/")
         }
-        .None => djugular.render("blog/form.html", PostPage { form })?
+        .None => djugular.render("camp/form.html", FormPage { form })?
     }
 }
 ```
 
 `model` takes the label, help text, length and kind from the model's field with the same name, so you don't write them twice. It also checks `unique` fields.
 
-There's no way to ask for every field. When you add `is_featured` to `Post`, nobody can set it until you put it in a form.
+There's no way to ask for every field. When you add `killer` to `Incident`, nobody can fill it in until you put it in a form.
 
 ## Choose from rows
 
 A menu of rows needs the rows:
 
 ```blood
-fn move_form() -> intake.Bound<MoveForm> needs { hemorm.Db } fails { hemorm.Error } {
-    let form = MoveForm.blank()
-    form.choices("author", User.objects().filter { u => u.is_active.eq(true) }.all()?)
+fn night_watch() -> intake.Bound<NightWatchForm> needs { hemorm.Db } fails { hemorm.Error } {
+    let form = NightWatchForm.blank()
+    form.choices("counselor", User.objects().filter { u => u.is_active.eq(true) }.all()?)
     form
 }
 ```
 
-Each one is shown by its model's `display` field. Anything not in the list is refused.
+Only counselors who are still active are in this one. Each is shown by its model's `display` field. Anything not in the list is refused.

@@ -9,7 +9,7 @@ A task is work to do after the response, such as sending mail. List your tasks i
 @derive(std.Json)
 pub enum Task {
     Welcome { user_id: i64 }
-    ClearDrafts
+    BuryTheRest
 }
 ```
 
@@ -24,16 +24,16 @@ fn after_sign_up(user: djugular.auth.User) needs { djugular.tasks.Queue } fails 
 Then say what each one does:
 
 ```blood
-pub layer BlogTasks: djugular.tasks.Runner needs { hemorm.Db, djugular.mail.Mailer } {
+pub layer CampTasks: djugular.tasks.Runner needs { hemorm.Db, djugular.mail.Mailer } {
     fn run(task: str) -> () fails { djugular.Error, hemorm.Error } {
         let next: Task = djugular.tasks.read(task)?
         match next {
             .Welcome { user_id } => {
                 let user = djugular.auth.User.objects().filter { u => u.id.eq(user_id) }.get()?
-                djugular.mail.send(djugular.mail.Message { to: [user.email], subject: "Welcome", body: "Hello!" })?
+                djugular.mail.send(djugular.mail.Message { to: [user.email], subject: "Welcome", body: "Lights out at nine." })?
             }
-            .ClearDrafts => {
-                let _ = Post.objects().filter { p => p.status.eq(.Draft) }.delete()?
+            .BuryTheRest => {
+                let _ = Incident.objects().filter { i => i.status.eq(.Unexplained) }.delete()?
             }
         }
     }
@@ -46,7 +46,7 @@ This isn't Django's `@task`, because Blood can't keep a list of functions that u
 
 ## Run them
 
-Provide `BlogTasks` and a queue in `main`:
+Provide `CampTasks` and a queue in `main`:
 
 | Provide | What happens |
 |---|---|

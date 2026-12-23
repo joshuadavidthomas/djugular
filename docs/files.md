@@ -16,12 +16,12 @@ A form that sends files needs `enctype`:
 Take the file from the request, save it, and keep the name it was saved under:
 
 ```blood
-fn set_photo(profile: Profile) needs { djugular.Web, djugular.files.Storage } fails { djugular.Error, hemorm.Error } {
+fn add_photo(evidence: Evidence) needs { djugular.Web, djugular.files.Storage } fails { djugular.Error, hemorm.Error } {
     let upload = djugular.Request.file("photo") ?? fail djugular.Error.BadRequest
     if upload.size > 5_000_000 { fail djugular.Error.BadRequest }
 
-    let saved = djugular.files.save("photos/", upload)?
-    let _ = Profile.objects().filter { p => p.id.eq(profile.id) }.update { p => [p.photo.set(saved)] }?
+    let saved = djugular.files.save("evidence/", upload)?
+    let _ = Evidence.objects().filter { e => e.id.eq(evidence.id) }.update { e => [e.photo.set(saved)] }?
 }
 ```
 
@@ -29,15 +29,15 @@ In the model, a file is text:
 
 ```blood
 @derive(hemorm.Model)
-pub struct Profile {
+pub struct Evidence {
     id: i64 = 0
     @hemorm.Model(kind: .Image) photo: str = ""
 }
 ```
 
-With `kind: .Image` or `.File`, the admin shows an upload button. In a template, `{{ profile.photo.url }}` is its address.
+With `kind: .Image` or `.File`, the admin shows an upload button. In a template, `{{ evidence.photo.url }}` is its address.
 
-`save` never overwrites. If `cat.jpg` is taken, the new one gets another name.
+`save` never overwrites. If `blurry.jpg` is taken, the new one gets another name.
 
 > [!CAUTION]
 > `upload.name` and `upload.content_type` are whatever the visitor's browser said. Don't trust either.

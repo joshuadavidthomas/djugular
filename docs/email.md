@@ -7,8 +7,8 @@
 fn welcome(user: djugular.auth.User) needs { djugular.mail.Mailer } fails { djugular.Error } {
     djugular.mail.send(djugular.mail.Message {
         to: [user.email.clone()]
-        subject: "Welcome"
-        body: "Hello, ${user.username}"
+        subject: "Welcome to Camp Redwater"
+        body: "Hello, ${user.username}. You have the last counselor's cabin. Please don't move anything."
     })?
 }
 ```

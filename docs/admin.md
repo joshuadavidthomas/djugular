@@ -22,39 +22,39 @@ List it in the app's `admin`:
 ```blood
 pub fn app() -> djugular.App {
     djugular.App {
-        name: "blog"
-        models: [Tag.model(), Post.model(), Comment.model()]
+        name: "camp"
+        models: [Weapon.model(), Incident.model(), Witness.model()]
         admin: [
-            .{ model: Tag.model() }
-            post_admin()
+            .{ model: Weapon.model() }
+            incident_admin()
         ]
     }
 }
 ```
 
-`Tag` gets pages that work with no more than that. `Post` has more to say:
+`Weapon` gets pages that work with no more than that. `Incident` has more to answer for:
 
 ```blood
-pub fn post_admin() -> djugular.admin.ModelAdmin {
-    let p = Post.fields()
+pub fn incident_admin() -> djugular.admin.ModelAdmin {
+    let i = Incident.fields()
     djugular.admin.ModelAdmin {
-        model: Post.model()
-        list_display: [p.title.name(), p.author.name(), p.status.name(), "words"]
-        list_filter: [p.status.name(), p.published_at.name()]
-        search_fields: [p.title.name(), p.body.name()]
-        date_hierarchy: .Some(p.published_at.name())
-        prepopulated_fields: [(p.slug.name(), p.title.name())]
-        autocomplete_fields: [p.author.name(), p.tags.name()]
+        model: Incident.model()
+        list_display: [i.title.name(), i.reporter.name(), i.status.name(), "words"]
+        list_filter: [i.status.name(), i.explained_at.name()]
+        search_fields: [i.title.name(), i.report.name()]
+        date_hierarchy: .Some(i.explained_at.name())
+        prepopulated_fields: [(i.slug.name(), i.title.name())]
+        autocomplete_fields: [i.reporter.name(), i.weapons.name()]
         columns: [.{ name: "words", show: word_count }]
         actions: [
-            djugular.admin.action("Publish", [p.status.set(.Published)])
-            djugular.admin.action("Reset votes", [p.votes.set(0)])
+            djugular.admin.action("Blame raccoons", [i.status.set(.Explained)])
+            djugular.admin.action("Forget the screams", [i.screams.set(0)])
         ]
     }
 }
 ```
 
-`p.title.name()` is just `"title"`, except that a typo doesn't compile.
+`i.title.name()` is just `"title"`, except that a typo doesn't compile.
 
 ## The list
 
@@ -76,7 +76,7 @@ A column that isn't a field is a function of the row:
 
 ```blood
 fn word_count(row: templatelet.Value) -> templatelet.Value {
-    .Int { value: row.get("body").to_text().split(" ").len().to_i64() }
+    .Int { value: row.get("report").to_text().split(" ").len().to_i64() }
 }
 ```
 
@@ -89,10 +89,10 @@ An action changes the rows that are ticked. You describe the change, as you woul
 For something that isn't a change to the rows, such as sending mail, write a [view](views.md) and link to it:
 
 ```blood
-pub fn comment_admin() -> djugular.admin.ModelAdmin {
+pub fn witness_admin() -> djugular.admin.ModelAdmin {
     djugular.admin.ModelAdmin {
-        model: Comment.model()
-        links: [("Email the authors", "/comments/email/")]
+        model: Witness.model()
+        links: [("Write to the next of kin", "/next-of-kin/")]
     }
 }
 ```
@@ -104,7 +104,7 @@ Every field with `editable` on is in the form, with the label, help text and inp
 | Option | What it does |
 |---|---|
 | `fields` | Which fields, and in what order |
-| `fieldsets` | Fields in groups with headings: `[("Publishing", [p.status.name()])]` |
+| `fieldsets` | Fields in groups with headings: `[("Findings", [i.status.name()])]` |
 | `readonly_fields` | Shown, but not changed |
 | `autocomplete_fields` | Search for the related row instead of a long menu |
 | `prepopulated_fields` | Fill one field from another as you type, such as a slug from a title |
@@ -113,13 +113,13 @@ Every field with `editable` on is in the form, with the label, help text and inp
 ### Edit related rows on the same page
 
 ```blood
-pub fn post_with_comments() -> djugular.admin.ModelAdmin {
-    let c = Comment.fields()
+pub fn incident_with_witnesses() -> djugular.admin.ModelAdmin {
+    let w = Witness.fields()
     djugular.admin.ModelAdmin {
-        model: Post.model()
-        added_by: .Some(Post.fields().author.name())
+        model: Incident.model()
+        added_by: .Some(Incident.fields().reporter.name())
         inlines: [
-            .{ model: Comment.model(), key: c.post.name(), fields: [c.name.name(), c.body.name()], extra: 1 }
+            .{ model: Witness.model(), key: w.incident.name(), fields: [w.name.name(), w.statement.name()], extra: 1 }
         ]
     }
 }
@@ -133,7 +133,7 @@ The admin records who added, changed or deleted what, and shows it on each row's
 
 ## Change how it looks
 
-It uses Django's template names. Put your own `admin/base_site.html` in your templates to change the title and colors, or `admin/blog/post/change_form.html` for one model.
+It uses Django's template names. Put your own `admin/base_site.html` in your templates to change the title and colors, or `admin/camp/incident/change_form.html` for one model.
 
 ## Differences from Django
 
