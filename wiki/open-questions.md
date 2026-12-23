@@ -5,7 +5,8 @@ Everything unanswered across the project, and every contradiction, by area, with
 ## The port
 
 - **The API in the drafted docs:** Josh [agreed to the main choices](sources/2026-12-23-josh-whole-framework.md#what-josh-decided) and hasn't reviewed the rest. → [Roadmap](roadmap.md)
-- **Names:** whether forms, the admin and the others get names of their own. → [What djugular is](what-djugular-is.md#open)
+- **Names:** what to call forms. Proposed: `intake`, with plain names for the admin and the others. → [What djugular is](what-djugular-is.md#open)
+- **Another bloodline:** another Blood project has the name. Proposed: keep ours. → [What djugular is](what-djugular-is.md#open)
 - **The user model:** fixed, or one a project can replace. Proposed in the docs: fixed. → [What djugular is](what-djugular-is.md#open)
 - **Unaudited cryptography:** ship logins with a warning, or wait. Proposed in the docs: a warning. → [What djugular is](what-djugular-is.md#open)
 - **What the first version holds,** besides leaving out the admin. → [Roadmap](roadmap.md#open)

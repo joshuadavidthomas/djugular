@@ -26,6 +26,16 @@ After the first drafts, Josh agreed to these for the rest ([source](sources/2026
 
 Everything else in the docs is an agent's proposal that Josh hasn't reviewed.
 
+## Theme
+
+Josh wants the docs to play on Blood's name, "within reason" ([source](sources/2026-12-23-josh-horror-theme.md)):
+
+- **The examples are a summer camp from a slasher film,** Camp Redwater. Counselors log incidents, and management explains them away.
+- **No vampires.**
+- **The page `debug` shows is the autopsy.**
+
+Proposed, and followed so far: comedy rather than gore, and nothing happens to the campers. Jokes stay in examples, sample data and intros, and out of function names, settings, error messages, warnings and security advice. Each sentence works for someone who misses the joke. Camp Redwater, the incident log and "Blame raccoons" are an agent's inventions that Josh hasn't reviewed.
+
 ## License
 
 djugular is MIT. Anything copied or adapted from Django, such as a template saved from its tests, stays under Django's BSD 3-Clause License, which asks for its copyright notice to be kept ([license](raw/2026-12-02-django-6.1.4.md#license)). That's what [LICENSE-django](../LICENSE-django) is for. Josh agreed to it on 2026-12-23. A file copied from Django should say so at the top. Code or test cases from [Django Rusty Templates](other-ports.md#django-rusty-templates) have the same license but other copyright holders, so [the cases templatelet uses](../templatelet/cases/README.md) keep [their own notice](../templatelet/cases/LICENSE).
@@ -44,7 +54,8 @@ The docs cover the rest of Django under plain names: [views](parts/views.md), [f
 
 ## Open
 
-- **Names:** hemorm, templatelet and bloodline have names of their own. Do forms, the admin and the others get them too?
+- **Names:** hemorm, templatelet and bloodline have names of their own. Does forms get one? It's the only other separate package. Proposed: `intake`, which Josh [wants to workshop](raw/2026-12-23-josh-horror-theme.md#josh-1). Proposed for the admin and the rest: plain names, because people search for them.
+- **Another bloodline:** a [Blood program](https://github.com/evalexpr/bloodline) that replays Git history has the same name. Proposed: keep ours.
 - **The user model:** the docs have one fixed `djugular.auth.User`, with anything more in a model of your own. Django lets a project replace it, and starting without that is hard to undo.
 - **Unaudited cryptography:** logins, sessions and CSRF [rest on it](blood.md#before-relying-on-it). Does djugular ship them with a warning, as the docs do now, or wait?
 - **Which Django:** which version is the port written against, and does it follow later releases? Proposed: save results from 6.1.4, the newest release on 2026-12-23, and move to 6.2 LTS, due in April 2027 and supported until April 2030 ([Django's supported versions](raw/2026-12-02-django-6.1.4.md#supported-versions)).
