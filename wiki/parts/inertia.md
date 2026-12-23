@@ -24,7 +24,7 @@ Josh's package [follows Django where inertia-django follows Laravel](../raw/2026
 
 | The same | Different |
 |---|---|
-| The layout, `{% inertia_head %}`, `{% inertia_body %}`, `page` in the layout | `layout` and `layout_data` where it has `template_name` and `template_data` |
+| The layout, `inertia_head`, `inertia_body`, `page` in the layout | `layout` and `layout_data` where it has `template_name` and `template_data` |
 | All of a `Prop`'s options | They're on the field, because Blood can't keep a function in a struct. A path is `merge: true, at: "items"`, and `expires_at` is `expires_in`, because an option there has one type and can't be a date |
 | Refusing options that do nothing | When it compiles, not when the view runs |
 | One place for settings | `djugular.inertia.Config(layout: ..)` in `main`, so leaving out the layout or misspelling a setting doesn't compile. Its checks for those aren't needed |

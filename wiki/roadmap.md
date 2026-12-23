@@ -29,8 +29,16 @@ Josh agreed to start here ([source](sources/2026-12-23-josh-port-shape.md)). The
 - [x] The [value type](parts/templatelet.md#what-blood-changes), variable lookups, autoescaping and the first few filters.
 - [x] `if`, `for`, `with` and `comment`.
 - [x] `include`, `extends` and `block`, with a file loader.
+- [x] Move the docs, and the API for filters and functions, to [Jinja](parts/templatelet.md#direction).
+- [ ] Josh reviews [the choices in them](parts/templatelet.md#proposed).
+- [ ] Save [MiniJinja's cases](testing-against-django.md#after-the-move-to-jinja), with its license.
+- [ ] Jinja's lexer and expressions: arithmetic, comparisons, calls, tests and whitespace control.
+- [ ] Its tags: `for` with `loop`, `set`, `macro`, `import`, `call`, `filter`, `raw`, and `super()` and `self` in blocks.
+- [ ] Its filters and tests, then the Django filters that stay.
+- [ ] Rendering one block by name.
+- [ ] Delete what only Django's language needs.
 - [ ] Keep parsed templates when `debug` is off.
-- [ ] The remaining built-in tags and filters, [the ones with the most cases waiting](parts/templatelet.md#in-the-framework-today) first. `url`, `csrf_token` and `csp_nonce_attr` wait for the parts of djugular they need.
+- [ ] `url`, `static`, `csrf_input`, `{% cache %}` and `{% trans %}`, once the parts of djugular they need are there.
 
 ## Later
 

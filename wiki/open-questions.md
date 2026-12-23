@@ -25,10 +25,11 @@ Everything unanswered across the project, and every contradiction, by area, with
 
 ## templatelet
 
-- **Calling methods:** whether `{{ user.get_full_name }}` works, and how. Proposed: no. → [templatelet](parts/templatelet.md#open)
+- **Which Jinja:** MiniJinja's behavior or Jinja's. Proposed: MiniJinja's. → [templatelet](parts/templatelet.md#open)
+- **`None` in the page:** print it, or nothing. → [templatelet](parts/templatelet.md#open)
+- **Calling methods:** whether `{{ user.get_full_name() }}` works, and how. Proposed: no. → [templatelet](parts/templatelet.md#open)
 - **When templates compile:** while running, or also into the program. Proposed: while running. → [templatelet](parts/templatelet.md#open)
-- **Python-only filters:** match `stringformat` and `pprint`, or leave them out. Proposed: leave them out. → [templatelet](parts/templatelet.md#open)
-- **Tags that need a service,** such as the database. → [templatelet](parts/templatelet.md#open)
+- **Functions that need a service,** such as the database. → [templatelet](parts/templatelet.md#open)
 - **Extending the template you replace,** as people do to the admin's. Proposed: let a loader look past the templates already in use. → [templatelet](parts/templatelet.md#open)
 - **An unloaded relation:** how a template value says it isn't loaded. → [templatelet](parts/templatelet.md#open)
 

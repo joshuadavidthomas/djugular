@@ -20,7 +20,7 @@ By something in djugular's docs, or by Blood:
 | django-redis | [`djugular.cache.Redis`](../docs/cache.md) |
 | django-environ, python-dotenv, dj-database-url | [`djugular.Env` and `.env` files](../docs/project.md#settings-from-the-environment), on Blood's [`config`](raw/2026-12-23-blood-for-packages.md) |
 | django-csp | [`csp` in the settings](../docs/middleware.md#content-security-policy), as in Django since 6.0 |
-| django-template-partials | `{% partialdef %}`, one of [Django's own tags](parts/templatelet.md) since 6.0 |
+| django-template-partials | [Any block](parts/templatelet.md#proposed), rendered by itself |
 | pytest-django | `blood test`, with [`djugular.testing`](../docs/testing.md) |
 | django-stubs | The compiler |
 
@@ -39,7 +39,7 @@ Things most sites need, that djugular has no answer for. Josh [agreed to these](
 | **[Cloud storage](../docs/files.md#keep-them-in-the-cloud)** | django-storages | 32% serve static files from cloud storage and a CDN | Medium. Blood has no S3 client, so djugular writes one |
 | **[Tasks on a schedule](../docs/drip.md#run-one-on-a-schedule)** | django-celery-beat | Most sites end up with something to run every night | Small, on top of drip. Blood's `schedule` reads cron expressions |
 | **[Inertia](../docs/inertia.md), and [Vite](../docs/project.md#build-scripts-and-styles-with-vite)** | dj-inertiajs, django-vite | [Josh wants it](sources/2026-12-23-josh-inertia.md), as in Laravel's Rust and Go frameworks, and [wrote the Django one](sources/2026-12-23-josh-dj-inertiajs.md) | Medium. [Artery has the protocol in Blood](parts/inertia.md#in-other-ports). Vite, SSR and the types are ours to write |
-| **[htmx](../docs/views.md#answer-htmx)** | django-htmx | From 5% to 34% of people in five years | Small, once templatelet has partials |
+| **[htmx](../docs/views.md#answer-htmx)** | django-htmx | From 5% to 34% of people in five years | Small, once templatelet can render one block |
 
 CORS, flags, schedules and htmx are small, and none of them has to wait for the others. JSON APIs matter most, and need the checking first.
 

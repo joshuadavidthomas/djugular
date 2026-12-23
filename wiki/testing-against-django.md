@@ -10,6 +10,16 @@ templatelet has [1,399 cases as JSON](../src/templatelet/cases/README.md), and `
 - **39 from [Django Rusty Templates (Agentic)](other-ports.md#django-rusty-templates-agentic).**
 - **116 that an agent wrote** and [ran through Django 6.1.4](raw/2026-12-23-templatelet-first-slice.md#results-from-django).
 
+## After the move to Jinja
+
+Templates [are Jinja now](sources/2026-12-23-josh-jinja.md), so most of the cases above test a language djugular won't have. Proposed:
+
+- **Save MiniJinja's cases instead.** It has [230 files of templates with their values](raw/2026-12-23-jinja-and-minijinja.md#tests), and what each should give, already saved. They're Apache-2.0, so the license comes with them.
+- **Keep Django's cases for the filters that stay,** such as `date` and `floatformat`. Many of them call the filter directly, with no template.
+- **Delete the rest** when the Jinja engine replaces the one they test.
+
+Testing against real Django still holds for the ORM, migrations and forms.
+
 ## How it works
 
 Each case holds an input and the result real Django gave. Blood's tests read the files and compare. The project holds only the results, never Python that makes them. Whoever needs more runs Django outside the project and commits the JSON, which Josh [agreed to](raw/2026-12-23-josh-django-results.md#josh). The cost is that nobody can remake the files from the project alone.

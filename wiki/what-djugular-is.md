@@ -4,7 +4,7 @@ djugular is a port of Django to [Blood](blood.md). In Josh's words: "we're porti
 
 ## In the framework today
 
-The first part of [templatelet](parts/templatelet.md#in-the-framework-today). The [README](../README.md) and [docs/](../docs/README.md) describe the whole of it as it should be.
+The first part of [templatelet](parts/templatelet.md#in-the-framework-today), which still reads Django's template language. The [README](../README.md) and [docs/](../docs/README.md) describe the whole of it as it should be.
 
 ## Direction
 
@@ -16,6 +16,8 @@ Josh agreed to these when an agent proposed them together ([Josh, 2026-12-23](ra
 - **Give it an API that suits Blood,** rather than copying Python's.
 - **Test it against saved results from real Django.** See [Testing against Django](testing-against-django.md).
 - **Start with templatelet.** See the [roadmap](roadmap.md).
+
+Templates are the exception to keeping Django's design: they're [Jinja](parts/templatelet.md#direction) ([Josh, 2026-12-23](raw/2026-12-23-josh-jinja.md#josh)).
 
 Josh then put the docs before all of it: "write down the docs/ first", "get the API right then we can just work backwards from there" ([Josh, 2026-12-23](raw/2026-12-23-josh-docs-first.md#josh)).
 
@@ -43,7 +45,7 @@ djugular is MIT. Anything copied or adapted from Django, such as a template save
 
 ## Parts
 
-Josh named the first three ([Josh, 2026-12-23](raw/2026-12-23-josh-porting-django.md#josh)). Josh said what bloodline is, and agreed to a proposal that calls templatelet the template language. hemorm's meaning is read from its name. An agent proposed intake, as in the form you fill in at a hospital, and [Josh agreed](sources/2026-12-23-josh-dark-and-intake.md). The last four came from [Josh asking for more names](sources/2026-12-23-josh-more-names.md).
+Josh named the first three ([Josh, 2026-12-23](raw/2026-12-23-josh-porting-django.md#josh)). Josh said what bloodline is, and agreed to a proposal that calls templatelet the template language, which was Django's then and [is Jinja now](sources/2026-12-23-josh-jinja.md). hemorm's meaning is read from its name. An agent proposed intake, as in the form you fill in at a hospital, and [Josh agreed](sources/2026-12-23-josh-dark-and-intake.md). The last four came from [Josh asking for more names](sources/2026-12-23-josh-more-names.md).
 
 | Part | Django counterpart |
 |---|---|

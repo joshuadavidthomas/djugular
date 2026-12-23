@@ -1,6 +1,6 @@
 # Other ports
 
-Frameworks ported to Blood or to a similar language, and what each one chose. They're references: djugular hasn't adopted anything here except [testing against saved results](testing-against-django.md).
+Frameworks ported to Blood or to a similar language, and what each one chose. They're references: djugular has adopted [testing against saved results](testing-against-django.md) and [Jinja for templates](parts/templatelet.md#direction), and nothing else here.
 
 | | hemorm's job | bloodline's job | templatelet's job |
 |---|---|---|---|
@@ -22,7 +22,7 @@ Laravel's official Rust and Go frameworks. The notes here are on the Rust one, e
 
 - **Models** are structs. `Post::votes.gt(100)` is checked when it compiles, and relationships are never loaded behind your back.
 - **Migrations** are functions run once, in order, with no way back.
-- **Templates** use Jinja syntax rather than Blade, Laravel's own.
+- **Templates** use Jinja syntax rather than Blade, Laravel's own. [djugular does too](parts/templatelet.md#direction).
 - **Tests** compare against results saved from PHP Laravel.
 - **Inertia** is built into both, and new projects start with React ([notes](raw/2026-12-23-inertia.md#laravels-two-ports)). This is what Josh wants djugular [to do too](parts/inertia.md).
 
@@ -42,4 +42,4 @@ Django's template language in Rust, running inside Python as a Django template b
 
 Jeff Triplett's fork, written with agents and much further along ([notes and links](raw/2026-12-21-django-rusty-templates-agentic.md)). It says it covers every built-in tag and filter, and it runs Django's own template, admin, forms and contrib tests with its engine swapped in.
 
-Most of it works with live Python objects, which djugular won't have. The useful part is a small separate core that takes JSON, [tested against saved cases](testing-against-django.md#who-else-does-this). templatelet [started from what it covers](parts/templatelet.md#direction). Unlike the original, it [welcomes work done with agents](raw/2026-12-21-django-rusty-templates-agentic.md#contributions).
+Most of it works with live Python objects, which djugular won't have. The useful part is a small separate core that takes JSON, [tested against saved cases](testing-against-django.md#who-else-does-this). templatelet started from what it covers, before [moving to Jinja](parts/templatelet.md#direction). Unlike the original, it [welcomes work done with agents](raw/2026-12-21-django-rusty-templates-agentic.md#contributions).
