@@ -12,7 +12,7 @@ templatelet has [506 cases as JSON](../src/templatelet/cases/README.md), and `bl
 
 ## After the move to Jinja
 
-Templates [are Jinja now](sources/2026-12-23-josh-jinja.md), so most of the 1,399 cases saved before tested a language djugular doesn't have. They're gone, along with the ones from [Django Rusty Templates (Agentic)](other-ports.md#django-rusty-templates-agentic). [MiniJinja's](raw/2026-12-23-jinja-and-minijinja.md#tests) took their place. They're Apache-2.0, and [the license](../src/templatelet/cases/LICENSE-minijinja) is beside them.
+Templates [are Jinja now](sources/2026-12-23-josh-jinja.md), so most of the 1,399 cases saved before tested a language djugular doesn't have. They're gone, along with the ones from [Django Rusty Templates (Agentic)](other-ports.md#django-rusty-templates-agentic). [MiniJinja's](raw/2026-12-23-jinja-and-minijinja.md#tests) took their place, as [Josh agreed](sources/2026-12-23-josh-template-api.md). They're Apache-2.0, and [the license](../src/templatelet/cases/LICENSE-minijinja) is beside them.
 
 Testing against real Django still holds for the ORM, migrations and forms.
 

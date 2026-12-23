@@ -11,5 +11,5 @@ Josh moved templatelet from Django's template language to Jinja.
 
 ## What came out of it
 
-- **The docs are rewritten for Jinja,** and the choices in them are proposals. [templatelet](../parts/templatelet.md#proposed)
+- **The docs are rewritten for Jinja,** and the choices in them are proposals. [templatelet](../parts/templatelet.md#direction)
 - **Most of Django's saved cases stop applying.** [Testing against Django](../testing-against-django.md#after-the-move-to-jinja)

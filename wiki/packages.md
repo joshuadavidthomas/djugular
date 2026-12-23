@@ -20,7 +20,7 @@ By something in djugular's docs, or by Blood:
 | django-redis | [`djugular.cache.Redis`](../docs/cache.md) |
 | django-environ, python-dotenv, dj-database-url | [`djugular.Env` and `.env` files](../docs/project.md#settings-from-the-environment), on Blood's [`config`](raw/2026-12-23-blood-for-packages.md) |
 | django-csp | [`csp` in the settings](../docs/middleware.md#content-security-policy), as in Django since 6.0 |
-| django-template-partials | [Any block](parts/templatelet.md#proposed), rendered by itself |
+| django-template-partials | [Any block](parts/templatelet.md#direction), rendered by itself |
 | pytest-django | `blood test`, with [`djugular.testing`](../docs/testing.md) |
 | django-stubs | The compiler |
 

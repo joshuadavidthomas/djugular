@@ -1,6 +1,6 @@
 # templatelet
 
-Josh named it and agreed to build it first ([source](../sources/2026-12-23-josh-port-shape.md)), then [chose Jinja for it](#direction). The rest is an agent's research and proposals.
+Josh named it and agreed to build it first ([source](../sources/2026-12-23-josh-port-shape.md)), then [chose Jinja for it](#direction). The rest is an agent's research, and proposals where it says so.
 
 ## In the framework today
 
@@ -31,9 +31,7 @@ Until then the plan was Django's own language, starting from what [`dtl-core`](.
 
 The cost is that a template written for Django has to be changed, and that [most of the saved cases](../testing-against-django.md#after-the-move-to-jinja) no longer apply.
 
-## Proposed
-
-An agent's choices, in [the docs](../../docs/templatelet.md) for Josh to review:
+**These choices** are in [the docs](../../docs/templatelet.md). An agent proposed them, and [Josh said yes](../sources/2026-12-23-josh-template-api.md):
 
 - **Follow MiniJinja** where it differs from Jinja. It's [Jinja without Python](../raw/2026-12-23-jinja-and-minijinja.md#jinja-without-python), by Jinja's own author.
 - **Escape always.** Jinja doesn't unless asked, and Django does.
