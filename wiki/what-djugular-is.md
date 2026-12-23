@@ -26,7 +26,7 @@ Everything else in the docs is an agent's proposal that Josh hasn't reviewed.
 
 ## License
 
-djugular is MIT. Anything copied or adapted from Django, such as a template saved from its tests, stays under Django's BSD 3-Clause License, which asks for its copyright notice to be kept ([license](raw/2026-12-02-django-6.1.4.md#license)). That's what [LICENSE-django](../LICENSE-django) is for. Josh agreed to it on 2026-12-23. A file copied from Django should say so at the top.
+djugular is MIT. Anything copied or adapted from Django, such as a template saved from its tests, stays under Django's BSD 3-Clause License, which asks for its copyright notice to be kept ([license](raw/2026-12-02-django-6.1.4.md#license)). That's what [LICENSE-django](../LICENSE-django) is for. Josh agreed to it on 2026-12-23. A file copied from Django should say so at the top. Code or test cases from [Django Rusty Templates](other-ports.md#django-rusty-templates) have the same license but other copyright holders, so they'd need their own notice.
 
 ## Parts
 

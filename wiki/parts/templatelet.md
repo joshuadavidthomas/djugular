@@ -28,6 +28,7 @@ The syntax doesn't depend on Python, but the values do. `{{ article.section }}` 
 ## In other ports
 
 - [Django Rusty Templates](../other-ports.md#django-rusty-templates) reimplements this same language and aims for identical output. The one exception it lists is printing the engine's own `block` object.
+- [Its agentic fork](../other-ports.md#django-rusty-templates-agentic) has a [core that takes JSON](../raw/2026-12-21-django-rusty-templates-agentic.md#the-core-without-python), with no Python in it: `if`, `for`, `include`, `extends`, `block` and eight filters in 977 lines, plus a lexer. That's close to the first slice in the [roadmap](../roadmap.md#next-templatelet). It also lists [where filters are hard to match](../raw/2026-12-21-django-rusty-templates-agentic.md#where-matching-django-is-hard): badly formed HTML, unusual Unicode, and odd numbers and dates. It can hand those to Django's Python, and templatelet can't.
 - [Laravel for Rust](../other-ports.md#laravel-for-rust) reads templates from disk on every render in debug mode, and compiles each once otherwise.
 
 ## Open

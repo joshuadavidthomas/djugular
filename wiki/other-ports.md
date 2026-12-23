@@ -32,3 +32,9 @@ It calls itself "batteries-included" and is named after a blood vessel, so it's 
 ## Django Rusty Templates
 
 Django's template language in Rust, running inside Python as a Django template backend ([notes and links](raw/2026-12-23-django-rusty-templates.md)). It aims for identical output and lists the cases where it won't match. Its [AI policy](raw/2026-12-23-django-rusty-templates.md#contributions) limits LLM use in contributions to it, so read that before sending anything upstream.
+
+### Django Rusty Templates (Agentic)
+
+Jeff Triplett's fork, written with agents and much further along ([notes and links](raw/2026-12-21-django-rusty-templates-agentic.md)). It says it covers every built-in tag and filter, and it runs Django's own template, admin, forms and contrib tests with its engine swapped in.
+
+Most of it works with live Python objects, which djugular won't have. The useful part here is a small separate core that takes JSON, [tested against saved cases](testing-against-django.md#who-else-does-this). Unlike the original, it [welcomes work done with agents](raw/2026-12-21-django-rusty-templates-agentic.md#contributions).
