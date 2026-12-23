@@ -13,7 +13,7 @@ bloodline compares your models with your migrations, so an app lists both:
 pub fn app() -> djugular.App {
     djugular.App {
         name: "blog"
-        models: [User.model(), Post.model()]
+        models: [Tag.model(), Post.model()]
         migrations: blog.migrations.all()
     }
 }
@@ -44,12 +44,13 @@ pub fn m0001_initial() -> bloodline.Migration {
     bloodline.Migration {
         app: "blog"
         name: "0001_initial"
+        dependencies: [("auth", "0001_initial")]
         operations: [
             .CreateModel {
-                name: "User"
+                name: "Tag"
                 fields: [
                     .{ name: "id", kind: .BigAuto }
-                    .{ name: "name", kind: .Text }
+                    .{ name: "name", kind: .Char { max_length: 50 } }
                 ]
             }
             .CreateModel {
@@ -57,7 +58,7 @@ pub fn m0001_initial() -> bloodline.Migration {
                 fields: [
                     .{ name: "id", kind: .BigAuto }
                     .{ name: "title", kind: .Char { max_length: 200 } }
-                    .{ name: "author", kind: .ForeignKey { to: "blog.User", on_delete: .Cascade } }
+                    .{ name: "author", kind: .ForeignKey { to: "auth.User", on_delete: .Cascade } }
                 ]
             }
         ]

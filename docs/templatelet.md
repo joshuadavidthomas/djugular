@@ -5,6 +5,8 @@
 
 templatelet is Django's template language. The syntax, tags and filters are the same, so Django's guides to [the language](https://docs.djangoproject.com/en/6.1/ref/templates/language/) and its [built-in tags and filters](https://docs.djangoproject.com/en/6.1/ref/templates/builtins/) apply here too. This page covers what's different: how you give a template its values, and how you add your own filters and tags.
 
+In a view, use [`djugular.render`](views.md#answer-it). It does what this page describes and gives you a response.
+
 ## Render a template
 
 A template's values come from a struct that derives `templatelet.Context`:
@@ -38,7 +40,9 @@ fn post_page() -> str needs { templatelet.Templates } fails { templatelet.Error 
 {% for tag in tags %}<a href="/tags/{{ tag|urlencode }}/">{{ tag }}</a>{% endfor %}
 ```
 
-A field can be a `bool`, a number, a `str`, a `std.time.Timestamp`, another struct that derives `templatelet.Context`, or a `Vec` or `Option` of any of those. `.None` in Blood is `None` in the template.
+A field can be a `bool`, a number, a `str`, a `std.time.Timestamp`, a [model](hemorm.md), a [form](forms.md), another struct that derives `templatelet.Context`, or a `Vec` or `Option` of any of those. `.None` in Blood is `None` in the template.
+
+A template never runs a query. `{{ post.author.username }}` works when the view loaded the author with [`select_related`](hemorm.md#follow-a-foreign-key), and is an error when it didn't. `{{ post.author_id }}` always works.
 
 Values are escaped, as in Django. For HTML you trust, use the `safe` filter in the template or a `templatelet.Safe` field in the struct.
 
@@ -90,7 +94,9 @@ pub fn blog_extras() -> templatelet.Library {
 }
 ```
 
-Load it by the name you gave it in `libraries`:
+In a djugular project, give the library to your app instead of `libraries`: put `library: blog_extras()` in [`djugular.App`](project.md#apps), and it's loaded by the app's name.
+
+Load it in a template:
 
 ```html
 {% load blog_extras %}
@@ -139,4 +145,5 @@ test "the title is escaped" {
 ## Differences from Django
 
 - **Templates don't call methods.** `{{ user.get_full_name }}` looks for a field with that name. Work the value out first and put it in the struct.
+- **An unloaded row is an error,** not a query you didn't mean to make.
 - **No `stringformat` or `pprint`.** Both are about how Python prints things.
