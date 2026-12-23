@@ -1,0 +1,241 @@
+namespace djugular
+
+pub enum Error { NotFound, PermissionDenied, BadRequest, Answered { response: http.Response }, Broken { message: str } }
+
+// ── Settings ────────────────────────────────────────────────────────────────
+pub struct App { pub name: str, pub models: Vec<hemorm.ModelInfo> = [], pub migrations: Vec<bloodline.Migration> = [], pub admin: Vec<djugular.admin.ModelAdmin> = [], pub library: Option<templatelet.Library> = .None }
+pub struct Settings {
+    pub apps: Vec<App>, pub urls: http.ApiContract, pub secret_key: str
+    pub debug: bool = false, pub allowed_hosts: Vec<str> = []
+    pub static_url: str = "/static/", pub static_dirs: Vec<str> = ["static"], pub static_root: str = "staticfiles"
+    pub media_url: str = "/media/"
+    pub login_url: str = "/accounts/login/", pub login_redirect_url: str = "/"
+    pub session_cookie_age: u64 = 1209600, pub x_frame_options: str = "DENY", pub ssl_redirect: bool = false, pub hsts_seconds: u64 = 0
+    pub time_zone: str = "UTC", pub language: str = "en", pub languages: Vec<str> = ["en"], pub locale_dirs: Vec<str> = ["locale"]
+    pub csrf_exempt: Vec<str> = [], pub admins: Vec<str> = [], pub from_email: str = "webmaster@localhost"
+}
+pub service Configuration { fn debug() -> bool; fn login_url() -> str }
+pub layer Config(move settings: Settings): Configuration { fn debug() -> bool { settings.debug } fn login_url() -> str { settings.login_url.clone() } }
+pub layer Config.Default: Configuration { fn debug() -> bool { true } fn login_url() -> str { "/accounts/login/" } }
+pub fn env(name: str) -> str needs { std.sys.Env } fails { Error } { std.sys.Env.var(name) ?? fail Error.Broken { message: "$name isn't set" } }
+/// What a program's `main` needs from the machine.
+pub bundle Host = { std.sys.Host, NoShared, djugular.tasks.NoTasks }
+
+// ── Request ─────────────────────────────────────────────────────────────────
+pub struct Incoming { pub method: http.Method = http.Method.Get, pub path: str = "/", pub query: Vec<(str, str)> = [], pub post: Vec<(str, str)> = [], pub session: Option<str> = .None }
+pub fn incoming<T>(r: http.At<T>) -> Incoming { let _ = r.route_id(); Incoming {} }
+pub service Request {
+    fn method() -> http.Method
+    fn path() -> str
+    fn get(name: str) -> Option<str>
+    fn get_all(name: str) -> Vec<str>
+    fn post() -> Vec<(str, str)>
+    fn header(name: str) -> Option<str>
+    fn cookie(name: str) -> Option<str>
+    fn file(name: str) -> Option<djugular.files.Upload>
+    fn session_get(key: str) -> Option<str> fails { hemorm.Error }
+    fn session_set(key: str, value: str) fails { hemorm.Error }
+}
+pub layer Request.Of(move r: Incoming): Request needs { hemorm.Db } {
+    fn method() -> http.Method { r.method }
+    fn path() -> str { r.path.clone() }
+    fn get(_name: str) -> Option<str> { .None }
+    fn get_all(_name: str) -> Vec<str> { [] }
+    fn post() -> Vec<(str, str)> { r.post.clone() }
+    fn header(_name: str) -> Option<str> { .None }
+    fn cookie(_name: str) -> Option<str> { .None }
+    fn file(_name: str) -> Option<djugular.files.Upload> { .None }
+    fn session_get(key: str) -> Option<str> fails { hemorm.Error } { let _ = hemorm.Db.run(key)?; if key == "user" { r.session.clone() } else { .None } }
+    fn session_set(key: str, value: str) fails { hemorm.Error } { let _ = hemorm.Db.run("$key $value")? }
+}
+pub layer Request.Empty: Request {
+    fn method() -> http.Method { .Get }
+    fn path() -> str { "/" }
+    fn get(_name: str) -> Option<str> { .None }
+    fn get_all(_name: str) -> Vec<str> { [] }
+    fn post() -> Vec<(str, str)> { [] }
+    fn header(_name: str) -> Option<str> { .None }
+    fn cookie(_name: str) -> Option<str> { .None }
+    fn file(_name: str) -> Option<djugular.files.Upload> { .None }
+    fn session_get(_key: str) -> Option<str> fails { hemorm.Error } { .None }
+    fn session_set(_key: str, _value: str) fails { hemorm.Error } { () }
+}
+/// Values every template gets: Django's context processors.
+pub service Shared default NoShared { fn context(request: Incoming) -> Vec<templatelet.Entry> fails { hemorm.Error } }
+pub layer NoShared: Shared { fn context(_request: Incoming) -> Vec<templatelet.Entry> fails { hemorm.Error } { [] } }
+
+/// What a project gives its views, and what a view can use.
+pub bundle Project = { hemorm.Memory, templatelet.Empty, Config.Default, NoShared }
+pub bundle Web = { Request.Empty, hemorm.Memory, templatelet.Empty, Config.Default, NoShared }
+
+// ── Responses ───────────────────────────────────────────────────────────────
+pub fn render<C: templatelet.Context>(name: str, context: C) -> http.Response needs { Web } fails { Error, hemorm.Error } {
+    let _ = Shared.context(Incoming {})?
+    let html = try { templatelet.render(name, context)? } catch { _ => fail Error.Broken { message: "template" } }
+    http.Response.text(200, html).with_content_type("text/html; charset=utf-8")
+}
+pub fn redirect(to: str) -> http.Response { http.Response.status(302).with_header("Location", to) }
+pub fn json<T: std.Json>(value: T) -> http.Response { http.Response.text(200, std.json.encode(value)).with_content_type("application/json") }
+pub fn get_object_or_404<M: hemorm.Model, F>(q: hemorm.QuerySet<M, F>) -> M needs { hemorm.Db } fails { Error, hemorm.Error } {
+    try { q.get()? } catch { hemorm.Error.DoesNotExist => fail Error.NotFound, _ => ? }
+}
+pub fn finish(move r: http.Response) -> http.Response needs { Request } { let _ = Request.method(); r }
+pub struct Page<M> { pub object_list: Vec<M>, pub number: u64, pub num_pages: u64 }
+impl<M: templatelet.Context> templatelet.Context for Page<M> { fn to_value(c: Self) -> templatelet.Value { templatelet.Context.to_value(c.object_list) } }
+pub fn paginate<M: hemorm.Model, F>(q: hemorm.QuerySet<M, F>, per_page: u64) -> Page<M> needs { Web } fails { hemorm.Error } { let _ = Request.get("page"); Page { object_list: q.all()?, number: 1, num_pages: per_page } }
+
+// ── Middleware ──────────────────────────────────────────────────────────────
+/// Django's standard middleware, in Django's order.
+pub layer Middleware(): http.App needs { http.App, Configuration, hemorm.Db } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { http.App.handle(mut req).with_header("X-Frame-Options", if Configuration.debug() { "SAMEORIGIN" } else { "DENY" }) }
+}
+
+// ── Commands ────────────────────────────────────────────────────────────────
+pub fn command() -> Option<str> needs { std.sys.Env } { std.sys.Env.arg(0) }
+pub fn manage() needs { hemorm.Db, http.App, Configuration, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if command() == .Some("runserver") {
+        try { http.serve(8000)? } catch { _ => fail Error.Broken { message: "serve" } }
+    }
+}
+
+namespace djugular.session
+pub fn get(key: str) -> Option<str> needs { djugular.Request } fails { hemorm.Error } { djugular.Request.session_get(key)? }
+pub fn set(key: str, value: str) needs { djugular.Request } fails { hemorm.Error } { djugular.Request.session_set(key, value)? }
+pub fn delete(key: str) needs { djugular.Request } fails { hemorm.Error } { djugular.Request.session_set(key, "")? }
+pub fn flush() needs { djugular.Request } fails { hemorm.Error } { djugular.Request.session_set("", "")? }
+
+namespace djugular.messages
+pub fn success(text: str) needs { djugular.Request } fails { hemorm.Error } { djugular.Request.session_set("messages", text)? }
+pub fn info(text: str) needs { djugular.Request } fails { hemorm.Error } { djugular.Request.session_set("messages", text)? }
+pub fn warning(text: str) needs { djugular.Request } fails { hemorm.Error } { djugular.Request.session_set("messages", text)? }
+pub fn error(text: str) needs { djugular.Request } fails { hemorm.Error } { djugular.Request.session_set("messages", text)? }
+
+namespace djugular.auth
+@derive(hemorm.Model)
+@hemorm.Model(display: "username", ordering: "username")
+pub struct User {
+    pub id: i64 = 0
+    @hemorm.Model(max_length: 150, unique: true) pub username: str
+    pub first_name: str = "", pub last_name: str = ""
+    @hemorm.Model(kind: .Email) pub email: str = ""
+    @hemorm.Model(editable: false) pub password: str = ""
+    pub is_active: bool = true, pub is_staff: bool = false, pub is_superuser: bool = false
+    pub groups: hemorm.ManyToMany<Group> = hemorm.many()
+    pub permissions: hemorm.ManyToMany<Permission> = hemorm.many()
+    pub last_login: Option<std.time.Timestamp> = .None
+}
+@derive(hemorm.Model)
+pub struct Group { pub id: i64 = 0, pub name: str, pub permissions: hemorm.ManyToMany<Permission> = hemorm.many() }
+@derive(hemorm.Model)
+pub struct Permission { pub id: i64 = 0, pub name: str, pub codename: str }
+pub fn app() -> djugular.App { djugular.App { name: "auth", models: [User.model(), Group.model(), Permission.model()] } }
+pub fn user() -> Option<User> needs { djugular.Request, hemorm.Db } fails { hemorm.Error } {
+    match djugular.Request.session_get("user")? { .Some(name) => .Some(User { id: 1, username: name }), .None => .None }
+}
+pub fn login_required() -> User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    match user()? { .Some(u) => u, .None => fail djugular.Error.Answered { response: djugular.redirect(djugular.Configuration.login_url()) } }
+}
+pub fn permission_required(permission: str) -> User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let u = login_required()?
+    if !u.has_perm(permission)? { fail djugular.Error.PermissionDenied }
+    u
+}
+pub fn User.has_perm(u: User, permission: str) -> bool needs { hemorm.Db } fails { hemorm.Error } { u.is_superuser || hemorm.Db.run(permission)? > 0 }
+// Only the signatures matter. Nothing here hashes a password or checks a login.
+pub fn User.set_password(mut u: User, raw: str) needs { std.sys.Random } { u.password = raw.clone() }
+pub fn User.check_password(u: User, raw: str) -> bool { u.password == raw }
+pub fn create_user(username: str, email: str, password: str) -> User needs { hemorm.Db, std.sys.Random } fails { hemorm.Error } { let _ = password.len(); User.objects().create(User { username: username.clone(), email: email.clone() })? }
+pub fn authenticate(username: str, password: str) -> Option<User> needs { hemorm.Db } fails { hemorm.Error } { let _ = hemorm.Db.run("$username $password")?; .None }
+pub fn login(u: User) needs { djugular.Request, hemorm.Db } fails { hemorm.Error } { djugular.Request.session_set("user", u.username)? }
+pub fn logout() needs { djugular.Request } fails { hemorm.Error } { djugular.session.flush()? }
+/// The login, logout and password pages.
+@derive(http.Api)
+pub service Accounts {
+    @http.get(path: "/login/") fn login() -> http.Response
+    @http.post(path: "/logout/") fn logout() -> http.Response
+}
+pub layer AccountsViews: Accounts needs { djugular.Web } { fn login() -> http.Response { http.Response.ok("login") } fn logout() -> http.Response { http.Response.ok("logout") } }
+
+namespace djugular.admin
+/// How the admin shows one model.
+pub struct ModelAdmin {
+    pub model: hemorm.ModelInfo
+    pub list_display: Vec<str> = [], pub list_filter: Vec<str> = [], pub search_fields: Vec<str> = [], pub ordering: Vec<str> = []
+    pub list_editable: Vec<str> = [], pub list_per_page: u64 = 100, pub date_hierarchy: Option<str> = .None
+    pub fields: Vec<str> = [], pub fieldsets: Vec<(str, Vec<str>)> = [], pub readonly_fields: Vec<str> = [], pub autocomplete_fields: Vec<str> = []
+    pub prepopulated_fields: Vec<(str, str)> = [], pub added_by: Option<str> = .None
+    pub columns: Vec<Column> = [], pub inlines: Vec<Inline> = [], pub actions: Vec<Action> = [], pub links: Vec<(str, str)> = []
+}
+pub struct Column { pub name: str, pub show: fn(templatelet.Value) -> templatelet.Value }
+pub struct Inline { pub model: hemorm.ModelInfo, pub key: str, pub fields: Vec<str> = [], pub extra: u64 = 3, pub stacked: bool = false }
+pub struct Action { priv name: str, priv sets: Vec<str> }
+pub fn action<M>(name: str, changes: [hemorm.Set<M>]) -> Action { Action { name: name.clone(), sets: [c.sql() for c in changes] } }
+pub fn app() -> djugular.App { djugular.App { name: "admin" } }
+@derive(http.Api)
+pub service Admin { @http.get(path: "/") fn index() -> http.Response }
+pub layer AdminViews: Admin needs { djugular.Web } { fn index() -> http.Response { http.Response.ok("admin") } }
+
+namespace djugular.mail
+pub struct Message { pub to: Vec<str>, pub subject: str, pub body: str, pub html: Option<str> = .None, pub from_email: Option<str> = .None }
+pub service Mailer { fn send(message: Message) -> () fails { djugular.Error } }
+pub fn send(message: Message) needs { Mailer } fails { djugular.Error } { Mailer.send(message)? }
+pub layer Smtp(url: str): Mailer needs { std.sys.Net } { fn send(_m: Message) -> () fails { djugular.Error } { let _ = url.len() } }
+pub layer Console: Mailer { fn send(_m: Message) -> () fails { djugular.Error } { () } }
+pub layer Memory: Mailer { fn send(_m: Message) -> () fails { djugular.Error } { () } }
+pub fn outbox() -> Vec<Message> needs { Mailer } { [] }
+
+namespace djugular.cache
+pub service Cache { fn read(key: str) -> Option<str> fails { djugular.Error }; fn write(key: str, value: str, seconds: u64) -> () fails { djugular.Error } }
+pub layer Memory: Cache { fn read(_k: str) -> Option<str> fails { djugular.Error } { .None } fn write(_k: str, _v: str, _s: u64) -> () fails { djugular.Error } { () } }
+pub layer Database: Cache needs { hemorm.Db } { fn read(_k: str) -> Option<str> fails { djugular.Error } { .None } fn write(_k: str, _v: str, _s: u64) -> () fails { djugular.Error } { () } }
+pub layer Redis(url: str): Cache needs { std.sys.Net } { fn read(_k: str) -> Option<str> fails { djugular.Error } { let _ = url.len(); .None } fn write(_k: str, _v: str, _s: u64) -> () fails { djugular.Error } { () } }
+pub fn get<T: std.Json>(key: str) -> Option<T> needs { Cache } fails { djugular.Error } { match Cache.read(key)? { .Some(t) => (try std.json.decode<T>(t)).ok(), .None => .None } }
+pub fn set<T: std.Json>(key: str, value: T, seconds: u64) needs { Cache } fails { djugular.Error } { Cache.write(key, std.json.encode(value), seconds)? }
+pub fn delete(key: str) needs { Cache } fails { djugular.Error } { Cache.write(key, "", 0)? }
+@inline
+pub fn get_or_set<T: std.Json>(key: str, seconds: u64, make: || -> T fails E) -> T needs { Cache } fails { djugular.Error, E } {
+    if get<T>(key)? is .Some(found) { return found }
+    let made = make()?
+    set(key, made, seconds)?
+    made
+}
+
+namespace djugular.tasks
+pub service Queue { fn push(task: str) -> () fails { djugular.Error } }
+pub service Runner default NoTasks { fn run(task: str) -> () fails { djugular.Error, hemorm.Error } }
+pub layer NoTasks: Runner { fn run(_task: str) -> () fails { djugular.Error, hemorm.Error } { () } }
+pub layer Database: Queue needs { hemorm.Db } { fn push(_t: str) -> () fails { djugular.Error } { () } }
+pub layer Immediate: Queue needs { Runner } { fn push(t: str) -> () fails { djugular.Error } { try { Runner.run(t)? } catch { _ => fail djugular.Error.Broken { message: "task" } } } }
+pub fn enqueue<T: std.Json>(task: T) needs { Queue } fails { djugular.Error } { Queue.push(std.json.encode(task))? }
+pub fn read<T: std.Json>(task: str) -> T fails { djugular.Error } { try { std.json.decode<T>(task)? } catch { _ => fail djugular.Error.Broken { message: "task" } } }
+
+namespace djugular.files
+pub struct Upload { pub name: str, pub content_type: str, pub size: u64 }
+pub service Storage { fn save(folder: str, upload: Upload) -> str fails { djugular.Error }; fn url(path: str) -> str }
+pub layer Dir(dir: str): Storage needs { std.sys.Fs } { fn save(folder: str, upload: Upload) -> str fails { djugular.Error } { "$dir/$folder${upload.name}" } fn url(path: str) -> str { "/media/$path" } }
+pub layer Memory: Storage { fn save(folder: str, upload: Upload) -> str fails { djugular.Error } { "$folder${upload.name}" } fn url(path: str) -> str { "/media/$path" } }
+pub fn save(folder: str, upload: Upload) -> str needs { Storage } fails { djugular.Error } { Storage.save(folder, upload)? }
+
+namespace djugular.i18n
+pub fn gettext(text: str) -> str needs { djugular.Request } { let _ = djugular.Request.path(); text.clone() }
+pub fn ngettext(one: str, many: str, n: u64) -> str needs { djugular.Request } { let _ = djugular.Request.path(); if n == 1 { one.clone() } else { many.clone() } }
+
+namespace djugular.feeds
+pub struct Item { pub title: str, pub link: str, pub description: str = "", pub published_at: Option<std.time.Timestamp> = .None }
+pub struct Feed { pub title: str, pub link: str, pub description: str, pub items: Vec<Item> }
+pub fn rss(feed: Feed) -> http.Response { http.Response.text(200, feed.title.clone()) }
+pub fn atom(feed: Feed) -> http.Response { http.Response.text(200, feed.title.clone()) }
+pub struct Page { pub url: str, pub changed_at: Option<std.time.Timestamp> = .None }
+pub fn sitemap(pages: [Page]) -> http.Response { http.Response.text(200, "${pages.len}") }
+
+namespace djugular.testing
+pub fn get(path: str) -> djugular.Incoming { djugular.Incoming { path: path.clone() } }
+pub fn post(path: str, data: [(str, str)]) -> djugular.Incoming { djugular.Incoming { method: .Post, path: path.clone(), post: [(d.0.clone(), d.1.clone()) for d in data] } }
+pub fn djugular.Incoming.as_user(move r: djugular.Incoming, user: djugular.auth.User) -> djugular.Incoming { r.session = .Some(user.username.clone()); r }
+pub struct Client { priv user: Option<str> = .None }
+pub fn client() -> Client { Client {} }
+pub fn Client.login(mut c: Client, user: djugular.auth.User) { c.user = .Some(user.username.clone()) }
+pub fn Client.get(c: Client, path: str) -> http.Response needs { http.App } { let _ = c.user is .None; http.call(.Get, path) }
+pub fn Client.post(c: Client, path: str, data: [(str, str)]) -> http.Response needs { http.App } { let _ = c.user is .None && data.len > 0; http.call(.Post, path) }
+pub fn create_tables() needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } { let _ = hemorm.Db.run("create")? }

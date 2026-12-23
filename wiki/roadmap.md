@@ -17,7 +17,7 @@ Josh agreed to start here ([source](sources/2026-12-23-josh-port-shape.md)). The
 - [x] Settle where [Django's license](what-djugular-is.md#license) goes. The next steps copy templates out of Django's tests.
 - [ ] Pin Blood's version, and set up the project so `blood test` runs.
 - [ ] Write the script that [saves results from Django](testing-against-django.md#proposed-setup).
-- [ ] Check the docs' examples against the real packages in the tests, replacing [the stubs](raw/2026-12-23-blood-api-probes-2.md#how-the-docs-were-checked).
+- [ ] As each real package is built, check the docs' examples against it and delete [its stub](../stubs/README.md).
 - [ ] Lexer and parser: text, `{{ }}`, `{% %}`, `{# #}`, and syntax errors with a line number.
 - [ ] The [value type](parts/templatelet.md#what-blood-changes), variable lookups, autoescaping and the first few filters.
 - [ ] `if`, `for`, `with` and `comment`.
