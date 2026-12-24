@@ -1,11 +1,11 @@
 # Blood
 
-The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-23, a day after v0.0.19. Blood is changing daily, so check a fact here against the pinned version before relying on it. Most of this comes from [Blood's docs and source](raw/2026-12-23-blood.md). Bullets marked *tested* were compiled with 0.0.19 ([first set](raw/2026-12-23-blood-api-probes.md#results), [second set](raw/2026-12-23-blood-api-probes-2.md#results), [building templatelet](raw/2026-12-23-templatelet-first-slice.md#blood)), or came up in building [src/](../src).
+The parts of [Blood](https://blood-lang.org) that shape djugular, as of v0.0.21, from 2026-12-23. Blood is changing daily, so check a fact here against the pinned version before relying on it. Most of this comes from [Blood's docs and source](raw/2026-12-23-blood.md). Bullets marked *tested* were compiled with 0.0.19 ([first set](raw/2026-12-23-blood-api-probes.md#results), [second set](raw/2026-12-23-blood-api-probes-2.md#results), [building templatelet](raw/2026-12-23-templatelet-first-slice.md#blood)), or came up in building [src/](../src).
 
 ## Before relying on it
 
 - It is early pre-alpha, with no backward compatibility before 1.0, and its ownership checker has known gaps.
-- **A program can pass `blood check` and then refuse to build,** with `BIR ownership rule UseUninit`. It happens when a block uses a value that's given away later, unless the function that takes the block is `@inline`. *Tested.*
+- **A program can pass `blood check` and then refuse to build,** with `BIR ownership rule UseUninit`. It happens when a block uses a value that's given away later, unless the function that takes the block is `@inline`. 0.0.21 still does it. *Tested.*
 - **`blood test` sometimes hangs,** waiting to open a file in its cache, when several run at once. Running it again works.
 - **Its server answers one request at a time.** Eight logins at once took eight times as long as one, and a page asked for meanwhile waited for them all. Anything slow in a view holds up the whole site. *Tested.*
 - Its cryptography and TLS are unaudited. Blood's own advice for a production server is to handle TLS in front of it with something like Caddy or nginx. Django's signing, sessions and password hashing would rest on the same cryptography. It does have Argon2 for passwords, marked as not for production.
@@ -52,4 +52,4 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of 2026-12-
 
 ## Open
 
-- **Which version to pin,** and how often to move. Proposed: pin 0.0.19 and update on purpose, in its own commit.
+- **How often to move to a new version of Blood.** The lock file pins its packages, and the README names the compiler. Proposed: update on purpose, in its own commit.

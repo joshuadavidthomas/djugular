@@ -108,7 +108,7 @@ blood run -- runserver
 
 ## Try it
 
-[src/camp](src/camp) is a small Camp Redwater that uses only what's built: models, migrations, queries, templates, forms, views and logins. You need [Blood](https://blood-lang.org) 0.0.19. From the top of this repository:
+[src/camp](src/camp) is a small Camp Redwater that uses only what's built: models, migrations, queries, templates, forms, views and logins. You need [Blood](https://blood-lang.org) 0.0.21. From the top of this repository:
 
 ```sh
 blood run src/camp -- migrate

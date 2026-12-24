@@ -13,7 +13,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **Which Django:** the version to follow. Proposed: 6.1.4 now, 6.2 LTS in April 2027. → [What djugular is](what-djugular-is.md#open)
 - **Why Blood:** what made it the choice. → [What djugular is](what-djugular-is.md#open)
 - **What follows users:** the admin, mail or Inertia. → [Roadmap](roadmap.md#open)
-- **Which Blood version to pin,** and how often to move. → [Blood](blood.md#open)
+- **How often to move to a new version of Blood.** → [Blood](blood.md#open)
 
 ## Packages
 

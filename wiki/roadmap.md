@@ -21,7 +21,7 @@ Josh agreed to start here ([source](sources/2026-12-23-josh-port-shape.md)). The
 
 - [x] Settle where [Django's license](what-djugular-is.md#license) goes. The next steps copy templates out of Django's tests.
 - [x] Set up the project so `blood test` runs.
-- [ ] Pin Blood's version.
+- [x] Pin Blood's version. It's 0.0.21, in the lock file and the README.
 - [x] Start the tests with [39 saved cases](testing-against-django.md#after-the-move-to-jinja). Josh [agreed to these](sources/2026-12-23-josh-no-python.md), and to no Python in the project.
 - [x] Save cases [from Django's own template tests](testing-against-django.md#how-much-can-be-saved), by [running Django outside the project](testing-against-django.md#how-it-works).
 - [ ] As each real package is built, check the docs' examples against it and delete [its stub](../src/stubs/README.md). Done for templatelet, hemorm, bloodline and the forms in intake, and for the parts of djugular that are built.
