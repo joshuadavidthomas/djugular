@@ -24,26 +24,29 @@ layer LakesideViews: Lakeside needs { Web } {
 
 @derive(Views)
 pub service Lakes { @http.mount(path: "/lake") fn lake(mut r: http.At<Lakeside.Routes>) -> http.Response }
-layer LakeUrls: Lakes needs { Project } {
-    fn lake(mut r: http.At<Lakeside.Routes>) -> http.Response { provide { Request.Of(incoming(r)), LakesideViews } { finish(Lakeside.handle(mut r)) } }
+layer LakeUrls: Lakes needs { Web } {
+    fn lake(mut r: http.At<Lakeside.Routes>) -> http.Response { provide { LakesideViews } { Lakeside.handle(mut r) } }
 }
 
-fn lake_settings() -> Settings { Settings { apps: [], urls: Lakes.contract(), secret_key: "x", allowed_hosts: ["camp.example", "localhost"], csrf_exempt: ["/lake/hooks/*"], csrf_trusted_origins: ["https://office.example", "https://*.trusted.example/"] } }
+fn lake_settings() -> Settings { Settings { apps: [], urls: Lakes.urls(), secret_key: "x", allowed_hosts: ["camp.example", "localhost"], csrf_exempt: ["/lake/hooks/*"], csrf_trusted_origins: ["https://office.example", "https://*.trusted.example/"] } }
 
 const SECRET: str = "0123456789abcdefghijABCDEFGHIJxy"
 const COOKIED: str = "Cookie: a=b; csrftoken=0123456789abcdefghijABCDEFGHIJxy\r\n"
 
 /// Sends a form, and says whether it got through.
-fn sent(headers: str, body: str, path: str = "/lake/form/") -> bool needs { http.App } {
-    let r = http.call(.Post, path, "Host: camp.example\r\nContent-Type: application/x-www-form-urlencoded\r\n$headers", body)
+fn sent(headers: str, body: str, path: str = "/lake/form/") -> bool needs { Website } {
+    let r = whole_answer(.Post, path, "Host: camp.example\r\nContent-Type: application/x-www-form-urlencoded\r\n$headers", body)
     r.status == 200
 }
 
 fn body_of(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes().to_vec()) }
 fn between(text: str, start: str, end: str) -> str { let at = (text.find(start) ?? return "") + start.len(); let rest = text[at..text.len()].clone(); rest[0..rest.find(end) ?? rest.len()].clone() }
 
+@derive(Serve)
+fn at_the_lake(mut req: http.Request) -> http.Response needs { Web } { provide { LakeUrls, Lakes.App } { http.App.handle(mut req) } }
+
 test "a form from this site gets through, and nobody else's does" {
-    provide { std.sys.Host, hemorm.Memory, Config(lake_settings()), templatelet.Memory([]), NoShared, LakeUrls, Lakes.App, Middleware() } {
+    provide { std.sys.Host, hemorm.Memory, Config(lake_settings()), templatelet.Memory([]), NoShared, at_the_lake.Server } {
         let good = "csrfmiddlewaretoken=${masked(SECRET, "zyxwvutsrqponmlkjihgfedcba987654")}"
         assert sent(COOKIED, "$good&name=Robin")
         // The cookie by itself, as JavaScript would send it.
@@ -59,7 +62,7 @@ test "a form from this site gets through, and nobody else's does" {
         assert !sent("Cookie: csrftoken=short\r\nX-CSRFToken: short\r\n", "")
         // A token in the address isn't one, and neither is one in a form of another kind.
         assert !sent(COOKIED, "", "/lake/form/?$good")
-        assert http.call(.Post, "/lake/form/", "Host: camp.example\r\nContent-Type: text/plain\r\n$COOKIED", good).status == 403
+        assert whole_answer(.Post, "/lake/form/", "Host: camp.example\r\nContent-Type: text/plain\r\n$COOKIED", good).status == 403
 
         // Another site, even with the right token.
         for other in ["http://evil.example", "https://camp.example.evil.example", "null", "http://camp.example:81", "https://evil.example/camp.example", "http://office.example", "https://trusted.example.evil"] { assert !sent("${COOKIED}Origin: $other\r\n", good) }
@@ -67,12 +70,12 @@ test "a form from this site gets through, and nobody else's does" {
 
         assert sent("Origin: http://evil.example\r\n", "", "/lake/hooks/siren/")
         // What isn't there is a 404, whatever was sent.
-        assert http.call(.Post, "/lake/nowhere/", "Host: camp.example\r\n", "").status == 404
+        assert whole_answer(.Post, "/lake/nowhere/", "Host: camp.example\r\n", "").status == 404
     }
 }
 
 test "behind a server that handles HTTPS" {
-    provide { std.sys.Host, hemorm.Memory, Config(lake_settings()), templatelet.Memory([("form.html", "{{ csrf_token }}")]), NoShared, LakeUrls, Lakes.App, Middleware() } {
+    provide { std.sys.Host, hemorm.Memory, Config(lake_settings()), templatelet.Memory([("form.html", "{{ csrf_token }}")]), NoShared, at_the_lake.Server } {
         let good = "csrfmiddlewaretoken=$SECRET"
         let https = "${COOKIED}X-Forwarded-Proto: https\r\n"
         assert sent("${https}Origin: https://camp.example\r\n", good)
@@ -80,15 +83,15 @@ test "behind a server that handles HTTPS" {
         // The plain version of the same site could have been written by anybody on the way.
         assert !sent("${https}Origin: http://camp.example\r\n", good)
         assert !sent(https, good) && !sent("${https}Referer: http://camp.example/\r\n", good) && !sent("${https}Referer: https://camp.example.evil/\r\n", good)
-        assert http.call(.Get, "/lake/form/", "Host: camp.example\r\nX-Forwarded-Proto: https\r\n").headers.contains("SameSite=Lax; Secure")
-        assert !http.call(.Get, "/lake/form/", "Host: camp.example\r\n").headers.contains("Secure")
+        assert whole_answer(.Get, "/lake/form/", "Host: camp.example\r\nX-Forwarded-Proto: https\r\n").headers.contains("SameSite=Lax; Secure")
+        assert !whole_answer(.Get, "/lake/form/", "Host: camp.example\r\n").headers.contains("Secure")
     }
     let settings = lake_settings()
     settings.https = true
-    provide { std.sys.Host, hemorm.Memory, Config(settings), templatelet.Memory([("form.html", "{{ csrf_token }}")]), NoShared, LakeUrls, Lakes.App, Middleware() } {
+    provide { std.sys.Host, hemorm.Memory, Config(settings), templatelet.Memory([("form.html", "{{ csrf_token }}")]), NoShared, at_the_lake.Server } {
         // It doesn't matter what the server in front says, or that it says nothing.
         for said in ["", "X-Forwarded-Proto: http\r\n"] {
-            assert http.call(.Get, "/lake/form/", "Host: camp.example\r\n$said").headers.contains("SameSite=Lax; Secure")
+            assert whole_answer(.Get, "/lake/form/", "Host: camp.example\r\n$said").headers.contains("SameSite=Lax; Secure")
             let good = "csrfmiddlewaretoken=$SECRET"
             assert sent("$COOKIED${said}Origin: https://camp.example\r\n", good) && !sent("$COOKIED${said}Origin: http://camp.example\r\n", good) && !sent("$COOKIED$said", good)
         }
@@ -99,7 +102,7 @@ test "a site without a secret doesn't start" {
     for (secret, wrong) in [("", "`secret_key` is empty"), (" ", "`secret_key` is empty"), ("x", "isn't a port")] {
         let settings = lake_settings()
         settings.secret_key = secret.clone()
-        provide { std.sys.Host } { provide { std.sys.Env.Test, std.sys.Stdio.Capture, hemorm.Memory, Config(settings), templatelet.Memory([]), NoShared, LakeUrls, Lakes.App, Middleware() } {
+        provide { std.sys.Host } { provide { std.sys.Env.Test, std.sys.Stdio.Capture, hemorm.Memory, Config(settings), templatelet.Memory([]), NoShared, at_the_lake.Server } {
             for word in ["runserver", "the lake"] { std.sys.Env.Test.push_arg(word) }
             let why = try { manage()?; "" } catch { Error.Broken { message } => message, _ => "other" }
             assert why.contains(wrong)
@@ -108,10 +111,10 @@ test "a site without a secret doesn't start" {
 }
 
 test "only a page that uses the token gives a cookie" {
-    provide { std.sys.Host, hemorm.Memory, Config(lake_settings()), templatelet.Memory([("plain.html", "{{ n }}"), ("form.html", "{{ csrf_input }}|{{ csrf_token }}"), ("404.html", "{% if n %}{% else %}{{ csrf_input }}{% endif %}")]), NoShared, LakeUrls, Lakes.App, Middleware() } {
-        let plain = http.call(.Get, "/lake/", "Host: camp.example\r\n")
+    provide { std.sys.Host, hemorm.Memory, Config(lake_settings()), templatelet.Memory([("plain.html", "{{ n }}"), ("form.html", "{{ csrf_input }}|{{ csrf_token }}"), ("404.html", "{% if n %}{% else %}{{ csrf_input }}{% endif %}")]), NoShared, at_the_lake.Server } {
+        let plain = whole_answer(.Get, "/lake/", "Host: camp.example\r\n")
         assert plain.header("Set-Cookie") is .None && plain.header("Vary") is .None
-        let form = http.call(.Get, "/lake/form/", "Host: camp.example\r\n")
+        let form = whole_answer(.Get, "/lake/form/", "Host: camp.example\r\n")
         let cookie = between(form.header("Set-Cookie") ?? "", "csrftoken=", ";")
         assert form.header("Vary") == .Some("Cookie") && cookie.len() == 32
         let html = body_of(form)
@@ -119,17 +122,17 @@ test "only a page that uses the token gives a cookie" {
         assert a.len() == 64 && b.len() == 64 && a != b && unmasked(a) == .Some(cookie.clone()) && unmasked(b) == .Some(cookie.clone())
         assert html.starts_with("<input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"")
         // Somebody else gets another secret, and the same visitor keeps theirs.
-        assert between(http.call(.Get, "/lake/form/", "Host: camp.example\r\n").header("Set-Cookie") ?? "", "csrftoken=", ";") != cookie
-        assert (http.call(.Get, "/lake/form/", "Host: camp.example\r\nCookie: csrftoken=$cookie\r\n").header("Set-Cookie") ?? "").starts_with("csrftoken=$cookie; Max-Age=31449600; Path=/; SameSite=Lax")
-        assert !(http.call(.Get, "/lake/form/", "Host: camp.example\r\nCookie: csrftoken=<script>\r\n").header("Set-Cookie") ?? "").contains("script")
+        assert between(whole_answer(.Get, "/lake/form/", "Host: camp.example\r\n").header("Set-Cookie") ?? "", "csrftoken=", ";") != cookie
+        assert (whole_answer(.Get, "/lake/form/", "Host: camp.example\r\nCookie: csrftoken=$cookie\r\n").header("Set-Cookie") ?? "").starts_with("csrftoken=$cookie; Max-Age=31449600; Path=/; SameSite=Lax")
+        assert !(whole_answer(.Get, "/lake/form/", "Host: camp.example\r\nCookie: csrftoken=<script>\r\n").header("Set-Cookie") ?? "").contains("script")
         // An error page can have a form too.
-        let missing = http.call(.Get, "/nowhere/", "Host: camp.example\r\n")
+        let missing = whole_answer(.Get, "/nowhere/", "Host: camp.example\r\n")
         assert missing.status == 404 && (missing.header("Set-Cookie") ?? "").starts_with("csrftoken=")
     }
 }
 
 test "a client that visits the site" {
-    provide { std.sys.Host, hemorm.Memory, Config(lake_settings()), templatelet.Memory([("form.html", "{{ csrf_token }}")]), NoShared, LakeUrls, Lakes.App, Middleware() } {
+    provide { std.sys.Host, hemorm.Memory, Config(lake_settings()), templatelet.Memory([("form.html", "{{ csrf_token }}")]), NoShared, at_the_lake.Server } {
         let client = djugular.testing.client()
         assert client.post("/lake/form/", [("name", "Robin & <Casey> + é"), ("x", "1")]).status == 200
         let other = djugular.testing.client()
@@ -143,12 +146,12 @@ test "a client that visits the site" {
 test "why it was refused" {
     let open = lake_settings()
     open.debug = true
-    provide { std.sys.Host, hemorm.Memory, Config(open), templatelet.Memory([("403.html", "Go back to your cabin.")]), NoShared, LakeUrls, Lakes.App, Middleware() } {
-        let why = body_of(http.call(.Post, "/lake/form/", "Host: camp.example\r\nOrigin: http://<evil>\r\n", ""))
+    provide { std.sys.Host, hemorm.Memory, Config(open), templatelet.Memory([("403.html", "Go back to your cabin.")]), NoShared, at_the_lake.Server } {
+        let why = body_of(whole_answer(.Post, "/lake/form/", "Host: camp.example\r\nOrigin: http://<evil>\r\n", ""))
         assert why.contains("The form came from &quot;http://&lt;evil&gt;&quot;, and this is &quot;camp.example&quot;.")
-        assert body_of(http.call(.Post, "/lake/form/", "Host: camp.example\r\n$COOKIED", "")).contains("Put `{{ csrf_input }}` in the form")
+        assert body_of(whole_answer(.Post, "/lake/form/", "Host: camp.example\r\n$COOKIED", "")).contains("Put `{{ csrf_input }}` in the form")
     }
-    provide { std.sys.Host, hemorm.Memory, Config(lake_settings()), templatelet.Memory([("403.html", "Go back to your cabin.")]), NoShared, LakeUrls, Lakes.App, Middleware() } {
-        assert body_of(http.call(.Post, "/lake/form/", "Host: camp.example\r\n", "")) == "Go back to your cabin."
+    provide { std.sys.Host, hemorm.Memory, Config(lake_settings()), templatelet.Memory([("403.html", "Go back to your cabin.")]), NoShared, at_the_lake.Server } {
+        assert body_of(whole_answer(.Post, "/lake/form/", "Host: camp.example\r\n", "")) == "Go back to your cabin."
     }
 }

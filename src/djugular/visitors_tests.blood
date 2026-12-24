@@ -1,0 +1,145 @@
+namespace djugular
+
+@derive(std.Json)
+pub struct CanoeOut { id: i64, name: str }
+
+@derive(Views)
+pub service Canoes {
+    @http.post(path: "/{id}/")
+    fn change(id: i64) -> http.Response fails { Error, hemorm.Error }
+    @http.get(path: "/{id}/")
+    fn one(id: i64) -> CanoeOut fails { Error, hemorm.Error }
+    @http.get(path: "/page/{id}/")
+    fn page(id: i64) -> http.Response fails { Error, hemorm.Error }
+    @http.get(path: "/who/{n}/")
+    fn who(n: i64) -> http.Response fails { Error, hemorm.Error }
+}
+layer CanoeViews: Canoes needs { Web } {
+    fn change(id: i64) -> http.Response fails { Error, hemorm.Error } { http.Response.text(201, "changed $id") }
+    fn one(id: i64) -> CanoeOut fails { Error, hemorm.Error } { if id == 13 { fail Error.NotFound }; CanoeOut { id, name: "Styx" } }
+    fn page(id: i64) -> http.Response fails { Error, hemorm.Error } { if id == 13 { fail Error.NotFound }; http.problem(404, "gone") }
+    fn who(n: i64) -> http.Response fails { Error, hemorm.Error } {
+        let _ = csrf_token()
+        let _ = djugular.session.get("x")?
+        http.Response.ok("$n ${Request.path()} ${Request.header("X-Lantern") ?? "-"}")
+    }
+}
+@derive(Views)
+pub service Dock { @http.mount(path: "/canoes") fn canoes(mut r: http.At<Canoes.Routes>) -> http.Response }
+layer DockUrls: Dock needs { Web } { fn canoes(mut r: http.At<Canoes.Routes>) -> http.Response { provide { CanoeViews } { Canoes.handle(mut r) } } }
+
+fn dock_settings(debug: bool) -> Settings { Settings { apps: [djugular.auth.app()], urls: Dock.urls(), secret_key: "x", allowed_hosts: ["camp.example"], debug } }
+const H: str = "Host: camp.example\r\n"
+
+fn where_am_i() -> str needs { Request } { Request.path() }
+/// A project's own rules, around its views.
+@derive(Serve)
+fn visitors(mut req: http.Request) -> http.Response needs { Web, Lantern } {
+    if !Request.path().starts_with("/accounts/") { if djugular.auth.turned_away() is .Some(answer) { return answer } }
+    let user: Option<djugular.auth.User> = djugular.auth.user() ?? .None
+    let .Some(u) = user else { return http.Response.status(401) }
+    provide { DockUrls, Dock.App, Tag() } { http.App.handle(mut req).with_header("X-User", u.username).with_header("X-Lantern", Lantern.colour()) }
+}
+test "who gets past visitors, and what never reaches it" {
+    provide { std.sys.Host, hemorm.Memory, Config(dock_settings(false)), templatelet.Memory([]), NoShared, Red, visitors.Server, Stamp() } {
+        djugular.testing.create_tables()?
+        let missing = whole_answer(.Get, "/canoes/4?dock=1", H, "")
+        assert missing.status == 301 && missing.header("Location") == .Some("/canoes/4/?dock=1")
+        assert whole_answer(.Get, "/other", H, "").status == 404
+        assert whole_answer(.Delete, "/canoes/4/", H, "").status == 405
+        let get = whole_answer(.Get, "/canoes/4/", H, "")
+        assert get.status == 302 && get.header("Location") == .Some("/accounts/login/?next=/canoes/4/")
+        assert whole_answer(.Get, "/canoes/4/", "Host: evil.example\r\n", "").status == 400
+
+        let key = djugular.auth.session_for(djugular.auth.create_user("robin", "robin@example.com", "correct horse")?)?
+        let c = "${H}Cookie: sessionid=$key\r\n"
+        let ok = whole_answer(.Get, "/canoes/4/", c, "")
+        assert ok.status == 200 && ok.header("X-Path") == .Some("/canoes/4/")
+        assert ok.header("X-User") == .Some("robin") && ok.header("X-Lantern") == .Some("red")
+        let cookie = "${H}Cookie: sessionid=$key; csrftoken=$SECRET\r\n"
+        let bad = whole_answer(.Post, "/canoes/4/", cookie, "")
+        assert bad.header("X-Frame-Options") == .Some("DENY") && bad.header("X-User") is .None
+        assert bad.status == 403 && bad.header("X-Status") == .Some("403") && bad.header("X-Path") is .None
+        let good = whole_answer(.Post, "/canoes/4/", "${cookie}X-CSRFToken: $SECRET\r\n", "")
+        assert good.status == 201 && body_of(good) == "changed 4" && good.header("X-User") == .Some("robin")
+        let gone = whole_answer(.Get, "/canoes/13/", c, "")
+        assert gone.status == 404 && body_of(gone) == "{\"detail\":\"Not Found\"}"
+    }
+}
+test "a forked task keeps the request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Request.Of(djugular.testing.get("/x/")) } {
+        let there = scope { let t = fork { where_am_i() }; std.tasks.Task.join_ok(move t) }
+        assert there == "/x/"
+    }
+}
+
+layer Stamp(): Website needs { Website } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let answer = Website.handle(mut req)
+        let status = answer.status
+        answer.with_header("X-Status", "$status")
+    }
+    ..
+}
+layer Tag(): http.App needs { http.App, Request } {
+    fn handle(mut req: http.Request) -> http.Response {
+        http.App.handle(mut req).with_header("X-Path", Request.path())
+    }
+    ..
+}
+test "a layer around the site sees refusals and files" {
+    let options = dock_settings(true)
+    options.static_dirs = ["src/camp/static"]
+    provide { std.sys.Host, hemorm.Memory, Config(move options), templatelet.Memory([]), NoShared, Red, visitors.Server, Stamp() } {
+        let file = whole_answer(.Get, "/static/camp/style.css", H, "")
+        assert file.status == 200 && file.header("X-Status") == .Some("200") && file.header("X-Path") is .None
+        let bad = whole_answer(.Get, "/canoes/4/", "Host: bad.example\r\n", "")
+        assert bad.status == 400 && bad.header("X-Status") == .Some("400")
+    }
+}
+
+/// Something of the project's own, which only its rules ask for.
+service Lantern { fn colour() -> str }
+layer Red: Lantern { fn colour() -> str { "red" } }
+
+test "a page's errors are pages, and data's are JSON" {
+    provide { std.sys.Host, hemorm.Memory, Config(dock_settings(false)), templatelet.Memory([("404.html", "lost")]), NoShared, Red, visitors.Server } {
+        djugular.testing.create_tables()?
+        let client = djugular.testing.client()
+        client.login(djugular.auth.create_user("robin", "robin@example.com", "correct horse")?)?
+        let page = client.get("/canoes/page/13/")
+        assert page.status == 404 && body_of(page) == "lost" && page.header("X-Path") == .Some("/canoes/page/13/")
+        let word = client.get("/canoes/four/")
+        assert word.status == 404 && word.content_type == "application/json"
+        // A view's own answer is left alone, even one that looks like Blood's.
+        let own = client.get("/canoes/page/1/")
+        assert own.status == 404 && own.content_type == http.PROBLEM_MEDIA_TYPE && body_of(own).contains("gone")
+        // An address nobody has is a page too.
+        assert body_of(client.get("/nowhere/")) == "lost"
+    }
+}
+test "eight tasks at once each see their own request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, hemorm.Memory } {
+        let key = provide { Config(dock_settings(false)) } {
+            djugular.testing.create_tables()?
+            djugular.auth.session_for(djugular.auth.create_user("robin", "robin@example.com", "correct horse")?)?
+        }
+        let wrong: Vec<str> = []
+        scope {
+            let all: Vec<std.tasks.Task<str, std.tasks.NoError>> = Vec.new_linear()
+            for t in 0u64..8 { all.push_linear(fork { a_visitor(t, key) }) }
+            for one in move all { let said = std.tasks.Task.join_ok(move one); if !said.is_empty() { wrong.push(said) } }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+fn a_visitor(t: u64, key: str) -> str needs { hemorm.Db, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    provide { Config(dock_settings(false)), templatelet.Memory([]), NoShared, Red, visitors.Server } {
+        for i in 0u64..50 {
+            let n = t * 1000 + i
+            let r = whole_answer(.Get, "/canoes/who/$n/", "${H}X-Lantern: $n\r\nCookie: sessionid=$key\r\n")
+            if body_of(r) != "$n /canoes/who/$n/ $n" || r.header("X-Path") != .Some("/canoes/who/$n/") { return "$n: ${r.status} ${body_of(r)}" }
+        }
+        ""
+    }
+}

@@ -12,4 +12,4 @@ Josh stopped a plan that kept Django's list of middleware, and asked what middle
 
 ## What Josh decided
 
-"Yes" ([raw](../raw/2026-12-24-josh-middleware.md#josh-answering)) agreed to rewriting the docs for step 4 around that function. Josh reads them before any of it is built.
+"Yes" ([raw](../raw/2026-12-24-josh-middleware.md#josh-answering)) agreed to rewriting the docs for step 4 around that function. Once they were written, Josh said to go ahead and build it.

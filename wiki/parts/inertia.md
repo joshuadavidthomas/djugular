@@ -14,7 +14,7 @@ Josh [wants it built in](../sources/2026-12-23-josh-inertia.md), as it is in Lar
 - **A page can't send a model.** Its fields have to be JSON, and models aren't, so nothing reaches the browser unless somebody wrote it down. inertia-django sends every editable field except `password`.
 - **The same derive writes the TypeScript type,** which [neither Laravel guide has](../raw/2026-12-23-inertia.md#laravels-two-ports).
 - **Forms are intake's.** `Request.post()` has to read JSON, because [that's how Inertia sends them](../raw/2026-12-23-dj-inertiajs.md#a-problem-forms-sent-as-json).
-- **Nothing to add to middleware.** `render` handles what a stale browser needs, `djugular.Middleware()` answers with a 303 where Inertia needs one, and it takes the CSRF token under Inertia's name as well as Django's.
+- **Nothing to add to middleware.** `render` handles what a stale browser needs, djugular answers with a 303 where Inertia needs one, and takes the CSRF token under Inertia's name as well as Django's.
 - **Vite works without Inertia,** with django-vite's tag names, for people who only want Tailwind or TypeScript.
 - **No joke in the name.** People will search for Inertia.
 

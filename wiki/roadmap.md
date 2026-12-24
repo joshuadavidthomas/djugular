@@ -9,7 +9,7 @@ What to build next. Update it in the same commit as the code.
 - [x] 1. Move to Blood 0.0.21.
 - [x] 2. Fix the bugs they found, each with a test.
 - [x] 3. Move [both databases to Blood's `sql`](parts/hemorm.md#moving-to-bloods-sql), still answering one request at a time. It fixed the PostgreSQL bug that lost data.
-- [ ] 4. Handle each request in one place. Fixes a 404 in JSON that becomes HTML, and a form's body that's read twice.
+- [x] 4. Handle each request [in one place](parts/views.md#around-the-views), with a function, `visitors`, in place of a list of middleware. It fixed a 404 in JSON that became HTML, and a form's body that was read twice.
 - [ ] 5. Answer [several requests at once](parts/views.md#several-requests-at-once).
 - [ ] Then [backups](parts/hemorm.md#backups), which Josh [added](sources/2026-12-23-josh-backups.md): what Litestream does, in Blood.
 - [ ] 6. Make fields keep their types: no `.clear()` on a required field, `values_list` with an empty column, and `filter(..).create(..)`, which ignores its filter.
@@ -61,7 +61,7 @@ Josh agreed to build enough HTTP for this before the ORM ([source](sources/2026-
 
 - [x] `djugular.Views`, the request, `render`, and pages for errors.
 - [x] `Settings`, `manage()` and `runserver`.
-- [x] `djugular.Middleware()`, as far as it goes without a database, and static files with `debug` on.
+- [x] Django's standard middleware, as far as it goes without a database, and static files with `debug` on.
 - [x] [An example site](../src/camp) that runs.
 - [x] CSRF.
 - [ ] `collectstatic`, and static files with `debug` off.

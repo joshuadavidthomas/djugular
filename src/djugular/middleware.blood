@@ -1,36 +1,35 @@
 namespace djugular
 
-/// Django's standard middleware. What's built: allowed hosts, static files while `debug` is on, a slash at the end of
-/// an address that needs one, CSRF, pages for errors, and security headers.
-pub layer Middleware(): http.App needs { http.App, hemorm.Db, templatelet.Templates, Configuration, std.sys.Fs } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
-    fn handle(mut req: http.Request) -> http.Response {
-        // What an error page might ask about. The form isn't in it.
-        let seen = Incoming { method: req.method(), path: decoded_path(req), headers: header_lines(req) }
-        let r = answered(mut req, seen)
-        secured(completed(move seen, move r))
-    }
+/// The whole site, from the request as it arrives to the answer as it leaves.
+pub service Website {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict }
+    fn handle(mut req: http.Request) -> http.Response
+}
+/// Gives the finished site to Blood's server.
+pub layer Serving: http.App needs { Website } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { Website.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { Website.handle(mut req) }
+}
+/// What djugular answers without asking the project.
+pub fn intercept(req: http.Request) -> Option<http.Response> needs { Request, Configuration, std.sys.Fs } {
+    if !Configuration.allows(Request.header("Host") ?? "") { return .Some(unfinished(400, "The site doesn't answer to \"${Request.header("Host") ?? ""}\". Add it to `allowed_hosts`.")) }
+    if static_reply(req, Request.path()) is .Some(r) { return .Some(r) }
+    if http.unmatched_response(req) is .Some(r) { return .Some(miss(req, move r)) }
+    if csrf_problem(Request.incoming()) is .Some(why) { return .Some(unfinished(403, why)) }
+    .None
+}
+/// Makes an answer ready for the visitor.
+pub fn complete(move response: http.Response, req: http.Request) -> http.Response needs { Web } {
+    secured(finish(move response, Configuration.answers_json(req.method(), (req.route_pattern() ?? "").to_owned())))
 }
 
-/// The last step outside of a view: errors become pages.
-priv fn completed(move seen: Incoming, move r: http.Response) -> http.Response needs { hemorm.Db, templatelet.Templates, Configuration } { provide { Request.Of(seen) } { finish(r) } }
-
-priv fn answered(mut req: http.Request, seen: Incoming) -> http.Response needs { http.App, Configuration, std.sys.Fs } {
-    let host = req.header("Host") ?? ""
-    if !Configuration.allows(host) { return unfinished(400, "The site doesn't answer to \"$host\". Add it to `allowed_hosts`.") }
-    if static_reply(req, seen.path) is .Some(r) { return r }
-
-    // `handle` takes the request, so this has to be found out first.
-    let unmatched = http.unmatched_response(req)
+priv fn miss(req: http.Request, move r: http.Response) -> http.Response needs { Configuration, Request } {
+    if r.status == 405 { return r }
     let raw = raw_path(req)
+    let path = Request.path()
+    let method = req.method()
     let query = std.text.from_utf8_lossy(req.query().to_vec())
-    if unmatched is .None { if csrf_problem(if req.method() is .Get | .Head { seen.clone() } else { read_request(req) }) is .Some(why) { return unfinished(403, why) } }
-    let r = http.App.handle(mut req)
-    let .Some(missed) = unmatched else { return r }
-    // Something nearer the views answered.
-    if r.status != missed.status || r.content_type != missed.content_type { return r }
-    if missed.status == 405 { return r }
-    if seen.method is .Get | .Head && !raw.ends_with("/") && Configuration.knows("${seen.path}/") {
+    if method is .Get | .Head && !raw.ends_with("/") && Configuration.knows("$path/") {
         // Two slashes at the start would be another site.
         let start = raw
         while start.starts_with("//") { start = start[1..start.len()].clone() }
@@ -38,6 +37,9 @@ priv fn answered(mut req: http.Request, seen: Incoming) -> http.Response needs {
     }
     unfinished(404, "")
 }
+
+/// What the site answers, without a server.
+fn whole_answer(method: http.Method, target: str, headers: str = "", body: str = "") -> http.Response needs { Website } { provide { Serving } { http.call(method, target, headers, body) } }
 
 priv const BIGGEST_FILE: u64 = 64_000_000
 

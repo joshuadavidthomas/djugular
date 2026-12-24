@@ -1,5 +1,8 @@
 namespace djugular.auth
 
+@derive(djugular.Serve)
+fn on_the_grounds(mut req: http.Request) -> http.Response needs { djugular.Web } { provide { GroundsUrls, Grounds.App } { http.App.handle(mut req) } }
+
 test "a hash that Django made, and ones of ours" {
     provide { djugular.Config.Default } {
         // From Django 6.1.4's `Argon2PasswordHasher`.
@@ -68,14 +71,14 @@ pub service Grounds {
     fn camp(mut r: http.At<Camp.Routes>) -> http.Response
 }
 
-layer GroundsUrls: Grounds needs { djugular.Project } {
-    fn accounts(mut r: http.At<Accounts.Routes>) -> http.Response { provide { djugular.Request.Of(djugular.incoming(r)), AccountsViews } { djugular.finish(Accounts.handle(mut r)) } }
-    fn camp(mut r: http.At<Camp.Routes>) -> http.Response { provide { djugular.Request.Of(djugular.incoming(r)), CampViews } { djugular.finish(Camp.handle(mut r)) } }
+layer GroundsUrls: Grounds needs { djugular.Web } {
+    fn accounts(mut r: http.At<Accounts.Routes>) -> http.Response { provide { AccountsViews } { Accounts.handle(mut r) } }
+    fn camp(mut r: http.At<Camp.Routes>) -> http.Response { provide { CampViews } { Camp.handle(mut r) } }
 }
 
 const HOME: str = "{% if user.is_authenticated %}Hello, {{ user }}{% else %}Who's there?{% endif %}{% if messages %}{% for m in messages %} [{{ m.tags }}: {{ m }}]{% endfor %}{% endif %}"
 
-fn grounds() -> djugular.Settings { djugular.Settings { apps: [app()], urls: Grounds.contract(), secret_key: "x", allowed_hosts: ["localhost"] } }
+fn grounds() -> djugular.Settings { djugular.Settings { apps: [app()], urls: Grounds.urls(), secret_key: "x", allowed_hosts: ["localhost"] } }
 
 fn said(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes().to_vec()) }
 fn to(r: http.Response) -> str { r.header("Location") ?? "" }
@@ -87,7 +90,7 @@ fn staff() -> (User, User) needs { hemorm.Db, djugular.Configuration } fails { h
 }
 
 test "logging in and out" {
-    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME), ("plain.html", "x")]), djugular.NoShared, GroundsUrls, Grounds.App, djugular.Middleware() } {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME), ("plain.html", "x")]), djugular.NoShared, on_the_grounds.Server } {
         let (robin, _) = staff()?
         assert robin.email == "robin@example.com" && !robin.password.contains("horse")
         let c = djugular.testing.client()
@@ -116,9 +119,9 @@ test "logging in and out" {
         let old = c.cookie("sessionid") ?? ""
         assert c.post("/accounts/logout/", []).status == 200 && c.cookie("sessionid") is .None
         assert said(c.get("/")) == "Who's there?" && Session.objects().count()? == 0
-        assert said(http.call(.Get, "/", "Host: localhost\r\nCookie: sessionid=$old\r\n")) == "Who's there?"
+        assert said(djugular.whole_answer(.Get, "/", "Host: localhost\r\nCookie: sessionid=$old\r\n")) == "Who's there?"
         // A link can't log anybody out.
-        assert http.call(.Get, "/accounts/logout/", "Host: localhost\r\n").status == 405
+        assert djugular.whole_answer(.Get, "/accounts/logout/", "Host: localhost\r\n").status == 405
     }
 }
 
@@ -128,10 +131,10 @@ test "a link to the login page can't send people to another site" {
 }
 
 test "what a session is worth" {
-    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME), ("plain.html", "x")]), djugular.NoShared, GroundsUrls, Grounds.App, djugular.Middleware() } {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME), ("plain.html", "x")]), djugular.NoShared, on_the_grounds.Server } {
         let (robin, casey) = staff()?
         // A page that doesn't ask has no session, no cookie and no `Vary`.
-        let plain = http.call(.Get, "/plain/", "Host: localhost\r\nCookie: sessionid=abcdefghijklmnopqrstuvwxyz012345\r\n")
+        let plain = djugular.whole_answer(.Get, "/plain/", "Host: localhost\r\nCookie: sessionid=abcdefghijklmnopqrstuvwxyz012345\r\n")
         assert plain.header("Set-Cookie") is .None && plain.header("Vary") is .None
 
         // A key that somebody planted before a login is no use after it.
@@ -142,12 +145,12 @@ test "what a session is worth" {
         let r = c.post("/accounts/login/", [("username", "robin"), ("password", "correct horse")])
         let key = c.cookie("sessionid") ?? ""
         assert key != planted && r.headers.contains("HttpOnly; SameSite=Lax")
-        assert said(http.call(.Get, "/", "Host: localhost\r\nCookie: sessionid=$planted\r\n")).starts_with("Who's there?")
+        assert said(djugular.whole_answer(.Get, "/", "Host: localhost\r\nCookie: sessionid=$planted\r\n")).starts_with("Who's there?")
 
         // The database has neither the key nor a password in it.
         let row = Session.objects().get()?
         assert row.key != key && row.key == djugular.hashed_key(key) && row.data.contains("rope")
-        assert said(http.call(.Get, "/", "Host: localhost\r\nCookie: sessionid=${row.key[0..32]}\r\n")) == "Who's there?"
+        assert said(djugular.whole_answer(.Get, "/", "Host: localhost\r\nCookie: sessionid=${row.key[0..32]}\r\n")) == "Who's there?"
 
         // The bag is still Robin's. Casey starts with an empty one.
         assert said(c.get("/")) == "Hello, robin [success: Packed &lt;rope&gt;.]" && said(c.get("/")) == "Hello, robin"
@@ -174,7 +177,7 @@ test "what a session is worth" {
 }
 
 test "changing a password logs everybody else out" {
-    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME)]), djugular.NoShared, GroundsUrls, Grounds.App, djugular.Middleware() } {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME)]), djugular.NoShared, on_the_grounds.Server } {
         let (robin, _) = staff()?
         let here = djugular.testing.client()
         let there = djugular.testing.client()
@@ -195,7 +198,7 @@ test "changing a password logs everybody else out" {
 }
 
 test "permissions" {
-    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([]), djugular.NoShared, GroundsUrls, Grounds.App, djugular.Middleware() } {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([]), djugular.NoShared, on_the_grounds.Server } {
         let (robin, casey) = staff()?
         assert Permission.objects().count()? == 16
         sync_permissions()?
@@ -224,10 +227,10 @@ test "a view, asked by somebody" {
         robin.first_name = "Robin"
         provide { djugular.Request.Of(djugular.testing.get("/").as_user(robin)), CampViews } {
             assert said(Camp.home()?) == "robin Robin FalseFalse" && said(Camp.cabin("heron")?) == "heron for robin"
-            assert djugular.Request.incoming().user()? is .Some(u) && u.id == robin.id
+            assert djugular.auth.user()? is .Some(u) && u.id == robin.id
         }
         provide { djugular.Request.Of(djugular.testing.get("/")), CampViews } {
-            assert said(Camp.home()?) == "AnonymousUser  FalseFalse" && djugular.Request.incoming().user()? is .None
+            assert said(Camp.home()?) == "AnonymousUser  FalseFalse" && djugular.auth.user()? is .None
         }
     }
 }
@@ -237,7 +240,7 @@ test "logins on PostgreSQL" {
     provide { std.sys.Host } {
         let url = std.sys.Env.var("HEMORM_TEST_POSTGRES") ?? ""
         if url.is_empty() { return }
-        provide { hemorm.Postgres(url), djugular.Config(grounds()), templatelet.Memory([("home.html", HOME)]), djugular.NoShared, GroundsUrls, Grounds.App, djugular.Middleware() } {
+        provide { hemorm.Postgres(url), djugular.Config(grounds()), templatelet.Memory([("home.html", HOME)]), djugular.NoShared, on_the_grounds.Server } {
             for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? }
             djugular.testing.run_migrations()?
             let robin = create_user("robin", "", "correct horse")?
@@ -322,7 +325,7 @@ test "any text at all can be in the password column" (seed: u64) {
 
 test "anything at all can be in a request" (seed: u64) {
     let t = std.tape.fresh(seed)
-    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME), ("plain.html", "x")]), djugular.NoShared, GroundsUrls, Grounds.App, djugular.Middleware() } {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME), ("plain.html", "x")]), djugular.NoShared, on_the_grounds.Server } {
         let (robin, _) = staff()?
         let key = session_for(robin)?
         let secret = "0123456789abcdefghijABCDEFGHIJxy"
@@ -337,14 +340,14 @@ test "anything at all can be in a request" (seed: u64) {
             let one = t.pick(paths.len())
             let path = if t.bool() { mangled(mut t, paths[one]) } else { paths[one].clone() }
             let body = mangled(mut t, "csrfmiddlewaretoken=$secret&item=rope&username=robin&password=x&next=/plain/&old_password=x")
-            let r = http.call(if t.bool() { .Get } else { .Post }, path, headers, body)
+            let r = djugular.whole_answer(if t.bool() { .Get } else { .Post }, path, headers, body)
             assert r.status != 500
         }
         // Whatever is in the session's row, too.
         for _ in 0..20 {
             let text = mangled(mut t, "[{\"name\":\"_auth_user_id\",\"value\":\"1\"},{\"name\":\"_auth_user_hash\",\"value\":\"x\"},{\"name\":\"_messages\",\"value\":\"[]\"}]")
             let _ = Session.objects().everything().update { s => [s.data.set(text)] }?
-            assert http.call(.Get, "/", "Host: localhost\r\nCookie: sessionid=$key\r\n").status == 200
+            assert djugular.whole_answer(.Get, "/", "Host: localhost\r\nCookie: sessionid=$key\r\n").status == 200
         }
     }
 }
