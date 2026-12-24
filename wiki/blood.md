@@ -32,7 +32,9 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of v0.0.21,
 - **An `assert` can't be right inside a `provide` whose layer owns something,** such as a database, in a function that isn't a test. Give the value back and check it outside. *Tested.*
 - **A derive sees only its own attributes,** on other structs too. So the fields of an included struct say `@hemorm.Model(..)`. *Tested.*
 - **A layer in another package can't write a service's function that returns a `Shared<T>`.** It can pass it through with `..`. *Tested.*
-- **A function that provides a layer has to hold what the layer needs,** unless it's `main` or a test. *Tested.*
+- **A function that provides a layer has to hold what the layer needs,** unless it's `main` or a test. The error asks for the service the layer provides, which is the wrong one. *Tested.*
+- **A bundle gives several layers one name, but takes no arguments.** *Tested.*
+- **A PostgreSQL address has to name a user:** `postgres://camp@localhost/camp`. *Tested.*
 - **A function can be named under a service,** such as `Request.htmx()`, and used by whoever holds it. *Tested.*
 - **`http` says little about where a view is.** Its contract names a view only by its function, and the `/` of an app mounted at `/camp` is `/camp`, with no slash. *Tested.*
 - **A `priv` method can only be called in its own file,** while a `priv` function works across its package. *Tested.*

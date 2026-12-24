@@ -22,6 +22,9 @@ Josh [agreed to it](../sources/2026-12-23-josh-review-and-plan.md#what-josh-deci
 - **Why:** each request gets its own transaction, PostgreSQL gets a pool, SQLite gets one connection to write and several to read, and a failed PostgreSQL transaction stops being reported as saved.
 - **It works.** Both checkers ran a small hemorm on `sql`, on both databases, with several tasks, transactions inside transactions, row layers and migrations ([Astra](../raw/2026-12-23-database-check-astra.md#orm-compatibility), [Neon](../raw/2026-12-23-database-check-neon.md)).
 - **`hemorm.Db` stays,** above `sql.Db`. A layer uses whatever was provided outside it, so `sql.InTx` provided inside a row layer doesn't reach it. hemorm keeps the transaction's number itself, for each request.
+- **One layer can serve every task.** If it notes which task opened a transaction, with `std.tasks.job_id()`, `main` provides it once with the row layers around it, and nothing there changes when several requests are answered at once. Tried on both databases: 8 tasks, 400 transactions with a failed one inside each, and all of them right. Neon provided the layers again for each request instead.
+- **SQLite takes two lines in `main`,** `sql.sqlite.Open(..)` and hemorm's layer, because its pool is private and a bundle can't take a file name. PostgreSQL can stay one.
+- **`hemorm.Memory` needs a clock** from the test, because `sql.sqlite.Memory` does.
 - **Transactions start as `.Immediate`.** `sql.tx` doesn't, and on SQLite one that reads and then writes can fail at once with `Busy`.
 - **SQLite is opened once and kept open** ([why](../sources/2026-12-23-sqlite-in-production.md)).
 - **What `sql` loses on the way:** PostgreSQL's `AVG` comes back as text, and so do its times. SQLite's "a value is missing" and a failed check become one error. PostgreSQL's own message can be another request's, when two fail at once, so people shouldn't be shown it.
