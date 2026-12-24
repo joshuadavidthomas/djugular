@@ -7,7 +7,7 @@ test "a hash that Django made, and ones of ours" {
         assert matches("lètmein", theirs) && !matches("letmein", theirs) && is_old(theirs)
         let u = User { username: "robin" }
         assert !u.check_password("") && !u.check_password("x")
-        u.set_password("correct horse")
+        u.set_password("correct horse")?
         assert u.check_password("correct horse") && !u.check_password("correct horse ") && !is_old(u.password) && u.password.len() <= 128
         for odd in ["", "x", "$$$$$$$$$$", "argon2$$argon2id$$v=19$$m=9999999999,t=2,p=1$$c2FsdHNhbHQ$$aGFzaA", "argon2$$argon2id$$v=19$$m=64,t=0,p=0$$c2FsdHNhbHQ$$NLAcboTG941RgdTW2kmbXC7p", "argon2$$argon2id$$v=19$$m=64,t=1,p=1$$$$"] { assert !matches("", odd) && !matches("x", odd) }
     }
@@ -252,6 +252,99 @@ test "logins on PostgreSQL" {
             assert said(c.get("/")) == "Hello, robin [success: Packed &lt;rope&gt;.]"
             let _ = c.post("/accounts/logout/", [])
             assert said(c.get("/")) == "Who's there?" && Session.objects().count()? == 0
+        }
+    }
+}
+
+// ── What can go wrong ───────────────────────────────────────────────────────
+
+layer NoRandomness: std.sys.Random { fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: std.os.EIO } } }
+
+test "a password that can't be hashed isn't saved" {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()) } {
+        let (robin, _) = staff()?
+        let before = robin.password.clone()
+        provide { NoRandomness, djugular.Config(grounds()) } {
+            let failed: Option<()> = try robin.set_password("lantern oil")
+            assert failed is .None && robin.password == before
+            let made: Option<User> = try create_user("ash", "", "lantern oil")
+            assert made is .None
+            // An old hash is good enough to log in with.
+            let old = "argon2$$argon2id$$v=19$$m=102400,t=2,p=8$$c2Vhc2FsdHNlYXNhbHQxMg$$NLAcboTG941RgdTW2kmbXC7p+Kl/5pKCdkJKdY4dsiI"
+            let _ = User.objects().filter { u => u.username.eq("casey") }.update { u => [u.password.set(old)] }?
+            assert authenticate("casey", "lètmein")? is .Some(_)
+            assert User.objects().filter { u => u.username.eq("casey") }.get()?.password == old
+        }
+    }
+}
+
+/// How long it takes to be turned away, in nanoseconds. The quickest of three.
+fn wait_for(name: str) -> u64 needs { hemorm.Db, djugular.Configuration, std.sys.Clock } fails { hemorm.Error } {
+    let best: u64 = 1u64 << 62
+    for _ in 0..3 {
+        let from = std.sys.Clock.now()
+        assert authenticate(name, "wrong")? is .None
+        let took = std.sys.Clock.now() - from
+        if took < best { best = took }
+    }
+    best
+}
+
+test "being turned away takes as long for everybody" {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()) } {
+        let _ = staff()?
+        let _ = User.objects().create(User { username: "blank" })?
+        let _ = User.objects().create(User { username: "odd", password: "!" })?
+        let real = wait_for("robin")?
+        for name in ["nobody", "blank", "odd"] { assert wait_for(name)? * 4 > real }
+    }
+}
+
+/// `text` with a few characters taken out, repeated, or swapped for others.
+fn mangled(mut t: std.Tape, text: str) -> str {
+    let odd = ["é", "☠", "日", "\u{0}", " ", "+", "-", ":", ".", "$$", ",", "=", "9", "%", "%f", "/", "\\", "[", "\"", ";", "&"]
+    let out = ""
+    for c in text.chars() {
+        match t.pick(16) {
+            0 => ()
+            1 => out.push(odd[t.pick(odd.len())])
+            2 => { out.push(std.text.from_scalar(c)); out.push(odd[t.pick(odd.len())]) }
+            _ => out.push(std.text.from_scalar(c))
+        }
+    }
+    out
+}
+
+test "any text at all can be in the password column" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..60 { assert !matches("x", mangled(mut t, "argon2$$argon2id$$v=19$$m=64,t=1,p=1$$c2FsdHNhbHQ$$NLAcboTG941RgdTW2kmbXC7p")) }
+}
+
+test "anything at all can be in a request" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME), ("plain.html", "x")]), djugular.NoShared, GroundsUrls, Grounds.App, djugular.Middleware() } {
+        let (robin, _) = staff()?
+        let key = session_for(robin)?
+        let secret = "0123456789abcdefghijABCDEFGHIJxy"
+        for _ in 0..40 {
+            // Most of each request is right, or nothing would get past the first check.
+            let headers = ""
+            for (name, value) in [
+                ("Host", "localhost:8000"), ("Cookie", "sessionid=$key; csrftoken=$secret"), ("Origin", "http://localhost:8000"), ("Referer", "http://localhost:8000/cabin/")
+                ("X-Forwarded-Proto", "http"), ("X-CSRFToken", "$secret$secret"), ("Content-Type", "application/x-www-form-urlencoded"), ("HX-Request", "true")
+            ] { headers.push("$name: ${if t.pick(4) == 0 { mangled(mut t, value) } else { value.clone() }}\r\n") }
+            let paths = ["/", "/cabin/heron/?a=1&b=%C3%A9", "/keys/", "/plain/", "/pack/", "/accounts/login/?next=/cabin/heron/", "/accounts/password_change/", "/accounts/logout/"]
+            let one = t.pick(paths.len())
+            let path = if t.bool() { mangled(mut t, paths[one]) } else { paths[one].clone() }
+            let body = mangled(mut t, "csrfmiddlewaretoken=$secret&item=rope&username=robin&password=x&next=/plain/&old_password=x")
+            let r = http.call(if t.bool() { .Get } else { .Post }, path, headers, body)
+            assert r.status != 500
+        }
+        // Whatever is in the session's row, too.
+        for _ in 0..20 {
+            let text = mangled(mut t, "[{\"name\":\"_auth_user_id\",\"value\":\"1\"},{\"name\":\"_auth_user_hash\",\"value\":\"x\"},{\"name\":\"_messages\",\"value\":\"[]\"}]")
+            let _ = Session.objects().everything().update { s => [s.data.set(text)] }?
+            assert http.call(.Get, "/", "Host: localhost\r\nCookie: sessionid=$key\r\n").status == 200
         }
     }
 }

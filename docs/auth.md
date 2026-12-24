@@ -120,7 +120,7 @@ fn register(data: LoginForm) -> djugular.auth.User needs { djugular.Web } fails 
 }
 ```
 
-`password` holds a hash, never the password, and templates don't get it. Change it with `user.set_password("..")`, then save. `blood run -- changepassword robin` does it from the terminal.
+`password` holds a hash, never the password, and templates don't get it. Change it with `user.set_password("..")?`, then save. `blood run -- changepassword robin` does it from the terminal.
 
 `create_user` takes any password. In a form where people choose their own, ask what's wrong with it first:
 
