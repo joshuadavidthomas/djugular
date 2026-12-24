@@ -209,3 +209,53 @@ test "forms for a model on PostgreSQL" {
         }
     }
 }
+
+/// `text` with a few characters taken out, repeated, or swapped for others.
+fn mangled(mut t: std.Tape, text: str) -> str {
+    let odd = ["é", "☠", "日", "\u{0}", " ", "+", "-", ":", ".", "@", "[", "]", "9", "%", "\"", "\\", "/", "xn--"]
+    let out = ""
+    for c in text.chars() {
+        match t.pick(12) {
+            0 => ()
+            1 => out.push(odd[t.pick(odd.len())])
+            2 => { out.push(std.text.from_scalar(c)); out.push(odd[t.pick(odd.len())]) }
+            _ => out.push(std.text.from_scalar(c))
+        }
+    }
+    out
+}
+
+@derive(Form)
+pub struct Tally { @Form(max: 50000) small: i16, whole: i32 = 0, exact: f64 = 0.0, when: Option<std.time.Timestamp> }
+
+test "a number that's too big for its field" {
+    for (name, value) in [("small", "40000"), ("small", "-40000"), ("whole", "3000000000"), ("exact", "1e999"), ("when", "9999-12-31")] {
+        let form = Tally.bind([("small", "1"), ("whole", "1"), ("exact", "1"), (name.clone(), value.clone())])
+        assert form.clean() is .None && form.errors().len() == 1 && form.errors()[0].0 == name
+    }
+}
+
+test "anything at all can be typed into a form" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let good = [
+        ("name", "Robin Banks"), ("nickname", ""), ("next_of_kin", "\"a b\"@[127.0.0.1]"), ("next_of_kin", "robin.banks@xn--camp-9za.example"), ("site", "https://robin:x@[::ffff:127.0.0.1]:8000/a?b#c"), ("site", "camp.example./x")
+        ("code", "lake-1"), ("last_words", "Oh no."), ("secret", "x"), ("token", "x"), ("age", "42"), ("weight", "70.5e1"), ("can_swim", "on"), ("status", "Unexplained"), ("mood", "StillMissing"), ("seen", ""), ("cabin", "2")
+    ]
+    for _ in 0..60 {
+        let data: Vec<(str, str)> = []
+        for (name, value) in good {
+            match t.pick(12) {
+                0 => ()
+                1 => data.push((name.clone(), mangled(mut t, value)))
+                2 => data.push((mangled(mut t, name), t.utf8(20)))
+                _ => data.push((name.clone(), value.clone()))
+            }
+        }
+        let form = Waiver.bind(data)
+        form.choices("cabin", cabins())
+        let clean = form.clean()
+        // It's one or the other, and the page can always be made.
+        assert clean.is_some() == form.errors().is_empty()
+        assert form.html().contains("name=\"age\"")
+    }
+}

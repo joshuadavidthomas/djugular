@@ -220,3 +220,44 @@ test "templates to fall back on" {
         assert (try render("odd.html", Value.Map { entries: [] })).ok() is .None && (try render("none.html", Value.Map { entries: [] })).ok() is .None
     }
 }
+
+/// Something a visitor could have sent, or that the database could hold.
+fn anything(mut t: std.Tape, depth: u64) -> Value {
+    let numbers: [i64] = [0, 1, -1, 7, 100000, 9223372036854775807, -9223372036854775808, -9223372036854775807, 4611686018427387904]
+    let floats: [f64] = [0.0, -0.5, 1e308, -1e308, 1e-300, 9223372036854775807.0, 1e19, 2.5]
+    let words = ["", " ", "é", "日本 語", "☠", "a b c", "<b>", "12", "-9223372036854775808", "9223372036854775808", "1e999", "1e-9223372036854775808", "1e9223372036854775807", "-1e-250", "nan", "-inf", "%", "%s%d", "\u{0}", "https://x.y/é?", "name", "2026-01-01"]
+    match t.pick(if depth == 0 { 7 } else { 9 }) {
+        0 => .Int { value: numbers[t.pick(numbers.len())] }
+        1 => .Float { value: floats[t.pick(floats.len())] }
+        2 => text(words[t.pick(words.len())])
+        3 => text(t.utf8(12))
+        4 => .Null
+        5 => .Bool { value: t.bool() }
+        6 => .Time { value: std.time.Timestamp { ns: numbers[t.pick(numbers.len())] } }
+        7 => { let n = t.pick(4); .List { items: [anything(mut t, depth - 1) for _ in 0..n] } }
+        _ => { let n = t.pick(3); .Map { entries: [Entry { key: words[t.pick(words.len())].clone(), value: anything(mut t, depth - 1) } for _ in 0..n] } }
+    }
+}
+
+test "a template can print anything at all" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let signs = ["+", "-", "*", "/", "//", "%", "**", "~", "==", "<", ">=", "in", "and", "or"]
+    provide { std.sys.Host } {
+        for _ in 0..150 {
+            let source = match t.pick(6) {
+                0 => "{{ a|${FILTERS[t.pick(FILTERS.len())]} }}"
+                1 | 2 => "{{ a|${FILTERS[t.pick(FILTERS.len())]}(b) }}"
+                3 => "{{ a|${FILTERS[t.pick(FILTERS.len())]}(b, c) }}"
+                4 => "{{ a ${signs[t.pick(signs.len())]} b }}"
+                _ => ["{{ a[b] }}", "{{ a[b:c] }}", "{{ a[::b] }}", "{{ -a }}", "{% for x in a %}{{ loop.index + b }}{% endfor %}", "{{ a.name }}"][t.pick(6)].clone()
+            }
+            let (a, b, c) = (anything(mut t, 2), anything(mut t, 1), anything(mut t, 1))
+            let _ = show(source, .Map { entries: [Entry { key: "a", value: a }, Entry { key: "b", value: b }, Entry { key: "c", value: c }] })
+        }
+    }
+}
+
+test "the smallest number there is" {
+    let context: Value = .Map { entries: [entry("n", -9223372036854775807i64 - 1), entry("s", "1e-9223372036854775808")] }
+    assert show("{{ 7|round(n) }} {{ 7.5|round(n) }} {{ 7|floatformat(n) }} {{ s|floatformat }}", context) == "0 7.5 7 "
+}
