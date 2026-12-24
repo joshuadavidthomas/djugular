@@ -1,4 +1,4 @@
-![A weary camp counselor holding a mug of coffee, a bloody machete beside their slashed neck, the blood spraying out to spell djugular](assets/banner.webp)
+![A weary camp counselor holding a mug of coffee, a bloody machete against their shoulder, looking back at the blood spraying from their neck to spell djugular](assets/banner.webp)
 
 # djugular
 
