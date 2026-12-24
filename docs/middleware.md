@@ -89,7 +89,7 @@ For something like a webhook, which can't send a token, name the path in `csrf_e
 
 A form has to come from your own site, by the name in the `Host` header. If another of your sites posts to this one, list it in `csrf_trusted_origins`, such as `https://office.example.com`.
 
-Behind a server that handles HTTPS, have it send `X-Forwarded-Proto`, as Caddy does by itself. Then djugular marks the cookie `Secure`, and refuses a form from the `http://` version of your site.
+Once your site works over HTTPS, set `https: true` in the settings. Then djugular marks its cookies `Secure`, and refuses a form from the `http://` version of your site. Without the setting it does that only for a request that comes with `X-Forwarded-Proto: https`, which Caddy adds by itself and nginx doesn't.
 
 ## Let other sites in
 

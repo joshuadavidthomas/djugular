@@ -1,7 +1,7 @@
 # Project
 
 > [!WARNING]
-> What works: `djugular.manage()` with `runserver` and the [migration commands](bloodline.md), `createsuperuser`, `changepassword` and `clearsessions`, an app's `name`, `models`, `migrations`, `folder`, `installed` and `library`, databases, and the settings `apps`, `urls`, `secret_key`, `debug`, `allowed_hosts`, `static_url`, `static_dirs`, `x_frame_options`, `csrf_exempt`, `csrf_trusted_origins`, `login_url`, `login_redirect_url` and `session_cookie_age`. Static files are only served with `debug` on. The rest isn't built. [The example site](../src/camp/main.blood) has a `main` that runs.
+> What works: `djugular.manage()` with `runserver` and the [migration commands](bloodline.md), `createsuperuser`, `changepassword` and `clearsessions`, an app's `name`, `models`, `migrations`, `folder`, `installed` and `library`, databases, and the settings `apps`, `urls`, `secret_key`, `debug`, `allowed_hosts`, `https`, `static_url`, `static_dirs`, `x_frame_options`, `csrf_exempt`, `csrf_trusted_origins`, `login_url`, `login_redirect_url` and `session_cookie_age`. Static files are only served with `debug` on. The rest isn't built. [The example site](../src/camp/main.blood) has a `main` that runs.
 
 A djugular project is a Blood program. Its `main` says what to use, and hands over to `djugular.manage()`:
 
@@ -66,9 +66,10 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 |---|---|---|
 | `apps` | | Every app, as in `INSTALLED_APPS` |
 | `urls` | | The project's URLs, as in `ROOT_URLCONF` |
-| `secret_key` | | Signs sessions and tokens. Keep it out of your code. Changing it logs everybody out |
+| `secret_key` | | Signs sessions and tokens. Keep it out of your code. Changing it logs everybody out. `runserver` stops if it's empty |
 | `debug` | `false` | Show [the autopsy](views.md#stop-early) when a view fails, read templates again on every request, and serve static files |
 | `allowed_hosts` | `[]` | The names your site answers to. `.example.com` is every name that ends in it, and `*` is any name. With `debug` on and none listed, it answers to your own computer |
+| `https` | `false` | Set this once people reach your site over HTTPS. Cookies are then never sent without it, and [forms](middleware.md#csrf) have to come from the `https://` version |
 | `static_url`, `static_dirs`, `static_root` | `/static/`, `["static"]`, `staticfiles` | See [static files](#static-files) |
 | `vite_server`, `vite_build` | `http://localhost:5173`, `static/build` | See [Vite](#build-scripts-and-styles-with-vite) |
 | `login_url`, `login_redirect_url` | `/accounts/login/`, `/` | Where people are sent to log in, and where they go afterwards. See [login pages](auth.md#login-pages) |
@@ -188,6 +189,6 @@ blood build camp.main -o camp-site
 ./camp-site runserver 8000
 ```
 
-The program is one file, but it reads `templates/` and `migrate` needs the database. Put a server such as Caddy or nginx in front, to handle HTTPS. Blood's own TLS hasn't been audited.
+The program is one file, but it reads `templates/` and `migrate` needs the database. Put a server such as Caddy or nginx in front to handle HTTPS, and set `https: true` in your [settings](#settings). Blood's own TLS hasn't been audited.
 
-Unlike Django's, `runserver` is the real server. There's no Gunicorn to add.
+Unlike Django's, `runserver` is the real server. There's no Gunicorn to add. Run it under something that starts it again if it stops, such as systemd or your container's restart policy. In Python a mistake like dividing by zero ends one request. In Blood it ends the program.

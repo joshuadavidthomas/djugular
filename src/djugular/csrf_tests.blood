@@ -81,6 +81,29 @@ test "behind a server that handles HTTPS" {
         assert !sent("${https}Origin: http://camp.example\r\n", good)
         assert !sent(https, good) && !sent("${https}Referer: http://camp.example/\r\n", good) && !sent("${https}Referer: https://camp.example.evil/\r\n", good)
         assert http.call(.Get, "/lake/form/", "Host: camp.example\r\nX-Forwarded-Proto: https\r\n").headers.contains("SameSite=Lax; Secure")
+        assert !http.call(.Get, "/lake/form/", "Host: camp.example\r\n").headers.contains("Secure")
+    }
+    let settings = lake_settings()
+    settings.https = true
+    provide { std.sys.Host, hemorm.Memory, Config(settings), templatelet.Memory([("form.html", "{{ csrf_token }}")]), NoShared, LakeUrls, Lakes.App, Middleware() } {
+        // It doesn't matter what the server in front says, or that it says nothing.
+        for said in ["", "X-Forwarded-Proto: http\r\n"] {
+            assert http.call(.Get, "/lake/form/", "Host: camp.example\r\n$said").headers.contains("SameSite=Lax; Secure")
+            let good = "csrfmiddlewaretoken=$SECRET"
+            assert sent("$COOKIED${said}Origin: https://camp.example\r\n", good) && !sent("$COOKIED${said}Origin: http://camp.example\r\n", good) && !sent("$COOKIED$said", good)
+        }
+    }
+}
+
+test "a site without a secret doesn't start" {
+    for (secret, wrong) in [("", "`secret_key` is empty"), (" ", "`secret_key` is empty"), ("x", "isn't a port")] {
+        let settings = lake_settings()
+        settings.secret_key = secret.clone()
+        provide { std.sys.Host } { provide { std.sys.Env.Test, std.sys.Stdio.Capture, hemorm.Memory, Config(settings), templatelet.Memory([]), NoShared, LakeUrls, Lakes.App, Middleware() } {
+            for word in ["runserver", "the lake"] { std.sys.Env.Test.push_arg(word) }
+            let why = try { manage()?; "" } catch { Error.Broken { message } => message, _ => "other" }
+            assert why.contains(wrong)
+        } }
     }
 }
 

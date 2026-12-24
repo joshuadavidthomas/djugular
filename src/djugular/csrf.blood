@@ -73,21 +73,22 @@ pub fn csrf_token() -> str needs { Request, Configuration } {
 priv fn csrf_input() -> str needs { Request, Configuration } { "<input type=\"hidden\" name=\"$FIELD\" value=\"${csrf_token()}\">" }
 
 /// Gives the visitor the secret that the page used.
-priv fn with_csrf_cookie(move r: http.Response) -> http.Response needs { Request } {
+priv fn with_csrf_cookie(move r: http.Response) -> http.Response needs { Request, Configuration } {
     let secret = Request.csrf("")
     if secret.is_empty() { return r }
-    let secure = if came_by_https(Request.header("X-Forwarded-Proto")) { "; Secure" } else { "" }
+    let secure = if by_https(Request.header("X-Forwarded-Proto")) { "; Secure" } else { "" }
     varying(r, "Cookie").with_added_header("Set-Cookie", "$COOKIE=$secret; Max-Age=$COOKIE_AGE; Path=/; SameSite=Lax$secure")
 }
 
-/// What a server in front says about how the browser reached it. Another site can't make a browser send this header.
-priv fn came_by_https(proto: Option<str>) -> bool { std.text.lower((proto ?? "").split(",")[0].trim()) == "https" }
+/// Whether the browser used HTTPS: always, by the settings, or by what a server in front says in `X-Forwarded-Proto`.
+/// Anybody can send that header, but it only changes their own cookies, and another site can't make a browser send it.
+priv fn by_https(proto: Option<str>) -> bool needs { Configuration } { Configuration.https() || std.text.lower((proto ?? "").split(",")[0].trim()) == "https" }
 
 /// Why a request can't be trusted, if it can't. `r` is the whole of it, with what the form sent.
 priv fn csrf_problem(r: Incoming) -> Option<str> needs { Configuration } {
     if r.method is .Get | .Head | .Options | .Trace || Configuration.csrf_exempt(r.path) { return .None }
     let host = std.text.lower(named(r.headers, "Host") ?? "")
-    let https = came_by_https(named(r.headers, "X-Forwarded-Proto"))
+    let https = by_https(named(r.headers, "X-Forwarded-Proto"))
     match named(r.headers, "Origin") {
         .Some(origin) => if !is_own(std.text.lower(origin), host, https) { return .Some("The form came from \"$origin\", and this is \"$host\". If that's a site of yours, add it to `csrf_trusted_origins`.") }
         // Old browsers leave it out. Over plain HTTP there's nothing better to go by than the token.
