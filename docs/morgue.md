@@ -144,18 +144,12 @@ pub service Office {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-pub layer OfficeUrls: Office needs { djugular.Project } {
+pub layer OfficeUrls: Office needs { djugular.Web } {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
-        provide { djugular.Request.Of(djugular.incoming(r)) } {
-            provide { OwnSightings(), djugular.morgue.AdminViews } {
-                djugular.finish(djugular.morgue.Admin.handle(mut r))
-            }
-        }
+        provide { OwnSightings(), djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
     }
 }
 ```
-
-The rule has a `provide` of its own, inside the request's, because it has to know who's asking first.
 
 The lists, the counts, the search and the menus all go through it, and so does saving. A row somebody can't see is a 404, even if they know its address.
 

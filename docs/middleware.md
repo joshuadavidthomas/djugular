@@ -1,13 +1,23 @@
 # Middleware
 
 > [!WARNING]
-> `djugular.Middleware()` checks `allowed_hosts`, serves static files with `debug` on, adds a missing slash to an address, looks after [sessions](auth.md#sessions), checks [CSRF tokens](#csrf), shows pages for errors, and sends the first three [security headers](#security-headers). Writing your own works, and so does [giving every template a value](#give-every-template-a-value). The rest isn't built.
+> What works: everything on this page except [CORS](#let-other-sites-in), `ssl_redirect`, `hsts_seconds`, `check --deploy` and the [Content Security Policy](#content-security-policy). Static files are only served with `debug` on.
 
-`djugular.Middleware()` is Django's standard middleware in Django's order: security, sessions, common, CSRF, authentication, messages and clickjacking. Put it in `main`, after your URLs, and you have all of it. Its options are in [settings](project.md#settings).
+djugular does the work of Django's standard middleware by itself, so you don't list any of it. Every request goes through the same steps:
+
+1. It's read, once.
+2. If it's for a name that isn't in `allowed_hosts`, it's refused.
+3. If it's for a [static file](project.md#static-files), it gets the file.
+4. If it changes something, its [CSRF token](#csrf) is checked.
+5. Your middleware runs, and then the view.
+6. An error becomes [a page, or JSON](views.md#stop-early). An address that's only missing its last slash is sent to the right one.
+7. The [session](auth.md#sessions) is saved, and the answer gets its cookies and [security headers](#security-headers).
+
+The options are in [settings](project.md#settings).
 
 ## Write your own
 
-Middleware is a layer that wraps the whole app. It sees the request on the way in and the response on the way out:
+Middleware is a layer that wraps your views. It sees the request on the way in and the response on the way out:
 
 ```blood
 pub layer ServedBy(name: str): http.App needs { http.App } {
@@ -32,18 +42,34 @@ pub layer Lockdown(): http.App needs { http.App } {
 
 The `..` passes everything else through.
 
-Add it to `main`:
+It can use whatever a view can. This one is Django's `LoginRequiredMiddleware`:
+
+```blood
+pub layer Curfew(): http.App needs { http.App, djugular.Web } {
+    fn handle(mut req: http.Request) -> http.Response {
+        if !djugular.Request.path().starts_with("/accounts/") {
+            if djugular.auth.turned_away() is .Some(answer) { return answer }
+        }
+        http.App.handle(mut req)
+    }
+    ..
+}
+```
+
+`turned_away` gives you the redirect to the login page, or `.None` for somebody who's logged in.
+
+Add it to `main`, after your URLs:
 
 ```blood
 fn serve() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
+        djugular.Request.Current
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
         Urls
         Site.App
-        djugular.Middleware()
         Lockdown()
         ServedBy("web-1")
     } {
@@ -57,7 +83,9 @@ fn serve() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 > [!IMPORTANT]
 > Always write the parentheses, even when there's nothing in them. Blood doesn't promise to keep the order of layers written without them.
 
-Middleware can't use `djugular.Request`, which exists only once a view is chosen. To do something for one app's views, do it where you [mount the app](views.md#mount-an-app).
+Your middleware doesn't see static files, or requests that were refused before it. When a view fails, it sees the status, but not the page, which is made afterwards. Headers it adds stay on that page.
+
+To do something for one app's views, do it where you [mount the app](views.md#mount-an-app).
 
 ## Give every template a value
 
@@ -65,14 +93,14 @@ This is Django's context processors. Write a layer for `djugular.Shared`, and li
 
 ```blood
 pub layer MissingPosters: djugular.Shared needs { hemorm.Db } {
-    fn context(_request: djugular.Incoming) -> Vec<templatelet.Entry> fails { hemorm.Error } {
+    fn context() -> Vec<templatelet.Entry> fails { hemorm.Error } {
         let missing = User.objects().filter { u => u.is_active.eq(false) }.all()?
         [templatelet.entry("missing", missing)]
     }
 }
 ```
 
-Every template now has `{{ missing }}`, the login page and the admin included. If a view gives the same name, the view's value wins.
+Every template now has `{{ missing }}`, the login page and the admin included. To use the request, add `djugular.Request` to its `needs`. If a view gives the same name, the view's value wins.
 
 ## CSRF
 
@@ -100,12 +128,12 @@ A browser won't let a script on another site read your answers. `djugular.Cors` 
 fn serve_api() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
+        djugular.Request.Current
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
         Urls
         Site.App
-        djugular.Middleware()
         djugular.Cors(djugular.CorsOptions { origins: ["https://parents.example.com"], paths: ["/api/"] })
     } {
         djugular.manage()?
@@ -113,7 +141,7 @@ fn serve_api() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-Put it after `djugular.Middleware()`. Name each site in full. `"*"` lets in everybody, but never with cookies: for those, set `credentials: true` and list the sites.
+Put it after your URLs. Name each site in full. `"*"` lets in everybody, but never with cookies: for those, set `credentials: true` and list the sites.
 
 ## Security headers
 

@@ -356,13 +356,13 @@ Provide it after the database:
 fn serve() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
+        djugular.Request.Current
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         Buried()
         templatelet.Dir("templates")
         Urls
         Site.App
-        djugular.Middleware()
     } {
         djugular.manage()?
     }
@@ -373,7 +373,7 @@ As with middleware, the last one is the outermost, and you always write the pare
 
 ### Show people only what's theirs
 
-A layer that needs the request goes where you [mount the app](views.md#mount-an-app), in a `provide` inside the request's, [as here](morgue.md#limit-who-sees-which-rows). This one also refuses to put somebody else's name on a row, new or old:
+A layer can ask who's logged in. This one shows them their own rows, and refuses to put somebody else's name on one, new or old:
 
 ```blood
 pub layer OwnSightings(): hemorm.Db needs { hemorm.Db, djugular.Request, djugular.Configuration } {
@@ -393,7 +393,7 @@ pub layer OwnSightings(): hemorm.Db needs { hemorm.Db, djugular.Request, djugula
 
 `only` decides which rows a query can reach, and `written` says what it's about to put in them. A rule about who owns a row needs both: with `only` by itself, people could still add a sighting for somebody else, or give one of theirs away. `written` gives you each value that an insert or an update puts in a field, and `.None` for one that's left empty. For a query that doesn't touch the field, it gives you nothing. It fails for an [`add`](#change-many-rows), because only the database knows what that comes to.
 
-Around the admin, it's what `get_queryset` does in Django. `Refused` is a 403.
+Put it where you [mount the app](views.md#mount-an-app), [as here](morgue.md#limit-who-sees-which-rows), so that it covers only that app. Around the whole site nobody could log in, because the login page has to look for a user first. Around the admin, it's what `get_queryset` does in Django. `Refused` is a 403.
 
 > [!CAUTION]
 > A layer doesn't see inside [SQL you write](#write-sql), and doesn't cover an app you mount without it. Adding to a many-to-many field changes neither model, so a rule for one of them doesn't stop it.

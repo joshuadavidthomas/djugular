@@ -280,23 +280,17 @@ pub service Site {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-layer Urls: Site needs { djugular.Project } {
+layer Urls: Site needs { djugular.Web } {
     fn camp(mut r: http.At<Incidents.Routes>) -> http.Response {
-        provide { djugular.Request.Of(djugular.incoming(r)), IncidentViews } {
-            djugular.finish(Incidents.handle(mut r))
-        }
+        provide { IncidentViews } { Incidents.handle(mut r) }
     }
 
     fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response {
-        provide { djugular.Request.Of(djugular.incoming(r)), djugular.auth.AccountsViews } {
-            djugular.finish(djugular.auth.Accounts.handle(mut r))
-        }
+        provide { djugular.auth.AccountsViews } { djugular.auth.Accounts.handle(mut r) }
     }
 
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
-        provide { djugular.Request.Of(djugular.incoming(r)), djugular.morgue.AdminViews } {
-            djugular.finish(djugular.morgue.Admin.handle(mut r))
-        }
+        provide { djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
     }
 }
 ```
@@ -309,7 +303,7 @@ namespace camp.migrations
 pub fn all() -> Vec<bloodline.Migration> { [] }
 ```
 
-`Urls` is your root `urls.py`. Each function gives one app's views the request they're answering.
+`Urls` is your root `urls.py`. Each function puts one app's views at its address.
 
 Then the settings, and `main`:
 
@@ -327,19 +321,19 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     let secret_key = djugular.env("SECRET_KEY")?
     provide {
         djugular.Config(settings(secret_key))
+        djugular.Request.Current
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
         Urls
         Site.App
-        djugular.Middleware()
     } {
         djugular.manage()?
     }
 }
 ```
 
-The two lines after your settings open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it. More in [project](project.md).
+`djugular.Request.Current` is the request that's being answered. The two lines after it open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it. More in [project](project.md).
 
 ## Run it
 
@@ -364,11 +358,11 @@ test "an incident needs a title" {
     provide {
         djugular.Host
         djugular.Config(settings("test"))
+        djugular.Request.Current
         hemorm.Memory
         templatelet.Dir("templates")
         Urls
         Site.App
-        djugular.Middleware()
     } {
         djugular.testing.create_tables()?
         let robin = djugular.auth.create_user("robin", "robin@example.com", "correct horse")?

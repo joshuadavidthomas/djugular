@@ -24,11 +24,11 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, hemorm.Error } {
     }
     provide {
         djugular.Config(settings)
+        djugular.Request.Current
         hemorm.Postgres(env.database_url)
         templatelet.Dir("templates")
         Urls
         Site.App
-        djugular.Middleware()
     } {
         djugular.manage()?
     }
@@ -36,6 +36,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, hemorm.Error } {
 ```
 
 `djugular.Host` is the computer it runs on: files, the network, the clock and random numbers.
+
+`djugular.Request.Current` is the request that's being answered. Your views, middleware and database rules can all use it. Without that line the program doesn't compile.
 
 ## Settings from the environment
 
@@ -131,7 +133,7 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 To add one, look at the command before `manage` does:
 
 ```blood
-fn run() needs { djugular.Host, djugular.Project, http.App } fails { djugular.Error, hemorm.Error } {
+fn run() needs { djugular.Host, djugular.Web, http.App } fails { djugular.Error, hemorm.Error } {
     match djugular.command() {
         .Some("explain_all") => {
             let _ = Incident.objects().update { i => [i.status.set(.Explained)] }?

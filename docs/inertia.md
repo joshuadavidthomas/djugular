@@ -129,20 +129,20 @@ pub fn app() -> djugular.App {
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
+        djugular.Request.Current
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
         djugular.inertia.Config(layout: "app.html")
         Urls
         Site.App
-        djugular.Middleware()
     } {
         djugular.manage()?
     }
 }
 ```
 
-`Urls` needs it as well: `layer Urls: Site needs { djugular.Project, djugular.Inertia }`. If you forget either, the program doesn't compile.
+`Urls` needs it as well: `layer Urls: Site needs { djugular.Web, djugular.Inertia }`. If you forget either, the program doesn't compile.
 
 `blood run -- check` looks for each page's component, and tells you if the file isn't there.
 
@@ -348,9 +348,9 @@ pub struct CounselorOut { name: str }
 @djugular.inertia.Page(shared: true)
 pub struct Everywhere { camp: str, counselor: Option<CounselorOut> }
 
-pub layer OnEveryPage: djugular.inertia.Shared needs { hemorm.Db, djugular.Configuration } {
-    fn props(request: djugular.Incoming) -> Vec<djugular.inertia.Sent> fails { hemorm.Error } {
-        let counselor: Option<CounselorOut> = if request.user()? is .Some(user) { .Some(CounselorOut { name: user.username }) } else { .None }
+pub layer OnEveryPage: djugular.inertia.Shared needs { djugular.Web } {
+    fn props() -> Vec<djugular.inertia.Sent> fails { hemorm.Error } {
+        let counselor: Option<CounselorOut> = if djugular.auth.user()? is .Some(user) { .Some(CounselorOut { name: user.username }) } else { .None }
         djugular.inertia.props(Everywhere { camp: "Redwater", counselor })
     }
 }
@@ -360,7 +360,7 @@ Components read it with `usePage().props`, and it has a type there too. If a pag
 
 Unlike a template, a component doesn't get `user` unless you send it.
 
-An app can add its own. Write another layer that needs `djugular.inertia.Shared`, and add to what `djugular.inertia.Shared.props(request)?` gives you. If two send the same name, the one listed last in `main` wins.
+An app can add its own. Write another layer that needs `djugular.inertia.Shared`, and add to what `djugular.inertia.Shared.props()?` gives you. If two send the same name, the one listed last in `main` wins.
 
 ## Ask what the browser wants
 
@@ -379,7 +379,7 @@ It also has `version`, `partial_component` and `partial_except`. You rarely need
 
 ## Errors
 
-When a view fails, Inertia shows the answer in a box over the page. With `debug` on, that's [the autopsy](views.md#stop-early). For your real site, use a page of your own by adding `djugular.inertia.ErrorPage("Error")` to `main` after `djugular.Middleware()`.
+When a view fails, Inertia shows the answer in a box over the page. With `debug` on, that's [the autopsy](views.md#stop-early). For your real site, use a page of your own by adding `djugular.inertia.ErrorPage("Error")` to `main` after your URLs.
 
 `frontend/pages/Error.tsx` then gets the `status` and a `message`, along with the props every page has.
 

@@ -40,11 +40,11 @@ test "strangers are sent to log in" {
     provide {
         djugular.Host
         djugular.Config(settings())
+        djugular.Request.Current
         hemorm.Memory
         templatelet.Dir("templates")
         Urls
         Site.App
-        djugular.Middleware()
     } {
         djugular.testing.create_tables()?
         let client = djugular.testing.client()

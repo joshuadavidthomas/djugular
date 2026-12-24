@@ -89,6 +89,16 @@ fn read_report(text: str) -> Option<IncidentIn> needs { std.sys.Stdio } {
 }
 ```
 
+## When it fails
+
+Fail with a `djugular.Error`, [as in any view](views.md#stop-early). Because this one gives back data, so does its error:
+
+```json
+{"detail": "Not Found"}
+```
+
+With `debug` on, `detail` says what happened. An address that no view has is still a page.
+
 ## Say who is asking
 
 `djugular.api.login_required()?` gives you the user, or answers 401. It takes either of these:
@@ -108,7 +118,7 @@ fn new_token(user: djugular.auth.User) -> str needs { djugular.Web } fails { hem
 
 That's the only time you see it. The database keeps a hash, and the admin can take a token away.
 
-[Permissions](auth.md#permissions) work as they do anywhere else, except that without one the answer is JSON.
+[Permissions](auth.md#permissions) work as they do anywhere else.
 
 ## Let other sites in
 

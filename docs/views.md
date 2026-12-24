@@ -57,6 +57,8 @@ pub layer IncidentViews: Incidents needs { djugular.Web } {
 
 The ones that might not be there give you an `Option`.
 
+If a view uses `fork` to do two things at once, read what you need first. The new task has no request, so nobody is logged in there.
+
 ## Answer it
 
 A view returns an `http.Response`:
@@ -99,6 +101,10 @@ fn explained(id: i64) -> Incident needs { djugular.Web } fails { djugular.Error,
 }
 ```
 
+An address with something of the wrong type in it is a 404 too.
+
+A view that gives back [data](api.md) fails with JSON, and every other view with a page. If your view makes its own response, djugular leaves it alone, whatever its status.
+
 A `hemorm.Error` that reaches the end of a view is a 500. With `debug` on you get the autopsy, a page with the error, the request that caused it, and [what the page did before it died](vitals.md#read-it). Otherwise people get your own `500.html`. Add `404.html`, `403.html` and `400.html` for the others.
 
 Your own errors can have answers too:
@@ -140,16 +146,12 @@ pub service Site {
     fn camp(mut r: http.At<Incidents.Routes>) -> http.Response
 }
 
-layer Urls: Site needs { djugular.Project } {
-    fn camp(mut r: http.At<Incidents.Routes>) -> http.Response {
-        provide { djugular.Request.Of(djugular.incoming(r)), IncidentViews } {
-            djugular.finish(Incidents.handle(mut r))
-        }
-    }
+layer Urls: Site needs { djugular.Web } {
+    fn camp(mut r: http.At<Incidents.Routes>) -> http.Response { provide { IncidentViews } { Incidents.handle(mut r) } }
 }
 ```
 
-The name of the function, `camp`, is the name `url` uses.
+The name of the function, `camp`, is the name `url` uses. What you `provide` there is only for that app, such as [a rule about its rows](hemorm.md#show-people-only-whats-theirs).
 
 ## Split into pages
 

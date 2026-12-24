@@ -19,12 +19,12 @@ If you've read Adam Hill's [guide to SQLite with Django](https://dev.to/adamghil
 fn serve() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
+        djugular.Request.Current
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
         Urls
         Site.App
-        djugular.Middleware()
     } {
         djugular.manage()?
     }
