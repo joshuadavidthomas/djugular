@@ -2,7 +2,19 @@
 
 What to build next. Update it in the same commit as the code.
 
-## Now: the docs
+## Now: the review's seven steps
+
+[Three models reviewed djugular](sources/2026-12-23-outside-review.md), and Josh [agreed to this order](sources/2026-12-23-josh-review-and-plan.md#what-josh-decided). For steps 3 to 6, Josh sees the docs before the code.
+
+- [x] 1. Move to Blood 0.0.21.
+- [x] 2. Fix the bugs they found, each with a test.
+- [ ] 3. Move [both databases to Blood's `sql`](parts/hemorm.md#moving-to-bloods-sql), still answering one request at a time. It fixes the PostgreSQL bug that loses data.
+- [ ] 4. Handle each request in one place. Fixes a 404 in JSON that becomes HTML, and a form's body that's read twice.
+- [ ] 5. Answer [several requests at once](parts/views.md#several-requests-at-once).
+- [ ] 6. Make fields keep their types: no `.clear()` on a required field, `values_list` with an empty column, and `filter(..).create(..)`, which ignores its filter.
+- [ ] 7. Mail, then the admin.
+
+## The docs
 
 Josh wants the API right in the README and docs before any code ([source](sources/2026-12-23-josh-docs-first.md)).
 
@@ -103,13 +115,12 @@ Josh put them next ([source](sources/2026-12-23-josh-users-next.md)):
 
 ## Later
 
-The admin, mail and Inertia, in an order Josh hasn't set. Then drip, vitals and specimens.
+Inertia, drip, vitals and specimens, in an order Josh hasn't set.
 
 After Django's own parts, [the packages everybody installs](packages.md#first), then [the next ones](packages.md#next), and eventually [a CMS](packages.md#a-cms). Josh hasn't set an order.
 
-[The admin](parts/morgue.md) comes after the first version. Josh hasn't said what else that version leaves out.
+[The admin](parts/morgue.md) was to come after the first version, and is now the last of the seven steps. Josh hasn't said what the first version holds.
 
 ## Open
 
-- **What the first version holds,** besides leaving out the admin.
-- **What follows users?** Proposed: mail, which is small and finishes logins, and then the admin, which people will look for first. Josh left [the admin](parts/morgue.md#direction) out of the first version.
+- **What the first version holds,** and whether that's the admin too, now that it's one of the seven steps.

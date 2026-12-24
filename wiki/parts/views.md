@@ -23,6 +23,15 @@ Not built: resetting a password, which waits for mail, other sites' logins, a se
 - **Passwords use Django's format and its Argon2,** so a hash can move between the two. Ours cost 46 MiB and one pass, one of [OWASP's settings](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html), about 14 ms. Django's cost 56 ms here, and [the server answers one request at a time](../blood.md#before-relying-on-it), so everybody waits for each login.
 - **`debug` pages say what happened and list the site's URLs.** They don't show the source or what the page did before.
 
+## Several requests at once
+
+Step 5 of [the roadmap](../roadmap.md#now-the-reviews-seven-steps). Blood's server runs a view on the same task that reads from the network, so today everybody waits for a slow one. It has workers for this, but [a worker can't use `sql.Db`](../blood.md#what-works-differently-from-python).
+
+- **Neon's way,** [which it built and measured](../raw/2026-12-23-database-check-neon.md): write Blood's `http.WorkerLane` ourselves, with workers started inside the open database. On SQLite it answered 22,888 reads a second, or 9,804 reads and 5,213 writes together, and lost nothing. When it's full, a visitor gets a 503 at once. When it stops, it finishes what it's doing.
+- **What doesn't work:** passing each request to a second set of tasks and waiting for the answer, as an agent first did. It can hang on the way out, and a visitor who gives up doesn't stop the write, so trying again can save it twice ([Astra](../raw/2026-12-23-database-check-astra.md#sqlite-and-workers)).
+- **Still true either way:** a view that never ends keeps its worker, and a trap in one request stops the whole server.
+- **Not tried:** pages that stream, PostgreSQL under load, and a long run.
+
 ## Direction
 
 Josh agreed to these ([source](../sources/2026-12-23-josh-whole-framework.md#what-josh-decided)):

@@ -9,10 +9,9 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **Another bloodline:** another Blood project has the name. Proposed: keep ours. → [What djugular is](what-djugular-is.md#open)
 - **The user model:** fixed, or one a project can replace. Proposed in the docs: fixed. → [What djugular is](what-djugular-is.md#open)
 - **Unaudited cryptography:** ship logins with a warning, or wait. Built with a warning, in the docs and the README. → [What djugular is](what-djugular-is.md#open)
-- **What the first version holds,** besides leaving out the admin. → [Roadmap](roadmap.md#open)
+- **What the first version holds,** and whether that's the admin too. → [Roadmap](roadmap.md#open)
 - **Which Django:** the version to follow. Proposed: 6.1.4 now, 6.2 LTS in April 2027. → [What djugular is](what-djugular-is.md#open)
 - **Why Blood:** what made it the choice. → [What djugular is](what-djugular-is.md#open)
-- **What follows users:** the admin, mail or Inertia. → [Roadmap](roadmap.md#open)
 - **How often to move to a new version of Blood.** → [Blood](blood.md#open)
 
 ## Packages
@@ -37,7 +36,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **`m2m_changed`:** how a layer could tell which rows a many-to-many change was about. → [hemorm](parts/hemorm.md#open)
 - **A forgotten rule:** an app mounted without its row layer shows everything. → [hemorm](parts/hemorm.md#open)
 - **What row layers cost** on a busy page. → [hemorm](parts/hemorm.md#open)
-- **More than one connection,** and who a transaction belongs to then. → [hemorm](parts/hemorm.md#open)
+- **Asking Blood to make its SQLite pool public,** as its PostgreSQL one is. → [hemorm](parts/hemorm.md#open)
 - **The compiler bug around blocks:** whether to report it to Blood. → [hemorm](parts/hemorm.md#open)
 - **Lookup style:** typed columns, or closer to `title__contains`. Proposed: typed columns with Django's names. → [hemorm](parts/hemorm.md#open)
 - **Lazy relations:** an error, or a query. Proposed: a query you ask for. → [hemorm](parts/hemorm.md#open)

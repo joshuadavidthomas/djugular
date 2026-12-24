@@ -7,13 +7,25 @@ Josh named it ([source](../sources/2026-12-23-josh-porting-django.md)). Everythi
 Built, and [the docs](../../docs/hemorm.md) describe it. It's in [src/hemorm/](../../src/hemorm), and the same tests run on SQLite and on PostgreSQL.
 
 - **A query is data until the last moment.** `Query` holds conditions, joins and changes, and [sql.blood](../../src/hemorm/sql.blood) turns it into SQL for either database. A layer's `only` is kept as a rule for one table, and the writer applies it wherever that table comes up: the rows, `has`, `any`, `select_related`, `prefetch_related` and counts. It isn't applied inside another rule.
-- **It uses Blood's database clients, not its `sql` package.** `sql` opens the database before anything asks for it, can't be wrapped in one layer that has a name, and drops the database's error message.
+- **It uses Blood's database clients, not its `sql` package,** and [is moving](#moving-to-bloods-sql).
 - **One connection for each database.** Blood's server answers one request at a time, so an open transaction belongs to whoever opened it. A program that queries from several tasks at once would share it by mistake.
 - **A row in a template is more than a map.** It prints as its `display`, equals another row by table and id, and leaves out fields marked `secret`, such as a password's hash. templatelet has a kind of value for it.
 - **Deleting is the database's job,** through `ON DELETE`. Django finds the rows itself. It's faster, but a layer doesn't see what goes along.
 - **Speed,** on an M-series Mac in a release build: about 8 µs to insert a row in memory, 19 µs in a file, 6 µs to get one by its id, and 0.4 ms for 1,000 rows with their authors.
 
 Not built: dates without times, decimals, JSON and UUIDs, more than one set of `unique_together`, and lookups across two foreign keys in `select_related`.
+
+## Moving to Blood's `sql`
+
+Josh [agreed to it](../sources/2026-12-23-josh-review-and-plan.md#what-josh-decided) for both databases, after [three models asked for it](../sources/2026-12-23-outside-review.md). An agent had used the lower-level clients instead, for reasons that turned out wrong for PostgreSQL, and mostly wrong for SQLite.
+
+- **Why:** each request gets its own transaction, PostgreSQL gets a pool, SQLite gets one connection to write and several to read, and a failed PostgreSQL transaction stops being reported as saved.
+- **It works.** Both checkers ran a small hemorm on `sql`, on both databases, with several tasks, transactions inside transactions, row layers and migrations ([Astra](../raw/2026-12-23-database-check-astra.md#orm-compatibility), [Neon](../raw/2026-12-23-database-check-neon.md)).
+- **`hemorm.Db` stays,** above `sql.Db`. A layer uses whatever was provided outside it, so `sql.InTx` provided inside a row layer doesn't reach it. hemorm keeps the transaction's number itself, for each request.
+- **Transactions start as `.Immediate`.** `sql.tx` doesn't, and on SQLite one that reads and then writes can fail at once with `Busy`.
+- **SQLite is opened once and kept open** ([why](../sources/2026-12-23-sqlite-in-production.md)).
+- **What `sql` loses on the way:** PostgreSQL's `AVG` comes back as text, and so do its times. SQLite's "a value is missing" and a failed check become one error. PostgreSQL's own message can be another request's, when two fail at once, so people shouldn't be shown it.
+- **A `COMMIT` written by hand still gets through,** on both databases. bloodline refuses one in a migration.
 
 ## In Django
 
@@ -61,7 +73,7 @@ Layers ask things of hemorm:
 - **`m2m_changed`:** a layer sees a many-to-many change, but nothing tells it which two rows it was about.
 - **A rule that was forgotten:** an app mounted without its layer shows everything, and nothing complains. Could `check` list which apps have which rules, or could a model say it needs one?
 - **What rules cost:** nobody has measured a stack of layers on a busy page.
-- **More than one connection,** for a program with several tasks. Who a transaction belongs to has to be settled first.
+- **Asking Blood to make its SQLite pool public.** A worker can borrow PostgreSQL's pool by name, but not SQLite's. Astra would rather have it. Neon's way does without. Nobody has asked.
 - **The compiler bug around blocks:** a value that a block uses can't be given away afterwards, unless the method is `@inline`. hemorm's methods are, but [other people's won't be](../blood.md#before-relying-on-it). Nobody has reported it to Blood.
 - **Lookup style:** typed columns, or something that reads more like Django's `title__contains`? Proposed in the docs: typed columns with Django's lookup names, `Post.objects().filter { p => p.title.icontains("x") }`.
 - **Lazy relations:** is an unloaded relation an error, or does asking for it run a query? Proposed in the docs: `post.author.get()?` runs a query unless `select_related` loaded the row, and a template that reads an unloaded one fails.

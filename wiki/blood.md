@@ -7,14 +7,17 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of v0.0.21,
 - It is early pre-alpha, with no backward compatibility before 1.0, and its ownership checker has known gaps.
 - **A program can pass `blood check` and then refuse to build,** with `BIR ownership rule UseUninit`. It happens when a block uses a value that's given away later, unless the function that takes the block is `@inline`. 0.0.21 still does it. *Tested.*
 - **`blood test` sometimes hangs,** waiting to open a file in its cache, when several run at once. Running it again works.
-- **Its server answers one request at a time.** Eight logins at once took eight times as long as one, and a page asked for meanwhile waited for them all. Anything slow in a view holds up the whole site. *Tested.*
+- **Its server answers one request at a time,** unless the program gives it workers. Eight logins at once took eight times as long as one, and a page asked for meanwhile waited for them all. *Tested.* [What djugular plans](parts/views.md#several-requests-at-once).
+- **A trap stops the whole program,** with exit code 101, and nothing can catch it: a number too big for its type, or text cut in the middle of a letter. In a server, that's every visitor. Random tests are good at finding them. *Tested.*
+- **Its SQLite can't open every SQLite file.** It refuses one with an index on an expression, and Neon adds R-Tree tables, UTF-16 and `auto_vacuum`. A computed default works since 0.0.21. *Tested,* the first and last on 0.0.21.
 - Its cryptography and TLS are unaudited. Blood's own advice for a production server is to handle TLS in front of it with something like Caddy or nginx. Django's signing, sessions and password hashing would rest on the same cryptography. It does have Argon2 for passwords, marked as not for production.
 
 ## What it gives djugular
 
 - **Declared effects.** A function that uses the database says `needs { sql.Db }`, and a test provides a different database. Django does this with settings and test database setup.
 - **Code generation from a struct.** `@derive` runs an ordinary Blood function at compile time, and outside packages can write their own. This is how a model or a template context can know its fields. *Tested* for both.
-- **SQL.** The `sql` package has SQLite and PostgreSQL adapters, transactions, bound parameters and typed columns. There is no MySQL or Oracle.
+- **SQL.** The `sql` package has SQLite and PostgreSQL adapters, transactions, bound parameters and typed columns. There is no MySQL or Oracle. Both keep a pool, and `sql.tx` starts a transaction as `DEFERRED`, so one that writes should be `sql.tx_write`. *Tested.*
+- **Tests with random values.** `test "…" (seed: u64)` runs with 8 seeds, or as many as `--seeds` says, and `std.tape.fresh(seed)` makes text and numbers from one. A failure names its seed. *Tested.*
 - **HTTP.** The `http` package has a server, routing, forms, cookies and an escaped-HTML type. It has no support for file uploads (multipart).
 
 ## What works differently from Python
@@ -41,6 +44,9 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of v0.0.21,
 - **A derive sees one type and what it refers to,** not every type in the program. Something has to list a project's models.
 - **A layer's `needs` spread to its users.** A layer that needs the clock can't be provided in a test that doesn't provide one. *Tested.*
 - **Upper and lower case map one letter to one,** so `ß` stays `ß`, and there's no Unicode normalization. *Tested.*
+- **A worker can't use a service that isn't `shareable`,** and `sql.Db` isn't. It can borrow PostgreSQL's pool by name, with `sql.pg.Pooled(pool)`. *Tested.*
+- **An `@inline` function can't be called inside a `provide` whose layer takes an argument,** in the same function: `a layer state argument that is not a place cannot be expanded yet`. Put the body in a function of its own. *Tested.*
+- **`[..].contains` works on a `Vec` and not on a fixed array,** and `if x is .A | .B` needs a `match`. *Tested.*
 - **`blood run` leaves out a file named `tests.blood`,** as it does `*_tests.blood`, but `blood check` and `blood test` read it. Code in one passes every check and then won't build. *Tested.*
 - **No arithmetic operator overloading,** so expressions like Django's `F("votes") + 1` become method calls.
 
