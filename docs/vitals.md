@@ -13,10 +13,11 @@ vitals is a toolbar down the side of each page, with what the page did to get th
 Put `djugular.vitals.Monitor()` last in `main`, so that it's outside everything it measures:
 
 ```blood
-fn serve() needs { djugular.Host } fails { djugular.Error } {
+fn serve() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
-        hemorm.Sqlite("camp.db")
+        sql.sqlite.Open("camp.db", readers: 4)
+        hemorm.Sql
         templatelet.Dir("templates")
         Urls
         Site.App

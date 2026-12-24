@@ -78,14 +78,14 @@ priv fn Writer.select(mut w: Writer, q: Query) {
         }
         .Worked { how, name, whole } => {
             w.put("SELECT ")
-            // PostgreSQL adds whole numbers up to a decimal, which isn't the field's type.
-            let cast = whole && w.dialect == .Postgres
-            if cast { w.put("CAST(") }
+            // PostgreSQL answers with a decimal, which `sql` gives back as text.
+            let kind = if w.dialect != .Postgres { "" } else if whole { "bigint" } else if how == "AVG" { "double precision" } else { "" }
+            if !kind.is_empty() { w.put("CAST(") }
             w.put(how)
             w.put("(")
             if inside { w.column("found", name) } else { w.column(q.table, name) }
             w.put(")")
-            if cast { w.put(" AS bigint)") }
+            if !kind.is_empty() { w.put(" AS $kind)") }
             w.put(" FROM ")
             if inside {
                 w.put("(")
@@ -407,20 +407,3 @@ priv fn Writer.affected(mut w: Writer, q: Query) {
 priv fn unsaved(id: Val) -> bool { if id is .Int { value } { value == 0 } else { false } }
 
 // ── Transactions ────────────────────────────────────────────────────────────
-
-/// The statements for one step, with `depth` transactions open. One inside another is a savepoint.
-priv fn transaction_step(step: Other, depth: u64, dialect: Dialect) -> Vec<str> fails { Error } {
-    match step {
-        // SQLite takes its lock now, so two transactions can't both read and then wait on each other to write.
-        .Begin => [if depth == 0 { if dialect == .Sqlite { "BEGIN IMMEDIATE" } else { "BEGIN" } } else { "SAVEPOINT \"s$depth\"" }]
-        .Commit => {
-            if depth == 0 { fail Error.DatabaseError { message: "there's no transaction to commit" } }
-            [if depth == 1 { "COMMIT" } else { "RELEASE SAVEPOINT \"s${depth - 1}\"" }]
-        }
-        .Rollback => {
-            if depth == 0 { fail Error.DatabaseError { message: "there's no transaction to undo" } }
-            if depth == 1 { ["ROLLBACK"] } else { ["ROLLBACK TO SAVEPOINT \"s${depth - 1}\"", "RELEASE SAVEPOINT \"s${depth - 1}\""] }
-        }
-        _ => []
-    }
-}

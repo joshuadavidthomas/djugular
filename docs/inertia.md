@@ -126,10 +126,11 @@ pub fn app() -> djugular.App {
     }
 }
 
-pub fn main() needs { djugular.Host } fails { djugular.Error } {
+pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
-        hemorm.Sqlite("camp.db")
+        sql.sqlite.Open("camp.db", readers: 4)
+        hemorm.Sql
         templatelet.Dir("templates")
         djugular.inertia.Config(layout: "app.html")
         Urls

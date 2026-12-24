@@ -1,0 +1,182 @@
+namespace hemorm
+
+// hemorm on Blood's `sql` package, which has the connections.
+
+/// A transaction that a task has open: whose it is, its number, and how deep `atomic` is.
+priv struct OpenTx { task: u64, id: u64, depth: u64 }
+
+priv fn no_transactions() -> std.sync.Shared<std.sync.Mutex<Vec<OpenTx>>> { std.sync.Shared.new_mutex([]) }
+priv fn drop_transactions(move open: std.sync.Shared<std.sync.Mutex<Vec<OpenTx>>>) { std.sync.Shared.release_mutex(move open) }
+
+/// hemorm on whichever database `sql.Db` is, such as `sql.sqlite.Open("camp.db", readers: 4)`. Every task can use the
+/// same one, because each has its own transaction.
+pub layer Sql: Db needs { sql.Db, std.sys.Clock } {
+    let open: std.sync.Shared<std.sync.Mutex<Vec<OpenTx>>> = no_transactions()
+    defer drop_transactions(move open)
+    fn run(query: Query) -> Answer fails { Error } { run_on_sql(open, query, std.time.Timestamp { ns: std.time.wall_ns() })? }
+}
+
+/// Noon on 23 December 2026.
+priv const TEST_TIME: i64 = 1798027200000000000
+
+/// [[Sql]] at noon on 23 December 2026, so a test sees the same time on every run.
+pub layer SqlAtNoon: Db needs { sql.Db } {
+    let open: std.sync.Shared<std.sync.Mutex<Vec<OpenTx>>> = no_transactions()
+    defer drop_transactions(move open)
+    fn run(query: Query) -> Answer fails { Error } { run_on_sql(open, query, std.time.Timestamp { ns: TEST_TIME })? }
+}
+
+/// An empty SQLite database in memory, for tests.
+pub bundle Memory = { sql.sqlite.Memory, SqlAtNoon }
+
+/// A PostgreSQL database, such as `postgres://camp@localhost/camp`. It connects when something first asks for it.
+pub layer Postgres(url: str): Db needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool: sql.pg.Pool = open_pool(url)?
+    defer close_pool(move pool)
+    let open: std.sync.Shared<std.sync.Mutex<Vec<OpenTx>>> = no_transactions()
+    defer drop_transactions(move open)
+    fn run(query: Query) -> Answer fails { Error } {
+        provide { sql.pg.Pooled(pool) } { run_on_sql(open, query, std.time.Timestamp { ns: std.time.wall_ns() })? }
+    }
+}
+
+priv fn open_pool(url: str) -> sql.pg.Pool fails { Error } {
+    let config = try { pg.Config.from_url(url)? } catch {
+        pg.Error.Config(why) => fail Error.DatabaseError { message: "the PostgreSQL address is wrong: $why" }
+        e => fail Error.DatabaseError { message: "the PostgreSQL address is wrong: $e" }
+    }
+    // Times come back in the connection's zone, and we want them all in one.
+    config.options = "${config.options} -c TimeZone=UTC".trim().clone()
+    try { sql.pg.Pool.open(sql.pg.PoolConfig.from_pg(config))? } catch { e => fail Error.DatabaseError { message: "couldn't set up PostgreSQL: $e" } }
+}
+priv fn close_pool(move pool: sql.pg.Pool) needs { std.sys.Net, std.sys.Poll } { sql.pg.Pool.close(move pool) }
+
+/// The transaction this task has open.
+priv fn current(open: std.sync.Shared<std.sync.Mutex<Vec<OpenTx>>>) -> Option<OpenTx> {
+    let me = std.tasks.job_id()
+    std.sync.Shared.with_mutex(open, |mut all| {
+        let found: Option<OpenTx> = .None
+        for t in all { if t.task == me { found = .Some(t.clone()) } }
+        found
+    })
+}
+
+/// Notes the transaction this task has open now. A depth of 0 is none.
+priv fn note(open: std.sync.Shared<std.sync.Mutex<Vec<OpenTx>>>, id: u64, depth: u64) {
+    let me = std.tasks.job_id()
+    std.sync.Shared.with_mutex(open, |mut all| {
+        all.retain(|t| t.task != me)
+        if depth > 0 { all.push(OpenTx { task: me, id, depth }) }
+    })
+}
+
+priv fn run_on_sql(open: std.sync.Shared<std.sync.Mutex<Vec<OpenTx>>>, query: Query, now: std.time.Timestamp) -> Answer needs { sql.Db } fails { Error } {
+    let dialect = if sql.Db.dialect() == .Sqlite { Dialect.Sqlite } else { Dialect.Postgres }
+    let tx = current(open)
+    let scope: sql.TxScope = match tx { .Some(t) => .In(t.id), .None => .Auto }
+    match query.other {
+        .Which => Answer { columns: [if dialect == .Sqlite { "sqlite" } else { "postgres" }] }
+        .Nothing => {
+            let s = write(query, dialect, now)
+            let kind: sql.BatchKind = if !s.reads { .Exec } else if query.kind == .Select { .Query } else { .Returning }
+            about(query, send(scope, kind, s, query.table, dialect, true)?)
+        }
+        .Raw { sql, params, rows } => {
+            if transaction_word(sql) is .Some(word) { fail Error.DatabaseError { message: "`$word` can't be run by hand. Use `hemorm.atomic`" } }
+            // Only a plain `SELECT` can go to a connection that can't write.
+            let kind: sql.BatchKind = if !rows { .Exec } else if std.text.lower(sql.trim()).starts_with("select") { .Query } else { .Returning }
+            send(scope, kind, Statement { sql: sql.clone(), params: params.clone() }, "", dialect, false)?
+        }
+        .Create { models } => {
+            for m in models { for s in create_statements(m, dialect) { let _ = send(scope, .Exec, s, m.table, dialect, false)? } }
+            Answer {}
+        }
+        .Begin => {
+            try { begin_on_sql(open, tx)? } catch { e => fail in_words(e, "", "", dialect) }
+            Answer {}
+        }
+        .Commit | .Rollback => {
+            let t = tx ?? fail Error.DatabaseError { message: "there's no transaction to end" }
+            try { if query.other is .Commit { commit_on_sql(open, t)? } else { rollback_on_sql(open, t)? } } catch { e => fail in_words(e, "", "", dialect) }
+            Answer {}
+        }
+    }
+}
+
+priv fn begin_on_sql(open: std.sync.Shared<std.sync.Mutex<Vec<OpenTx>>>, tx: Option<OpenTx>) needs { sql.Db } fails { sql.Error } {
+    match tx {
+        // SQLite takes its lock now, so two transactions can't both read and then wait on each other to write.
+        .None => note(open, sql.Db.begin(.Immediate)?, 1)
+        .Some(t) => {
+            sql.Db.run_savepoint(t.id, .Save, t.depth)?
+            note(open, t.id, t.depth + 1)
+        }
+    }
+}
+
+/// If this fails, the transaction is still there for a rollback.
+priv fn commit_on_sql(open: std.sync.Shared<std.sync.Mutex<Vec<OpenTx>>>, t: OpenTx) needs { sql.Db } fails { sql.Error } {
+    if t.depth == 1 { sql.Db.commit(t.id)? } else { sql.Db.run_savepoint(t.id, .Release, t.depth - 1)? }
+    note(open, t.id, t.depth - 1)
+}
+
+/// A rollback is over even if it fails.
+priv fn rollback_on_sql(open: std.sync.Shared<std.sync.Mutex<Vec<OpenTx>>>, t: OpenTx) needs { sql.Db } fails { sql.Error } {
+    note(open, t.id, t.depth - 1)
+    if t.depth == 1 { sql.Db.rollback(t.id)?; return }
+    sql.Db.run_savepoint(t.id, .Rollback, t.depth - 1)?
+    sql.Db.run_savepoint(t.id, .Release, t.depth - 1)?
+}
+
+/// `keep` has the connection remember how to run this statement, for next time.
+priv fn send(scope: sql.TxScope, kind: sql.BatchKind, s: Statement, table: str, dialect: Dialect, keep: bool) -> Answer needs { sql.Db } fails { Error } {
+    let params = [to_sql(v, dialect) for v in s.params]
+    let found = try { sql.Db.run(scope, kind, s.sql, params, if keep { std.hash.wyhash(s.sql, 0) } else { 0 })? } catch { e => fail in_words(e, table, s.sql, dialect) }
+    match found {
+        .Exec { changes } => Answer { changed: if changes < 0 { 0 } else { changes.to_u64() } }
+        .Rows { rows } => Answer { columns: rows.columns.clone(), changed: rows.items.len(), rows: [[from_sql(v) for v in r.vals] for r in rows.items] }
+    }
+}
+
+/// `sql` says what kind of thing went wrong, and nothing else. PostgreSQL has more to say, but by then it may be about
+/// somebody else's query.
+priv fn in_words(e: sql.Error, table: str, text: str, dialect: Dialect) -> Error {
+    let place = if table.is_empty() { "" } else { " in $table" }
+    let about = if text.is_empty() { "" } else { ": $text" }
+    match e {
+        .UniqueViolation => .IntegrityError { message: "there's already a row like that$place" }
+        .ForeignKeyViolation => .IntegrityError { message: "a foreign key$place points at a row that isn't there, or a row that's still needed would go" }
+        .Constraint => .IntegrityError { message: "a value$place is missing, or isn't allowed" }
+        .Busy => .DatabaseError { message: if dialect == .Sqlite { "the database is locked" } else { "the database is too busy" } }
+        .Timeout => .DatabaseError { message: "the database took too long$about" }
+        .Connection => .DatabaseError { message: "couldn't reach the database" }
+        .Transaction => .DatabaseError { message: "the transaction was undone, because something in it failed" }
+        .Decode => .DatabaseError { message: "a value doesn't fit$place, or can't be read$about" }
+        .NotFound => .DatabaseError { message: "there's no such table or column$about" }
+        .Syntax { at } => .DatabaseError { message: "there's a mistake in this SQL, at character ${at + 1}$about" }
+        .Usage => .DatabaseError { message: "the database can't run this. A table or a column may be missing$about" }
+        .MigrationMismatch { .. } | .Internal => .DatabaseError { message: "the database failed$about" }
+    }
+}
+
+priv fn to_sql(v: Val, dialect: Dialect) -> sql.Val {
+    match v {
+        .Null | .Now => .Null
+        .Bool { value } => sql.bool(value)
+        .Int { value } => sql.int(value)
+        .Float { value } => sql.real(value)
+        .Text { value } => sql.text(value)
+        .Time { value } => sql.text(if dialect == .Postgres { "${time_text(value)}+00" } else { time_text(value) })
+    }
+}
+
+priv fn from_sql(v: sql.Val) -> Val {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool { value: b }
+        .Int(i) => .Int { value: i }
+        .Real(f) => .Float { value: f }
+        .Text(s) => .Text { value: s.clone() }
+        .Bytes(b) | .Ext { bytes: b, .. } => .Text { value: std.text.from_utf8_lossy(b) }
+    }
+}

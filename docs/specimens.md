@@ -31,7 +31,7 @@ fn loud_night(n: u64) -> Incident {
 
 ```blood
 test "only explained incidents are on the noticeboard" {
-    provide { hemorm.Memory } {
+    provide { std.sys.Host, hemorm.Memory } {
         hemorm.create_tables([djugular.auth.User.model(), Weapon.model(), Incident.model()])?
         let _ = djugular.specimens.create(Incident.specimen(1))?
         let _ = djugular.specimens.create(Incident { status: .Explained, ..Incident.specimen(2) })?

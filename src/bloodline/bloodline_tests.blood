@@ -98,7 +98,7 @@ fn unnamed(part: str) -> str {
 }
 
 /// The same tables, made straight from the models.
-fn fresh_shape(models: Vec<hemorm.ModelInfo>) -> str needs { hemorm.Db } fails { hemorm.Error } {
+fn fresh_shape(models: Vec<hemorm.ModelInfo>) -> str needs { hemorm.Db, std.sys.Clock } fails { hemorm.Error, sql.Error } {
     if hemorm.dialect()? == .Sqlite { return memory_shape(models)? }
     for sql in ["CREATE SCHEMA expected", "SET search_path TO expected"] { let _ = hemorm.execute(sql, [])? }
     hemorm.create_tables(models)?
@@ -106,7 +106,7 @@ fn fresh_shape(models: Vec<hemorm.ModelInfo>) -> str needs { hemorm.Db } fails {
     for sql in ["SET search_path TO public", "DROP SCHEMA expected CASCADE"] { let _ = hemorm.execute(sql, [])? }
     found
 }
-fn memory_shape(models: Vec<hemorm.ModelInfo>) -> str fails { hemorm.Error } { provide { hemorm.Memory } { hemorm.create_tables(models)?; shape()? } }
+fn memory_shape(models: Vec<hemorm.ModelInfo>) -> str needs { std.sys.Clock } fails { hemorm.Error, sql.Error } { provide { hemorm.Memory } { hemorm.create_tables(models)?; shape()? } }
 
 /// Stops with what's different.
 fn same(got: str, want: str) fails { Error } {
@@ -120,7 +120,7 @@ fn ask(sql: str) -> str needs { hemorm.Db } fails { hemorm.Error } { std.text.jo
 fn shown(v: hemorm.Val) -> str { match v { .Null => "-", .Int { value } => "$value", .Text { value } => value.clone(), _ => "$v" } }
 
 /// Goes through the whole summer, and back to the start.
-fn a_summer() needs { hemorm.Db } fails { Error, hemorm.Error } {
+fn a_summer() needs { hemorm.Db, std.sys.Clock } fails { Error, hemorm.Error, sql.Error } {
     provide { std.sys.Stdio.Capture, std.sys.Fs.Empty } {
         let app = App { name: "camp" }
         let shapes: Vec<str> = []
@@ -158,7 +158,7 @@ fn a_summer() needs { hemorm.Db } fails { Error, hemorm.Error } {
 }
 
 test "seven versions, there and back" {
-    let why = provide { hemorm.Memory } { try { a_summer()?; "" } catch { Error.Stopped { message } => message, e => std.text.show(e) } }
+    let why = provide { std.sys.Clock.Fixed, hemorm.Memory } { try { a_summer()?; "" } catch { Error.Stopped { message } | hemorm.Error.DatabaseError { message } | hemorm.Error.IntegrityError { message } => message, _ => "something else" } }
     assert why == ""
 }
 
@@ -169,7 +169,7 @@ test "seven versions on PostgreSQL" {
         if url.is_empty() { return }
         provide { hemorm.Postgres(url) } {
             for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? }
-            let why = try { a_summer()?; "" } catch { Error.Stopped { message } => message, e => std.text.show(e) }
+            let why = try { a_summer()?; "" } catch { Error.Stopped { message } | hemorm.Error.DatabaseError { message } | hemorm.Error.IntegrityError { message } => message, _ => "something else" }
             assert why == ""
         }
     }
@@ -192,7 +192,7 @@ fn said(name: str, args: Vec<str>, apps: Vec<App>) -> str needs { hemorm.Db } fa
 }
 
 test "a migration that fails leaves nothing behind" {
-    provide { hemorm.Memory } {
+    provide { std.sys.Clock.Fixed, hemorm.Memory } {
         let apps: Vec<App> = [camp_with([
             step_of("camp", "0001_initial", [], [one_model("Cabin")])
             step_of("camp", "0002_bad", [("camp", "0001_initial")], [one_model("Lake"), .RunSql { sql: "INSERT INTO camp_cabin (name) VALUES ('a;b'); -- not; this\nINSERT INTO nowhere VALUES (1)", reverse: .None }])
@@ -206,7 +206,7 @@ test "a migration that fails leaves nothing behind" {
 }
 
 test "a key that points nowhere stops a migration" {
-    provide { hemorm.Memory } {
+    provide { std.sys.Clock.Fixed, hemorm.Memory } {
         let key: Kind = .ForeignKey { to: "camp.Lake", on_delete: .Cascade }
         let apps: Vec<App> = [camp_with([
             step_of("camp", "0001_initial", [], [one_model("Lake"), one_model("Cabin"), .RunSql { sql: "INSERT INTO camp_cabin (name) VALUES ('Heron')", reverse: .None }])
@@ -219,7 +219,7 @@ test "a key that points nowhere stops a migration" {
 }
 
 test "a key in another app that points nowhere stops a migration" {
-    provide { hemorm.Memory } {
+    provide { std.sys.Clock.Fixed, hemorm.Memory } {
         let key: Kind = .ForeignKey { to: "camp.Lake", on_delete: .Cascade }
         let apps: Vec<App> = [
             camp_with([
@@ -246,12 +246,12 @@ test "SQL is split where its statements end" {
         ("CREATE FUNCTION f() RETURNS int AS $$$$ BEGIN; END; $$$$ LANGUAGE plpgsql; SELECT 1", ["CREATE FUNCTION f() RETURNS int AS $$$$ BEGIN; END; $$$$ LANGUAGE plpgsql", "SELECT 1"].to_vec())
         ("SELECT 'é; /*", ["SELECT 'é; /*"].to_vec())
         ("/* ", ["/*"].to_vec())
-    ] { assert std.text.join(statements(sql), "|") == std.text.join(parts, "|") }
+    ] { assert std.text.join(hemorm.statements(sql), "|") == std.text.join(parts, "|") }
 }
 
 test "a migration can't end its own transaction" {
     for bad in ["COMMIT", "commit;", "END TRANSACTION", "ROLLBACK TO x", "begin immediate", "SAVEPOINT x", "RELEASE x", "/* hush */ -- shh\n COMMIT", "ABORT/* now */", "START TRANSACTION"] {
-        provide { hemorm.Memory } {
+        provide { std.sys.Clock.Fixed, hemorm.Memory } {
             let apps: Vec<App> = [camp_with([
                 step_of("camp", "0001_initial", [], [one_model("Cabin")])
                 step_of("camp", "0002_bad", [("camp", "0001_initial")], [.RunSql { sql: "INSERT INTO camp_cabin (name) VALUES ('Heron'); $bad; INSERT INTO nowhere VALUES (1)", reverse: .None }])
@@ -262,7 +262,7 @@ test "a migration can't end its own transaction" {
             assert got == "! camp.0002_bad has a `$word` in a `RunSql`. All of a migration is saved, or none of it, so it can't have a transaction of its own. Nothing was changed"
         }
     }
-    provide { hemorm.Memory } {
+    provide { std.sys.Clock.Fixed, hemorm.Memory } {
         // The words are fine anywhere else, such as in a trigger.
         let trigger = "CREATE TRIGGER t AFTER INSERT ON camp_cabin BEGIN UPDATE camp_cabin SET name = CASE WHEN id = 9 THEN 'COMMIT; END' ELSE name END; SELECT 1; END"
         let apps: Vec<App> = [camp_with([step_of("camp", "0001_initial", [], [one_model("Cabin"), .RunSql { sql: trigger, reverse: .Some("DROP TRIGGER t") }, .RunSql { sql: "INSERT INTO camp_cabin (name) VALUES ('commit;'); UPDATE camp_cabin SET name = CASE WHEN id = 1 THEN 'x' END", reverse: .Some("ROLLBACK") }])])]
@@ -272,7 +272,7 @@ test "a migration can't end its own transaction" {
 }
 
 test "deleting rows in a migration takes the ones that point at them" {
-    provide { hemorm.Memory } {
+    provide { std.sys.Clock.Fixed, hemorm.Memory } {
         let key: Kind = .ForeignKey { to: "camp.Lake", on_delete: .Cascade }
         let apps: Vec<App> = [camp_with([
             step_of("camp", "0001_initial", [], [one_model("Lake"), .CreateModel { name: "Cabin", fields: [id(), Column { name: "lake", kind: key }] }])
@@ -284,7 +284,7 @@ test "deleting rows in a migration takes the ones that point at them" {
 }
 
 test "plans, fakes and SQL" {
-    provide { hemorm.Memory } {
+    provide { std.sys.Clock.Fixed, hemorm.Memory } {
         let apps: Vec<App> = [camp_with([
             step_of("camp", "0001_initial", [], [one_model("Cabin")])
             step_of("camp", "0002_more", [("camp", "0001_initial")], [.AddField { model: "Cabin", field: Column { name: "beds", kind: .BigInt, null: true } }, .AddIndex { model: "Cabin", name: "by_beds", fields: ["beds", "name"] }, .RunSql { sql: "UPDATE camp_cabin SET beds = 1", reverse: .Some("") }])
@@ -303,7 +303,7 @@ test "plans, fakes and SQL" {
 }
 
 test "two branches" {
-    provide { hemorm.Memory } {
+    provide { std.sys.Clock.Fixed, hemorm.Memory } {
         let first = step_of("camp", "0001_initial", [], [one_model("Cabin")])
         let apps: Vec<App> = [camp_with([first, step_of("camp", "0002_a", [("camp", "0001_initial")], []), step_of("camp", "0002_b", [("camp", "0001_initial")], [])])]
         assert said("migrate", [], apps)? == "! 0002_a and 0002_b in camp both come last. Run `makemigrations --merge`"
@@ -327,7 +327,7 @@ test "migrations that can't be put in order" {
 fn why_not(apps: Vec<App>) -> str { try { let _ = graph(apps)?; "" } catch { Error.Stopped { message } => message } }
 
 test "models that point at each other" {
-    provide { hemorm.Memory, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Fixed, hemorm.Memory, std.sys.Stdio.Capture } {
         // Two apps, and a circle inside one of them.
         let post = model("Post", [text("title", 9), points("author", "auth_user", "Cascade")])
         post.unique_together = ["title", "author_id"]
@@ -355,7 +355,7 @@ test "models that point at each other" {
 }
 
 test "questions it can't ask" {
-    provide { std.sys.Stdio.Capture, std.sys.Fs.Empty, hemorm.Memory } {
+    provide { std.sys.Stdio.Capture, std.sys.Fs.Empty, std.sys.Clock.Fixed, hemorm.Memory } {
         let app = App { name: "camp", models: [model("Cabin", [text("name", 20), plain("beds", "i64")])], migrations: [step_of("camp", "0001_initial", [], [.CreateModel { name: "Cabin", fields: [id(), Column { name: "title", kind: .Char { max_length: 20 } }] }])] }
         let why = try { let _ = changes([app.clone()], [], "", .Stop)?; "" } catch { Error.Stopped { message } => message }
         assert why == "camp.Cabin.name can't be empty, so the rows you already have need a value for it. Give the field a default, or make it an Option"
@@ -381,7 +381,7 @@ test "the file it writes" {
 }
 
 test "SQL is cut at its semicolons" {
-    assert statements("a; b ';' \";\"; -- c;\n d; $$$$ x; y $$$$; $$1") == ["a", "b ';' \";\"", "-- c;\n d", "$$$$ x; y $$$$", "$$1"]
+    assert hemorm.statements("a; b ';' \";\"; -- c;\n d; $$$$ x; y $$$$; $$1") == ["a", "b ';' \";\"", "-- c;\n d", "$$$$ x; y $$$$", "$$1"]
 }
 
 test "where the files go" {

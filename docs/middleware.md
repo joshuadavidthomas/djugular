@@ -35,10 +35,11 @@ The `..` passes everything else through.
 Add it to `main`:
 
 ```blood
-fn serve() needs { djugular.Host } fails { djugular.Error } {
+fn serve() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
-        hemorm.Sqlite("camp.db")
+        sql.sqlite.Open("camp.db", readers: 4)
+        hemorm.Sql
         templatelet.Dir("templates")
         Urls
         Site.App
@@ -96,10 +97,11 @@ Once your site works over HTTPS, set `https: true` in the settings. Then djugula
 A browser won't let a script on another site read your answers. `djugular.Cors` makes exceptions, which is what django-cors-headers does:
 
 ```blood
-fn serve_api() needs { djugular.Host } fails { djugular.Error } {
+fn serve_api() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
-        hemorm.Sqlite("camp.db")
+        sql.sqlite.Open("camp.db", readers: 4)
+        hemorm.Sql
         templatelet.Dir("templates")
         Urls
         Site.App

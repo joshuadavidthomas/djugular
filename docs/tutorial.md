@@ -323,11 +323,12 @@ pub fn settings(secret_key: str) -> djugular.Settings {
     }
 }
 
-pub fn main() needs { djugular.Host } fails { djugular.Error } {
+pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     let secret_key = djugular.env("SECRET_KEY")?
     provide {
         djugular.Config(settings(secret_key))
-        hemorm.Sqlite("camp.db")
+        sql.sqlite.Open("camp.db", readers: 4)
+        hemorm.Sql
         templatelet.Dir("templates")
         Urls
         Site.App
@@ -338,7 +339,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error } {
 }
 ```
 
-More in [project](project.md).
+The two lines after your settings open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it. More in [project](project.md).
 
 ## Run it
 

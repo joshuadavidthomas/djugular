@@ -310,7 +310,11 @@ hemorm.atomic(|| {
 })?
 ```
 
-If anything in the block fails, none of it is saved. One `atomic` inside another can fail by itself. To lock rows until the end of the block, use `select_for_update()`.
+If anything in the block fails, none of it is saved. To lock rows until the end of the block, use `select_for_update()`.
+
+- **One `atomic` inside another can fail by itself.** If you mean to catch a failed query and carry on, give the query an `atomic` of its own. Without one, PostgreSQL gives up on the whole block, and the outer `atomic` fails with a `DatabaseError` even though you caught it.
+- **A transaction belongs to the task that started it.** A task you `fork` inside the block can't see what the block has changed, and what it saves isn't part of it.
+- **On SQLite, only one block runs at a time.** [Don't hold up the others](sqlite.md#dont-hold-up-the-others).
 
 ## Rules for every query
 
@@ -349,10 +353,11 @@ To dig them up, ask for `Sighting.objects().everything()`. That does nothing by 
 Provide it after the database:
 
 ```blood
-fn serve() needs { djugular.Host } fails { djugular.Error } {
+fn serve() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
-        hemorm.Sqlite("camp.db")
+        sql.sqlite.Open("camp.db", readers: 4)
+        hemorm.Sql
         Buried()
         templatelet.Dir("templates")
         Urls
@@ -446,7 +451,7 @@ let incidents: Vec<Incident> = hemorm.raw(
 )?
 ```
 
-The answer needs every one of the model's columns. For SQL that doesn't answer with rows, `hemorm.execute(sql, values)?` says how many it changed.
+The answer needs every one of the model's columns. For SQL that doesn't answer with rows, `hemorm.execute(sql, values)?` says how many it changed. Neither runs a `BEGIN`, a `COMMIT` or a `ROLLBACK`. Use [`atomic`](#transactions).
 
 ## Handle errors
 
@@ -465,13 +470,17 @@ The others are `MultipleObjectsReturned`, from `get`; `IntegrityError`, when a c
 
 Any function that queries says `needs { hemorm.Db }`. Provide it once, in `main`:
 
-| Provide | For |
+| For | Provide |
 |---|---|
-| `hemorm.Sqlite("camp.db")` | A SQLite file |
-| `hemorm.Postgres("postgres://localhost/camp")` | PostgreSQL |
-| `hemorm.Memory` | An empty SQLite database in memory, for tests |
+| A SQLite file | `sql.sqlite.Open("camp.db", readers: 4)`, then `hemorm.Sql` |
+| PostgreSQL | `hemorm.Postgres("postgres://camp@localhost/camp")` |
+| An empty database in memory, for tests | `hemorm.Memory` |
 
-It connects the first time something asks for a row, and keeps one connection. In `hemorm.Memory` it's always noon on 23 December 2026, so a test sees the same `auto_now` on every run.
+**SQLite** is opened when your program starts, and created if it isn't there. Blood's own `sql` package does that, and `hemorm.Sql` goes on top. [SQLite in production](sqlite.md) has the options, and how to back it up.
+
+**PostgreSQL** is connected to the first time something asks for a row. hemorm keeps up to 10 connections and shares them out.
+
+**`hemorm.Memory`** is SQLite too. It's always noon on 23 December 2026 there, so a test sees the same `auto_now` on every run.
 
 ```blood
 fn loud_nights() -> u64 needs { hemorm.Db } fails { hemorm.Error } {
@@ -479,7 +488,7 @@ fn loud_nights() -> u64 needs { hemorm.Db } fails { hemorm.Error } {
 }
 
 test "the first night is quiet" {
-    provide { hemorm.Memory } {
+    provide { std.sys.Host, hemorm.Memory } {
         hemorm.create_tables([User.model(), Weapon.model(), Incident.model()])?
         assert loud_nights()? == 0
     }

@@ -7,11 +7,11 @@ Josh named it ([source](../sources/2026-12-23-josh-porting-django.md)). Everythi
 Built, and [the docs](../../docs/hemorm.md) describe it. It's in [src/hemorm/](../../src/hemorm), and the same tests run on SQLite and on PostgreSQL.
 
 - **A query is data until the last moment.** `Query` holds conditions, joins and changes, and [sql.blood](../../src/hemorm/sql.blood) turns it into SQL for either database. A layer's `only` is kept as a rule for one table, and the writer applies it wherever that table comes up: the rows, `has`, `any`, `select_related`, `prefetch_related` and counts. It isn't applied inside another rule.
-- **It uses Blood's database clients, not its `sql` package,** and [is moving](#moving-to-bloods-sql).
-- **One connection for each database.** Blood's server answers one request at a time, so an open transaction belongs to whoever opened it. A program that queries from several tasks at once would share it by mistake.
+- **It runs on Blood's `sql` package,** which has the connections: one that writes and several that read for SQLite, and a pool for PostgreSQL. [How, and what it cost](#moving-to-bloods-sql).
+- **A transaction belongs to the task that started it.** One layer in `main` serves every task, and looks up whose transaction is whose with `std.tasks.job_id()`.
 - **A row in a template is more than a map.** It prints as its `display`, equals another row by table and id, and leaves out fields marked `secret`, such as a password's hash. templatelet has a kind of value for it.
 - **Deleting is the database's job,** through `ON DELETE`. Django finds the rows itself. It's faster, but a layer doesn't see what goes along.
-- **Speed,** on an M-series Mac in a release build: about 8 µs to insert a row in memory, 19 µs in a file, 6 µs to get one by its id, and 0.4 ms for 1,000 rows with their authors.
+- **Speed,** on an M-series Mac in a release build: about 8 µs to insert a row in memory, 60 µs in a file, 12 µs to get one by its id from a file, and 0.3 ms for 1,000 rows with their authors. Moving to `sql` added a few microseconds to each query.
 
 Not built: dates without times, decimals, JSON and UUIDs, more than one set of `unique_together`, and lookups across two foreign keys in `select_related`.
 
@@ -20,15 +20,14 @@ Not built: dates without times, decimals, JSON and UUIDs, more than one set of `
 Josh [agreed to it](../sources/2026-12-23-josh-review-and-plan.md#what-josh-decided) for both databases, after [three models asked for it](../sources/2026-12-23-outside-review.md). An agent had used the lower-level clients instead, for reasons that turned out wrong for PostgreSQL, and mostly wrong for SQLite.
 
 - **Why:** each request gets its own transaction, PostgreSQL gets a pool, SQLite gets one connection to write and several to read, and a failed PostgreSQL transaction stops being reported as saved.
-- **It works.** Both checkers ran a small hemorm on `sql`, on both databases, with several tasks, transactions inside transactions, row layers and migrations ([Astra](../raw/2026-12-23-database-check-astra.md#orm-compatibility), [Neon](../raw/2026-12-23-database-check-neon.md)).
-- **`hemorm.Db` stays,** above `sql.Db`. A layer uses whatever was provided outside it, so `sql.InTx` provided inside a row layer doesn't reach it. hemorm keeps the transaction's number itself, for each request.
-- **One layer can serve every task.** If it notes which task opened a transaction, with `std.tasks.job_id()`, `main` provides it once with the row layers around it, and nothing there changes when several requests are answered at once. Tried on both databases: 8 tasks, 400 transactions with a failed one inside each, and all of them right. Neon provided the layers again for each request instead.
-- **SQLite takes two lines in `main`,** `sql.sqlite.Open(..)` and hemorm's layer, because its pool is private and a bundle can't take a file name. PostgreSQL can stay one.
+- **`hemorm.Db` stays,** above `sql.Db`. A layer uses whatever was provided outside it, so `sql.InTx` provided inside a row layer doesn't reach it. hemorm keeps the transaction's number itself, for each task. Neon provided the layers again for each request instead, and Astra did it with one task.
+- **`main` won't change** when several requests are answered at once. Tested on both databases: 8 tasks, each with 20 transactions and a failed one inside each, around one shared layer.
+- **SQLite takes two lines in `main`,** `sql.sqlite.Open(..)` and `hemorm.Sql`, because its pool is private and a bundle can't take a file name. It's opened as the program starts, and `main` has to say that can fail. PostgreSQL stays one line, and connects when it's needed.
 - **`hemorm.Memory` needs a clock** from the test, because `sql.sqlite.Memory` does.
+- **Errors say less.** `sql` gives a kind and no words. PostgreSQL's own message can be another request's, when two fail at once, so hemorm doesn't show it. Nobody hears which value clashed, or whether one was missing or not allowed.
+- **PostgreSQL's times and averages come back as text.** Every connection asks for UTC, and hemorm asks for averages as a float.
 - **Transactions start as `.Immediate`.** `sql.tx` doesn't, and on SQLite one that reads and then writes can fail at once with `Busy`.
-- **SQLite is opened once and kept open** ([why](../sources/2026-12-23-sqlite-in-production.md)).
-- **What `sql` loses on the way:** PostgreSQL's `AVG` comes back as text, and so do its times. SQLite's "a value is missing" and a failed check become one error. PostgreSQL's own message can be another request's, when two fail at once, so people shouldn't be shown it.
-- **A `COMMIT` written by hand still gets through,** on both databases. bloodline refuses one in a migration.
+- **`BEGIN`, `COMMIT` and `ROLLBACK` written by hand are refused,** because `sql` lets them through and then loses track.
 
 ## Backups
 
@@ -81,6 +80,8 @@ Layers ask things of hemorm:
 - [Laravel for Rust](../raw/2026-12-22-laravel-rust.md#models) has typed columns and never loads a relationship by itself.
 
 ## Open
+
+- **An old computer without task ids.** `job_id()` is 0 there for every task, so tasks would share a transaction. Before several requests are answered at once, hemorm should refuse to start on one.
 
 - **Whether copying is safe beside Blood's SQLite.** The backup reads the write-ahead log while the site writes to it, and has to be the only one to decide when it's folded back into the file. Nobody has tried.
 - **What the backup's parts are called.** `djugular.Backup`, `djugular.Backups` and `restore_if_missing` are placeholders.

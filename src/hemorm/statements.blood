@@ -1,0 +1,78 @@
+namespace hemorm
+
+// Reading SQL that somebody wrote by hand, as far as knowing where each statement ends.
+
+/// SQL somebody wrote, one statement at a time. A semicolon in quotes or a comment doesn't end one.
+pub fn statements(sql: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if b == '\'' || b == '"' {
+            i += 1
+            while i < sql.len() && sql.byte(i) != b { i += 1 }
+        } else if b == '-' && i + 1 < sql.len() && sql.byte(i + 1) == '-' {
+            while i < sql.len() && sql.byte(i) != '\n' { i += 1 }
+        } else if b == '/' && i + 1 < sql.len() && sql.byte(i + 1) == '*' {
+            i = (sql.find_from("*/", i + 2) ?? sql.len()) + 1
+        } else if b == '$' && dollar_tag(sql, i) is .Some(tag) {
+            // PostgreSQL's `$$ .. $$`, for the body of a function.
+            i = (sql.find_from(tag, i + tag.len()) ?? sql.len()) + tag.len() - 1
+        } else if b == ';' && !has_open_body(sql[from..i]) {
+            add_statement(mut out, sql[from..i])
+            from = i + 1
+        }
+        i += 1
+    }
+    if from < sql.len() { add_statement(mut out, sql[from..sql.len()]) }
+    out
+}
+
+/// Whether we're between the `BEGIN` and the `END` of a trigger or a function. As in SQLite's own shell, the `END` that
+/// counts comes straight after a semicolon.
+priv fn has_open_body(so_far: str) -> bool {
+    let words = std.text.upper(uncommented(so_far)).split_whitespace()
+    if words.is_empty() || words[0] != "CREATE" { return false }
+    let kind = false
+    for i in 1..words.len() {
+        if i < 5 && (words[i] == "TRIGGER" || words[i] == "FUNCTION" || words[i] == "PROCEDURE") { kind = true }
+        if kind && words[i] == "BEGIN" { return !(words[words.len() - 1] == "END" && words[words.len() - 2].ends_with(";")) }
+    }
+    false
+}
+
+/// A statement without the comments in front of it.
+priv fn uncommented(sql: str) -> str {
+    let rest = sql.trim()
+    while rest.starts_with("--") || rest.starts_with("/*") {
+        let mark = if rest.starts_with("--") { "\n" } else { "*/" }
+        let end = rest.find_from(mark, 2) ?? return ""
+        rest = rest[end + mark.len()..rest.len()].trim()
+    }
+    rest
+}
+
+/// The word that would start or end a transaction, if there's one in this SQL.
+pub fn transaction_word(sql: str) -> Option<str> {
+    for s in statements(sql) {
+        let text = uncommented(s)
+        let end: u64 = 0
+        while end < text.len() && std.text.is_ascii_alpha(text.byte(end)) { end += 1 }
+        let word = std.text.upper(text[0..end])
+        for w in ["BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE"] { if word == w { return .Some(word) } }
+    }
+    .None
+}
+
+priv fn add_statement(mut out: Vec<str>, text: str) { let t = text.trim(); if !t.is_empty() { out.push(t) } }
+
+/// `$$` or `$name$`, if one starts here.
+priv fn dollar_tag(sql: str, at: u64) -> Option<str> {
+    let end = at + 1
+    while end < sql.len() && (std.text.is_ascii_alnum(sql.byte(end)) || sql.byte(end) == '_') { end += 1 }
+    if end >= sql.len() || sql.byte(end) != '$' { return .None }
+    // `$1$` can't be one.
+    if end > at + 1 && sql.byte(at + 1) >= '0' && sql.byte(at + 1) <= '9' { return .None }
+    .Some(sql[at..end + 1].clone())
+}

@@ -10,6 +10,7 @@ New here? Start with [the tutorial](tutorial.md), and bring a flashlight. The ex
 - [Project](project.md): settings, apps, commands, static files and deployment
 - [Models and queries](hemorm.md), with hemorm
 - [Migrations](bloodline.md), with bloodline
+- [SQLite in production](sqlite.md)
 - [Views](views.md): URLs, requests and responses
 - [JSON APIs](api.md)
 - [Templates](templatelet.md), in Jinja, with templatelet
@@ -61,7 +62,7 @@ Most of what you know carries over. This is what looks different, and why.
 | `form.is_valid()` and `form.cleaned_data["title"]` | `match form.clean()` and `data.title` | You can't read the data without checking the form. |
 | `admin.site.register(Incident, IncidentAdmin)` | A `djugular.morgue.ModelAdmin` in the app's `admin` list | |
 | `settings.py` | A function that returns `djugular.Settings` | |
-| `DATABASES`, `EMAIL_BACKEND`, `CACHES` | `provide { hemorm.Sqlite(..), djugular.mail.Smtp(..) }` | In a test, provide something else. |
+| `DATABASES`, `EMAIL_BACKEND`, `CACHES` | `provide { hemorm.Postgres(..), djugular.mail.Smtp(..) }` | In a test, provide something else. |
 | `python manage.py migrate` | `blood run -- migrate` | Your program is its own `manage.py`. |
 | Exceptions | `fails { hemorm.Error }`, and `?` to pass one on | A function's failures are part of its signature. |
 

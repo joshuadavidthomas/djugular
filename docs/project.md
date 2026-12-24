@@ -9,11 +9,11 @@ A djugular project is a Blood program. Its `main` says what to use, and hands ov
 @derive(djugular.Env)
 struct Env {
     secret_key: str
-    database_url: str = "postgres://localhost/camp"
+    database_url: str = "postgres://camp@localhost/camp"
     debug: bool = false
 }
 
-pub fn main() needs { djugular.Host } fails { djugular.Error } {
+pub fn main() needs { djugular.Host } fails { djugular.Error, hemorm.Error } {
     let env: Env = djugular.read_env()?
     let settings = djugular.Settings {
         apps: [djugular.auth.app(), djugular.morgue.app(), app()]
@@ -85,7 +85,7 @@ What Django puts in settings as a class name, you provide:
 
 | Django | Provide one of |
 |---|---|
-| `DATABASES` | `hemorm.Sqlite(..)`, `hemorm.Postgres(..)`, `hemorm.Memory` |
+| `DATABASES` | [`hemorm.Postgres(..)`, `hemorm.Sql` on a SQLite file, `hemorm.Memory`](hemorm.md#connect-to-a-database) |
 | `TEMPLATES` | `templatelet.Dir(..)`, `templatelet.Engine(..)`, `templatelet.Memory(..)` |
 | `EMAIL_BACKEND` | `djugular.mail.Smtp(..)`, `.Console`, `.Memory` |
 | `CACHES` | `djugular.cache.Memory`, `.Database`, `.Redis(..)` |
@@ -189,6 +189,6 @@ blood build camp.main -o camp-site
 ./camp-site runserver 8000
 ```
 
-The program is one file, but it reads `templates/` and `migrate` needs the database. Put a server such as Caddy or nginx in front to handle HTTPS, and set `https: true` in your [settings](#settings). Blood's own TLS hasn't been audited.
+The program is one file, but it reads `templates/` and `migrate` needs the database. If that's a SQLite file, read [SQLite in production](sqlite.md) first. Put a server such as Caddy or nginx in front to handle HTTPS, and set `https: true` in your [settings](#settings). Blood's own TLS hasn't been audited.
 
 Unlike Django's, `runserver` is the real server. There's no Gunicorn to add. Run it under something that starts it again if it stops, such as systemd or your container's restart policy. In Python a mistake like dividing by zero ends one request. In Blood it ends the program.
