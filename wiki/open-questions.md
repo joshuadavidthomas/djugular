@@ -36,6 +36,8 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **`m2m_changed`:** how a layer could tell which rows a many-to-many change was about. → [hemorm](parts/hemorm.md#open)
 - **A forgotten rule:** an app mounted without its row layer shows everything. → [hemorm](parts/hemorm.md#open)
 - **What row layers cost** on a busy page. → [hemorm](parts/hemorm.md#open)
+- **Whether copying is safe beside Blood's SQLite,** for backups. → [hemorm](parts/hemorm.md#open)
+- **What the backup's parts are called.** `djugular.Backup`, `djugular.Backups` and `restore_if_missing` are placeholders. → [hemorm](parts/hemorm.md#open)
 - **Asking Blood to make its SQLite pool public,** as its PostgreSQL one is. → [hemorm](parts/hemorm.md#open)
 - **The compiler bug around blocks:** whether to report it to Blood. → [hemorm](parts/hemorm.md#open)
 - **Lookup style:** typed columns, or closer to `title__contains`. Proposed: typed columns with Django's names. → [hemorm](parts/hemorm.md#open)

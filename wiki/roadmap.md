@@ -11,6 +11,7 @@ What to build next. Update it in the same commit as the code.
 - [ ] 3. Move [both databases to Blood's `sql`](parts/hemorm.md#moving-to-bloods-sql), still answering one request at a time. It fixes the PostgreSQL bug that loses data.
 - [ ] 4. Handle each request in one place. Fixes a 404 in JSON that becomes HTML, and a form's body that's read twice.
 - [ ] 5. Answer [several requests at once](parts/views.md#several-requests-at-once).
+- [ ] Then [backups](parts/hemorm.md#backups), which Josh [added](sources/2026-12-23-josh-backups.md): what Litestream does, in Blood.
 - [ ] 6. Make fields keep their types: no `.clear()` on a required field, `values_list` with an empty column, and `filter(..).create(..)`, which ignores its filter.
 - [ ] 7. Mail, then the admin.
 

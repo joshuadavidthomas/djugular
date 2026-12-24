@@ -30,6 +30,15 @@ Josh [agreed to it](../sources/2026-12-23-josh-review-and-plan.md#what-josh-deci
 - **What `sql` loses on the way:** PostgreSQL's `AVG` comes back as text, and so do its times. SQLite's "a value is missing" and a failed check become one error. PostgreSQL's own message can be another request's, when two fail at once, so people shouldn't be shown it.
 - **A `COMMIT` written by hand still gets through,** on both databases. bloodline refuses one in a migration.
 
+## Backups
+
+Josh [agreed](../sources/2026-12-23-josh-backups.md) to build in what [Litestream](https://litestream.io) does, in Blood, once the server can do more than one thing at a time.
+
+- **Litestream's own format,** [LTX](https://github.com/superfly/ltx), so that the real one can restore our backups. It's Apache-2.0, so what's ported keeps its license.
+- **The first version** copies changes as they happen, takes full copies, cleans up old ones, and restores the latest or an earlier moment. It writes to a folder, or to storage that speaks S3.
+- **Restoring comes before `provide`** in `main`, because opening the database creates an empty file.
+- **It's done when** Litestream restores our backups and we restore Litestream's, after the server has been killed mid-write many times.
+
 ## In Django
 
 A model class describes a table, and a `QuerySet` builds a query a step at a time and runs it only when its results are needed. `django/db` is 54,928 lines with migrations and four database backends, so hemorm is by far the largest of the three parts ([links](../raw/2026-12-02-django-6.1.4.md#orm)).
@@ -72,6 +81,9 @@ Layers ask things of hemorm:
 - [Laravel for Rust](../raw/2026-12-22-laravel-rust.md#models) has typed columns and never loads a relationship by itself.
 
 ## Open
+
+- **Whether copying is safe beside Blood's SQLite.** The backup reads the write-ahead log while the site writes to it, and has to be the only one to decide when it's folded back into the file. Nobody has tried.
+- **What the backup's parts are called.** `djugular.Backup`, `djugular.Backups` and `restore_if_missing` are placeholders.
 
 - **`m2m_changed`:** a layer sees a many-to-many change, but nothing tells it which two rows it was about.
 - **A rule that was forgotten:** an app mounted without its layer shows everything, and nothing complains. Could `check` list which apps have which rules, or could a model say it needs one?
