@@ -80,30 +80,27 @@ test "nothing a template says can take the program down" {
     assert show(std.text.repeat("{% if 1 %}", 5000), nothing()).starts_with("t:1: ")
 }
 
+@derive(Filter)
 priv fn scream(value: Value, args: Args) -> Value {
     let end = match args.get(0, "end") { .Some(a) => a.to_text(), .None => "!" }
     .Str { value: "${value.to_text()}$end" }
 }
 priv fn twice(value: Value, _args: Args) -> Value { .Str { value: "${value.to_text()}${value.to_text()}" } }
+@derive(Function)
 priv fn greeting(args: Args) -> Value { .Str { value: "Hello, ${(args.get(0, "name") ?? text("you")).to_text()}" } }
+@derive(Function)
 priv fn rule(_args: Args) -> Value { .Safe { value: "<hr>" } }
+@derive(Test)
 priv fn missing(value: Value, _args: Args) -> bool { value.to_text() == "Robin" }
 
-priv fn extras() -> Library {
-    let library = Library.new()
-    library.add_filter("scream", scream)
-    library.add_function("greeting", greeting)
-    library.add_function("rule", rule)
-    library.add_test("missing", missing)
-    library
-}
-priv fn others() -> Library {
-    let library = Library.new()
-    library.add_filter("upper", twice)
-    library.add_filter("scream", twice)
-    library.add_test("odd", missing)
-    library
-}
+/// It can ask for what it needs.
+@derive(Function)
+priv fn oclock(_args: Args) -> Value needs { std.sys.Clock } { let _ = std.sys.Clock.wall(); text("late") }
+@derive(Filter)
+priv fn upper(value: Value, args: Args) -> Value { twice(value, args) }
+@derive(Test)
+priv fn odd(value: Value, args: Args) -> bool { missing(value, args) }
+bundle Extras = { scream.Filter, greeting.Function, rule.Function, missing.Test }
 
 test "libraries, folders and options" {
     provide { std.sys.Host } {
@@ -117,7 +114,7 @@ test "libraries, folders and options" {
         std.sys.write_text("$dir/two/a.html", "two")?
         std.sys.write_text("$dir/two/b.html", "{% extends 'base.html' %}{% block a %}{% include 'a.html' %}{% endblock %}")?
         std.sys.write_text("$dir/two/base.html", "<{% block a %}{% endblock %}>")?
-        std.sys.write_text("$dir/one/camp/index.html", "{{ n|scream('?') }}{{ n|scream(end='.') }}{{ greeting(n) }}{{ greeting() }}{{ rule() }}{{ 'Robin' is missing }}{{ [n]|map('scream')|join }}{{ ['Robin', 'Casey']|select('missing')|join }}{% set g = greeting %}{{ g('me') }}")?
+        std.sys.write_text("$dir/one/camp/index.html", "{{ n|scream('?') }}{{ n|scream(end='.') }}{{ greeting(n) }}{{ greeting() }}{{ rule() }}{{ oclock() }}{{ 'Robin' is missing }}{{ [n]|map('scream')|join }}{{ ['Robin', 'Casey']|select('missing')|join }}{% set g = greeting %}{{ g('me') }}")?
         std.sys.write_text("$dir/one/camp/over.html", "{{ 'a'|upper }}{{ 'b'|scream }}{{ 3 is odd }}{{ 'Robin' is odd }}")?
         std.sys.write_text("$dir/one/gone.html", "{{ gone }}|{{ gone|upper }}|{{ gone|default('x') }}|{% if gone %}a{% else %}b{% endif %}|{% for x in gone %}{{ x }}{% endfor %}|{{ gone is defined }}")?
         std.sys.write_text("$dir/one/fine.html", "{{ gone|default('x') }}{{ gone is defined }}")?
@@ -131,14 +128,14 @@ test "libraries, folders and options" {
             }
             assert (try { render("camp", nothing())? } catch { Error.Unreadable { name, .. } => "can't read $name", e => shown(e) }) == "can't read camp"
         }
-        provide { Engine(Options { dirs: ["$dir/one", "$dir/two"], libraries: [extras()] }) } {
+        provide { Engine(Options { dirs: ["$dir/one", "$dir/two"] }), Extras, oclock.Function } {
             let context = Value.Map { entries: [entry("n", "<b>")] }
             assert render("b.html", nothing())? == "<one>"
-            assert render("camp/index.html", context)? == "&lt;b&gt;?&lt;b&gt;.Hello, &lt;b&gt;Hello, you<hr>True&lt;b&gt;!RobinHello, me"
+            assert render("camp/index.html", context)? == "&lt;b&gt;?&lt;b&gt;.Hello, &lt;b&gt;Hello, you<hr>lateTrue&lt;b&gt;!RobinHello, me"
             assert render("camp/over.html", nothing())? == "Ab!TrueFalse"
         }
-        // The last library wins, and wins over what's built in.
-        provide { Engine(Options { dirs: ["$dir/one"], libraries: [extras(), others()] }) } { assert render("camp/over.html", nothing())? == "aabbFalseTrue" }
+        // They win over what's built in.
+        provide { Engine(Options { dirs: ["$dir/one"] }), Extras, upper.Filter, odd.Test } { assert render("camp/over.html", nothing())? == "aab!FalseTrue" }
         provide { Engine(Options { dirs: ["$dir/one"], strict: true }) } {
             assert (try { render("gone.html", nothing())? } catch { e => shown(e) }) == "gone.html:1: `gone` is undefined"
             assert render("fine.html", nothing())? == "xFalse"

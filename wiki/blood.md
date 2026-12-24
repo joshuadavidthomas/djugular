@@ -7,7 +7,7 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of v0.0.21,
 - It is early pre-alpha, with no backward compatibility before 1.0, and its ownership checker has known gaps.
 - **A program can pass `blood check` and then refuse to build,** with `BIR ownership rule UseUninit`. It happens when a block uses a value that's given away later, unless the function that takes the block is `@inline`. 0.0.21 still does it. *Tested.*
 - **`blood test` sometimes hangs,** waiting to open a file in its cache, when several run at once. Running it again works.
-- **Its server answers one request at a time,** unless the program gives it workers. Eight logins at once took eight times as long as one, and a page asked for meanwhile waited for them all. *Tested.* [What djugular plans](parts/views.md#several-requests-at-once).
+- **Its server answers one request at a time,** unless the program gives it workers, and its own workers can't use a database. [djugular brings its own](parts/views.md#several-requests-at-once). *Tested.*
 - **A trap stops the whole program,** with exit code 101, and nothing can catch it: a number too big for its type, or text cut in the middle of a letter. In a server, that's every visitor. Random tests are good at finding them. *Tested.*
 - **Its SQLite can't open every SQLite file.** It refuses one with an index on an expression, and Neon adds R-Tree tables, UTF-16 and `auto_vacuum`. A computed default works since 0.0.21. *Tested,* the first and last on 0.0.21.
 - Its cryptography and TLS are unaudited. Blood's own advice for a production server is to handle TLS in front of it with something like Caddy or nginx. Django's signing, sessions and password hashing would rest on the same cryptography. It does have Argon2 for passwords, marked as not for production.
@@ -24,6 +24,8 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of v0.0.21,
 
 - **No looking up a field by name while running.** Reflection happens only at compile time. Django's templates and ORM both do this constantly.
 - **Closures can't be kept.** They can only be passed straight to a call. A function pointer, `fn(A) -> B`, can be stored in a struct field, but a list of them can't be copied. *Tested.*
+- **Tasks can't share a function pointer.** A layer whose settings hold one can't be used from `fork`, or by a server's workers. A `@derive` on the function that makes a layer does the same job, and can use services. *Tested.*
+- **A list of tasks to wait for** has to be joined to the end, so `join(..)?` on the first of two is refused. `all { a()?, b()? }` runs both and passes on an error. *Tested.*
 - **A function pointer can't use a service** such as the database, and neither can a trait's function. So Django's `urlpatterns`, a list of views, isn't possible. Blood's `http.Api` derive makes routes from a service instead. *Tested.*
 - **A service is fixed where it's provided.** Code that's given its services in `main` doesn't see one that middleware swaps in later. To give views something for one request, provide the views inside that request. *Tested.*
 - **Layers keep their order only when written with parentheses.** The last listed is outermost. *Tested.*

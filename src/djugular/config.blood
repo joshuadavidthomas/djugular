@@ -14,6 +14,8 @@ pub service Configuration {
     fn static_url() -> str
     fn static_dirs() -> Vec<str>
     fn frame_options() -> str
+    /// How many requests can be answered at the same moment.
+    fn workers() -> u64
     fn csrf_exempt(path: str) -> bool
     /// Whether a page at `origin`, in small letters, may post to this site.
     fn csrf_trusts(origin: str) -> bool
@@ -42,11 +44,6 @@ pub service Configuration {
     fn add_urls(mut b: http.RouterBuilder) -> Option<http.RouteConflict> from {}
     /// Every view's method, path and name.
     fn urls() -> Vec<(str, str, str)>
-    // What the apps' libraries have. The last app wins.
-    fn has(kind: templatelet.Kind, name: str) -> bool
-    fn run_filter(name: str, value: templatelet.Value, args: templatelet.Args) -> templatelet.Value
-    fn run_function(name: str, args: templatelet.Args) -> templatelet.Value
-    fn run_test(name: str, value: templatelet.Value, args: templatelet.Args) -> bool
 }
 
 pub layer Config(move settings: Settings): Configuration needs { std.sys.Random, std.sys.Clock } {
@@ -58,6 +55,7 @@ pub layer Config(move settings: Settings): Configuration needs { std.sys.Random,
     fn static_url() -> str { settings.static_url.clone() }
     fn static_dirs() -> Vec<str> { settings.static_dirs.clone() }
     fn frame_options() -> str { settings.x_frame_options.clone() }
+    fn workers() -> u64 { if settings.workers == 0 { 1 } else { settings.workers } }
     fn csrf_exempt(path: str) -> bool { path_listed(path, settings.csrf_exempt) }
     fn csrf_trusts(origin: str) -> bool { origin_listed(origin, settings.csrf_trusted_origins) }
     fn new_secret() -> str { random_secret() }
@@ -78,21 +76,8 @@ pub layer Config(move settings: Settings): Configuration needs { std.sys.Random,
         for e in settings.urls.contract.endpoints { if e.method == method && e.path == pattern { return e.response_type != "http.Response" && e.response_type != "Response" } }
         false
     }
-    fn add_urls(mut b: http.RouterBuilder) -> Option<http.RouteConflict> { let add = settings.urls.add; let clash = add(mut b).clone(); clash }
+    fn add_urls(mut b: http.RouterBuilder) -> Option<http.RouteConflict> { b = settings.urls.table.clone(); settings.urls.clash.clone() }
     fn urls() -> Vec<(str, str, str)> { [(http.method_name(e.method), e.path.clone(), e.operation.clone()) for e in settings.urls.contract.endpoints] }
-    fn has(kind: templatelet.Kind, name: str) -> bool { app_with(settings.apps, kind, name).is_some() }
-    fn run_filter(name: str, value: templatelet.Value, args: templatelet.Args) -> templatelet.Value {
-        if app_with(settings.apps, .Filter, name) is .Some(at) { if settings.apps[at].library is .Some(l) { return l.run_filter(name, value, args) } }
-        .Null
-    }
-    fn run_function(name: str, args: templatelet.Args) -> templatelet.Value {
-        if app_with(settings.apps, .Function, name) is .Some(at) { if settings.apps[at].library is .Some(l) { return l.run_function(name, args) } }
-        .Null
-    }
-    fn run_test(name: str, value: templatelet.Value, args: templatelet.Args) -> bool {
-        if app_with(settings.apps, .Test, name) is .Some(at) { if settings.apps[at].library is .Some(l) { return l.run_test(name, value, args) } }
-        false
-    }
 }
 
 /// A project with no apps and no URLs.
@@ -105,6 +90,7 @@ pub layer Config.Default: Configuration {
     fn static_url() -> str { "/static/" }
     fn static_dirs() -> Vec<str> { [] }
     fn frame_options() -> str { "DENY" }
+    fn workers() -> u64 { 1 }
     fn csrf_exempt(_path: str) -> bool { false }
     fn csrf_trusts(_origin: str) -> bool { false }
     // Always the same, because only tests use this layer.
@@ -123,26 +109,12 @@ pub layer Config.Default: Configuration {
     fn answers_json(_method: http.Method, _pattern: str) -> bool { false }
     fn add_urls(mut _b: http.RouterBuilder) -> Option<http.RouteConflict> { .None }
     fn urls() -> Vec<(str, str, str)> { [] }
-    fn has(_kind: templatelet.Kind, _name: str) -> bool { false }
-    fn run_filter(_name: str, _value: templatelet.Value, _args: templatelet.Args) -> templatelet.Value { .Null }
-    fn run_function(_name: str, _args: templatelet.Args) -> templatelet.Value { .Null }
-    fn run_test(_name: str, _value: templatelet.Value, _args: templatelet.Args) -> bool { false }
 }
 
 priv fn all_models(apps: [App]) -> Vec<hemorm.ModelInfo> {
     let all: Vec<hemorm.ModelInfo> = []
     for a in apps { for m in a.models { all.push(m.clone()) } }
     all
-}
-
-/// The last app whose library has something by that name.
-priv fn app_with(apps: [App], kind: templatelet.Kind, name: str) -> Option<u64> {
-    let at = apps.len()
-    while at > 0 {
-        at -= 1
-        if apps[at].library is .Some(l) { if l.has(kind, name) { return .Some(at) } }
-    }
-    .None
 }
 
 /// The name in a `Host` header, without the port. `None` when it isn't a name.

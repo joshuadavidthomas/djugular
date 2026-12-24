@@ -17,45 +17,64 @@ pub fn Args.get(a: Args, at: u64, name: str) -> Option<Value> {
 @derive(Copy, Eq, Show)
 pub enum Kind { Filter, Function, Test }
 
-/// Filters, tests and functions for templates to use.
-pub struct Library {
-    priv filters: Vec<(str, fn(Value, Args) -> Value)>
-    priv functions: Vec<(str, fn(Args) -> Value)>
-    priv tests: Vec<(str, fn(Value, Args) -> bool)>
-}
+/// `@derive(templatelet.Filter)` on `scream` makes the layer `scream.Filter`, and `{{ value|scream }}` with it.
+@deriver(derive_filter, outputs: ["layer {T}.Filter"], uses: [Templates, is_it])
+pub trait Filter {}
+/// `@derive(templatelet.Function)` on `greeting` makes the layer `greeting.Function`, and `{{ greeting(..) }}` with it.
+/// What it returns is escaped unless it's `.Safe`.
+@deriver(derive_function, outputs: ["layer {T}.Function"], uses: [Templates, is_it])
+pub trait Function {}
+/// `@derive(templatelet.Test)` on `missing` makes the layer `missing.Test`, and `{% if value is missing %}` with it.
+@deriver(derive_test, outputs: ["layer {T}.Test"], uses: [Templates, is_it])
+pub trait Test {}
 
-pub fn Library.new() -> Library { Library { filters: [], functions: [], tests: [] } }
+@budget(max_steps: 1000000)
+pub fn derive_filter(s: std.meta.Schema) -> std.meta.DerivePlan { try { extra_plan(s, .Filter)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } } }
+@budget(max_steps: 1000000)
+pub fn derive_function(s: std.meta.Schema) -> std.meta.DerivePlan { try { extra_plan(s, .Function)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } } }
+@budget(max_steps: 1000000)
+pub fn derive_test(s: std.meta.Schema) -> std.meta.DerivePlan { try { extra_plan(s, .Test)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } } }
 
-/// Adds a filter: `{{ value|name(..) }}`.
-pub fn Library.add_filter(mut l: Library, name: str, f: fn(Value, Args) -> Value) { l.filters.push((name.clone(), f)) }
+/// Whether a template asked for `own`.
+pub fn is_it(asked: str, own: str) -> bool { asked == own }
 
-/// Adds a function. What it returns is escaped unless it's `.Safe`.
-pub fn Library.add_function(mut l: Library, name: str, f: fn(Args) -> Value) { l.functions.push((name.clone(), f)) }
-
-/// Adds a test: `{% if value is name %}`.
-pub fn Library.add_test(mut l: Library, name: str, f: fn(Value, Args) -> bool) { l.tests.push((name.clone(), f)) }
-
-/// Whether there's a filter, a function or a test by that name.
-pub fn Library.has(l: Library, kind: Kind, name: str) -> bool {
-    match kind {
-        .Filter => { for f in l.filters { if f.0 == name { return true } } }
-        .Function => { for f in l.functions { if f.0 == name { return true } } }
-        .Test => { for f in l.tests { if f.0 == name { return true } } }
+/// A layer around the templates that answers for one name, and passes on the rest.
+priv fn extra_plan(s: std.meta.Schema, kind: Kind) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Fn { sig, .. } = info.shape else { fail std.meta.Refused { field: "", reason: "derive it on a function" } }
+    let b = std.meta.builder(s)
+    let templates = std.meta.declared_use(s, "templatelet.Templates")?
+    let same = std.meta.declared_use(s, "templatelet.is_it")?
+    let needs: Vec<std.meta.Ty> = [std.meta.push_ty(mut b, .Named { def: templates, args: [] })]
+    for def in sig.needs { if def.id != templates.id { needs.push(std.meta.push_ty(mut b, .Named { def, args: [] })) } }
+    let own = std.meta.str_lit(mut b, info.name)
+    let ops: Vec<std.meta.ImplFn> = []
+    // What the service has: how many arguments, and whether it can fail.
+    let all: Vec<(str, u32, bool)> = [("load", 1, true), ("forget", 0, false), ("has", 2, false), ("run_filter", 3, false), ("run_function", 2, true), ("run_test", 3, false), ("variable", 1, false), ("strict", 0, false), ("now", 0, false), ("seed", 0, false)]
+    for op in all {
+        let given: Vec<std.meta.Expr> = []
+        for i in 0u32..op.1 { given.push(std.meta.param(mut b, i)) }
+        let args = [std.meta.read_arg(g) for g in given]
+        let next = std.meta.push_expr(mut b, .Call { callee: templates, has_member: true, member: op.0.clone(), type_args: [], args })
+        if op.2 { next = quote { $next? } }
+        let mine = match kind { .Filter => op.0 == "run_filter", .Function => op.0 == "run_function", .Test => op.0 == "run_test" }
+        let body: std.meta.Expr = if mine {
+            let rest = [std.meta.read_arg(given[i]) for i in 1..given.len()]
+            let answer = std.meta.push_expr(mut b, .Call { callee: s.target, has_member: false, member: "", type_args: [], args: rest })
+            if !sig.fails.is_empty() { answer = quote { $answer? } }
+            let asked = given[0]
+            quote { if $same($asked, $own) { $answer } else { $next } }
+        } else if op.0 == "has" {
+            let asked = given[1]
+            let which = given[0]
+            match kind {
+                .Filter => quote { ($which == Kind.Filter && $same($asked, $own)) || $next }
+                .Function => quote { ($which == Kind.Function && $same($asked, $own)) || $next }
+                .Test => quote { ($which == Kind.Test && $same($asked, $own)) || $next }
+            }
+        } else { next }
+        ops.push(std.meta.ImplFn { name: op.0.clone(), overflow: .Default, body })
     }
-    false
-}
-
-pub fn Library.run_filter(l: Library, name: str, value: Value, args: Args) -> Value {
-    for f in l.filters { if f.0 == name { let run = f.1; return run(value, args).clone() } }
-    .Null
-}
-
-pub fn Library.run_function(l: Library, name: str, args: Args) -> Value {
-    for f in l.functions { if f.0 == name { let run = f.1; return run(args).clone() } }
-    .Null
-}
-
-pub fn Library.run_test(l: Library, name: str, value: Value, args: Args) -> bool {
-    for f in l.tests { if f.0 == name { let run = f.1; return run(value, args) } }
-    false
+    let layer = match kind { .Filter => "Filter", .Function => "Function", .Test => "Test" }
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items: [.Layer { name: "${info.name}.$layer", params: [], needs, ops, target: .Some(templates) }] }
 }

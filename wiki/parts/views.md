@@ -20,18 +20,28 @@ Not built: resetting a password, which waits for mail, other sites' logins, a se
 - **`csrf_input` is worked out only when a template uses it,** through templatelet's `variable`. `user` and `messages` can come the same way, so a page that doesn't show them won't query.
 - **A session lives in the request and is saved once,** by `djugular.finish`, as in Django. The request's layer keeps it, with the user, so a page looks both up once at most, and a page that asks for neither runs no query.
 - **The database holds a hash of each session's key,** where Django holds the key. Reading the table doesn't let anybody in.
-- **Passwords use Django's format and its Argon2,** so a hash can move between the two. Ours cost 46 MiB and one pass, one of [OWASP's settings](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html), about 14 ms. Django's cost 56 ms here, and [the server answers one request at a time](../blood.md#before-relying-on-it), so everybody waits for each login.
+- **Passwords use Django's format and its Argon2,** so a hash can move between the two. Ours cost 46 MiB and one pass, one of [OWASP's settings](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html), about 14 ms. Django's cost 56 ms here. That was chosen when everybody waited for each login, which [they don't now](#several-requests-at-once).
 - **`debug` pages say what happened and list the site's URLs.** They don't show the source or what the page did before.
 
 ## Several requests at once
 
-Step 5 of [the roadmap](../roadmap.md#now-the-reviews-seven-steps). Blood's server runs a view on the same task that reads from the network, so today everybody waits for a slow one. It has workers for this, but [a worker can't use `sql.Db`](../blood.md#what-works-differently-from-python).
+Built Neon's way, [which it had measured first](../raw/2026-12-23-database-check-neon.md), in [server.blood](../../src/djugular/server.blood). Blood's server runs a view on the task that reads the network, and [its own workers can't use `sql.Db`](../blood.md#what-works-differently-from-python). So djugular has an `http.WorkerLane` of its own, and starts its workers inside the open database.
 
-- **Neon's way,** [which it built and measured](../raw/2026-12-23-database-check-neon.md): write Blood's `http.WorkerLane` ourselves, with workers started inside the open database. On SQLite it answered 22,888 reads a second, or 9,804 reads and 5,213 writes together, and lost nothing. When it's full, a visitor gets a 503 at once. When it stops, it finishes what it's doing.
-- **What doesn't work:** passing each request to a second set of tasks and waiting for the answer, as an agent first did. It can hang on the way out, and a visitor who gives up doesn't stop the write, so trying again can save it twice ([Astra](../raw/2026-12-23-database-check-astra.md#sqlite-and-workers)).
-- **Still true either way:** a view that never ends keeps its worker, and a trap in one request stops the whole server.
-- **To fix first:** Blood won't let several tasks use one `djugular.Config`, because of what's in the settings. The compiler says so. For the same reason, a view in a whole site can't use `fork`. Either the settings change, or each worker gets its own.
-- **Not tried:** pages that stream, PostgreSQL under load, and a long run.
+On the example site, against the same site answering one at a time:
+
+| | One at a time | 8 workers |
+|---|---|---|
+| 16 logins at once | 173 ms | 45 ms |
+| Longest wait for a page during 32 logins | 347 ms | 65 ms |
+
+- **When it's full,** 8 being answered and 128 waiting, a visitor gets a 503 with `Retry-After`. When it's told to stop, it finishes what it has.
+- **A minute of a page that queries SQLite** took 342,000 requests, about 6,500 a second, with none failed and the memory steady at 19 MB.
+- **Views that use `all` can't lock it up,** even with every worker in one. Tested with 40 visitors and 4 workers, and on PostgreSQL with more tasks than connections.
+- **Nothing in the settings or the templates can hold a function,** because [Blood won't share one between tasks](../blood.md#what-works-differently-from-python). So the settings carry a finished table of routes, and [template filters are layers](templatelet.md#what-blood-changes).
+- **`djugular.Workers` is a line of its own in `main`.** It can't be part of `djugular.Host`, because Blood lets only `main`, a test, or a function that already has tasks provide them.
+- **Blood drops a worker's answer over 16 MiB** without a word. djugular sets the limit to 2 GB, since the answer is already in memory.
+- **Still true:** a view that never ends keeps its worker, and a trap in one request stops the whole server.
+- **Not built:** pages that stream.
 
 ## Direction
 
@@ -67,5 +77,5 @@ What building it settled:
 ## Open
 
 - **Two sites in one program:** if the settings have one `Site`'s URLs and `visitors` serves another, nothing notices. Nobody has tried it.
-- **Guessing passwords:** should djugular slow somebody down who keeps getting it wrong? Django leaves it to packages such as django-axes. Here each guess also holds up everyone else.
+- **Guessing passwords:** should djugular slow somebody down who keeps getting it wrong? Django leaves it to packages such as django-axes. Here each guess also keeps a worker busy for 14 ms.
 - **Asking Blood for a default status:** if `http.Api` answered 500 for an error without a status, `djugular.Views` could shrink, but it would still have to fix `/camp/` and the names. Nobody has asked.

@@ -1,0 +1,141 @@
+namespace djugular
+
+@derive(Views)
+service Roll {
+    @http.get(path: "/")
+    fn both() -> http.Response fails { Error, hemorm.Error }
+    @http.get(path: "/page/")
+    fn page() -> http.Response fails { Error, hemorm.Error }
+    @http.get(path: "/long/")
+    fn long() -> http.Response fails { Error, hemorm.Error }
+    @http.get(path: "/slow/")
+    fn slow() -> http.Response fails { Error, hemorm.Error }
+}
+fn counted() -> u64 needs { hemorm.Db } fails { hemorm.Error } { djugular.auth.User.objects().count()? }
+@derive(templatelet.Context)
+struct RollPage { title: str }
+@derive(templatelet.Function)
+fn head_count(_args: templatelet.Args) -> templatelet.Value needs { hemorm.Db } { .Int { value: (djugular.auth.User.objects().count() ?? 999).to_i64() } }
+
+layer RollViews: Roll needs { Web, Workers } {
+    fn both() -> http.Response fails { Error, hemorm.Error } {
+        let (a, b) = all { counted()?, counted()? }
+        http.Response.ok("$a $b ${Request.path()}")
+    }
+    fn page() -> http.Response fails { Error, hemorm.Error } { djugular.render("roll.html", RollPage { title: "Roll call" })? }
+    fn long() -> http.Response fails { Error, hemorm.Error } { http.Response.ok("x".repeat(20_000_000)) }
+    fn slow() -> http.Response fails { Error, hemorm.Error } { let _: Option<()> = try std.tasks.sleep(std.time.millis(300)); http.Response.ok("sorry") }
+}
+@derive(Serve)
+fn roll_call(mut req: http.Request) -> http.Response needs { Web, Workers } { provide { RollViews, Roll.App } { http.App.handle(mut req) } }
+
+fn roll_settings() -> Settings { Settings { apps: [djugular.auth.app()], urls: Roll.urls(), secret_key: "x", debug: true } }
+const L: str = "Host: localhost\r\n"
+
+/// How many of `times` visits, from each of `people` tasks, don't get `expected`.
+fn wrong_answers(people: u64, times: u64, target: str, expected: str) -> u64 needs { Website, Workers } {
+    let wrong: u64 = 0
+    scope {
+        let all: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..people { all.push_linear(fork { visits(times, target, expected) }) }
+        for t in move all { wrong += std.tasks.Task.join_ok(move t) }
+    }
+    wrong
+}
+fn visits(times: u64, target: str, expected: str) -> u64 needs { Website } {
+    let wrong: u64 = 0
+    for _ in 0..times { if body_of(whole_answer(.Get, target, L, "")) != expected { wrong += 1 } }
+    wrong
+}
+
+test "a view does two things at once, and an error in one is the view's" {
+    provide { Host, Workers, hemorm.Memory, Config(roll_settings()), templatelet.Memory([]), roll_call.Server } {
+        assert whole_answer(.Get, "/", L, "").status == 500
+        djugular.testing.create_tables()?
+        let _ = djugular.auth.create_user("robin", "r@example.com", "correct horse")?
+        assert body_of(whole_answer(.Get, "/", L, "")) == "1 1 /"
+    }
+}
+
+test "several visitors at once, with templates that ask the database" {
+    provide { Host, Workers, sql.sqlite.Memory, hemorm.Sql, Config(roll_settings()), templatelet.Memory([("roll.html", "{{ head_count() }} at {{ title }}")]), head_count.Function, roll_call.Server } {
+        djugular.testing.create_tables()?
+        let _ = djugular.auth.create_user("robin", "r@example.com", "correct horse")?
+        assert wrong_answers(8, 20, "/page/", "1 at Roll call") == 0
+        assert wrong_answers(8, 20, "/", "1 1 /") == 0
+    }
+}
+
+test "several visitors at once, on PostgreSQL" {
+    provide { std.sys.Host, Workers } {
+        let url = std.sys.Env.var("HEMORM_TEST_POSTGRES") ?? ""
+        if url.is_empty() { return }
+        // Another test empties the database, so this one has a corner of its own.
+        provide { hemorm.Postgres(url) } { for sql in ["DROP SCHEMA IF EXISTS crowd CASCADE", "CREATE SCHEMA crowd"] { let _ = hemorm.execute(sql, [])? } }
+        provide { hemorm.Postgres("$url?options=-c%20search_path%3Dcrowd"), Config(roll_settings()), templatelet.Memory([]), NoShared, roll_call.Server } {
+            djugular.testing.create_tables()?
+            let _ = djugular.auth.create_user("robin", "r@example.com", "correct horse")?
+            // More of them than there are connections.
+            assert wrong_answers(16, 20, "/", "1 1 /") == 0
+        }
+    }
+}
+
+/// What `people` get when they all ask a real server for `target` together: how many of each status.
+fn crowd(people: u64, target: str, workers: u64, room: u64) -> Vec<u16> needs { Host, Workers, Website } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Usr2])?
+    defer { let _: Option<()> = try signals.close() }
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 0 })?
+    defer handle.release()
+    let port = handle.port()
+    scope {
+        let asking = fork { ask_together(people, port, target, handle) }
+        let served: Option<()> = provide { Serving } { try serve_on(move server, signals, workers, room) }
+        let got = std.tasks.Task.join_ok(move asking)
+        if served is .Some(_) { got } else { [] }
+    }
+}
+/// Stops the server when everybody has an answer.
+fn ask_together(people: u64, port: u16, target: str, handle: http.ServerHandle) -> Vec<u16> needs { std.sys.Net, std.tasks.Tasks } {
+    let got: Vec<u16> = []
+    scope {
+        let all: Vec<std.tasks.Task<u16, std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..people { all.push_linear(fork { status_from(port, target) }) }
+        for t in move all { got.push(std.tasks.Task.join_ok(move t)) }
+    }
+    handle.shutdown()
+    got
+}
+/// The status of a whole answer, or 0 if some of it is missing.
+fn status_from(port: u16, target: str) -> u16 needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None) ?? return 0
+    let _: Option<()> = try std.sys.Net.send(fd, std.bytes.of_str("GET $target HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+    while (std.sys.Net.recv(fd, mut got) ?? 0) > 0 {}
+    std.sys.Net.close_quiet(move fd)
+    let text = std.text.from_utf8_lossy(got.view_of().to_vec())
+    let start = text.find("\r\n\r\n") ?? return 0
+    let length = between(std.text.lower(text[0..start + 2]), "content-length: ", "\r\n")
+    if length != "${text.len() - start - 4}" { return 0 }
+    let status: Option<u64> = try std.num.parse_u64(text[9..12])
+    (status ?? 0).to_u16()
+}
+fn count_of(all: [u16], status: u16) -> u64 {
+    let n: u64 = 0
+    for s in all { if s == status { n += 1 } }
+    n
+}
+
+test "a server answers everybody, and refuses whoever doesn't fit" {
+    provide { Host, Workers, sql.sqlite.Memory, hemorm.Sql, Config(roll_settings()), templatelet.Memory([]), roll_call.Server } {
+        djugular.testing.create_tables()?
+        // Every worker is busy with a view that starts tasks of its own.
+        assert count_of(crowd(40, "/", 4, 128)?, 200) == 40
+        // Blood's own limit for a worker's answer is 16 MiB.
+        assert count_of(crowd(2, "/long/", 2, 8)?, 200) == 2
+        let full = crowd(12, "/slow/", 2, 2)?
+        assert count_of(full, 200) >= 4
+        assert count_of(full, 503) >= 1
+        assert count_of(full, 200) + count_of(full, 503) == 12
+    }
+}

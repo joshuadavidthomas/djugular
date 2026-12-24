@@ -50,8 +50,7 @@ The cost is that a template written for Django has to be changed, and that [most
 - **Values.** Built: a value type (null, bool, number, text, safe text, date, list, map) that every context is turned into, with a derive that converts a struct. Blood can't [look up a field by name](../blood.md#what-works-differently-from-python) while running. `std.json.Value` has a similar shape.
 - **Macros aren't values that hold code.** A template's value can only hold data, so a macro is a number that the running render looks up.
 - **Keeping parsed templates** takes a `Mutex` around a list of shared ones, because [a layer can't change its own values](../blood.md#what-works-differently-from-python).
-- **Filters, functions and tests** are function pointers in a library. A list of those [can't be copied](../raw/2026-12-23-templatelet-first-slice.md#blood), so a template keeps their names and the `Templates` service runs them. In 0.0.19 a pointer's type can't say that it fails (*tested*), so none of them can.
-- **`test` and `is` are keywords in Blood,** which is why the call is `add_test`.
+- **Filters, functions and tests are layers.** `@derive(templatelet.Filter)` on `scream` makes `scream.Filter`, which answers for its own name and passes on the rest. They were function pointers in a library, but [tasks can't share one](../blood.md#what-works-differently-from-python), so a site couldn't answer several requests at once. As layers they can use the database too.
 - **Python's own formatting** is written by hand: how lists, maps and floats print, and the `format` filter.
 
 ## In Django
@@ -69,6 +68,5 @@ The template engine is 6,853 lines, 28 built-in tags and 57 built-in filters ([l
 - **`None` in the page:** a missing `Option` prints `None`, as in Jinja and Django. Print nothing instead?
 - **Time zones:** dates are in UTC, and Django shows them in the site's zone. Blood's `Timestamp` has none.
 - **When templates compile:** they're read from disk while running, as in Django. Also build them into the program?
-- **Functions that need a service:** a custom function is a function pointer, so it [can't use the database](../blood.md#what-works-differently-from-python). Is passing the value in from the view enough? `url` and `static` need the settings, so djugular [wraps the project's templates](../../src/djugular/response.blood) in a layer that has them.
 - **Extending the template you replace:** in Django, a project's `admin/base_site.html` can [extend the `admin/base_site.html` it replaces](https://docs.djangoproject.com/en/6.1/howto/overriding-templates/#extending-an-overridden-template), to change one block. templatelet finds one template per name, so it can't. People do this to the admin, so [morgue](morgue.md) needs it. Proposed: let a loader look past the templates already in use.
 - **An unloaded relation:** the docs say using one is an error, and the value type has no way to say "not loaded" yet. It's needed when hemorm is built.

@@ -16,7 +16,7 @@ It's built after the first version, but its docs are written now, in full. When 
 
 An agent's proposals:
 
-- **`ModelAdmin` is data, not a class.** Nothing can store a function that uses the database, so there's no `save_model` or `get_queryset` to override. [A rule around the database](hemorm.md#what-replaces-inheritance) does what they're mostly for. An action is a change to the ticked rows, `[i.status.set(.Explained)]`, and a column of your own is a plain function of the row. Anything more is a view of your own that the admin links to.
+- **`ModelAdmin` is data, not a class.** Nothing can store a function that uses the database, so there's no `save_model` or `get_queryset` to override. [A rule around the database](hemorm.md#what-replaces-inheritance) does what they're mostly for. An action is a change to the ticked rows, `[i.status.set(.Explained)]`, and a column of your own names a template filter that's given the row. Anything more is a view of your own that the admin links to.
 - **`added_by`** covers the commonest reason to override `save_model`: filling in the logged-in user.
 
 ## What it asks of the other parts

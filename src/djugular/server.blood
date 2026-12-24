@@ -1,0 +1,191 @@
+namespace djugular
+
+// Blood's server reads the network on one task, and answers there too unless it's given somewhere else to do it.
+// Its own pool of workers can't use a database, so this is ours: each request goes to one of several tasks, which
+// share the site that `main` made.
+
+/// How many requests can wait for a worker. After that, visitors get a 503 at once.
+priv const WAITING: u64 = 128
+
+/// Blood drops a bigger answer without a word, and its own limit is 16 MiB. The answer is in memory by then anyway.
+priv const BIGGEST_ANSWER: u64 = 2_000_000_000
+
+priv linear struct Work { job: http.OffloadJob<http.Outcome>, req: http.Request }
+
+priv struct LaneState {
+    closed: bool
+    server: Option<u64>
+    done: Option<http.OffloadQueue<http.Outcome>>
+}
+priv struct LaneInner { room: u64, waiting: std.sync.Channel<Work>, state: std.sync.Mutex<LaneState> }
+
+/// Where the server leaves requests, and where workers leave answers.
+struct Lane { priv inner: std.sync.Shared<LaneInner> }
+
+fn Lane.new(room: u64) -> Lane {
+    Lane { inner: std.sync.Shared.new(LaneInner {
+        room
+        waiting: std.sync.Channel.new<Work>(room)
+        state: std.sync.Mutex.new(LaneState { closed: false, server: .None, done: .None })
+    }) }
+}
+fn Lane.share(l: Lane) -> Lane { Lane { inner: std.sync.Shared.share(l.inner) } }
+
+priv fn drop_answers(move queue: Option<http.OffloadQueue<http.Outcome>>) {
+    match move queue {
+        .Some(q) => q.close_drain(|move _r: http.OffloadResult<http.Outcome>| { () })
+        .None => ()
+    }
+}
+priv fn cancel_all(move all: Vec<Work>) { for w in move all { let Work { job, .. } = move w; job.cancel() } }
+priv fn take_waiting(waiting: std.sync.Channel<Work>) -> Vec<Work> from {} {
+    let out: Vec<Work> = Vec.new_linear()
+    loop { match waiting.try_recv() { .Ok(w) => out.push_linear(move w), .Err(_) => break } }
+    move out
+}
+
+/// No more requests. Workers finish what they have, and leave.
+fn Lane.close(l: Lane) { std.sync.Shared.with(l.inner) { inner => stop(inner, .None) } }
+
+/// Cancels what's waiting, and closes the lane unless only one server is leaving it.
+priv fn stop(inner: LaneInner, server: Option<u64>) {
+    let (done, left) = std.sync.Mutex.with<LaneState, (Option<http.OffloadQueue<http.Outcome>>, Vec<Work>)>(inner.state) { mut st =>
+        if server.is_some() && st.server != server { return (Option<http.OffloadQueue<http.Outcome>>.None, Vec.new_linear<Work>()) }
+        if server is .None { st.closed = true; inner.waiting.close() }
+        st.server = .None
+        (std.mem.replace<Option<http.OffloadQueue<http.Outcome>>>(mut st.done, .None), take_waiting(inner.waiting))
+    }
+    cancel_all(move left)
+    drop_answers(move done)
+}
+fn Lane.release(move l: Lane) {
+    let Lane { inner } = move l
+    std.sync.Shared.release_with(move inner, |move last: LaneInner| {
+        let LaneInner { waiting, state, .. } = move last
+        let LaneState { done, .. } = move std.sync.Mutex.into_inner(move state)
+        drop_answers(move done)
+        waiting.close_drain(|move w: Work| { let Work { job, .. } = move w; job.cancel() })
+    })
+}
+
+priv layer Handing(lane: Lane): http.WorkerLane {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { std.sync.Shared.with(lane.inner) { inner => closed(inner) } }
+    fn max_response_bytes() -> u64 { BIGGEST_ANSWER }
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        let given: Option<http.OffloadWake> = .Some(move wake)
+        let ok = std.sync.Shared.with<LaneInner, bool>(lane.inner) { inner => claim(inner, reactor_id, mut given) }
+        match move given { .Some(w) => w.release(), .None => () }
+        ok
+    }
+    fn release_reactor(reactor_id: u64) { std.sync.Shared.with(lane.inner) { inner => stop(inner, .Some(reactor_id)) } }
+    fn try_submit(reactor_id: u64, conn: http.ConnId, _meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        let head = req.head
+        let given: Option<http.Request> = .Some(move req)
+        let full = std.sync.Shared.with<LaneInner, Option<http.Overloaded>>(lane.inner) { inner => hand_over(inner, reactor_id, conn, mut given) }
+        let .Some(busy) = full else { return Result.Ok(()) }
+        let back = match move given { .Some(r) => move r, .None => http.Request { head, body_span: std.bytes.Span { off: 0, len: 0 }, rx: std.bytes.Bytes.new() } }
+        Result.Err((busy, move back))
+    }
+    fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 { std.sync.Shared.with(lane.inner) { inner => collect(inner, reactor_id, mut out) } }
+    fn in_flight() -> u64 { std.sync.Shared.with(lane.inner) { inner => in_hand(inner) } }
+}
+
+priv fn closed(inner: LaneInner) -> bool { std.sync.Mutex.with(inner.state) { mut st => st.closed } }
+priv fn in_hand(inner: LaneInner) -> u64 { std.sync.Mutex.with<LaneState, u64>(inner.state) { mut st => match st.done { .Some(q) => q.in_flight(), .None => 0 } } }
+priv fn collect(inner: LaneInner, id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+    std.sync.Mutex.with<LaneState, u64>(inner.state) { mut st =>
+        if st.server != .Some(id) { return 0 }
+        match st.done { .Some(q) => q.drain_into(mut out), .None => 0 }
+    }
+}
+
+/// Only one server can use a lane at a time.
+priv fn claim(inner: LaneInner, id: u64, mut given: Option<http.OffloadWake>) -> bool {
+    let (ok, old) = std.sync.Mutex.with<LaneState, (bool, Option<http.OffloadQueue<http.Outcome>>)>(inner.state) { mut st =>
+        if st.closed { return (false, .None) }
+        if st.server is .Some(now) { return (now == id, .None) }
+        let .Some(wake) = std.mem.replace<Option<http.OffloadWake>>(mut given, .None) else { return (false, .None) }
+        let new = http.OffloadQueue.with_wake<http.Outcome>(http.OffloadOptions { max_in_flight: inner.room }, move wake)
+        st.server = .Some(id)
+        (true, std.mem.replace<Option<http.OffloadQueue<http.Outcome>>>(mut st.done, .Some(move new)))
+    }
+    drop_answers(move old)
+    ok
+}
+
+/// Leaves a request for the workers. If there's no room, it stays in `given`.
+priv fn hand_over(inner: LaneInner, id: u64, conn: http.ConnId, mut given: Option<http.Request>) -> Option<http.Overloaded> {
+    let busy = http.Overloaded { in_flight: inner.room, max_in_flight: inner.room, retry_after_secs: .Some(1) }
+    let got = std.sync.Mutex.with<LaneState, Option<http.OffloadJob<http.Outcome>>>(inner.state) { mut st =>
+        if st.closed || st.server != .Some(id) { return .None }
+        match st.done { .Some(q) => try { q.try_submit(conn)? }, .None => .None }
+    }
+    let .Some(job) = move got else { return .Some(busy) }
+    let .Some(req) = std.mem.replace<Option<http.Request>>(mut given, .None) else { job.cancel(); return .Some(busy) }
+    match inner.waiting.try_send(Work { job, req }) {
+        .Ok(_) => .None
+        .Err(e) => {
+            let back = match move e { .Full { item } => move item, .Closed { item } => move item }
+            let Work { job, req } = move back
+            given = .Some(move req)
+            job.cancel()
+            .Some(busy)
+        }
+    }
+}
+
+/// Sends every request to a worker, which finds the view. So a page that isn't there doesn't hold up the network either.
+priv layer AllOfThem: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let id: u32 = 0
+        for method in [http.Method.Get, .Head, .Post, .Put, .Delete, .Patch, .Options, .Connect, .Trace, .Query] {
+            for path in ["/", "/*rest"] { b.add(method, path, id, http.RoutePolicy { body_plan: .Worker {} })?; id += 1 }
+        }
+    }
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(http.Response.status(503)) }
+}
+
+priv fn next_one(waiting: std.sync.Channel<Work>) -> Option<Work> from {} { try { Option.Some(waiting.recv()?) } catch { std.sync.ChannelClosed { .. } => Option.None } }
+
+/// Answers requests until the lane closes.
+priv fn work(lane: Lane, router: std.sync.Shared<http.Router>) needs { http.App } {
+    loop {
+        let next = std.sync.Shared.with<LaneInner, Option<Work>>(lane.inner) { inner => next_one(inner.waiting) }
+        let .Some(w) = move next else { break }
+        let Work { job, req } = move w
+        let answer = std.sync.Shared.with(router) { r => http.dispatch(r, mut req) }
+        // Whoever asked may have left.
+        let _ = job.complete(http.Outcome.Reply(move answer))
+    }
+}
+
+/// Serves the site until the program is asked to stop. Then it finishes what it has.
+priv fn serve_with_workers(addr: u32, port: u16, workers: u64) needs { http.App, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { let _: Option<()> = try signals.close() }
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port })?
+    defer handle.release()
+    serve_on(move server, signals, workers, WAITING)?
+}
+
+/// `room` is how many requests can wait for a worker.
+priv fn serve_on(move server: http.BoundServer, signals: std.sys.SignalWatcher, workers: u64, room: u64) needs { http.App, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    let router = std.sync.Shared.new(try { http.compile_app()? } catch { e => { server.close(); fail e } })
+    defer std.sync.Shared.release(move router)
+    let lane = Lane.new(workers + room)
+    defer lane.release()
+    let failed: Option<std.sys.IoKind> = .None
+    let clash: Option<http.RouteConflict> = .None
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..workers { all.push_linear(fork { work(lane, router) }) }
+        provide { Handing(lane), AllOfThem, http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+            try { server.run_on_signals(signals)? } catch { std.sys.IoError { kind, .. } => failed = .Some(kind), e => clash = .Some(e) }
+        }
+        lane.close()
+        for t in move all { std.tasks.Task.join_ok(move t) }
+    }
+    if failed is .Some(kind) { fail std.sys.io(kind, "serve") }
+    if move clash is .Some(e) { fail e }
+}
