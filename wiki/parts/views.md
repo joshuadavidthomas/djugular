@@ -30,6 +30,7 @@ Step 5 of [the roadmap](../roadmap.md#now-the-reviews-seven-steps). Blood's serv
 - **Neon's way,** [which it built and measured](../raw/2026-12-23-database-check-neon.md): write Blood's `http.WorkerLane` ourselves, with workers started inside the open database. On SQLite it answered 22,888 reads a second, or 9,804 reads and 5,213 writes together, and lost nothing. When it's full, a visitor gets a 503 at once. When it stops, it finishes what it's doing.
 - **What doesn't work:** passing each request to a second set of tasks and waiting for the answer, as an agent first did. It can hang on the way out, and a visitor who gives up doesn't stop the write, so trying again can save it twice ([Astra](../raw/2026-12-23-database-check-astra.md#sqlite-and-workers)).
 - **Still true either way:** a view that never ends keeps its worker, and a trap in one request stops the whole server.
+- **To fix first:** Blood won't let several tasks use one `djugular.Config`, because of what's in the settings. The compiler says so. Either the settings change, or each worker gets its own.
 - **Not tried:** pages that stream, PostgreSQL under load, and a long run.
 
 ## Direction
