@@ -8,7 +8,7 @@ If you've read Adam Hill's [guide to SQLite with Django](https://dev.to/adamghil
 
 - **Your site runs on more than one computer.** They can't share the file.
 - **Many people save things at the same moment.** SQLite writes for one of them at a time. Reading doesn't wait.
-- **You can't lose the last few writes if the power goes out.** The file will be fine, but they might not be in it.
+- **You can't lose the last few writes if the power goes out.** The file will be fine, but they might not be in it, or in [the backup](backups.md).
 
 ## Set it up
 
@@ -63,18 +63,7 @@ So keep anything slow out of the block, such as hashing a password or asking ano
 
 ## Back it up
 
-[Litestream](https://litestream.io) copies every change to S3, or somewhere like it, moments after it happens. Start your site this way:
-
-```sh
-litestream restore -if-db-not-exists -if-replica-exists -o camp.db s3://redwater/camp.db
-./camp-site migrate
-litestream replicate -exec "./camp-site runserver 8000" camp.db s3://redwater/camp.db
-```
-
-The first line fetches the newest copy on a computer that doesn't have the file yet, and does nothing on one that does. The last starts your site, and copies until it stops.
-
-> [!CAUTION]
-> Blood's SQLite is new, and so is using Litestream with it. It's been tried with Litestream 0.5.21, copying to a folder on the same computer and back. Restore a copy of yours, and look at it, before you need to.
+[`djugular.Backups`](backups.md) copies every change to S3, or somewhere like it, and fetches the newest copy on a computer that doesn't have the file.
 
 ## Use a file from somewhere else
 

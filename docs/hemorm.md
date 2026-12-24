@@ -475,7 +475,7 @@ Any function that queries says `needs { hemorm.Db }`. Provide it once, in `main`
 | PostgreSQL | `hemorm.Postgres("postgres://camp@localhost/camp")` |
 | An empty database in memory, for tests | `hemorm.Memory` |
 
-**SQLite** is opened when your program starts, and created if it isn't there. Blood's own `sql` package does that, and `hemorm.Sql` goes on top. [SQLite in production](sqlite.md) has the options, and how to back it up.
+**SQLite** is opened when your program starts, and created if it isn't there. Blood's own `sql` package does that, and `hemorm.Sql` goes on top. [SQLite in production](sqlite.md) has the options, and [backups](backups.md) are built in.
 
 **PostgreSQL** is connected to the first time something asks for a row. hemorm keeps up to 10 connections and shares them out.
 

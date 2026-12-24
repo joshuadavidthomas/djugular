@@ -1,0 +1,132 @@
+# Backups
+
+> [!WARNING]
+> Backups aren't built yet. This page describes the plan. Until then, [Litestream](#use-litestream-instead) does the same job.
+
+djugular copies your SQLite database somewhere else, about a second after anything changes. If the computer ends up at the bottom of the lake, start your site on another one, and it fetches the copy before it opens.
+
+This is for [SQLite](sqlite.md). Whoever runs your PostgreSQL server should have backups of their own.
+
+## Turn them on
+
+Say where the copies go, with a [bucket](files.md#keep-them-in-the-cloud) that has nothing else in it. Then provide `djugular.Backups` before the database:
+
+```blood
+fn boathouse() -> djugular.files.Bucket needs { djugular.Host } fails { djugular.Error } {
+    djugular.files.Bucket {
+        name: "redwater-backups"
+        location: "us-east-1"
+        key: djugular.env("S3_KEY")?
+        secret: djugular.env("S3_SECRET")?
+        private: true
+    }
+}
+
+pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
+    let settings = settings()
+    let place: djugular.Place = if settings.debug { .Nowhere } else { .S3(boathouse()?) }
+    provide {
+        djugular.Config(settings)
+        djugular.Workers
+        djugular.Backups("camp.db", to: place)
+        sql.sqlite.Open("camp.db", readers: 4)
+        hemorm.Sql
+        templatelet.Dir("templates")
+        visitors.Server
+    } {
+        djugular.manage()?
+    }
+}
+```
+
+| `to` | Where the copies go |
+|---|---|
+| `.S3(..)` | Amazon S3, or anything that speaks it, such as Cloudflare R2 |
+| `.Folder("/mnt/spare/camp")` | A folder. If it's on the same disk as the database, they'll drown together |
+| `.Nowhere` | No copies, and nothing is fetched |
+
+`runserver` does the copying while it serves your site. It starts with a full copy, then sends only what changed. When you stop it, it copies the last of it before it leaves.
+
+> [!CAUTION]
+> Only one site can use a place. Your own computer has the same `main` as the server, so give it `.Nowhere`, as above, or your test campers end up in the real camp's backups.
+
+## What it keeps
+
+Seven days, unless you say: `djugular.Backups("camp.db", to: place, keep_days: 30)`. The further back you go, the bigger the steps:
+
+| How long ago | You can go back to |
+|---|---|
+| The last hour | Any second |
+| The last day | Any half minute |
+| Before that | Any five minutes |
+
+There's a new full copy every day.
+
+> [!NOTE]
+> A row you delete stays in the backups until they're too old to keep. If somebody asks you to forget them, that's when you really have. The copies also hold everything else in the database, such as sessions and hashed passwords, so keep the bucket private.
+
+## See what you have
+
+```sh
+./camp-site backups
+```
+
+```text
+camp.db is copied to the bucket redwater-backups.
+
+Newest: 2026-12-24 21:40:07, 2 seconds ago
+Oldest: 2026-12-17 21:35:00
+Full copies: 8
+```
+
+## Get it back
+
+**On a new computer,** start your site as usual. If `camp.db` isn't there, `djugular.Backups` fetches the newest copy, whichever command you run first. If there's no copy either, this is a new camp, and it starts with an empty database.
+
+**After a mistake,** such as deleting the whole cabin, go back to just before it:
+
+```sh
+./camp-site restore before.db --at "2026-12-24 21:39"
+```
+
+The time is in your `time_zone`. Leave out `--at` for the newest copy. `restore` never writes over a file, so you can look through `before.db` while the site runs.
+
+To use it as your database, stop the site first. Then move the old files out of the way, and put the new one in their place:
+
+```sh
+mkdir buried
+mv camp.db* buried/
+mv before.db camp.db
+```
+
+Start the site, and it copies this one from now on. The backups from before are still there, in case you need to go back further.
+
+> [!TIP]
+> Try it before you need it. A backup nobody has restored is only a rumor.
+
+## When something goes wrong
+
+| If | Then |
+|---|---|
+| The computer dies | The new one has everything up to about a second before |
+| The place can't be reached while your site runs | Your site carries on, and prints that it can't copy. It catches up when it can |
+| The place can't be reached, and there's no `camp.db` | Your program stops, instead of starting an empty camp on top of a real one |
+| Another site copies to the same place | The copying stops, and says so. Neither site's older copies are touched |
+
+## Use Litestream instead
+
+The copies are in [Litestream](https://litestream.io)'s format, LTX. Its own program can restore them without djugular:
+
+```sh
+litestream restore -o camp.db s3://redwater-backups/camp.db
+```
+
+It can make them too. Leave out `djugular.Backups`, and start your site this way:
+
+```sh
+litestream restore -if-db-not-exists -if-replica-exists -o camp.db s3://redwater-backups/camp.db
+./camp-site migrate
+litestream replicate -exec "./camp-site runserver 8000" camp.db s3://redwater-backups/camp.db
+```
+
+The first line fetches the newest copy on a computer that doesn't have the file yet, and does nothing on one that does. The last starts your site, and copies until it stops. Don't use both at once.
