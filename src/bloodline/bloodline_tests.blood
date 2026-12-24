@@ -218,6 +218,59 @@ test "a key that points nowhere stops a migration" {
     }
 }
 
+test "a key in another app that points nowhere stops a migration" {
+    provide { hemorm.Memory } {
+        let key: Kind = .ForeignKey { to: "camp.Lake", on_delete: .Cascade }
+        let apps: Vec<App> = [
+            camp_with([
+                step_of("camp", "0001_initial", [], [one_model("Lake"), .RunSql { sql: "INSERT INTO camp_lake (name) VALUES ('Heron')", reverse: .None }])
+                // Changing the column makes the table again, so deleting from it doesn't cascade.
+                step_of("camp", "0002_drain", [("camp", "0001_initial"), ("rental", "0001_initial")], [.AlterField { model: "Lake", field: Column { name: "name", kind: .Char { max_length: 40 } } }, .RunSql { sql: "DELETE FROM camp_lake", reverse: .None }])
+            ])
+            App { name: "rental", folder: "", installed: false, models: [], migrations: [
+                step_of("rental", "0001_initial", [("camp", "0001_initial")], [.CreateModel { name: "Boat", fields: [id(), Column { name: "lake", kind: key }] }, .RunSql { sql: "INSERT INTO rental_boat (lake_id) VALUES (1)", reverse: .None }])
+            ] }
+        ]
+        assert said("migrate", [], apps)?.contains("! camp.0002_drain failed, and nothing it did was kept: a row of rental_boat has a value in lake_id that isn't the id of any row in camp_lake")
+        assert ask("SELECT COUNT(*) FROM camp_lake")? == "1"
+    }
+}
+
+test "SQL is split where its statements end" {
+    let trigger = "CREATE TEMP TRIGGER t AFTER INSERT ON a BEGIN UPDATE a SET b = CASE WHEN c THEN 1 END; DELETE FROM a; end"
+    for (sql, parts) in [
+        ("SELECT 1; SELECT ';' ;; SELECT \";\"", ["SELECT 1", "SELECT ';'", "SELECT \";\""].to_vec())
+        ("SELECT 1 /* a; b */; -- c; d\nSELECT 2", ["SELECT 1 /* a; b */", "-- c; d\nSELECT 2"].to_vec())
+        ("$trigger; SELECT 1", [trigger, "SELECT 1"].to_vec())
+        ("CREATE TRIGGER t BEFORE UPDATE ON a FOR EACH ROW EXECUTE FUNCTION f(); SELECT 1", ["CREATE TRIGGER t BEFORE UPDATE ON a FOR EACH ROW EXECUTE FUNCTION f()", "SELECT 1"].to_vec())
+        ("CREATE FUNCTION f() RETURNS int AS $$$$ BEGIN; END; $$$$ LANGUAGE plpgsql; SELECT 1", ["CREATE FUNCTION f() RETURNS int AS $$$$ BEGIN; END; $$$$ LANGUAGE plpgsql", "SELECT 1"].to_vec())
+        ("SELECT 'é; /*", ["SELECT 'é; /*"].to_vec())
+        ("/* ", ["/*"].to_vec())
+    ] { assert std.text.join(statements(sql), "|") == std.text.join(parts, "|") }
+}
+
+test "a migration can't end its own transaction" {
+    for bad in ["COMMIT", "commit;", "END TRANSACTION", "ROLLBACK TO x", "begin immediate", "SAVEPOINT x", "RELEASE x", "/* hush */ -- shh\n COMMIT", "ABORT/* now */", "START TRANSACTION"] {
+        provide { hemorm.Memory } {
+            let apps: Vec<App> = [camp_with([
+                step_of("camp", "0001_initial", [], [one_model("Cabin")])
+                step_of("camp", "0002_bad", [("camp", "0001_initial")], [.RunSql { sql: "INSERT INTO camp_cabin (name) VALUES ('Heron'); $bad; INSERT INTO nowhere VALUES (1)", reverse: .None }])
+            ])]
+            // It's found before anything runs.
+            let word = std.text.upper(bad.replace("/* hush */ -- shh\n ", "").replace("/", " ").split(" ")[0].replace(";", ""))
+            let got = said("migrate", [], apps)?
+            assert got == "! camp.0002_bad has a `$word` in a `RunSql`. All of a migration is saved, or none of it, so it can't have a transaction of its own. Nothing was changed"
+        }
+    }
+    provide { hemorm.Memory } {
+        // The words are fine anywhere else, such as in a trigger.
+        let trigger = "CREATE TRIGGER t AFTER INSERT ON camp_cabin BEGIN UPDATE camp_cabin SET name = CASE WHEN id = 9 THEN 'COMMIT; END' ELSE name END; SELECT 1; END"
+        let apps: Vec<App> = [camp_with([step_of("camp", "0001_initial", [], [one_model("Cabin"), .RunSql { sql: trigger, reverse: .Some("DROP TRIGGER t") }, .RunSql { sql: "INSERT INTO camp_cabin (name) VALUES ('commit;'); UPDATE camp_cabin SET name = CASE WHEN id = 1 THEN 'x' END", reverse: .Some("ROLLBACK") }])])]
+        assert said("migrate", [], apps)? == "Applying camp.0001_initial\nDone."
+        assert said("migrate", ["camp", "zero"], apps)?.contains("has a `ROLLBACK` in a `RunSql`")
+    }
+}
+
 test "deleting rows in a migration takes the ones that point at them" {
     provide { hemorm.Memory } {
         let key: Kind = .ForeignKey { to: "camp.Lake", on_delete: .Cascade }

@@ -174,7 +174,8 @@ priv fn migrate(args: Vec<str>, apps: Vec<App>) needs { hemorm.Db, std.sys.Stdio
     down.reverse()
     // Look at all of it before changing any of it.
     let ready = done.clone()
-    for i in down { ready[i] = false; let _ = back_steps(g, ready, i)? }
+    for i in down { ready[i] = false; check_sql(g.all[i], back_steps(g, ready, i)?)? }
+    for i in up { check_sql(g.all[i], g.all[i].operations)? }
 
     let fake = o.has("--fake")
     if o.has("--plan") {
@@ -185,6 +186,15 @@ priv fn migrate(args: Vec<str>, apps: Vec<App>) needs { hemorm.Db, std.sys.Stdio
     for i in down { say("Undoing ${g.all[i].title()}"); backward(g, mut done, i, fake)? }
     for i in up { say("Applying ${g.all[i].title()}"); forward(g, mut done, i, fake)? }
     say(if fake { "Done, without touching any tables." } else { "Done." })
+}
+
+/// Half of a migration would stay if its SQL could end the transaction.
+priv fn check_sql(m: Migration, steps: Vec<Operation>) fails { Error } {
+    for op in steps {
+        if op is .RunSql { sql, .. } {
+            if transaction_word(sql) is .Some(word) { fail stop("${m.title()} has a `$word` in a `RunSql`. All of a migration is saved, or none of it, so it can't have a transaction of its own. Nothing was changed") }
+        }
+    }
 }
 
 /// The models after the migrations that have run.
@@ -247,7 +257,7 @@ priv fn run(m: Migration, sql: Vec<str>, after: State, kind: hemorm.Dialect, app
     try {
         hemorm.atomic(|| {
             for s in sql { let _ = hemorm.execute(s, [])? }
-            if kind == .Sqlite && !sql.is_empty() { check_keys(after, m.app)? }
+            if kind == .Sqlite && !sql.is_empty() { check_keys(after)? }
             if applied { let _ = Applied.objects().create(Applied { app: m.app.clone(), name: m.name.clone() })? } else {
                 let _ = Applied.objects().filter { a => a.app.eq(m.app).and(a.name.eq(m.name)) }.delete()?
             }
@@ -258,11 +268,12 @@ priv fn run(m: Migration, sql: Vec<str>, after: State, kind: hemorm.Dialect, app
     }
 }
 
-/// With foreign keys off, SQLite doesn't mind one that points nowhere. We do.
-priv fn check_keys(after: State, app: str) needs { hemorm.Db } fails { hemorm.Error } {
+/// With foreign keys off, SQLite doesn't mind one that points nowhere. We do, and it could be in any app.
+priv fn check_keys(after: State) needs { hemorm.Db } fails { hemorm.Error } {
     let tables = try { after.tables()? } catch { Error.Stopped { message } => fail hemorm.Error.DatabaseError { message } }
+    let there = hemorm.table_names()?
     for t in tables {
-        if !t.key.starts_with("$app.") { continue }
+        if !there.contains(t.info.table) { continue }
         for f in t.info.fields {
             if f.kind != "key" { continue }
             let c = hemorm.quoted(f.column)

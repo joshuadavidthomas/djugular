@@ -136,7 +136,9 @@ pub fn m0003_reset_screams() -> bloodline.Migration {
 }
 ```
 
-Keep it in a migration of its own. SQLite can't change most things about a column, so bloodline makes the table again, and foreign keys are off while it does. Rows you delete in the same migration wouldn't take the ones that point at them. If that leaves a row pointing at nothing, the migration fails and nothing is kept.
+Keep it in a migration of its own. SQLite can't change most things about a column, so bloodline makes the table again, and foreign keys are off while it does. Rows you delete in the same migration wouldn't take the ones that point at them. If that leaves a row in any app pointing at nothing, the migration fails and nothing is kept.
+
+All of a migration is saved, or none of it, so it can't have a `BEGIN`, a `COMMIT` or a `ROLLBACK` of its own. `migrate` says so before it changes anything.
 
 There's no `RunPython`. A migration is plain data, and Blood data can't hold a function that uses the database.
 
