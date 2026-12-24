@@ -153,7 +153,7 @@ The name of the function, `camp`, is the name `url` uses.
 
 ## Split into pages
 
-`djugular.paginate(incidents, 20)?` reads `?page=` and fetches that page. In the template it works as Django's `page_obj` does: loop over it, and use `has_next`, `has_previous`, `number` and `paginator.num_pages`.
+`djugular.paginate(incidents, 20)?` reads `?page=` and fetches that page. In the template it works as Django's `page_obj` does: loop over it, and use `has_next`, `has_previous`, `number` and `paginator.num_pages`. If the query has a `limit`, the pages end there.
 
 ## Answer htmx
 

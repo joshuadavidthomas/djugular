@@ -177,6 +177,8 @@ let loudest = Incident.objects()
     .all()?
 ```
 
+`.slice(20, 30)` is Django's `[20:30]`. It works inside a `limit` that's already there, so a slice of the ten loudest is never the eleventh.
+
 Nothing runs until you ask for a result:
 
 | To get | Call |
@@ -366,7 +368,7 @@ As with middleware, the last one is the outermost, and you always write the pare
 
 ### Show people only what's theirs
 
-A layer that needs the request goes where you [mount the app](views.md#mount-an-app), in a `provide` inside the request's, [as here](morgue.md#limit-who-sees-which-rows). This one also refuses to add a row in somebody else's name:
+A layer that needs the request goes where you [mount the app](views.md#mount-an-app), in a `provide` inside the request's, [as here](morgue.md#limit-who-sees-which-rows). This one also refuses to put somebody else's name on a row, new or old:
 
 ```blood
 pub layer OwnSightings(): hemorm.Db needs { hemorm.Db, djugular.Request, djugular.Configuration } {
@@ -374,11 +376,8 @@ pub layer OwnSightings(): hemorm.Db needs { hemorm.Db, djugular.Request, djugula
         let user = djugular.auth.user()? ?? fail hemorm.Error.Refused { message: "Log in first." }
         if user.is_superuser { return hemorm.Db.run(query)? }
 
-        if query.is_for(Sighting.model()) && query.kind == .Insert {
-            let added: Vec<Sighting> = query.new_rows()?
-            for sighting in added {
-                if sighting.reporter.id != user.id { fail hemorm.Error.Refused { message: "That isn't your name." } }
-            }
+        for reporter in query.written(Sighting.fields().reporter)? {
+            if reporter != .Some(user.key()) { fail hemorm.Error.Refused { message: "That isn't your name." } }
         }
         let query = query.clone()
         query.only(Sighting.fields().reporter.eq(user.key()))
@@ -387,10 +386,12 @@ pub layer OwnSightings(): hemorm.Db needs { hemorm.Db, djugular.Request, djugula
 }
 ```
 
+`only` decides which rows a query can reach, and `written` says what it's about to put in them. A rule about who owns a row needs both: with `only` by itself, people could still add a sighting for somebody else, or give one of theirs away. `written` gives you each value that an insert or an update puts in a field, and `.None` for one that's left empty. For a query that doesn't touch the field, it gives you nothing. It fails for an [`add`](#change-many-rows), because only the database knows what that comes to.
+
 Around the admin, it's what `get_queryset` does in Django. `Refused` is a 403.
 
 > [!CAUTION]
-> `only` can't narrow an insert, because there's nothing there yet. Check the new rows yourself, as above. Nor does a layer see inside [SQL you write](#write-sql), or cover an app you mount without it.
+> A layer doesn't see inside [SQL you write](#write-sql), and doesn't cover an app you mount without it. Adding to a many-to-many field changes neither model, so a rule for one of them doesn't stop it.
 
 ### Do something after a save
 
@@ -426,7 +427,7 @@ A layer's own queries go to the layers inside it, so it never sets itself off.
 
 | Django | djugular |
 |---|---|
-| `pre_save`, or overriding `save()` | [`before_save`](#before-a-row-is-saved) for the row itself. In a layer, `query.new_rows()?` before you run the query |
+| `pre_save`, or overriding `save()` | [`before_save`](#before-a-row-is-saved) for the row itself. In a layer, `query.new_rows()?` or `query.written(field)?` before you run the query |
 | `post_save` with `created=True` | `answer.created()?` in a layer |
 | `post_save` | `answer.saved()?` in a layer |
 | `pre_delete`, `post_delete` | `hemorm.matching(query)?` in a layer, before you run the query. Keep the rows if you need them afterwards |

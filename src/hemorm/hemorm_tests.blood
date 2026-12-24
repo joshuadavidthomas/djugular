@@ -118,6 +118,10 @@ fn order_limit_and_offset() needs { Db } fails { Error } {
     assert by_title().last()? is .Some(i) && i.title == "lights"
     assert Weapon.objects().first()? is .None
     assert by_title().limit(2).count()? == 2
+    // A slice stays inside what's there already.
+    assert titles(by_title().slice(1, 3))? == "bell,lights" && titles(by_title().slice(1, 2))? == "bell"
+    assert titles(by_title().limit(2).slice(1, 99))? == "bell" && titles(by_title().offset(1).slice(1, 9))? == "lights"
+    assert titles(by_title().limit(2).slice(2, 4))? == "" && titles(by_title().slice(3, 1))? == "" && titles(by_title().slice(0, std.u64.MAX))? == "Blood,bell,lights"
     assert Incident.objects().count()? == 3
     assert Incident.objects().exists()?
     assert !Incident.objects().filter { i => i.screams.gt(99) }.exists()?
@@ -368,6 +372,7 @@ fn heard() needs { Db } fails { Error } {
         first.save()?
         let _ = Rumor.objects().bulk_create([Rumor { text: "c" }, Rumor { text: "d" }])?
         // The rows that `update` changes don't come back, and neither do the ones that go.
+        let _ = Rumor.objects().filter { r => r.id.eq(1) }.update { r => [r.weight.set(1.0)] }?
         let _ = Rumor.objects().filter { r => r.text.eq("c") }.update { r => [r.weight.set(1.0)] }?
         let _ = Rumor.objects().filter { r => r.text.eq("c") }.delete()?
         // What the layer refuses takes the row, and what the layer did, with it.
@@ -436,6 +441,43 @@ fn a_layer_reads_what_a_query_is_about_to_do() needs { Db } fails { Error } {
         assert Counselor.objects().filter { c => c.username.eq("casey") }.delete()? == 1
     }
 }
+/// Keeps everybody to incidents of their own, as in the docs.
+layer Own(id: i64): Db needs { Db } {
+    fn run(query: Query) -> Answer fails { Error } {
+        for reporter in query.written(Incident.fields().reporter)? {
+            if reporter != .Some(ForeignKey { id }) { fail Error.Refused { message: "that isn't your name" } }
+        }
+        for witness in query.written(Incident.fields().witness)? { if witness is .None && query.kind == .Update { fail Error.Refused { message: "somebody saw it" } } }
+        let _ = query.written(Incident.fields().screams)?
+        let query = query.clone()
+        query.only(Incident.fields().reporter.eq(ForeignKey { id }))
+        Db.run(query)?
+    }
+}
+
+fn as_robin(casey: Counselor, theirs: Incident) needs { Db } fails { Error } {
+    let mine = Incident.objects().filter { i => i.title.eq("bell") }.get()?
+    mine.witness = .Some(casey.key())
+    mine.save()?
+    mine.reporter = casey.key()
+    let saved = try { mine.save()?; "" } catch { Error.Refused { message } => message, _ => "other" }
+    let updated = try { let _ = Incident.objects().update { i => [i.reporter.set(casey.key())] }?; "" } catch { Error.Refused { message } => message, _ => "other" }
+    let made = try { let _ = Incident.objects().create(Incident { title: "x", reporter: casey.key() })?; "" } catch { Error.Refused { message } => message, _ => "other" }
+    let cleared = try { let _ = Incident.objects().update { i => [i.witness.clear()] }?; "" } catch { Error.Refused { message } => message, _ => "other" }
+    let added = try { let _ = Incident.objects().update { i => [i.screams.add(1)] }?; "" } catch { Error.DatabaseError { message } => message, _ => "other" }
+    same("$saved|$updated|$made|$cleared|$added", "that isn't your name|that isn't your name|that isn't your name|somebody saw it|`add` changes screams, and only the database knows what that comes to")
+    // What isn't theirs is out of reach.
+    assert Incident.objects().filter { i => i.id.eq(theirs.id) }.update { i => [i.title.set("mine now")] }? == 0
+}
+
+fn nobody_can_give_a_row_away() needs { Db } fails { Error } {
+    let (robin, casey) = camp()?
+    let theirs = Incident.objects().filter { i => i.title.eq("lights") }.get()?
+    let id = robin.id
+    provide { Own(id) } { as_robin(casey, theirs)? }
+    assert Incident.objects().filter { i => i.reporter.eq(robin.key()) }.count()? == 2 && Incident.objects().count()? == 3
+}
+test "nobody can give a row away" { provide { Memory } { nobody_can_give_a_row_away()? } }
 test "a layer reads what a query is about to do" { provide { Memory } { a_layer_reads_what_a_query_is_about_to_do()? } }
 
 fn sql_written_by_hand() needs { Db } fails { Error } {
@@ -507,6 +549,8 @@ test "PostgreSQL agrees" {
             fresh()?
             try { refused()? } catch { e => assert "refused: $e" == "" }
             fresh()?
+            try { nobody_can_give_a_row_away()? } catch { e => assert "nobody_can_give_a_row_away: $e" == "" }
+            fresh()?
             try { heard()? } catch { e => assert "heard: $e" == "" }
             fresh()?
             try { reaches()? } catch { e => assert "reaches: $e" == "" }
@@ -568,6 +612,13 @@ test "a row in a template prints as its display, and keeps its secrets" {
         let html = templatelet.render("a.html", TwoKeepers { a: Keeper { id: 3, name: "Alex" }, b: Keeper { id: 3, name: "Alexandra" } })?
         assert html == "Alex True False {\"id\": 3, \"name\": \"Alex\"}"
         assert templatelet.Context.to_value(Weapon { id: 4, name: "rope" }).to_text() == "Weapon 4"
+    }
+}
+
+test "a template knows a key's id, without a query" {
+    provide { templatelet.Memory([("a.html", "{{ reporter_id }} {{ witness_id }}")]) } {
+        assert templatelet.render("a.html", Incident { title: "x", reporter: ForeignKey { id: 3 }, witness: .Some(ForeignKey { id: 4 }) })? == "3 4"
+        assert templatelet.render("a.html", Incident { title: "x", reporter: ForeignKey { id: 3 } })? == "3 None"
     }
 }
 
