@@ -33,18 +33,16 @@ test "an incident needs a title" {
 
 ## Test the whole site
 
-`djugular.testing.client()` goes through your URLs and middleware, and keeps cookies between requests:
+`djugular.testing.client()` goes through everything a visitor does, `visitors` and the CSRF check included, and keeps cookies between requests:
 
 ```blood
 test "strangers are sent to log in" {
     provide {
         djugular.Host
         djugular.Config(settings())
-        djugular.Request.Current
         hemorm.Memory
         templatelet.Dir("templates")
-        Urls
-        Site.App
+        visitors.Server
     } {
         djugular.testing.create_tables()?
         let client = djugular.testing.client()

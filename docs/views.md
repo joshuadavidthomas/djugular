@@ -1,7 +1,7 @@
 # Views
 
 > [!WARNING]
-> Everything here works except uploads and Inertia.
+> Everything here works except uploads and Inertia. A view can't use `fork` yet.
 
 An app's URLs are a service that derives `djugular.Views`. Its views are a layer that does the work.
 
@@ -56,8 +56,6 @@ pub layer IncidentViews: Incidents needs { djugular.Web } {
 | `request.session["bag"]` | [`djugular.session.get("bag")?`](auth.md#sessions) |
 
 The ones that might not be there give you an `Option`.
-
-If a view uses `fork` to do two things at once, read what you need first. The new task has no request, so nobody is logged in there.
 
 ## Answer it
 
@@ -151,7 +149,27 @@ layer Urls: Site needs { djugular.Web } {
 }
 ```
 
-The name of the function, `camp`, is the name `url` uses. What you `provide` there is only for that app, such as [a rule about its rows](hemorm.md#show-people-only-whats-theirs).
+The name of the function, `camp`, is the name `url` uses. What you `provide` there is only for that app, such as [a rule about its rows](hemorm.md#show-people-only-whats-theirs). Code you write there runs around that app's views, and no others:
+
+```blood
+layer CounselorsOnly: Site needs { djugular.Web } {
+    fn camp(mut r: http.At<Incidents.Routes>) -> http.Response {
+        if djugular.auth.turned_away() is .Some(answer) { return answer }
+        provide { IncidentViews } { Incidents.handle(mut r) }
+    }
+}
+```
+
+Then write the function that answers your visitors. This one only passes them on to your URLs:
+
+```blood
+@derive(djugular.Serve)
+fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    provide { Urls, Site.App } { http.App.handle(mut req) }
+}
+```
+
+`Site.urls()` goes in your [settings](project.md#settings), and `visitors.Server` in [`main`](project.md). Code that should run around every view goes in `visitors`: see [middleware](middleware.md).
 
 ## Split into pages
 

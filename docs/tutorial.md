@@ -305,13 +305,24 @@ pub fn all() -> Vec<bloodline.Migration> { [] }
 
 `Urls` is your root `urls.py`. Each function puts one app's views at its address.
 
+Every request goes through one function, which passes it on to those URLs:
+
+```blood
+@derive(djugular.Serve)
+fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    provide { Urls, Site.App } { http.App.handle(mut req) }
+}
+```
+
+It does the job of Django's `MIDDLEWARE`, so what should happen on every page [goes here](middleware.md).
+
 Then the settings, and `main`:
 
 ```blood
 pub fn settings(secret_key: str) -> djugular.Settings {
     djugular.Settings {
         apps: [djugular.auth.app(), djugular.morgue.app(), app()]
-        urls: Site.contract()
+        urls: Site.urls()
         secret_key: secret_key.clone()
         debug: true
     }
@@ -321,19 +332,17 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     let secret_key = djugular.env("SECRET_KEY")?
     provide {
         djugular.Config(settings(secret_key))
-        djugular.Request.Current
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
-        Urls
-        Site.App
+        visitors.Server
     } {
         djugular.manage()?
     }
 }
 ```
 
-`djugular.Request.Current` is the request that's being answered. The two lines after it open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it. More in [project](project.md).
+The two lines after the settings open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it. `visitors.Server` is the whole site, made from `visitors`. More in [project](project.md).
 
 ## Run it
 
@@ -358,11 +367,9 @@ test "an incident needs a title" {
     provide {
         djugular.Host
         djugular.Config(settings("test"))
-        djugular.Request.Current
         hemorm.Memory
         templatelet.Dir("templates")
-        Urls
-        Site.App
+        visitors.Server
     } {
         djugular.testing.create_tables()?
         let robin = djugular.auth.create_user("robin", "robin@example.com", "correct horse")?

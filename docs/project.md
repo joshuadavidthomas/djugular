@@ -17,18 +17,16 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, hemorm.Error } {
     let env: Env = djugular.read_env()?
     let settings = djugular.Settings {
         apps: [djugular.auth.app(), djugular.morgue.app(), app()]
-        urls: Site.contract()
+        urls: Site.urls()
         secret_key: env.secret_key.clone()
         debug: env.debug
         allowed_hosts: ["example.com"]
     }
     provide {
         djugular.Config(settings)
-        djugular.Request.Current
         hemorm.Postgres(env.database_url)
         templatelet.Dir("templates")
-        Urls
-        Site.App
+        visitors.Server
     } {
         djugular.manage()?
     }
@@ -37,7 +35,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, hemorm.Error } {
 
 `djugular.Host` is the computer it runs on: files, the network, the clock and random numbers.
 
-`djugular.Request.Current` is the request that's being answered. Your views, middleware and database rules can all use it. Without that line the program doesn't compile.
+`visitors.Server` is your site. It comes from [`visitors`](views.md#mount-an-app), the function that answers everybody who comes to it. If you leave it out, the program doesn't compile.
 
 ## Settings from the environment
 
@@ -67,7 +65,7 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | Setting | Default | |
 |---|---|---|
 | `apps` | | Every app, as in `INSTALLED_APPS` |
-| `urls` | | The project's URLs, as in `ROOT_URLCONF` |
+| `urls` | | The project's URLs, as in `ROOT_URLCONF`, such as `Site.urls()` |
 | `secret_key` | | Signs sessions and tokens. Keep it out of your code. Changing it logs everybody out. `runserver` stops if it's empty |
 | `debug` | `false` | Show [the autopsy](views.md#stop-early) when a view fails, read templates again on every request, and serve static files |
 | `allowed_hosts` | `[]` | The names your site answers to. `.example.com` is every name that ends in it, and `*` is any name. With `debug` on and none listed, it answers to your own computer |
@@ -133,7 +131,7 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 To add one, look at the command before `manage` does:
 
 ```blood
-fn run() needs { djugular.Host, djugular.Web, http.App } fails { djugular.Error, hemorm.Error } {
+fn run() needs { djugular.Host, djugular.Website, hemorm.Db, templatelet.Templates, djugular.Configuration } fails { djugular.Error, hemorm.Error } {
     match djugular.command() {
         .Some("explain_all") => {
             let _ = Incident.objects().update { i => [i.status.set(.Explained)] }?

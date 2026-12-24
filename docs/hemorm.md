@@ -318,7 +318,7 @@ If anything in the block fails, none of it is saved. To lock rows until the end 
 
 ## Rules for every query
 
-Everything hemorm does goes through one function, `hemorm.Db.run`. Put a layer around it, and you have a rule nothing in your code can forget, whether it's reading, counting, changing or deleting. It's [middleware](middleware.md) for rows, and it does the job of Django's signals, of overriding `save()`, and of a custom default manager.
+Everything hemorm does goes through one function, `hemorm.Db.run`. Put a layer around it, and you have a rule nothing in your code can forget, whether it's reading, counting, changing or deleting. It's [middleware](middleware.md#see-every-request) for rows, and it does the job of Django's signals, of overriding `save()`, and of a custom default manager.
 
 ### Hide rows
 
@@ -356,24 +356,22 @@ Provide it after the database:
 fn serve() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
-        djugular.Request.Current
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         Buried()
         templatelet.Dir("templates")
-        Urls
-        Site.App
+        visitors.Server
     } {
         djugular.manage()?
     }
 }
 ```
 
-As with middleware, the last one is the outermost, and you always write the parentheses.
+The last one is the outermost, and you always write the parentheses.
 
 ### Show people only what's theirs
 
-A layer can ask who's logged in. This one shows them their own rows, and refuses to put somebody else's name on one, new or old:
+A layer can ask who's logged in, if you provide it for each visitor instead of in `main`. This one shows them their own rows, and refuses to put somebody else's name on one, new or old:
 
 ```blood
 pub layer OwnSightings(): hemorm.Db needs { hemorm.Db, djugular.Request, djugular.Configuration } {

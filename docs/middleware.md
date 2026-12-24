@@ -3,73 +3,106 @@
 > [!WARNING]
 > What works: everything on this page except [CORS](#let-other-sites-in), `ssl_redirect`, `hsts_seconds`, `check --deploy` and the [Content Security Policy](#content-security-policy). Static files are only served with `debug` on.
 
-djugular does the work of Django's standard middleware by itself, so you don't list any of it. Every request goes through the same steps:
+Middleware is code that runs around your views. In Django it's a list of classes. In djugular it's a function of your own, `visitors`, which answers everybody who comes to your site.
 
-1. It's read, once.
-2. If it's for a name that isn't in `allowed_hosts`, it's refused.
-3. If it's for a [static file](project.md#static-files), it gets the file.
-4. If it changes something, its [CSRF token](#csrf) is checked.
-5. Your middleware runs, and then the view.
-6. An error becomes [a page, or JSON](views.md#stop-early). An address that's only missing its last slash is sent to the right one.
-7. The [session](auth.md#sessions) is saved, and the answer gets its cookies and [security headers](#security-headers).
-
-The options are in [settings](project.md#settings).
-
-## Write your own
-
-Middleware is a layer that wraps your views. It sees the request on the way in and the response on the way out:
+This one is Django's `LoginRequiredMiddleware`:
 
 ```blood
-pub layer ServedBy(name: str): http.App needs { http.App } {
-    fn handle(mut req: http.Request) -> http.Response {
-        http.App.handle(mut req).with_header("X-Served-By", name)
+@derive(djugular.Serve)
+fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    if !djugular.Request.path().starts_with("/accounts/") {
+        if djugular.auth.turned_away() is .Some(answer) { return answer }
     }
-    ..
+    provide { Urls, Site.App } { http.App.handle(mut req) }
 }
 ```
 
-It can also answer without asking the app:
+The last line finds the view and runs it. Anything above it happens before the view, and can answer instead. `turned_away` gives you the redirect to the login page, or `.None` for somebody who's logged in.
+
+`visitors` can use whatever a view can: the request, the user, the database and your settings. If it needs something else, such as `djugular.mail.Mailer`, add that to its `needs`.
+
+To change what goes back, keep the answer:
 
 ```blood
-pub layer Lockdown(): http.App needs { http.App } {
-    fn handle(mut req: http.Request) -> http.Response {
-        if req.header("X-Staff") is .None { return http.Response.text(503, "The camp is closed. Stay in your cabins.") }
-        http.App.handle(mut req)
-    }
-    ..
+fn from_the_camp(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    let answer = provide { Urls, Site.App } { http.App.handle(mut req) }
+    answer.with_header("X-Camp", "Redwater")
 }
 ```
 
-The `..` passes everything else through.
+When a view fails, `answer` has its status, but not the page, which is made afterwards. Headers you add stay on that page.
 
-It can use whatever a view can. This one is Django's `LoginRequiredMiddleware`:
+If a rule is only for one app, write it where you [mount the app](views.md#mount-an-app) instead.
 
-```blood
-pub layer Curfew(): http.App needs { http.App, djugular.Web } {
-    fn handle(mut req: http.Request) -> http.Response {
-        if !djugular.Request.path().starts_with("/accounts/") {
-            if djugular.auth.turned_away() is .Some(answer) { return answer }
-        }
-        http.App.handle(mut req)
-    }
-    ..
-}
-```
+## Put it in main
 
-`turned_away` gives you the redirect to the login page, or `.None` for somebody who's logged in.
-
-Add it to `main`, after your URLs:
+`@derive(djugular.Serve)` makes `visitors.Server`, which is your whole site. List it last:
 
 ```blood
 fn serve() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
-        djugular.Request.Current
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
-        Urls
-        Site.App
+        visitors.Server
+    } {
+        djugular.manage()?
+    }
+}
+```
+
+What's the same for everybody goes in `main`, such as the database. Nobody is visiting yet when `main` runs, so a layer that uses `djugular.Request` or the user goes in `visitors`, next to `Urls`. If you put it in `main`, the program doesn't compile.
+
+## What djugular does for you
+
+The rest of Django's standard middleware is built in, so you can't leave it out by mistake. For every request, djugular:
+
+1. Refuses it if it's for a name that isn't in `allowed_hosts`.
+2. Sends the file, if it's for a [static file](project.md#static-files).
+3. Answers with a 404 if no view has that address, or a 405 if none takes that method. If only the last slash is missing, a `GET` is sent to the right address.
+4. Checks the [CSRF token](#csrf), if the request changes something.
+5. Calls `visitors`.
+6. Turns an error into [a page, or JSON](views.md#stop-early).
+7. Saves the [session](auth.md#sessions), and adds cookies and [security headers](#security-headers).
+
+`visitors` is only called for a request that gets as far as step 5. The options are in [settings](project.md#settings).
+
+## See every request
+
+To see everything, static files and refused requests included, wrap the whole site in a layer:
+
+```blood
+pub layer ServedBy(name: str): djugular.Website needs { djugular.Website } {
+    fn handle(mut req: http.Request) -> http.Response {
+        djugular.Website.handle(mut req).with_header("X-Served-By", name)
+    }
+    ..
+}
+```
+
+It sees the finished answer. It can also answer by itself:
+
+```blood
+pub layer Lockdown(): djugular.Website needs { djugular.Website } {
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.header("X-Staff") is .None { return http.Response.text(503, "The camp is closed. Stay in your cabins.") }
+        djugular.Website.handle(mut req)
+    }
+    ..
+}
+```
+
+The `..` passes everything else through. Put them in `main` after `visitors.Server`:
+
+```blood
+fn serve_in_lockdown() needs { djugular.Host } fails { djugular.Error, sql.Error } {
+    provide {
+        djugular.Config(settings())
+        sql.sqlite.Open("camp.db", readers: 4)
+        hemorm.Sql
+        templatelet.Dir("templates")
+        visitors.Server
         Lockdown()
         ServedBy("web-1")
     } {
@@ -78,14 +111,21 @@ fn serve() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-**The last one is the outermost.** Here `ServedBy` sees the request first and the response last. That's the reverse of Django's `MIDDLEWARE`.
+**The last one is the outermost.** Here `ServedBy` sees the request first and the answer last. That's the reverse of Django's `MIDDLEWARE`.
 
 > [!IMPORTANT]
 > Always write the parentheses, even when there's nothing in them. Blood doesn't promise to keep the order of layers written without them.
 
-Your middleware doesn't see static files, or requests that were refused before it. When a view fails, it sees the status, but not the page, which is made afterwards. Headers it adds stay on that page.
+These run outside djugular's own steps, so they don't know who's logged in, and an answer they make themselves has no security headers.
 
-To do something for one app's views, do it where you [mount the app](views.md#mount-an-app).
+## Add somebody else's
+
+A package gives you a layer. What it wraps says where it goes:
+
+| It wraps | Put it | It sees |
+|---|---|---|
+| `http.App` | In `visitors`, after `Site.App` | What your views get, with the request and the user |
+| `djugular.Website` | In `main`, after `visitors.Server` | Every request and every finished answer |
 
 ## Give every template a value
 
@@ -100,7 +140,9 @@ pub layer MissingPosters: djugular.Shared needs { hemorm.Db } {
 }
 ```
 
-Every template now has `{{ missing }}`, the login page and the admin included. To use the request, add `djugular.Request` to its `needs`. If a view gives the same name, the view's value wins.
+Every template a view uses now has `{{ missing }}`, the login page and the admin included. Your error pages don't. If a view gives the same name, the view's value wins.
+
+If the value depends on who's visiting, provide the layer in `visitors` instead, before `Urls`.
 
 ## CSRF
 
@@ -128,12 +170,10 @@ A browser won't let a script on another site read your answers. `djugular.Cors` 
 fn serve_api() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
-        djugular.Request.Current
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
-        Urls
-        Site.App
+        visitors.Server
         djugular.Cors(djugular.CorsOptions { origins: ["https://parents.example.com"], paths: ["/api/"] })
     } {
         djugular.manage()?
@@ -141,7 +181,7 @@ fn serve_api() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-Put it after your URLs. Name each site in full. `"*"` lets in everybody, but never with cookies: for those, set `credentials: true` and list the sites.
+Put it after `visitors.Server`. Name each site in full. `"*"` lets in everybody, but never with cookies: for those, set `credentials: true` and list the sites.
 
 ## Security headers
 

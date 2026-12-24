@@ -115,7 +115,7 @@ createInertiaApp()
 </html>
 ```
 
-Then name the layout in `main`, before your URLs, and tell your app which pages it has:
+Then name the layout in `main`, and tell your app which pages it has:
 
 ```blood
 pub fn app() -> djugular.App {
@@ -129,20 +129,31 @@ pub fn app() -> djugular.App {
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
-        djugular.Request.Current
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
         djugular.inertia.Config(layout: "app.html")
-        Urls
-        Site.App
+        visitors.Server
     } {
         djugular.manage()?
     }
 }
 ```
 
-`Urls` needs it as well: `layer Urls: Site needs { djugular.Web, djugular.Inertia }`. If you forget either, the program doesn't compile.
+`Urls` and `visitors` need it as well:
+
+```blood
+layer InertiaUrls: Site needs { djugular.Web, djugular.Inertia } {
+    fn camp(mut r: http.At<Incidents.Routes>) -> http.Response { provide { IncidentViews } { Incidents.handle(mut r) } }
+}
+
+@derive(djugular.Serve)
+fn inertia_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.Inertia } {
+    provide { InertiaUrls, Site.App } { http.App.handle(mut req) }
+}
+```
+
+If you forget either, the program doesn't compile.
 
 `blood run -- check` looks for each page's component, and tells you if the file isn't there.
 
@@ -338,7 +349,7 @@ To send somebody to another site, or to a page that isn't Inertia's, use `djugul
 
 ## Give every page a prop
 
-Write a layer for `djugular.inertia.Shared`, and list it in `main` before your URLs:
+Write a layer for `djugular.inertia.Shared`:
 
 ```blood
 @derive(std.Json)
@@ -356,11 +367,13 @@ pub layer OnEveryPage: djugular.inertia.Shared needs { djugular.Web } {
 }
 ```
 
+Provide it in `visitors`, before `Urls`, because it asks who's logged in.
+
 Components read it with `usePage().props`, and it has a type there too. If a page has a prop with the same name, the page's wins.
 
 Unlike a template, a component doesn't get `user` unless you send it.
 
-An app can add its own. Write another layer that needs `djugular.inertia.Shared`, and add to what `djugular.inertia.Shared.props()?` gives you. If two send the same name, the one listed last in `main` wins.
+An app can add its own. Write another layer that needs `djugular.inertia.Shared`, and add to what `djugular.inertia.Shared.props()?` gives you. If two send the same name, the one listed last wins.
 
 ## Ask what the browser wants
 
@@ -379,7 +392,7 @@ It also has `version`, `partial_component` and `partial_except`. You rarely need
 
 ## Errors
 
-When a view fails, Inertia shows the answer in a box over the page. With `debug` on, that's [the autopsy](views.md#stop-early). For your real site, use a page of your own by adding `djugular.inertia.ErrorPage("Error")` to `main` after your URLs.
+When a view fails, Inertia shows the answer in a box over the page. With `debug` on, that's [the autopsy](views.md#stop-early). For your real site, use a page of your own by adding `djugular.inertia.ErrorPage("Error")` to `visitors`, after `Site.App`.
 
 `frontend/pages/Error.tsx` then gets the `status` and a `message`, along with the props every page has.
 
