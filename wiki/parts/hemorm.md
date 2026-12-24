@@ -35,7 +35,9 @@ Josh [agreed](../sources/2026-12-23-josh-backups.md) to build in what [Litestrea
 
 - **Litestream's own format,** [LTX](https://github.com/superfly/ltx), so that the real one can restore our backups. It's Apache-2.0, so what's ported keeps its license.
 - **The first version** copies changes as they happen, takes full copies, cleans up old ones, and restores the latest or an earlier moment. It writes to a folder, or to storage that speaks S3.
-- **Restoring comes before `provide`** in `main`, because opening the database creates an empty file.
+- **`djugular.Backups` goes above `sql.sqlite.Open`** in `main`. It restores a missing file as it's provided, and after that it's too late, because opening the database creates an empty one.
+- **It's safe beside Blood's SQLite,** in [a test](../sources/2026-12-24-backup-copying-test.md) where the real Litestream restored every copy.
+- **hemorm holds writes** for a moment while the write-ahead log starts again, up to 36 ms in the test. Copying needs that, or it misses changes and has to start over with a full copy.
 - **It's done when** Litestream restores our backups and we restore Litestream's, after the server has been killed mid-write many times.
 
 ## In Django
@@ -81,9 +83,10 @@ Layers ask things of hemorm:
 
 ## Open
 
-- **Whether copying is safe beside Blood's SQLite.** The backup reads the write-ahead log while the site writes to it, and has to be the only one to decide when it's folded back into the file. Nobody has tried.
-- **What the backup's parts are called.** `djugular.Backup`, `djugular.Backups` and `restore_if_missing` are placeholders.
-
+- **Backups' names and docs.** [The page](../../docs/backups.md) is an agent's proposal, with `djugular.Backups`, `djugular.Place`, and the commands `backups` and `restore`. Josh hasn't said what the part is called.
+- **A full copy at every start.** Blood empties the log when it starts again, so nothing says whether the file changed since the last copy. Comparing the checksum of every page could, by reading the whole file once.
+- **When the backup's storage is gone for long,** the log grows until it's back. At some size it would be better to let it go, and make a full copy later.
+- **Two computers copying to one place.** S3 can refuse to write over a file that's there, which would show it. Nobody has tried it in Blood.
 - **`m2m_changed`:** a layer sees a many-to-many change, but nothing tells it which two rows it was about.
 - **A rule that was forgotten:** an app mounted without its layer shows everything, and nothing complains. Could `check` list which apps have which rules, or could a model say it needs one?
 - **What rules cost:** nobody has measured a stack of layers on a busy page.
