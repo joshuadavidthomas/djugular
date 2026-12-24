@@ -1,7 +1,7 @@
 # Project
 
 > [!WARNING]
-> What works: `djugular.manage()` with `runserver` and the [migration commands](bloodline.md), `createsuperuser`, `changepassword` and `clearsessions`, an app's `name`, `models`, `migrations`, `folder`, `installed` and `library`, databases, and the settings `apps`, `urls`, `secret_key`, `debug`, `allowed_hosts`, `https`, `static_url`, `static_dirs`, `x_frame_options`, `csrf_exempt`, `csrf_trusted_origins`, `login_url`, `login_redirect_url` and `session_cookie_age`. Static files are only served with `debug` on. The rest isn't built. [The example site](../src/camp/main.blood) has a `main` that runs.
+> What works: `djugular.manage()` with `runserver` and the [migration commands](bloodline.md), `createsuperuser`, `changepassword` and `clearsessions`, an app's `name`, `models`, `migrations`, `folder` and `installed`, databases, and the settings `apps`, `urls`, `secret_key`, `debug`, `allowed_hosts`, `workers`, `https`, `static_url`, `static_dirs`, `x_frame_options`, `csrf_exempt`, `csrf_trusted_origins`, `login_url`, `login_redirect_url` and `session_cookie_age`. Static files are only served with `debug` on. The rest isn't built. [The example site](../src/camp/main.blood) has a `main` that runs.
 
 A djugular project is a Blood program. Its `main` says what to use, and hands over to `djugular.manage()`:
 
@@ -24,6 +24,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, hemorm.Error } {
     }
     provide {
         djugular.Config(settings)
+        djugular.Workers
         hemorm.Postgres(env.database_url)
         templatelet.Dir("templates")
         visitors.Server
@@ -33,7 +34,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, hemorm.Error } {
 }
 ```
 
-`djugular.Host` is the computer it runs on: files, the network, the clock and random numbers.
+`djugular.Host` is the computer it runs on: files, the network, the clock and random numbers. `djugular.Workers` lets it do [several things at once](#answer-several-visitors-at-once).
 
 `visitors.Server` is your site. It comes from [`visitors`](views.md#mount-an-app), the function that answers everybody who comes to it. If you leave it out, the program doesn't compile.
 
@@ -69,6 +70,7 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `secret_key` | | Signs sessions and tokens. Keep it out of your code. Changing it logs everybody out. `runserver` stops if it's empty |
 | `debug` | `false` | Show [the autopsy](views.md#stop-early) when a view fails, read templates again on every request, and serve static files |
 | `allowed_hosts` | `[]` | The names your site answers to. `.example.com` is every name that ends in it, and `*` is any name. With `debug` on and none listed, it answers to your own computer |
+| `workers` | `8` | How many requests can be answered [at the same moment](#answer-several-visitors-at-once) |
 | `https` | `false` | Set this once people reach your site over HTTPS. Cookies are then never sent without it, and [forms](middleware.md#csrf) have to come from the `https://` version |
 | `static_url`, `static_dirs`, `static_root` | `/static/`, `["static"]`, `staticfiles` | See [static files](#static-files) |
 | `vite_server`, `vite_build` | `http://localhost:5173`, `static/build` | See [Vite](#build-scripts-and-styles-with-vite) |
@@ -109,7 +111,7 @@ pub fn app() -> djugular.App {
 }
 ```
 
-If it's for other people to use, set `installed: true`, and `makemigrations` in their projects leaves it alone. It can also have a `library` of [template filters and functions](templatelet.md#add-a-filter-a-function-or-a-test), and `pages` for [Inertia](inertia.md). Its views are [mounted](views.md#mount-an-app) in the project's URLs. Each app's name goes in front of its tables, so it has to be unique. Its [migrations](bloodline.md#set-it-up) need one file before you start.
+If it's for other people to use, set `installed: true`, and `makemigrations` in their projects leaves it alone. It can also have `pages` for [Inertia](inertia.md). If it has [template filters](templatelet.md#add-a-filter-a-function-or-a-test), list them in `main`. Its views are [mounted](views.md#mount-an-app) in the project's URLs. Each app's name goes in front of its tables, so it has to be unique. Its [migrations](bloodline.md#set-it-up) need one file before you start.
 
 ## Commands
 
@@ -131,7 +133,7 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 To add one, look at the command before `manage` does:
 
 ```blood
-fn run() needs { djugular.Host, djugular.Website, hemorm.Db, templatelet.Templates, djugular.Configuration } fails { djugular.Error, hemorm.Error } {
+fn run() needs { djugular.Host, djugular.Workers, djugular.Website, hemorm.Db, templatelet.Templates, djugular.Configuration } fails { djugular.Error, hemorm.Error } {
     match djugular.command() {
         .Some("explain_all") => {
             let _ = Incident.objects().update { i => [i.status.set(.Explained)] }?
@@ -180,6 +182,19 @@ If you have [a policy](middleware.md#content-security-policy) with `'nonce'`, th
 
 [Inertia](inertia.md#set-it-up) has a `vite.config.ts` to start from. It works without Inertia too, if you take out the plugin.
 
+## Answer several visitors at once
+
+`runserver` answers up to 8 requests at the same moment. The next 128 wait their turn, and after that a visitor gets a 503 at once, instead of a page that never loads. Set `workers` for more or fewer.
+
+A slow view keeps one worker busy until it's done, so with 8 of them, 8 slow views hold up everybody. If something takes longer than a page should, [queue it](drip.md).
+
+More workers only help while the database can keep up:
+
+- **PostgreSQL** gets at most [10 connections](hemorm.md#connect-to-a-database), so past that, workers wait for each other.
+- **SQLite** has as many as the `readers` you give it, and [one that writes](sqlite.md#dont-hold-up-the-others).
+
+One view can do several things at once too, with [`all`](views.md#do-two-things-at-once).
+
 ## Deploy
 
 ```sh
@@ -191,4 +206,6 @@ blood build camp.main -o camp-site
 
 The program is one file, but it reads `templates/` and `migrate` needs the database. If that's a SQLite file, read [SQLite in production](sqlite.md) first. Put a server such as Caddy or nginx in front to handle HTTPS, and set `https: true` in your [settings](#settings). Blood's own TLS hasn't been audited.
 
-Unlike Django's, `runserver` is the real server. There's no Gunicorn to add. Run it under something that starts it again if it stops, such as systemd or your container's restart policy. In Python a mistake like dividing by zero ends one request. In Blood it ends the program.
+Unlike Django's, `runserver` is the real server. There's no Gunicorn to add. Run it under something that starts it again if it stops, such as systemd or your container's restart policy. In Python a mistake like dividing by zero ends one request. In Blood it ends the program, and every request it was answering.
+
+When you stop it, with Control-C or as systemd and containers do, it takes no new requests and finishes the ones it has.

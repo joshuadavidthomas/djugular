@@ -1,8 +1,5 @@
 # SQLite in production
 
-> [!WARNING]
-> `runserver` answers one request at a time, so more `readers` don't help yet. The rest of this page works.
-
 SQLite is a file. There's no database server to run, and a query doesn't cross a network. For one camp with one office, that's plenty.
 
 If you've read Adam Hill's [guide to SQLite with Django](https://dev.to/adamghill/the-definitive-guide-to-using-django-with-sqlite-in-production-2e9b), most of its settings are [already on](#whats-already-set).
@@ -16,9 +13,10 @@ If you've read Adam Hill's [guide to SQLite with Django](https://dev.to/adamghil
 ## Set it up
 
 ```blood
-fn serve() needs { djugular.Host } fails { djugular.Error, sql.Error } {
+pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
+        djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
@@ -29,7 +27,7 @@ fn serve() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-`sql.sqlite.Open` comes with Blood. It opens the file when your program starts, creates it if it isn't there, and keeps it open. One connection writes, and the readers can read at the same time.
+`sql.sqlite.Open` comes with Blood. It opens the file when your program starts, creates it if it isn't there, and keeps it open. One connection writes, and the readers can read at the same time. The site's [workers](project.md#answer-several-visitors-at-once) share them, so 4 readers for 8 workers is a good start.
 
 | Option | Default | |
 |---|---|---|

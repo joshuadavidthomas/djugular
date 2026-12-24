@@ -353,9 +353,10 @@ To dig them up, ask for `Sighting.objects().everything()`. That does nothing by 
 Provide it after the database:
 
 ```blood
-fn serve() needs { djugular.Host } fails { djugular.Error, sql.Error } {
+pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
+        djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         Buried()

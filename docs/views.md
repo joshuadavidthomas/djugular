@@ -1,7 +1,7 @@
 # Views
 
 > [!WARNING]
-> Everything here works except uploads and Inertia. A view can't use `fork` yet.
+> Everything here works except uploads and Inertia.
 
 An app's URLs are a service that derives `djugular.Views`. Its views are a layer that does the work.
 
@@ -174,6 +174,33 @@ fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
 ## Split into pages
 
 `djugular.paginate(incidents, 20)?` reads `?page=` and fetches that page. In the template it works as Django's `page_obj` does: loop over it, and use `has_next`, `has_previous`, `number` and `paginator.num_pages`. If the query has a `limit`, the pages end there.
+
+## Do two things at once
+
+If a page needs several slow things that don't depend on each other, do them in `all`:
+
+```blood
+@derive(djugular.Views)
+pub service Reports {
+    @http.get(path: "/")
+    fn index() -> http.Response fails { djugular.Error, hemorm.Error }
+}
+
+fn how_many(status: Status) -> u64 needs { hemorm.Db } fails { hemorm.Error } {
+    Incident.objects().filter { i => i.status.eq(status) }.count()?
+}
+
+layer ReportViews: Reports needs { djugular.Web, djugular.Workers } {
+    fn index() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let (open, closed) = all { how_many(.Unexplained)?, how_many(.Explained)? }
+        http.Response.ok("$open unexplained, $closed explained away")
+    }
+}
+```
+
+It carries on when both are done. `all` is [Blood's own](https://blood-lang.org), and so are `scope` and `fork`, for when you don't know how many there'll be. A view that uses them needs `djugular.Workers`, and so do your `Urls` and `visitors`.
+
+Each one has the same request and the same user, but isn't part of the view's [transaction](hemorm.md#transactions). If one fails, so does the view.
 
 ## Answer htmx
 

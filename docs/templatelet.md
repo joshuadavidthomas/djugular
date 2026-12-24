@@ -118,7 +118,6 @@ For more control, use `Engine`:
 ```blood
 let options = templatelet.Options {
     dirs: ["templates", "vendor/templates"]
-    libraries: [camp_extras()]
     strict: true
     debug: true
 }
@@ -128,16 +127,16 @@ provide { templatelet.Engine(options) } {
 ```
 
 - **`dirs`** are searched in order.
-- **`libraries`** hold [your own filters, functions and tests](#add-a-filter-a-function-or-a-test).
 - **`strict`** makes [a missing variable](#handle-errors) an error.
 - **`debug`** reads templates again on every render, so you see your edits. With it off, each one is parsed once.
 
 ## Add a filter, a function or a test
 
-Each is a Blood function. A filter takes the value and its arguments, a function takes only arguments, and a test answers yes or no:
+Each is a Blood function, and the name you give it is its name in a template. A filter takes the value and its arguments, a function takes only arguments, and a test answers yes or no:
 
 ```blood
 /// `{{ name|scream }}` or `{{ name|scream(end="?") }}`
+@derive(templatelet.Filter)
 fn scream(value: templatelet.Value, args: templatelet.Args) -> templatelet.Value {
     let end = match args.get(0, "end") {
         .Some(e) => e.to_text()
@@ -147,32 +146,47 @@ fn scream(value: templatelet.Value, args: templatelet.Args) -> templatelet.Value
 }
 
 /// `{{ greeting(user.username) }}`
+@derive(templatelet.Function)
 fn greeting(args: templatelet.Args) -> templatelet.Value {
     let name = args.get(0, "name") ?? .Str { value: "you" }
     .Str { value: "Hello, ${name.to_text()}. We found your flashlight." }
 }
 
 /// `{% if counselor.name is missing %}`
+@derive(templatelet.Test)
 fn missing(value: templatelet.Value, _args: templatelet.Args) -> bool {
     value.to_text() == "Robin"
 }
 
-pub fn camp_extras() -> templatelet.Library {
-    let library = templatelet.Library.new()
-    library.add_filter("scream", scream)
-    library.add_function("greeting", greeting)
-    library.add_test("missing", missing)
-    library
-}
+pub bundle Extras = { scream.Filter, greeting.Function, missing.Test }
 ```
 
 `args.get(0, "end")` finds an argument by its place or by its name, so both `scream("?")` and `scream(end="?")` work.
 
-In a djugular project, put `library: camp_extras()` in [`djugular.App`](project.md#apps) instead of using `libraries`. Every template can use what's in it, with nothing to load. One with the same name as a built-in replaces it.
+Each `@derive` makes a layer, such as `scream.Filter`, and a bundle gives several one name. Provide them after your templates:
+
+```blood
+provide { templatelet.Dir("templates"), Extras } {
+    let html = incident_page()?
+}
+```
+
+In a djugular project, that's in [`main`](project.md). Every template can use them, with nothing to load. One with the same name as a built-in replaces it.
 
 What a filter or a function returns is escaped unless it's `.Safe`.
 
-None of them can use the database, the clock or anything else a function has to declare with `needs`. Get those values in the view and pass them in.
+They can use the database, the clock, or anything else you provide before them. Say so with `needs`, as in any function:
+
+```blood
+/// `{{ unexplained() }}`
+@derive(templatelet.Function)
+fn unexplained(_args: templatelet.Args) -> templatelet.Value needs { hemorm.Db } {
+    let count = Incident.objects().filter { i => i.status.eq(.Unexplained) }.count() ?? 0
+    .Int { value: count.to_i64() }
+}
+```
+
+A query in a template is easy to lose track of, and in a loop it runs every time around. If only one page needs it, work it out in the view.
 
 ## Handle errors
 

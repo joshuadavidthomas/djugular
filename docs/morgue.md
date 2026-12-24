@@ -47,7 +47,7 @@ pub fn incident_admin() -> djugular.morgue.ModelAdmin {
         date_hierarchy: .Some(i.explained_at.name())
         prepopulated_fields: [(i.slug.name(), i.title.name())]
         autocomplete_fields: [i.reporter.name(), i.weapons.name()]
-        columns: [.{ name: "words", show: word_count }]
+        columns: [.{ name: "words", filter: "word_count" }]
         actions: [
             djugular.morgue.action("Blame raccoons", [i.status.set(.Explained)])
             djugular.morgue.action("Forget the screams", [i.screams.set(0)])
@@ -74,15 +74,16 @@ The admin loads foreign keys in `list_display` along with the rows, so a long li
 
 ### A column of your own
 
-A column that isn't a field is a function of the row:
+A column that isn't a field is a [template filter](templatelet.md#add-a-filter-a-function-or-a-test) that's given the row:
 
 ```blood
-fn word_count(row: templatelet.Value) -> templatelet.Value {
+@derive(templatelet.Filter)
+fn word_count(row: templatelet.Value, _args: templatelet.Args) -> templatelet.Value {
     .Int { value: row.get("report").to_text().split(" ").len().to_i64() }
 }
 ```
 
-It can't use the database.
+Provide `word_count.Filter` in `main`, after your templates. It can use the database if it `needs { hemorm.Db }`, but then the list runs a query for every row.
 
 ### Actions
 

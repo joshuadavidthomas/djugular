@@ -39,9 +39,10 @@ If a rule is only for one app, write it where you [mount the app](views.md#mount
 `@derive(djugular.Serve)` makes `visitors.Server`, which is your whole site. List it last:
 
 ```blood
-fn serve() needs { djugular.Host } fails { djugular.Error, sql.Error } {
+pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
+        djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
@@ -96,18 +97,17 @@ pub layer Lockdown(): djugular.Website needs { djugular.Website } {
 The `..` passes everything else through. Put them in `main` after `visitors.Server`:
 
 ```blood
-fn serve_in_lockdown() needs { djugular.Host } fails { djugular.Error, sql.Error } {
-    provide {
-        djugular.Config(settings())
-        sql.sqlite.Open("camp.db", readers: 4)
-        hemorm.Sql
-        templatelet.Dir("templates")
-        visitors.Server
-        Lockdown()
-        ServedBy("web-1")
-    } {
-        djugular.manage()?
-    }
+provide {
+    djugular.Config(settings())
+    djugular.Workers
+    sql.sqlite.Open("camp.db", readers: 4)
+    hemorm.Sql
+    templatelet.Dir("templates")
+    visitors.Server
+    Lockdown()
+    ServedBy("web-1")
+} {
+    djugular.manage()?
 }
 ```
 
@@ -116,7 +116,7 @@ fn serve_in_lockdown() needs { djugular.Host } fails { djugular.Error, sql.Error
 > [!IMPORTANT]
 > Always write the parentheses, even when there's nothing in them. Blood doesn't promise to keep the order of layers written without them.
 
-These run outside djugular's own steps, so they don't know who's logged in, and an answer they make themselves has no security headers.
+These layers run outside djugular's own steps, so they don't know who's logged in, and an answer they make themselves has no security headers.
 
 ## Add somebody else's
 
@@ -167,17 +167,16 @@ Once your site works over HTTPS, set `https: true` in the settings. Then djugula
 A browser won't let a script on another site read your answers. `djugular.Cors` makes exceptions, which is what django-cors-headers does:
 
 ```blood
-fn serve_api() needs { djugular.Host } fails { djugular.Error, sql.Error } {
-    provide {
-        djugular.Config(settings())
-        sql.sqlite.Open("camp.db", readers: 4)
-        hemorm.Sql
-        templatelet.Dir("templates")
-        visitors.Server
-        djugular.Cors(djugular.CorsOptions { origins: ["https://parents.example.com"], paths: ["/api/"] })
-    } {
-        djugular.manage()?
-    }
+provide {
+    djugular.Config(settings())
+    djugular.Workers
+    sql.sqlite.Open("camp.db", readers: 4)
+    hemorm.Sql
+    templatelet.Dir("templates")
+    visitors.Server
+    djugular.Cors(djugular.CorsOptions { origins: ["https://parents.example.com"], paths: ["/api/"] })
+} {
+    djugular.manage()?
 }
 ```
 

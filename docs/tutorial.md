@@ -332,6 +332,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     let secret_key = djugular.env("SECRET_KEY")?
     provide {
         djugular.Config(settings(secret_key))
+        djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
@@ -342,7 +343,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-The two lines after the settings open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it. `visitors.Server` is the whole site, made from `visitors`. More in [project](project.md).
+`sql.sqlite.Open` and `hemorm.Sql` open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it. `djugular.Workers` lets the site answer several visitors at once, and `visitors.Server` is the site itself, made from `visitors`. More in [project](project.md).
 
 ## Run it
 
