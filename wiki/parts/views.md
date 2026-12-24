@@ -30,7 +30,7 @@ Step 5 of [the roadmap](../roadmap.md#now-the-reviews-seven-steps). Blood's serv
 - **Neon's way,** [which it built and measured](../raw/2026-12-23-database-check-neon.md): write Blood's `http.WorkerLane` ourselves, with workers started inside the open database. On SQLite it answered 22,888 reads a second, or 9,804 reads and 5,213 writes together, and lost nothing. When it's full, a visitor gets a 503 at once. When it stops, it finishes what it's doing.
 - **What doesn't work:** passing each request to a second set of tasks and waiting for the answer, as an agent first did. It can hang on the way out, and a visitor who gives up doesn't stop the write, so trying again can save it twice ([Astra](../raw/2026-12-23-database-check-astra.md#sqlite-and-workers)).
 - **Still true either way:** a view that never ends keeps its worker, and a trap in one request stops the whole server.
-- **To fix first:** Blood won't let several tasks use one `djugular.Config`, because of what's in the settings. The compiler says so. Either the settings change, or each worker gets its own.
+- **To fix first:** Blood won't let several tasks use one `djugular.Config`, because of what's in the settings. The compiler says so. For the same reason, a view in a whole site can't use `fork`. Either the settings change, or each worker gets its own.
 - **Not tried:** pages that stream, PostgreSQL under load, and a long run.
 
 ## Direction
@@ -41,6 +41,21 @@ Josh agreed to these ([source](../sources/2026-12-23-josh-whole-framework.md#wha
 - **The request is a service.** `render` can add the user and the CSRF token itself, and a test can call a view without HTTP. The cost is a few lines for each app a project mounts.
 - **A form page is two views,** one for `GET` and one for `POST`.
 
+## Around the views
+
+Step 4 of [the roadmap](../roadmap.md#now-the-reviews-seven-steps), and not built yet. Josh asked [what middleware is for](../sources/2026-12-24-josh-middleware.md), and agreed to docs built around the answer: a function, `visitors`, in place of Django's list.
+
+- **What's the same for everybody goes in `main`,** and what depends on who's visiting goes in `visitors`. That's Blood's own rule: a layer is given its services where it's provided, and in `main` there's no request yet.
+- **djugular's checks aren't in any list,** so nobody can leave out CSRF by mistake. Paths are exempted in the settings.
+- **A package has two places:** in `visitors`, where it knows the request and the user, or in `main` after `visitors.Server`, where it sees every request.
+
+An agent tried it outside the project. djugular's tests passed, except the ones that need PostgreSQL, which weren't run, and so did the camp site's. What that settled:
+
+- **The derive is on `visitors`,** not on `Site` as Astra had it. Blood shows a derive the `needs` of a function only when it's on that function, and `visitors.Server` has to ask `main` for the same things, such as a mailer.
+- **The settings carry the routes,** as `Site.urls()`, because a derive on a function can't be told which `Site` it serves.
+- **Blood doesn't tell a derive what's in a bundle.** djugular knows its own, such as `djugular.Web`. For anybody else's, `visitors` has to name the services.
+- **Keeping the request in `main`,** found by the number of the task that's answering, also worked. It was dropped: a task started with `fork` lost its request, and a rule in the wrong place saw a stranger and let a banned user in.
+
 ## What Blood changes
 
 - **Where the request comes from.** Views get the services in place where they're provided, so middleware [can't hand them the request](../raw/2026-12-23-blood-api-probes-2.md#results). Each mount in the project's `Urls` provides it instead.
@@ -50,6 +65,7 @@ Josh agreed to these ([source](../sources/2026-12-23-josh-whole-framework.md#wha
 
 ## Open
 
+- **Two sites in one program:** if the settings have one `Site`'s URLs and `visitors` serves another, nothing notices. Nobody has tried it.
 - **A shorter mount:** each app takes four lines in `Urls`, all alike. Could a derive write them?
 - **Guessing passwords:** should djugular slow somebody down who keeps getting it wrong? Django leaves it to packages such as django-axes. Here each guess also holds up everyone else.
 - **Asking Blood for a default status:** if `http.Api` answered 500 for an error without a status, `djugular.Views` could shrink, but it would still have to fix `/camp/` and the names. Nobody has asked.

@@ -55,6 +55,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 
 ## The other parts
 
+- **Two sites in one program:** nothing notices if the settings and `visitors` disagree about which one it is. → [Views](parts/views.md#open)
 - **A shorter mount:** whether a derive could write the four lines each app needs. → [Views](parts/views.md#open)
 - **Guessing passwords:** whether djugular slows somebody down. → [Views](parts/views.md#open)
 - **Asking Blood for a default error status,** which could replace part of `djugular.Views`. → [Views](parts/views.md#open)
