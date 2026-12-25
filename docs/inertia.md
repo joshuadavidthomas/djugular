@@ -306,7 +306,7 @@ fn create() -> http.Response needs { djugular.Web } fails { djugular.Error, hemo
     let form = IncidentForm.bind(djugular.Request.post()).model(Incident.model())
     match form.clean() {
         .Some(data) => {
-            let incident = Incident.objects().create(Incident { title: data.title, report: data.report, reporter: user.key() })?
+            let incident = Incident.create(.{ title: data.title, report: data.report, reporter: user.key() })?
             djugular.messages.success("Filed. Go back to your cabin.")?
             djugular.redirect("/incidents/${incident.id}/")
         }

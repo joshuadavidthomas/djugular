@@ -51,7 +51,7 @@ pub layer IncidentApiViews: IncidentApi needs { djugular.Web } {
 
     fn report(data: IncidentIn) -> IncidentOut fails { djugular.Error, hemorm.Error } {
         let user = djugular.api.login_required()?
-        shown(Incident.objects().create(Incident { title: data.title.clone(), report: data.report.clone(), screams: data.screams, reporter: user.key() })?)
+        shown(Incident.create(.{ title: data.title.clone(), report: data.report.clone(), screams: data.screams, reporter: user.key() })?)
     }
 }
 ```

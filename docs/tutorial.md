@@ -168,7 +168,7 @@ pub layer IncidentViews: Incidents needs { djugular.Web } {
         let form = IncidentForm.bind(djugular.Request.post()).model(Incident.model())
         match form.clean() {
             .Some(data) => {
-                let incident = Incident.objects().create(Incident {
+                let incident = Incident.create(.{
                     title: data.title
                     report: data.report
                     status: data.status

@@ -119,8 +119,8 @@ pub fn Incident.is_loud(incident: Incident) -> bool { incident.screams >= 10 }
 ## Create, change and delete
 
 ```blood
-let robin = User.objects().create(User { username: "robin", email: "robin@example.com" })?
-let incident = Incident.objects().create(Incident { title: "Blood in the boathouse", report: "It isn't mine.", reporter: robin.key() })?
+let robin = User.create(.{ username: "robin", email: "robin@example.com" })?
+let incident = Incident.create(.{ title: "Blood in the boathouse", report: "It isn't mine.", reporter: robin.key() })?
 
 incident.title = "More blood in the boathouse"
 incident.save()?
@@ -128,16 +128,18 @@ incident.save()?
 incident.delete()?
 ```
 
-`create` gives you the saved row, with its `id`. `robin.key()` is a foreign key to Robin. If you only have an id, use `hemorm.key(id)`. If somebody else has deleted the row, `save` fails with `DoesNotExist`.
+`create` gives you the saved row, with its `id`. The `.{ .. }` is short for `Incident { .. }`, because Blood knows which struct goes there. `robin.key()` is a foreign key to Robin. If you only have an id, use `hemorm.key(id)`. If somebody else has deleted the row, `save` fails with `DoesNotExist`.
 
 Saving doesn't check `max_length` and the like. As in Django, that's the job of [a form](intake.md).
 
 ```blood
-let weapons = Weapon.objects().bulk_create([Weapon { name: "machete" }, Weapon { name: "canoe paddle" }])?
+let weapons = Weapon.bulk_create([.{ name: "machete" }, .{ name: "canoe paddle" }])?
 let (weapon, created) = Weapon.objects()
     .filter { w => w.name.eq("rope") }
-    .get_or_create(Weapon { name: "rope" })?
+    .get_or_create(.{ name: "rope" })?
 ```
+
+`get_or_create` gives you the row that matches the filter. If there isn't one, it saves the row you gave it.
 
 ### Before a row is saved
 
@@ -186,18 +188,29 @@ Nothing runs until you ask for a result:
 | Every row | `all()?` |
 | The first or last row, if there is one | `first()?`, `last()?` |
 | Exactly one row | `get()?` |
-| One column, if every row has it | `values_list { i => i.title }?` |
+| One column of every row | `values_list { i => i.title }?` |
 | How many | `count()?` |
 | Whether there are any | `exists()?` |
 
-**Conditions** are methods on a field, named after Django's lookups: `eq`, `gt`, `gte`, `lt`, `lte`, `in_list`, `contains`, `icontains`, `startswith`, `is_null` and `is_not_null`. Combine them with `and`, `or` and `not`. On an `Option<T>` field they take a plain `T`. `contains` and `startswith` care about capitals, on SQLite too.
+**Conditions** are methods on a field, named after Django's lookups: `eq`, `gt`, `gte`, `lt`, `lte`, `in_list`, `contains`, `icontains`, `startswith`, and on an `Option` field `is_null` and `is_not_null`. Combine them with `and`, `or` and `not`. On an `Option<T>` field they take a plain `T`. `contains` and `startswith` care about capitals, on SQLite too.
 
-A field knows its model and its type. These don't compile:
+A field knows its model, its type and whether it can be empty. These don't compile:
 
 ```text
-Incident.objects().filter { i => i.titel.eq("Blood") }    // no such field
-Incident.objects().filter { i => i.screams.eq("ten") }    // screams is a number
+Incident.objects().filter { i => i.titel.eq("Blood") }     // no such field
+Incident.objects().filter { i => i.screams.eq("ten") }     // screams is a number
+Incident.objects().filter { i => i.title.is_null() }       // every incident has a title
+Incident.objects().update { i => [i.title.set(.None)] }    // and has to keep it
 ```
+
+A column that can be empty comes back that way, with `.None` for each row that has nothing in it:
+
+```blood
+let titles: Vec<str> = Incident.objects().values_list { i => i.title }?
+let explained: Vec<Option<std.time.Timestamp>> = Incident.objects().values_list { i => i.explained_at }?
+```
+
+**A query can't create a row.** `create` is on the model, so there's no `robin.incidents().create(..)`. In Django, `Incident.objects.filter(..).create(..)` runs and ignores the filter.
 
 **Each step uses up the query it's called on.** To take one query two ways, `.clone()` it first.
 
@@ -297,7 +310,11 @@ let _ = Incident.objects().filter { i => i.id.eq(1) }.update { i => [i.screams.a
 let buried = Incident.objects().filter { i => i.status.eq(.Unexplained) }.delete()?
 ```
 
-For an `Option` field, `i.explained_at.clear()` sets it back to `.None`.
+`set` takes what the field holds. For an `Option` field, that's `.Some(value)`, or `.None` to empty it:
+
+```blood
+let _ = Incident.objects().filter { i => i.id.eq(2) }.update { i => [i.explained_at.set(.None)] }?
+```
 
 `add` happens in the database, like Django's `F("screams") + 1`, so two screams at once both count.
 
@@ -305,8 +322,8 @@ For an `Option` field, `i.explained_at.clear()` sets it back to `.None`.
 
 ```blood
 hemorm.atomic(|| {
-    let robin = User.objects().create(User { username: "robin", email: "robin@example.com" })?
-    let _ = Incident.objects().create(Incident { title: "Blood in the boathouse", report: "It isn't mine.", reporter: robin.key() })?
+    let robin = User.create(.{ username: "robin", email: "robin@example.com" })?
+    let _ = Incident.create(.{ title: "Blood in the boathouse", report: "It isn't mine.", reporter: robin.key() })?
 })?
 ```
 
@@ -381,7 +398,7 @@ pub layer OwnSightings(): hemorm.Db needs { hemorm.Db, djugular.Request, djugula
         if user.is_superuser { return hemorm.Db.run(query)? }
 
         for reporter in query.written(Sighting.fields().reporter)? {
-            if reporter != .Some(user.key()) { fail hemorm.Error.Refused { message: "That isn't your name." } }
+            if reporter != user.key() { fail hemorm.Error.Refused { message: "That isn't your name." } }
         }
         let query = query.clone()
         query.only(Sighting.fields().reporter.eq(user.key()))
@@ -390,7 +407,7 @@ pub layer OwnSightings(): hemorm.Db needs { hemorm.Db, djugular.Request, djugula
 }
 ```
 
-`only` decides which rows a query can reach, and `written` says what it's about to put in them. A rule about who owns a row needs both: with `only` by itself, people could still add a sighting for somebody else, or give one of theirs away. `written` gives you each value that an insert or an update puts in a field, and `.None` for one that's left empty. For a query that doesn't touch the field, it gives you nothing. It fails for an [`add`](#change-many-rows), because only the database knows what that comes to.
+`only` decides which rows a query can reach, and `written` says what it's about to put in them. A rule about who owns a row needs both: with `only` by itself, people could still add a sighting for somebody else, or give one of theirs away. `written` gives you each value that an insert or an update puts in a field. For an `Option` field, that's `.None` when it's left empty. For a query that doesn't touch the field, it gives you nothing. It fails for an [`add`](#change-many-rows), because only the database knows what that comes to.
 
 Put it where you [mount the app](views.md#mount-an-app), [as here](morgue.md#limit-who-sees-which-rows), so that it covers only that app. Around the whole site nobody could log in, because the login page has to look for a user first. Around the admin, it's what `get_queryset` does in Django. `Refused` is a 403.
 
@@ -496,7 +513,7 @@ test "the first night is quiet" {
 
 ## Look at a model while running
 
-`Incident.model()` describes the model: its name, and each field's name, type, label and options. Migrations, forms and [the admin](morgue.md) are built on it, and yours can be too:
+`Incident.model()` describes the model: its name, and each field's name, type, label and options. The type is an enum, `hemorm.FieldType`, so when you `match` on it, the compiler tells you which ones you forgot. Migrations, forms and [the admin](morgue.md) are built on it, and yours can be too:
 
 ```blood
 let names = [f.name.clone() for f in Incident.model().fields]
