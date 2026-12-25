@@ -64,9 +64,9 @@ layer All: Everything needs { Web } {
 
 layer Visitors: Shared needs { Request } { fn context() -> Vec<templatelet.Entry> fails { hemorm.Error } { [templatelet.entry("n", 1i64), templatelet.entry("where", Request.path())] } }
 
-fn ask(target: str, index: str = "", debug: bool = false, method: http.Method = http.Method.Get, headers: str = "", body: str = "") -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+fn ask(target: str, index: str = "", debug: bool = false, method: http.Method = http.Method.Get, headers: str = "", body: str = "") -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     let settings = Settings { apps: [], urls: Everything.urls(), secret_key: "test", allowed_hosts: ["localhost"], debug, static_dirs: [] }
-    provide { hemorm.Memory, Config(settings), templatelet.Memory([("index.html", index.clone()), ("500.html", "Something is wrong at camp.")]), NoShared, anywhere.Server } {
+    provide { hemorm.Memory, Config(settings), templatelet.Memory([("index.html", index.clone()), ("500.html", "Something is wrong at camp.")]), NoShared, PrintReports, anywhere.Server } {
         whole_answer(method, target, headers, body)
     }
 }
@@ -124,6 +124,36 @@ test "a bad link is an error that says why" {
         }
     }
 }
+
+test "a 500 says why in the terminal, and nowhere else" {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Capture } {
+        for debug in [false, true] {
+            std.sys.Stdio.Capture.clear_stderr()
+            assert ask("/?whistle=mine", "{{ gone.x }}", debug)?.status == 500
+            assert std.sys.Stdio.Capture.stderr_text()? == "500 GET /: index.html, line 1: `gone` is undefined\n"
+        }
+        std.sys.Stdio.Capture.clear_stderr()
+        // Only a 500, and one that djugular made.
+        assert ask("/nowhere/", "")?.status == 404 && ask("/", "fine")?.status == 200
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    } }
+}
+
+layer Diary(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Reports {
+    fn failed(report: Report) { std.sync.Shared.with_mutex(seen) { mut s => s.push("${report.method} ${report.route ?? "-"} ${report.path} ${report.error}") } }
+}
+
+test "a project can take the reports, and hears about a broken 500.html" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { Host } { provide { Diary(seen), hemorm.Memory, Config(Settings { apps: [], urls: Everything.urls(), secret_key: "test", allowed_hosts: ["localhost"] }), templatelet.Memory([("index.html", "{{ gone.x }}"), ("500.html", "{% extends 'base.html' %}")]), anywhere.Server } {
+        assert body(whole_answer(.Get, "/", "Host: localhost\r\n")).contains("<h1>Server Error</h1>")
+    } }
+    let heard = std.sync.Shared.with_mutex(seen) { mut s => s.clone() }
+    assert heard == ["GET / / index.html, line 1: `gone` is undefined", "GET - / 500.html didn't work either. There's no template called base.html."]
+}
+
+test "a report can't pass for another line" { assert printed("one\ntwo\r\u{1b}[2J\u{9b}é") == "one\n    two??[2J?é" }
 
 test "views can read the request" {
     provide { std.sys.Host } {

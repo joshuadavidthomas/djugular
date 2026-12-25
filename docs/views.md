@@ -105,6 +105,8 @@ A view that gives back [data](api.md) fails with JSON, and every other view with
 
 A `hemorm.Error` that reaches the end of a view is a 500. With `debug` on you get the autopsy, a page with the error, the request that caused it, and [what the page did before it died](vitals.md#read-it). Otherwise people get your own `500.html`. Add `404.html`, `403.html` and `400.html` for the others.
 
+Why a page was a 500 is also printed in the terminal, or wherever your server keeps what a program prints, whether `debug` is on or not. To send it somewhere else too, see [Hear about errors](email.md#hear-about-errors).
+
 Your own errors can have answers too:
 
 ```blood
