@@ -642,12 +642,55 @@ fn peek() -> str needs { Db } {
     "${n ?? 99} $saved"
 }
 
+/// Adds a row over and over, and says how many there were when it could.
+fn adding(stop: std.sync.Shared<std.sync.Latch>) -> str needs { Db } {
+    let n: u64 = 0
+    loop {
+        if std.sync.Shared.with(stop, |l| l.try_wait()) { return "" }
+        let one = n
+        let done: Result<(), Error> = try { if one % 2 == 0 { let _ = Weapon.objects().create(Weapon { name: "a" })? } else { atomic(|| { let _ = Weapon.objects().create(Weapon { name: "b" })?; let _ = Weapon.objects().create(Weapon { name: "c" })? })? } }
+        if done is .Err(e) { return Error.message(e) }
+        n += 1
+    }
+}
+/// Nothing is written while writes are held, whoever is waiting to.
+fn holding() needs { Db, std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    tables()?
+    let stop = std.sync.Shared.new(std.sync.Latch.new(1))
+    defer std.sync.Shared.release(move stop)
+    let wrong: Vec<str> = []
+    scope {
+        let all: Vec<std.tasks.Task<str, std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..4 { all.push_linear(fork { adding(stop) }) }
+        defer { std.sync.Shared.with(stop) { l => l.count_down() }; for one in move all { let said = std.tasks.Task.join_ok(move one); if !said.is_empty() { wrong.push(said) } } }
+        for _ in 0..20 {
+            std.sys.Clock.sleep(std.time.millis(2))
+            hold_writes(|| {
+                let before = Weapon.objects().count()?
+                std.sys.Clock.sleep(std.time.millis(3))
+                if Weapon.objects().count()? != before { wrong.push("somebody wrote") }
+                // Whoever holds them can still write, with a transaction or without.
+                let _ = Weapon.objects().create(Weapon { name: "held" })?
+                atomic(|| { let _ = Weapon.objects().create(Weapon { name: "held too" })?; () })?
+                if Weapon.objects().count()? != before + 2 { wrong.push("somebody wrote, or the holder couldn't") }
+            })?
+        }
+    }
+    assert std.text.join(wrong, "\n") == ""
+    assert Weapon.objects().count()? > 20
+    let inside: Option<()> = try atomic(|| { hold_writes(|| { () })? })
+    assert inside is .None
+    // And everything still works after that.
+    let _ = Weapon.objects().create(Weapon { name: "oar" })?
+}
+
 test "tasks have transactions of their own, on a file" {
     provide { std.sys.Host } {
         let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/hemorm-tasks-${std.time.wall_ns()}"
         std.sys.Fs.create_dir(dir)?
         defer { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
         provide { std.tasks.PoolTasks, sql.sqlite.Open("$dir/camp.db", readers: 4), Sql } { tasks_at_once()? }
+        provide { std.tasks.PoolTasks, sql.sqlite.Open("$dir/hold.db", readers: 2), Sql } { holding()? }
         provide { std.tasks.PoolTasks, sql.sqlite.Open("$dir/busy.db", readers: 1, busy_ms: 50), Sql } { in_a_block("the database is locked")? }
     }
 }
