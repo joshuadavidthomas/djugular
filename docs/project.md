@@ -1,7 +1,7 @@
 # Project
 
 > [!WARNING]
-> What works: `djugular.manage()` with `runserver` and the [migration commands](bloodline.md), `createsuperuser`, `changepassword` and `clearsessions`, an app's `name`, `models`, `migrations`, `folder` and `installed`, databases, and the settings `apps`, `urls`, `secret_key`, `debug`, `allowed_hosts`, `workers`, `https`, `static_url`, `static_dirs`, `x_frame_options`, `csrf_exempt`, `csrf_trusted_origins`, `login_url`, `login_redirect_url` and `session_cookie_age`. Static files are only served with `debug` on. The rest isn't built. [The example site](../src/camp/main.blood) has a `main` that runs.
+> What works: `djugular.manage()` with `runserver` and the [migration commands](bloodline.md), `createsuperuser`, `changepassword`, `clearsessions`, `backups` and `restore`, `djugular.env`, an app's `name`, `models`, `migrations`, `folder` and `installed`, databases, and the settings `apps`, `urls`, `secret_key`, `debug`, `allowed_hosts`, `workers`, `https`, `static_url`, `static_dirs`, `x_frame_options`, `csrf_exempt`, `csrf_trusted_origins`, `login_url`, `login_redirect_url` and `session_cookie_age`. Static files are only served with `debug` on. The rest isn't built. [The example site](../src/camp/main.blood) has a `main` that runs.
 
 A djugular project is a Blood program. Its `main` says what to use, and hands over to `djugular.manage()`:
 

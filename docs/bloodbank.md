@@ -1,9 +1,6 @@
 # Backups
 
-> [!WARNING]
-> bloodbank isn't built yet. This page describes the plan. Until then, [Litestream](#use-litestream-instead) does the same job.
-
-bloodbank is backups. It copies your SQLite database somewhere else, about a second after anything changes. If the computer ends up at the bottom of the lake, start your site on another one, and it fetches the copy before it opens.
+bloodbank is backups. It copies your SQLite database somewhere else, a second or two after anything changes. If the computer ends up at the bottom of the lake, start your site on another one, and it fetches the copy before it opens.
 
 This is for [SQLite](sqlite.md). Whoever runs your PostgreSQL server should have backups of their own.
 
@@ -42,10 +39,12 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 | `to` | Where the copies go |
 |---|---|
 | `.S3(..)` | Amazon S3, or anything that speaks it, such as Cloudflare R2 |
-| `.Folder("/mnt/spare/camp")` | A folder. If it's on the same disk as the database, they'll drown together |
+| `.Folder("/mnt/spare/camp")` | A folder that's already there. If it's on the same disk as the database, they'll drown together |
 | `.Nowhere` | No copies, and nothing is fetched |
 
 `runserver` does the copying while it serves your site. It starts with a full copy, then sends only what changed. When you stop it, it copies the last of it before it leaves.
+
+There's a new file next to the database, `camp.db-bloodbank`. It's empty, and it makes sure only one program copies at a time. When you put up a new version of your site, the old one can still be running, and the new one takes over the copying when it's gone.
 
 > [!CAUTION]
 > Only one site can use a place. Your own computer has the same `main` as the server, so give it `.Nowhere`, as above, or your test campers end up in the real camp's backups.
@@ -74,8 +73,8 @@ There's a new full copy every day.
 ```text
 camp.db is copied to the bucket redwater-backups.
 
-Newest: 2026-12-24 21:40:07, 2 seconds ago
-Oldest: 2026-12-17 21:35:00
+Newest: 2026-12-24 21:40:07 UTC, 2 seconds ago
+Oldest: 2026-12-17 21:35:00 UTC
 Full copies: 8
 ```
 
@@ -89,7 +88,7 @@ Full copies: 8
 ./camp-site restore before.db --at "2026-12-24 21:39"
 ```
 
-The time is in your `time_zone`. Leave out `--at` for the newest copy. `restore` never writes over a file, so you can look through `before.db` while the site runs.
+The time is in UTC, like the ones from `backups`. Leave out `--at` for the newest copy. `restore` never writes over a file, so you can look through `before.db` while the site runs.
 
 To use it as your database, stop the site first. Then move the old files out of the way, and put the new one in their place:
 
@@ -108,10 +107,11 @@ Start the site, and it copies this one from now on. The backups from before are 
 
 | If | Then |
 |---|---|
-| The computer dies | The new one has everything up to about a second before |
+| The computer dies | The new one has everything up to a second or two before |
 | The place can't be reached while your site runs | Your site carries on, and prints that it can't copy. It catches up when it can |
 | The place can't be reached, and there's no `camp.db` | Your program stops, instead of starting an empty camp on top of a real one |
-| Another site copies to the same place | The copying stops, and says so. Neither site's older copies are touched |
+| `camp.db` is there, but empty, and the copies aren't | Your program stops, and asks you to move it out of the way |
+| Another site copies to the same place | The first one notices within a minute, stops copying, and says so. Its older copies are still there |
 
 ## Use Litestream instead
 

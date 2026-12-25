@@ -1,0 +1,134 @@
+namespace djugular.bloodbank
+
+// SQLite's write-ahead log: the file next to the database, where changes go first. https://sqlite.org/walformat.html
+
+@derive(Copy)
+struct Sum { a: u32, b: u32 }
+priv fn add_up(start: Sum, x: [u8], big: bool) -> Sum {
+    let a = start.a
+    let b = start.b
+    let i: u64 = 0
+    while i < x.len {
+        let (p, q) = if big { (std.bytes.load_u32_be(x, i), std.bytes.load_u32_be(x, i + 4)) } else { (std.bytes.load_u32_le(x, i), std.bytes.load_u32_le(x, i + 4)) }
+        a = a.wrapping_add(p).wrapping_add(b)
+        b = b.wrapping_add(q).wrapping_add(a)
+        i += 8
+    }
+    Sum { a, b }
+}
+
+/// The start of a log. Each time SQLite starts it again, `seq` and `salt1` go up by one.
+@derive(Copy)
+struct LogHead { page: u64, seq: u32, salt1: u32, salt2: u32, big: bool, sum: Sum }
+fn LogHead.same(h: LogHead, other: LogHead) -> bool { h.salt1 == other.salt1 && h.salt2 == other.salt2 }
+fn LogHead.follows(h: LogHead, before: LogHead) -> bool { h.seq == before.seq.wrapping_add(1) && h.salt1 == before.salt1.wrapping_add(1) }
+
+/// `None` if there's no log, or somebody is just starting one.
+fn LogHead.read(fd: std.os.Fd) -> Option<LogHead> needs { std.sys.Fs } fails { Trouble } {
+    let b = std.bytes.Bytes.new()
+    if some(fd, 0, 32, mut b)? < 32 { return .None }
+    let v = b.view_of()
+    let magic = std.bytes.load_u32_be(v, 0)
+    if magic != 0x377f0682 && magic != 0x377f0683 { return .None }
+    let big = magic == 0x377f0683
+    let sum = add_up(Sum { a: 0, b: 0 }, v[0..24], big)
+    if sum.a != std.bytes.load_u32_be(v, 24) || sum.b != std.bytes.load_u32_be(v, 28) { return .None }
+    .Some(LogHead { page: std.bytes.load_u32_be(v, 8).to_u64(), seq: std.bytes.load_u32_be(v, 12), salt1: std.bytes.load_u32_be(v, 16), salt2: std.bytes.load_u32_be(v, 20), big, sum })
+}
+
+/// Where the first page in a log starts.
+const TOP: u64 = 32
+
+fn some(fd: std.os.Fd, at: u64, n: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Trouble } { std.sys.Fs.read_at(fd, at, n, mut into) catch { e => fail disk(e) } }
+fn log_size(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { Trouble } { std.sys.Fs.size(fd) catch { e => fail disk(e) } }
+
+/// Whole transactions in a log. `pages` says where the newest version of each page is in `bytes`.
+struct Found { bytes: std.bytes.Bytes, pages: Map<u32, u64>, commit: u32, end: u64, sum: Sum }
+
+/// Reads the log from `at` to its last commit. `sum` is the checksum up to `at`.
+fn read_log(fd: std.os.Fd, h: LogHead, at: u64, sum: Sum) -> Found needs { std.sys.Fs } fails { Trouble } {
+    let out = Found { bytes: std.bytes.Bytes.new(), pages: Map.new(), commit: 0, end: at, sum }
+    let size = log_size(fd)?
+    let step = h.page + 24
+    let from = at
+    let running = sum
+    let waiting: Vec<(u32, u64)> = []
+    let buf = std.bytes.Bytes.new()
+    // What's left of an older log can still be in the file, and most of the time there's nothing but that. So this looks
+    // at one page, and then at more at once.
+    let many: u64 = 1
+    while from + step <= size {
+        buf.clear()
+        let got = some(fd, from, std.num.min(many * step, size - from), mut buf)?
+        let v = buf.view_of()
+        let i: u64 = 0
+        while i + step <= got {
+            if std.bytes.load_u32_be(v, i + 8) != h.salt1 || std.bytes.load_u32_be(v, i + 12) != h.salt2 { return out }
+            running = add_up(running, v[i..i + 8], h.big)
+            running = add_up(running, v[i + 24..i + step], h.big)
+            if running.a != std.bytes.load_u32_be(v, i + 16) || running.b != std.bytes.load_u32_be(v, i + 20) { return out }
+            let commit = std.bytes.load_u32_be(v, i + 4)
+            waiting.push((std.bytes.load_u32_be(v, i), out.bytes.len()))
+            out.bytes.push_bytes(v[i + 24..i + step])
+            i += step
+            if commit != 0 {
+                for w in waiting { out.pages.insert(w.0, w.1) }
+                waiting.clear()
+                out.commit = commit
+                out.end = from + i
+                out.sum = running
+            }
+        }
+        if i == 0 { return out }
+        from += i
+        many = std.num.min(many * 8, std.num.max(1_000_000 / step, 1))
+    }
+    out
+}
+
+/// The pages in order, without any the database no longer has.
+fn Found.in_order(f: Found) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = []
+    f.pages.for_each() { k, v => if k <= f.commit { out.push((k, v)) } }
+    out.sort_by_key() { p => p.0 }
+    out
+}
+
+/// How far a new log has written over the one before it, looking no further than `upto`.
+fn covered(fd: std.os.Fd, h: LogHead, upto: u64) -> u64 needs { std.sys.Fs } fails { Trouble } {
+    let at = TOP
+    let b = std.bytes.Bytes.new()
+    loop {
+        if at > upto { return at }
+        b.clear()
+        if some(fd, at, 24, mut b)? < 24 { return at }
+        if std.bytes.load_u32_be(b.view_of(), 8) != h.salt1 || std.bytes.load_u32_be(b.view_of(), 12) != h.salt2 { return at }
+        at += h.page + 24
+    }
+}
+
+/// A reader that stays open, so that nobody can start the log again before it's copied.
+linear struct Guard { priv db: std.sync.Mutex<bsqlite.Database> }
+fn Guard.open(path: str) -> Guard needs { std.sys.Fs } fails { Trouble } {
+    let db = bsqlite.Database.open(path) catch { e => fail sick(e) }
+    db.set_busy_timeout(std.time.millis(1000))
+    Guard { db: std.sync.Mutex.new(move db) }
+}
+fn Guard.let_go(g: Guard) needs { std.sys.Fs } fails { Trouble } {
+    try { std.sync.Mutex.with(g.db) { mut db => if db.is_in_transaction() { let _ = db.exec("ROLLBACK")? } } } catch { e => fail sick(e) }
+}
+/// Holds the database as it is now.
+fn Guard.renew(g: Guard) needs { std.sys.Fs } fails { Trouble } {
+    g.let_go()?
+    try {
+        std.sync.Mutex.with(g.db) { mut db =>
+            let _ = db.exec("BEGIN")?
+            // It isn't held until something is read.
+            let _ = db.query("SELECT count(*) FROM sqlite_schema")?
+        }
+    } catch { e => fail sick(e) }
+}
+fn Guard.close(move g: Guard) needs { std.sys.Fs } { let Guard { db } = move g; bsqlite.Database.close(std.sync.Mutex.into_inner(move db)) }
+
+/// What's wrong with the database, as `Trouble`.
+fn sick(e: bsqlite.Error) -> Trouble { match e { .Busy => Trouble.Later, _ => Trouble.Stuck { why: "the database can't be read" } } }

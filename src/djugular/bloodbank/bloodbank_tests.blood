@@ -1,0 +1,452 @@
+namespace djugular.bloodbank
+
+/// A folder for one test, that's gone after it.
+fn in_a_folder(body: (str) -> () fails E) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, E } {
+    // Tests start at the same moment, so the time isn't enough of a name.
+    let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bloodbank-${std.enc.hex_str((std.sys.Random.bytes(12) catch { _ => std.bytes.of_str("${std.time.wall_ns()}") }).view_of())}"
+    std.sys.Fs.create_dir(dir)?
+    defer { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
+    body(dir)?
+}
+
+fn some_pages(mut t: std.Tape, page: u64, commit: u32) -> Vec<(u32, Vec<u8>)> {
+    let out: Vec<(u32, Vec<u8>)> = []
+    for n in 1..commit + 1 {
+        if t.pick(3) == 0 { continue }
+        let raw = std.Vec.zeroed_u8(page)
+        for _ in 0..t.pick(60) { raw[t.pick(page)] = t.pick(256).to_u8() }
+        out.push((n, raw))
+    }
+    out
+}
+fn file_of(crc: Crc, h: Head, pages: Vec<(u32, Vec<u8>)>) -> Vec<u8> fails { Trouble } {
+    let w = Writer.new(crc, h)
+    for (n, raw) in pages { w.page(crc, n, raw.view_of())? }
+    w.finish(crc)
+    w.take()
+}
+fn pages_of(crc: Crc, move bytes: Vec<u8>) -> Vec<(u32, Vec<u8>)> needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    let r = Reader.of(crc, move bytes)?
+    let out: Vec<(u32, Vec<u8>)> = []
+    let raw: Vec<u8> = []
+    loop { let n = r.next(crc, mut raw)?; if n == 0 { return out }; out.push((n, raw.clone())) }
+}
+
+test "a file reads back as it was written, and damage shows" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        let t = std.tape.fresh(seed)
+        let crc = Crc.new()
+        let h = Head { page: 512, commit: 12, min: 3, max: 9, ms: 1_798_027_200_123 }
+        let pages = some_pages(mut t, 512, 12)
+        let bytes = file_of(crc, h, pages)?
+        assert Head.read(bytes.view_of())? == h
+        assert pages_of(crc, bytes.clone())? == pages
+        for _ in 0..40 {
+            let bad = bytes.clone()
+            let at = t.pick(bad.len())
+            bad[at] = bad[at] ^ (1u8 << t.pick(8).to_u8())
+            // The checksum is of the pages, so packing the same page another way is fine.
+            let got = try pages_of(crc, bad)
+            assert got is .Err(_) || got is .Ok(p) && p == pages
+        }
+        assert (try pages_of(crc, bytes.view_of()[0..t.pick(bytes.len())].to_vec())) is .Err(_)
+    }
+}
+
+test "the checksum is the one Litestream uses" {
+    // From https://reveng.sourceforge.io/crc-catalogue/17plus.htm, CRC-64/GO-ISO.
+    assert Crc.new().add(std.u64.MAX, std.bytes.of_str("123456789").view_of()) ^ std.u64.MAX == 0xb90956c775a41001
+}
+
+test "merged files have the newest of each page" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        let t = std.tape.fresh(seed)
+        let crc = Crc.new()
+        let want: Map<u32, Vec<u8>> = Map.new()
+        let all: Vec<Reader> = []
+        let commit: u32 = 0
+        let n = t.pick(5) + 1
+        for i in 0..n {
+            commit = t.pick(14).to_u32() + 1
+            let pages = some_pages(mut t, 512, commit)
+            for (k, raw) in pages { want.insert(k, raw.clone()) }
+            all.push(Reader.of(crc, file_of(crc, Head { page: 512, commit, min: i + 5, max: i + 5, ms: i.to_i64() }, pages)?)?)
+        }
+        let (h, bytes) = merge(crc, mut all)?
+        assert h == Head { page: 512, commit, min: 5, max: n + 4, ms: n.to_i64() - 1 }
+        let got = pages_of(crc, bytes)?
+        for (k, raw) in got { assert k <= commit && want.lookup(k) == .Some(raw.clone()) }
+        let kept: u64 = 0
+        want.for_each() { k, _ => if k <= commit { kept += 1 } }
+        assert got.len() == kept
+    }
+}
+
+test "requests to S3 are signed as Amazon says" {
+    // Their own example: https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html
+    let b = djugular.files.Bucket { name: "examplebucket", location: "us-east-1", key: "AKIAIOSFODNN7EXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" }
+    let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let headers: Vec<(str, str)> = [("host", "examplebucket.s3.amazonaws.com"), ("range", "bytes=0-9"), ("x-amz-content-sha256", empty.clone()), ("x-amz-date", "20130524T000000Z")]
+    let got = signature(b, "GET", "/test.txt", "", headers, empty, "20130524T000000Z")
+    assert got == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+}
+
+test "times, as people type them and as we print them" {
+    assert in_words(1_798_027_200_999) == "2026-12-23 12:00:00 UTC"
+    assert read_time("2026-12-23 12:00") == .Some(1_798_027_200_000)
+    assert read_time("2026-12-23 12:00:00") == .Some(1_798_027_200_999)
+    assert read_time("2026-12-23T12:00:00Z") == .Some(1_798_027_200_999)
+    assert read_time("2026-12-23") == .Some(1_798_027_200_000 - 12 * HOUR)
+    for wrong in ["", "21:39", "yesterday", "2026-13-01 00:00", "2026-12-23 12", "2026-12-23 12:00:00:00", "é026-12-23 12:00"] { assert read_time(wrong) is .None }
+    assert ago(1_999) == "1 second ago" && ago(150_000) == "2 minutes ago" && ago(-5) == "0 seconds ago" && ago(3 * DAY) == "3 days ago"
+}
+
+fn made(level: u64, min: u64, max: u64, ms: i64) -> Deposit { Deposit { level, min, max, size: 0, ms } }
+
+test "what to put together, and where to stop" {
+    let known: Vec<Vec<Deposit>> = [[] for _ in 0..10]
+    known[9] = [made(9, 1, 1, 0), made(9, 1, 20, 0), made(9, 1, RUN, 0)]
+    known[2] = [made(2, 2, 11, 0)]
+    known[1] = [made(1, 2, 6, 0), made(1, 7, 11, 0), made(1, 12, 15, 0)]
+    known[0] = [made(0, 14, 14, 0), made(0, 15, 15, 0), made(0, 16, 16, 0), made(0, 18, 18, 0), made(0, RUN + 1, RUN + 1, 0), made(0, RUN + 3, RUN + 3, 0)]
+    assert plan(known, 0).is_empty()
+    assert std.text.join(["${d.level}:${d.max}" for d in plan(known, 11)], " ") == "9:1 2:11"
+    assert std.text.join(["${d.level}:${d.max}" for d in plan(known, 16)], " ") == "9:1 2:11 1:15 0:16"
+    // 17 is missing, so 18 can't be reached.
+    assert std.text.join(["${d.level}:${d.max}" for d in plan(known, 18)], " ") == "9:1 2:11 1:15 0:16"
+    assert std.text.join(["${d.level}:${d.max}" for d in plan(known, 20)], " ") == "9:20"
+    assert plan(known, std.u64.MAX).len() == 2 && plan(known, std.u64.MAX)[1].max == RUN + 1
+}
+
+/// The site's side of a test: `sql` through hemorm.
+fn write(text: str) needs { hemorm.Db } fails { hemorm.Error } { let _ = hemorm.execute(text, [])? }
+
+fn said(v: bsqlite.OwnedVal) -> str { match v { .Text(s) => std.text.from_utf8_lossy(s), .Int(n) => "$n", _ => "?" } }
+/// Everything in the database, as text.
+fn all_of(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let check = db.query("PRAGMA integrity_check")?
+    let out = if check.cell(0, 0) is .Some(c) { said(c) } else { "nothing" }
+    for q in ["SELECT id || ' ' || length(note) || ' ' || substr(note, 1, 20) FROM line ORDER BY id", "SELECT name FROM sqlite_schema ORDER BY name"] {
+        let rows = db.query(q)?
+        for i in 0..rows.len() { if rows.cell(i, 0) is .Some(v) { out.push("\n${said(v)}") } }
+    }
+    out
+}
+
+/// One thing a site might do.
+fn a_change(mut t: std.Tape, path: str) needs { hemorm.Db, std.sys.Fs } fails { hemorm.Error, bsqlite.Error } {
+    match t.pick(12) {
+        0 => write("DELETE FROM line WHERE id % 3 = ${t.pick(3)}")?
+        1 => write("UPDATE line SET note = note || 'x' WHERE id % 5 = ${t.pick(5)}")?
+        2 => write("INSERT INTO line (note) VALUES (hex(zeroblob(${t.pick(60_000)})))")?
+        3 => write("CREATE TABLE IF NOT EXISTS extra${t.pick(4)} (id INTEGER PRIMARY KEY, x TEXT)")?
+        4 => write("DROP TABLE IF EXISTS extra${t.pick(4)}")?
+        5 => hemorm.atomic(|| { for i in 0..t.pick(30) { write("INSERT INTO line (note) VALUES ('in a block $i')")? } })?
+        6 => { let _: Option<()> = try hemorm.atomic(|| { write("DELETE FROM line")?; fail hemorm.Error.DoesNotExist }) }
+        7 => {
+            // Another program, such as `sqlite3`.
+            let db = bsqlite.Database.open_rw_trusted(path)?
+            defer bsqlite.Database.close(move db)
+            db.set_busy_timeout(std.time.millis(500))
+            let _ = db.exec("INSERT INTO line (note) VALUES ('from outside')")?
+            // This can be told to wait, and it wouldn't care.
+            if t.pick(3) == 0 { let _: Option<bsqlite.RowSet> = try db.query("PRAGMA wal_checkpoint(RESTART)") }
+        }
+        _ => write("INSERT INTO line (note) VALUES ('${t.pick(1_000_000)}')")?
+    }
+}
+
+fn tick_until_done(mut c: Copier, mut l: Lines, now: i64) needs { hemorm.Db, std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    let tries: u64 = 0
+    loop {
+        match try c.tick(mut l, now) { .Ok(true) => (), .Ok(false) => return, .Err(.Later) => { tries += 1; if tries > 20 { fail Trouble.Later } }, .Err(e) => fail e.clone() }
+    }
+}
+
+/// A site that saves things, stops, starts, and merges and throws away copies, over a few days. Every state that was
+/// copied has to come back exactly, for as long as the docs say it can.
+fn a_few_days(seed: u64, dir: str) needs { hemorm.Db, std.sys.Host, http.Client } fails { hemorm.Error, bsqlite.Error, Trouble, std.sys.IoError } {
+    let t = std.tape.fresh(seed)
+    let path = "$dir/camp.db"
+    std.sys.Fs.create_dir("$dir/copies")?
+    let shelf = Shelf { place: .Folder("$dir/copies"), name: "camp.db" }
+    write("CREATE TABLE line (id INTEGER PRIMARY KEY, note TEXT)")?
+    let now = 1_798_027_200_000
+    // What the database was after each copy: the change, the time, and everything in it.
+    let seen: Vec<(u64, i64, str)> = []
+    for _ in 0..t.pick(3) + 1 {
+        let l = Lines.open(path)?
+        defer l.close()
+        let c = Copier.new(path, shelf, 2)
+        c.log_pages = 40
+        for _ in 0..t.pick(40) + 1 {
+            for _ in 0..t.pick(6) { a_change(mut t, path)? }
+            now += match t.pick(20) { 0 => HOUR * (t.pick(30).to_i64() + 1), 1 | 2 | 3 => 40_000, _ => 1000 }
+            tick_until_done(mut c, mut l, now)?
+            seen.push((c.txid, now, all_of(path)?))
+        }
+        if t.pick(2) == 0 { a_change(mut t, path)?; now += 700; assert c.finish(l, now)?; seen.push((c.txid, now, all_of(path)?)) }
+        now += 5000
+    }
+    let known = everything(shelf)?
+    let files = plan(known, std.u64.MAX)
+    let _ = rebuild(shelf, files, "$dir/newest.db")?
+    assert all_of("$dir/newest.db")? == seen[seen.len() - 1].2
+    // The time in a file is when it was changed, so the newest copy by then has to be the same as what was seen then.
+    let tried: u64 = 0
+    for i in 0..seen.len() {
+        if t.pick(seen.len()) > 12 { continue }
+        let (_, when, want) = seen[i]
+        let age = now - when
+        if age > 2 * DAY { continue }
+        let upto = last_by(shelf, known, when)?
+        let .Some(n) = upto else { fail damaged() }
+        let to = "$dir/back-$i.db"
+        let ms = rebuild(shelf, plan(known, n), to)?
+        tried += 1
+        // In the last hour it's exact. Before that it can be a little older.
+        if age <= HOUR { assert all_of(to)? == want }
+        let slack = if age <= HOUR { 0 } else if age <= DAY { 30_000 } else { 300_000 }
+        let before = [s.clone() for s in seen if s.1 <= when]
+        let same = [s.clone() for s in before if s.2 == all_of(to)?]
+        assert same.len() > 0 && ms <= when
+        // Nothing older than it had to be.
+        for s in before { assert s.1 > when - slack || s.1 <= ms || s.2 == same[0].2 }
+    }
+    assert tried > 0
+}
+
+test "a few days of a camp, and back to any of them" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        in_a_folder(|dir| { provide { sql.sqlite.Open("$dir/camp.db", readers: 2), hemorm.Sql } { a_few_days(seed, dir)? } })?
+    }
+}
+
+const NOON: i64 = 1_798_027_200_000
+
+/// A site at `path` that adds some lines, and copies itself to `shelf`.
+fn a_short_day(path: str, shelf: Shelf, lines: [str]) needs { std.sys.Fs, std.sys.Clock, http.Client } fails { hemorm.Error, Trouble, sql.Error } {
+    provide { sql.sqlite.Open(path, readers: 1), hemorm.Sql } {
+        write("CREATE TABLE IF NOT EXISTS line (id INTEGER PRIMARY KEY, note TEXT)")?
+        let l = Lines.open(path)?
+        defer l.close()
+        let c = Copier.new(path, shelf, 7)
+        tick_until_done(mut c, mut l, NOON)?
+        for i in 0..lines.len { write("INSERT INTO line (note) VALUES ('${lines[i]}')")?; tick_until_done(mut c, mut l, NOON + (i.to_i64() + 1) * SECOND)? }
+    }
+}
+fn message<T>(r: Result<T, djugular.Error>) -> str { match r { .Err(.Broken { message }) => message.clone(), .Err(_) => "another error", .Ok(_) => "" } }
+
+test "starting without the database" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        provide { std.sys.Stdio.Capture } {
+            in_a_folder(|dir| {
+                let place = Place.Folder("$dir/vault")
+                let path = "$dir/camp.db"
+                // Without the folder, we can't tell whether this is a new camp.
+                assert message(try prepare(path, BackupOptions { to: place.clone() })).contains("the folder $dir/vault isn't there")
+                assert (prepare(path, BackupOptions { to: .Nowhere })?) is .None
+                std.sys.Fs.create_dir("$dir/vault")?
+                assert (prepare(path, BackupOptions { to: place.clone() })?) is .Some(_) && !std.sys.Fs.exists(path)?
+                a_short_day(path, Shelf { place: place.clone(), name: "camp.db" }, ["bell", "lights"])?
+                let before = all_of(path)?
+                let _ = prepare(path, BackupOptions { to: place.clone() })?
+                assert all_of(path)? == before
+
+                std.sys.Fs.create_dir("$dir/lake")?
+                for end in ["", "-wal", "-shm"] { if std.sys.Fs.exists("$path$end")? { std.sys.Fs.rename("$path$end", "$dir/lake/camp.db$end")? } }
+                // Something else has made an empty one, or left half of one behind.
+                std.sys.Fs.write(path, [])?
+                assert message(try prepare(path, BackupOptions { to: place.clone() })).contains("camp.db is empty")
+                std.sys.Fs.remove(path)?
+                std.sys.Fs.write("$path-wal", [])?
+                assert message(try prepare(path, BackupOptions { to: place.clone() })).contains("camp.db-wal is")
+                std.sys.Fs.remove("$path-wal")?
+
+                let _ = prepare(path, BackupOptions { to: place.clone() })?
+                assert all_of(path)? == before
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("Got it. It's from 2026-12-23 12:00:02 UTC.")
+                // A whole copy that's gone, with the changes after it still there.
+                std.sys.Fs.remove(path)?
+                std.sys.Fs.remove_tree("$dir/vault/camp.db/ltx/9")?
+                assert message(try prepare(path, BackupOptions { to: place.clone() })).contains("damaged") && !std.sys.Fs.exists(path)?
+            })?
+        }
+    }
+}
+
+fn restored(w: Wanted, words: [str]) -> str needs { std.sys.Fs, std.sys.Stdio, http.Client, std.sys.Clock } { match try restore(w, words.to_vec()) { .Ok(_) => "", .Err(t) => t.message() } }
+
+test "going back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        provide { std.sys.Stdio.Capture } {
+            in_a_folder(|dir| {
+                std.sys.Fs.create_dir("$dir/vault")?
+                let w = Wanted { path: "$dir/camp.db", shelf: Shelf { place: .Folder("$dir/vault"), name: "camp.db" }, keep_days: 7 }
+                show(w)?
+                assert std.sys.Stdio.Capture.stdout_text()?.contains("There are no copies")
+                assert restored(w, ["$dir/a.db"]).contains("there are no copies")
+                a_short_day(w.path, w.shelf, ["bell", "lights", "cabin"])?
+                show(w)?
+                let said = std.sys.Stdio.Capture.stdout_text()?
+                assert said.contains("Newest: 2026-12-23 12:00:03 UTC") && said.contains("Oldest: 2026-12-23 12:00:00 UTC") && said.contains("Full copies: 1")
+
+                assert restored(w, ["$dir/newest.db"]) == "" && all_of("$dir/newest.db")? == all_of(w.path)?
+                assert restored(w, ["$dir/two.db", "--at", "2026-12-23 12:00:02"]) == ""
+                assert all_of("$dir/two.db")?.contains("lights") && !all_of("$dir/two.db")?.contains("cabin")
+                // Without seconds, it's the start of the minute.
+                assert restored(w, ["--at", "2026-12-23 12:00", "$dir/none.db"]) == "" && !all_of("$dir/none.db")?.contains("bell")
+
+                assert restored(w, []).contains("say where")
+                assert restored(w, [w.path.clone()]).contains("never writes over")
+                assert restored(w, ["$dir/b.db", "--at"]).contains("needs a time") && restored(w, ["$dir/b.db", "--at", "noon"]).contains("needs a time")
+                assert restored(w, ["$dir/b.db", "$dir/c.db"]).contains("c.db") && restored(w, ["$dir/b.db", "--now"]).contains("--now")
+                assert restored(w, ["$dir/b.db", "--at", "2026-12-23 11:59"]).contains("before the oldest copy")
+                assert !std.sys.Fs.exists("$dir/b.db")? && !std.sys.Fs.exists("$dir/b.db.restoring")?
+            })?
+        }
+    }
+}
+
+/// One that's too big to send at once, to a place that comes and goes.
+fn a_big_camp(dir: str) needs { hemorm.Db, std.sys.Host, http.Client } fails { hemorm.Error, bsqlite.Error, Trouble, std.sys.IoError } {
+    let path = "$dir/camp.db"
+    let shelf = Shelf { place: .Folder("$dir/vault"), name: "camp.db" }
+    std.sys.Fs.create_dir("$dir/vault")?
+    write("CREATE TABLE line (id INTEGER PRIMARY KEY, note TEXT)")?
+    // Half in the file, and half still in the log.
+    write("INSERT INTO line (note) VALUES (hex(randomblob(1500)))")?
+    for _ in 0..12 { write("INSERT INTO line (note) SELECT hex(randomblob(1500)) FROM line")? }
+    let _ = hemorm.raw_rows("PRAGMA wal_checkpoint(RESTART)", [])?
+    write("INSERT INTO line (note) SELECT hex(randomblob(1500)) FROM line")?
+    let l = Lines.open(path)?
+    defer l.close()
+    let c = Copier.new(path, shelf, 7)
+    let steps: u64 = 0
+    let gone: u64 = 0
+    while c.tick(mut l, NOON)? {
+        steps += 1
+        // People keep saving things.
+        write("INSERT INTO line (note) VALUES ('during')")?
+        write("UPDATE line SET note = 'changed' WHERE id = ${steps * 7}")?
+        if steps == 2 {
+            std.sys.Fs.rename("$dir/vault", "$dir/away")?
+            for _ in 0..3 { if (try c.tick(mut l, NOON)) is .Err(.Away { .. }) { gone += 1 } }
+            std.sys.Fs.rename("$dir/away", "$dir/vault")?
+        }
+    }
+    assert steps > 2 && gone == 3
+    tick_until_done(mut c, mut l, NOON + SECOND)?
+    let _ = rebuild(shelf, plan(everything(shelf)?, std.u64.MAX), "$dir/back.db")?
+    assert all_of("$dir/back.db")? == all_of(path)?
+
+    // The place is away for so long that we let go of the log. SQLite can start it again, and nothing's lost.
+    std.sys.Fs.rename("$dir/vault", "$dir/away")?
+    write("INSERT INTO line (note) VALUES ('meanwhile')")?
+    assert (try c.tick(mut l, NOON + 2 * SECOND)) is .Err(.Away { .. })
+    c.let_go(mut l)?
+    write("INSERT INTO line (note) VALUES ('later')")?
+    std.sys.Fs.rename("$dir/away", "$dir/vault")?
+    let whole = newest(shelf.list(WHOLE)?)
+    while c.tick(mut l, NOON + 3 * SECOND)? {}
+    assert newest(shelf.list(WHOLE)?) > whole
+    let _ = rebuild(shelf, plan(everything(shelf)?, std.u64.MAX), "$dir/again.db")?
+    assert all_of("$dir/again.db")? == all_of(path)?
+
+    // Another site starts to use the same place.
+    let other = Copier.new(path, shelf, 7)
+    let l2 = Lines.open(path)?
+    defer l2.close()
+    while other.tick(mut l2, NOON + 4 * SECOND)? {}
+    write("INSERT INTO line (note) VALUES ('whose')")?
+    let _: Option<bool> = try c.tick(mut l, NOON + 5 * SECOND)
+    assert (try c.tick(mut l, NOON + 70 * SECOND)) is .Err(.Taken)
+}
+
+test "a big database, and a place that comes and goes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        in_a_folder(|dir| { provide { sql.sqlite.Open("$dir/camp.db", readers: 2), hemorm.Sql } { a_big_camp(dir)? } })?
+    }
+}
+
+/// Runs the real thing beside a site, stops it, and looks at what got copied.
+fn until_the_end(w: Wanted) needs { hemorm.Db, std.sys.Host, std.tasks.Tasks } fails { hemorm.Error } {
+    let stop = std.sync.Shared.new(std.sync.Latch.new(1))
+    defer std.sync.Shared.release(move stop)
+    scope {
+        let one = fork { copy_until(stop, w) }
+        defer { std.sync.Shared.with(stop) { l => l.count_down() }; std.tasks.Task.join_ok(move one) }
+        for i in 0..30 { write("INSERT INTO line (note) VALUES ('$i')")?; std.sys.Clock.sleep(std.time.millis(50)) }
+        // The last one is copied on the way out.
+        write("INSERT INTO line (note) VALUES ('last')")?
+    }
+}
+
+test "copying until the site stops" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        in_a_folder(|dir| {
+            std.sys.Fs.create_dir("$dir/vault")?
+            let w = Wanted { path: "$dir/camp.db", shelf: Shelf { place: .Folder("$dir/vault"), name: "camp.db" }, keep_days: 7 }
+            provide { sql.sqlite.Open(w.path, readers: 2), hemorm.Sql } {
+                write("CREATE TABLE line (id INTEGER PRIMARY KEY, note TEXT)")?
+                until_the_end(w)?
+                assert hemorm.raw_rows("PRAGMA wal_autocheckpoint", [])? == [[hemorm.Val.Int(1000)]]
+                let _ = rebuild(w.shelf, plan(everything(w.shelf)?, std.u64.MAX), "$dir/back.db")?
+                assert all_of("$dir/back.db")? == all_of(w.path)? && all_of(w.path)?.contains("last")
+            }
+        })?
+    }
+}
+
+/// Merges that come late, and a log that somebody else writes to right before it's started again.
+fn odd_moments(dir: str) needs { hemorm.Db, std.sys.Host, http.Client } fails { hemorm.Error, bsqlite.Error, Trouble, std.sys.IoError } {
+    let path = "$dir/camp.db"
+    let shelf = Shelf { place: .Folder("$dir/vault"), name: "camp.db" }
+    std.sys.Fs.create_dir("$dir/vault")?
+    write("CREATE TABLE line (id INTEGER PRIMARY KEY, note TEXT)")?
+    let l = Lines.open(path)?
+    defer l.close()
+    let c = Copier.new(path, shelf, 7)
+    tick_until_done(mut c, mut l, NOON)?
+    write("INSERT INTO line (note) VALUES ('early')")?
+    tick_until_done(mut c, mut l, NOON + 5 * SECOND)?
+    write("INSERT INTO line (note) VALUES ('late')")?
+    // The computer slept in between. You can still go back to before 'late'.
+    tick_until_done(mut c, mut l, NOON + 95 * SECOND)?
+    assert [(d.min, d.max) for d in shelf.list(1)?] == [(2, 2), (3, 3)]
+
+    let .In { head: old, .. } = c.spot else { fail damaged() }
+    let outside = bsqlite.Database.open_rw_trusted(path)?
+    defer bsqlite.Database.close(move outside)
+    let _ = outside.exec("INSERT INTO line (note) VALUES ('from outside')")?
+    l.guard.let_go()?
+    assert restart_ours()
+    c.sealed = c.seal_now(old, NOON + 96 * SECOND)?
+    l.guard.renew()?
+    assert c.sealed && c.waiting.len() == 1
+    write("INSERT INTO line (note) VALUES ('in the new log')")?
+    tick_until_done(mut c, mut l, NOON + 97 * SECOND)?
+    assert shelf.list(WHOLE)?.len() == 1
+    let _ = rebuild(shelf, plan(everything(shelf)?, std.u64.MAX), "$dir/back.db")?
+    assert all_of("$dir/back.db")? == all_of(path)?
+
+    // While somebody is reading, it can't be started again, and nobody has to wait long to find out.
+    let reading = Guard.open(path)?
+    defer reading.close()
+    write("INSERT INTO line (note) VALUES ('before the reader')")?
+    reading.renew()?
+    write("INSERT INTO line (note) VALUES ('after the reader')")?
+    let start = std.sys.Clock.now()
+    l.guard.let_go()?
+    assert !restart_ours() && std.sys.Clock.now() - start < 2_000_000_000
+    l.guard.renew()?
+    assert hemorm.raw_rows("PRAGMA busy_timeout", [])? == [[hemorm.Val.Int(5000)]]
+}
+
+test "late merges, and somebody else at the last moment" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        in_a_folder(|dir| { provide { sql.sqlite.Open("$dir/camp.db", readers: 2), hemorm.Sql } { odd_moments(dir)? } })?
+    }
+}

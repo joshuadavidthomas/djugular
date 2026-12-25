@@ -3,19 +3,20 @@ namespace djugular
 /// The first word after the program's name.
 pub fn command() -> Option<str> needs { std.sys.Env } { std.sys.Env.arg(0) }
 
-priv const COMMANDS: str = "Commands:\n  runserver [port]                Serve the site, on port 8000 unless you say\n  runserver [address:port]        Serve it to other computers too, with 0.0.0.0\n  makemigrations [app]            Write a migration for whatever changed in your models\n  migrate [app] [name]            Apply the migrations that haven't run, or go to one\n  showmigrations [app]            List them, and which have run\n  sqlmigrate app name             Print a migration's SQL\n  createsuperuser                 Make somebody who can do everything\n  changepassword username         Change somebody's password\n  clearsessions                   Remove sessions that have run out\n"
+priv const COMMANDS: str = "Commands:\n  runserver [port]                Serve the site, on port 8000 unless you say\n  runserver [address:port]        Serve it to other computers too, with 0.0.0.0\n  makemigrations [app]            Write a migration for whatever changed in your models\n  migrate [app] [name]            Apply the migrations that haven't run, or go to one\n  showmigrations [app]            List them, and which have run\n  sqlmigrate app name             Print a migration's SQL\n  createsuperuser                 Make somebody who can do everything\n  changepassword username         Change somebody's password\n  clearsessions                   Remove sessions that have run out\n  backups                         Say what's backed up, and how far back it goes\n  restore file [--at time]        Put a backup in a new file: the newest, or the one from a time in UTC\n"
 
 /// Does what the command line says.
-pub fn manage() needs { Website, hemorm.Db, Configuration, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+pub fn manage() needs { Website, hemorm.Db, Configuration, djugular.bloodbank.Copies, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.tasks.Tasks } fails { Error } {
     match command() {
         .Some("runserver") => {
             if !Configuration.has_secret() { fail Error.Broken { message: "`secret_key` is empty in your settings, so anybody could make a session of their own. Give it 50 random letters" } }
             remind()
-            provide { Serving } { run_server(std.sys.Env.arg(1) ?? "8000")? }
+            provide { Serving } { serve_and_copy(std.sys.Env.arg(1) ?? "8000")? }
         }
         .None | .Some("help") => std.sys.Stdio.eprintln(COMMANDS)
         .Some(name) if bloodline.has_command(name) => migrations_command(name)?
         .Some(name) if name == "createsuperuser" || name == "changepassword" || name == "clearsessions" => users_command(name)?
+        .Some(name) if name == "backups" || name == "restore" => djugular.bloodbank.command(name, words_after())?
         .Some(other) => fail Error.Broken { message: "there's no command called $other. Run `help` for a list" }
     }
 }
@@ -58,6 +59,25 @@ priv fn users_command(name: str) needs { hemorm.Db, Configuration, std.sys.Env, 
 priv fn remind() needs { hemorm.Db, Configuration, std.sys.Stdio } {
     let n: u64 = bloodline.waiting(Configuration.migrations()) ?? 0
     if n > 0 { std.sys.Stdio.eprintln("${if n == 1 { "1 migration hasn't" } else { "$n migrations haven't" }} been applied. Run `migrate`.") }
+}
+
+/// Serves the site, and backs up its database the whole time if `main` says to.
+priv fn serve_and_copy(to: str) needs { http.App, hemorm.Db, Configuration, djugular.bloodbank.Copies, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { Error } {
+    let .Some(backups) = djugular.bloodbank.Copies.wanted() else { run_server(to)?; return }
+    // The server listens for these too, but on Linux only the threads that start after somebody does leave them alone.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Error.Broken { message: "can't listen for Control-C: ${e.kind.message()}" } }
+    defer { let _: Option<()> = try signals.close() }
+    let stop = std.sync.Shared.new(std.sync.Latch.new(1))
+    defer std.sync.Shared.release(move stop)
+    let served: Result<(), Error> = .Ok(())
+    scope {
+        let copier = fork { djugular.bloodbank.copy_until(stop, backups) }
+        served = try run_server(to)
+        // Nobody is writing any more, so this copies the last of it.
+        std.sync.Shared.with(stop) { l => l.count_down() }
+        std.tasks.Task.join_ok(move copier)
+    }
+    if served is .Err(e) { fail e.clone() }
 }
 
 priv fn run_server(to: str) needs { http.App, Configuration, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { Error } {

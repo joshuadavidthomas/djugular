@@ -1,0 +1,202 @@
+namespace djugular.bloodbank
+
+// bloodbank is backups. It copies a SQLite database to S3 or a folder as it changes, in Litestream's format.
+
+/// How to back up the database.
+pub struct BackupOptions {
+    /// Where the copies go. Only one site can use a place.
+    pub to: Place
+    /// How many days you can go back.
+    pub keep_days: u64 = 7
+}
+
+/// What `main` asked for.
+pub struct Wanted { priv path: str, priv shelf: Shelf, priv keep_days: u64 }
+
+/// Tells djugular's commands about the backups.
+pub service Copies default NoBackups { fn wanted() -> Option<Wanted> }
+pub layer NoBackups: Copies { fn wanted() -> Option<Wanted> { .None } }
+
+/// Copies the SQLite database at `path` as it changes, while `runserver` runs. If the file isn't there, this fetches the
+/// newest copy, so it has to come before `sql.sqlite.Open` in `main`.
+pub layer Backups(path: str, options: BackupOptions): Copies needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { djugular.Error } {
+    let what: Option<Wanted> = prepare(path, options)?
+    fn wanted() -> Option<Wanted> { what.clone() }
+}
+
+priv fn prepare(path: str, options: BackupOptions) -> Option<Wanted> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { djugular.Error } {
+    if options.to is .Nowhere { return .None }
+    let parts = path.split("/")
+    let shelf = Shelf { place: options.to.clone(), name: parts[parts.len() - 1].clone() }
+    // This does one thing at a time, on this thread. On Linux, a thread that's started before the server listens for
+    // Control-C would end the program right there.
+    provide { std.tasks.Tasks.Deterministic, http.DnsLookup, http.Client.Reactor(connections(shelf)) } { fetch_if_missing(path, shelf) catch { t => fail djugular.Error.Broken { message: "the backups of $path in ${shelf.called()} can't be checked: ${t.message()}" } } }
+    .Some(Wanted { path: path.clone(), shelf, keep_days: std.num.max(options.keep_days, 1) })
+}
+
+/// Amazon's address is never a private one, and never plain `http`. One that somebody gave may be.
+fn connections(s: Shelf) -> http.ClientReactorConfig {
+    match s.place {
+        .S3(b) if !b.endpoint.is_empty() => http.ClientReactorConfig.default().with_allow_http(b.endpoint.starts_with("http://")).with_allow_private_ips(true)
+        _ => http.ClientReactorConfig.default()
+    }
+}
+
+fn fetch_if_missing(path: str, shelf: Shelf) needs { std.sys.Fs, std.sys.Stdio, http.Client, std.sys.Clock } fails { Trouble } {
+    if there(path)? {
+        // Something may have opened it before us, and made an empty one.
+        if is_blank(path)? && !shelf.list(WHOLE)?.is_empty() { fail Trouble.Stuck { why: "$path is empty, and there are copies of it that aren't. Move $path away. If it comes back empty, put `djugular.bloodbank.Backups` before `sql.sqlite.Open` in `main`" } }
+        return
+    }
+    for end in ["-wal", "-shm"] { if there("$path$end")? { fail Trouble.Stuck { why: "$path isn't there, but $path$end is. If you have $path, put it back. If not, move $path$end away" } } }
+    let known = everything(shelf)?
+    let files = plan(known, std.u64.MAX)
+    if files.is_empty() {
+        for level in LEVELS { if !known[level].is_empty() { fail damaged() } }
+        std.sys.Stdio.eprintln("There are no copies of ${shelf.name} in ${shelf.called()}, so this starts with an empty database.")
+        return
+    }
+    std.sys.Stdio.eprintln("$path isn't here. Fetching the newest copy from ${shelf.called()}.")
+    let ms = rebuild(shelf, files, path)?
+    std.sys.Stdio.eprintln("Got it. It's from ${in_words(ms)}.")
+}
+priv fn there(path: str) -> bool needs { std.sys.Fs } fails { Trouble } { std.sys.Fs.exists(path) catch { e => fail disk(e) } }
+
+/// Whether it's a database without tables. SQLite makes one of those when it opens a file that isn't there.
+priv fn is_blank(path: str) -> bool needs { std.sys.Fs } fails { Trouble } {
+    let st = std.sys.Fs.stat(path) catch { e => fail disk(e) }
+    if st.len > 65536 { return false }
+    if st.len == 0 { return true }
+    try {
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query("SELECT count(*) FROM sqlite_schema")?
+        rows.cell(0, 0) is .Some(n) && n is .Int(0)
+    } catch { e => fail sick(e) }
+}
+
+/// `2026-12-24 21:40:07 UTC`
+fn in_words(ms: i64) -> str {
+    let t = std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1000 * 1_000_000_000 })
+    "${t[0..10]} ${t[11..19]} UTC"
+}
+
+/// Reads `2026-12-24 21:39`, or with seconds. A second goes on until the next one.
+fn read_time(text: str) -> Option<i64> {
+    let t = text.trim().replace("T", " ").replace("Z", "").replace(" UTC", "")
+    if t.len() == 10 { t.push(" 00:00") }
+    let seconds = t.len() == 19
+    if !seconds && t.len() != 16 { return .None }
+    let when: Option<std.time.Timestamp> = try std.time.parse_rfc3339("${t.replace(" ", "T")}${if seconds { "" } else { ":00" }}Z")
+    match when { .Some(w) => .Some(w.ns / 1_000_000 + (if seconds { 999 } else { 0 })), .None => .None }
+}
+
+/// Does `backups` or `restore`.
+pub fn command(name: str, words: Vec<str>) needs { Copies, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { djugular.Error } {
+    let .Some(w) = Copies.wanted() else { fail djugular.Error.Broken { message: "there are no backups here. `main` doesn't have `djugular.bloodbank.Backups`, or it copies to `.Nowhere`" } }
+    provide { http.DnsLookup, http.Client.Reactor(connections(w.shelf)) } {
+        try { if name == "backups" { show(w)? } else { restore(w, words)? } } catch { t => fail djugular.Error.Broken { message: t.message() } }
+    }
+}
+
+priv fn show(w: Wanted) needs { std.sys.Fs, std.sys.Stdio, http.Client, std.sys.Clock } fails { Trouble } {
+    let known = everything(w.shelf)?
+    let files = plan(known, std.u64.MAX)
+    if files.is_empty() { print("There are no copies of ${w.path} in ${w.shelf.called()} yet."); return }
+    let newest = made_at(w.shelf, files[files.len() - 1])?
+    print("${w.path} is copied to ${w.shelf.called()}.\n\nNewest: ${in_words(newest)}, ${ago(now_ms() - newest)}\nOldest: ${in_words(made_at(w.shelf, known[WHOLE][0])?)}\nFull copies: ${known[WHOLE].len()}")
+}
+fn ago(ms: i64) -> str {
+    let s = std.num.max(ms, 0) / 1000
+    let (n, unit) = if s < 120 { (s, "second") } else if s < 7200 { (s / 60, "minute") } else if s < 172_800 { (s / 3600, "hour") } else { (s / 86400, "day") }
+    "$n $unit${if n == 1 { "" } else { "s" }} ago"
+}
+
+priv fn restore(w: Wanted, words: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, http.Client, std.sys.Clock } fails { Trouble } {
+    let to: Option<str> = .None
+    let at: Option<i64> = .None
+    let i: u64 = 0
+    while i < words.len() {
+        if words[i] == "--at" {
+            let text = if i + 1 < words.len() { words[i + 1].clone() } else { "" }
+            at = .Some(read_time(text) ?? fail Trouble.Stuck { why: "`--at` needs a time in UTC, such as \"2026-12-24 21:39\"" })
+            i += 2
+            continue
+        }
+        if to is .Some(_) || words[i].starts_with("-") { fail Trouble.Stuck { why: "`restore` doesn't know what to do with `${words[i]}`" } }
+        to = .Some(words[i].clone())
+        i += 1
+    }
+    let .Some(path) = to else { fail Trouble.Stuck { why: "say where to put it, such as `restore before.db`" } }
+    for end in ["", "-wal", "-shm"] { if there("$path$end")? { fail Trouble.Stuck { why: "$path$end is there already. `restore` never writes over a file" } } }
+    let known = everything(w.shelf)?
+    if plan(known, std.u64.MAX).is_empty() { fail Trouble.Stuck { why: "there are no copies of ${w.path} in ${w.shelf.called()}" } }
+    let upto: Option<u64> = if at is .Some(ms) { last_by(w.shelf, known, ms)? } else { .Some(std.u64.MAX) }
+    let files = if upto is .Some(n) { plan(known, n) } else { [] }
+    if files.is_empty() { fail Trouble.Stuck { why: "that's before the oldest copy, which is from ${in_words(made_at(w.shelf, known[WHOLE][0])?)}" } }
+    let ms = rebuild(w.shelf, files, path)?
+    std.sys.Stdio.eprintln("$path is ${w.path} as it was at ${in_words(ms)}.")
+}
+
+/// Copies the database until `stop` opens.
+pub fn copy_until(stop: std.sync.Shared<std.sync.Latch>, w: Wanted) needs { hemorm.Db, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Reactor(connections(w.shelf)) } {
+        try { copy_alone(stop, w)? } catch { t => say("${w.path} isn't being copied any more: ${t.message()}.") }
+    }
+}
+priv fn print(text: str) needs { std.sys.Stdio } { let _: Option<()> = try std.sys.Stdio.write_out(std.bytes.of_str("$text\n").view_of()) }
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+priv fn stopped(stop: std.sync.Shared<std.sync.Latch>, ms: i64) -> bool { std.sync.Shared.with(stop) { l => l.wait_timeout(std.time.millis(ms)) } }
+
+/// Two programs can use one database, such as while a new version of the site takes over from the old one. Only one
+/// copies it at a time.
+priv fn copy_alone(stop: std.sync.Shared<std.sync.Latch>, w: Wanted) needs { hemorm.Db, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Stdio } fails { Trouble } {
+    let lock = std.sys.Fs.open("${w.path}-bloodbank", .Append) catch { e => fail disk(e) }
+    defer std.sys.Fs.close_quiet(move lock)
+    let told = false
+    loop {
+        let got: Result<(), std.sys.IoError> = try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)
+        if got is .Ok(_) { break }
+        if got is .Err(e) && !(e.kind is .WouldBlock) { fail disk(e) }
+        if !told { say("Another program is copying ${w.path} already. This one takes over if it stops."); told = true }
+        if stopped(stop, 1000) { return }
+    }
+    if !there(w.path)? { fail Trouble.Stuck { why: "there's no such file. `Backups` and `sql.sqlite.Open` have to have the same path" } }
+    let l = Lines.open(w.path)?
+    defer l.close()
+    // SQLite would check on the log after every save. We do that now.
+    let _ = hemorm.execute("PRAGMA wal_autocheckpoint = 0", []) catch { _ => 0 }
+    defer { let _ = hemorm.execute("PRAGMA wal_autocheckpoint = 1000", []) catch { _ => 0 } }
+    keep_copying(stop, w, mut l)?
+}
+
+priv fn keep_copying(stop: std.sync.Shared<std.sync.Latch>, w: Wanted, mut l: Lines) needs { hemorm.Db, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Stdio } fails { Trouble } {
+    let c = Copier.new(w.path, w.shelf, w.keep_days)
+    let place = w.shelf.called()
+    let wrong = ""
+    let wait: i64 = 1000
+    let busy: u64 = 0
+    say("Copying ${w.path} to $place.")
+    loop {
+        let more = false
+        match try c.tick(mut l, now_ms()) {
+            .Ok(again) => {
+                if !wrong.is_empty() { say("Copying ${w.path} to $place again.") }
+                wrong = ""; wait = 1000; busy = 0; more = again
+            }
+            .Err(.Later) => {
+                busy += 1
+                if busy == 12 { say("${w.path} hasn't been copied for a while, because something keeps writing to it.") }
+            }
+            .Err(.Taken) => { say("Another site is copying to $place too, so this one has stopped. Its own copies are still there. Give each site a place of its own."); return }
+            .Err(t) => {
+                if wrong != t.message() { wrong = t.message(); say("Can't copy ${w.path} to $place: $wrong. Trying again until it works.") }
+                wait = std.num.min(wait * 2, 30_000)
+                if c.log_bytes() > LOG_MOST { c.let_go(mut l)? }
+            }
+        }
+        if stopped(stop, if more { 0 } else { wait }) { break }
+    }
+    let done = try c.finish(l, now_ms())
+    if !(done is .Ok(true)) { say("The last changes to ${w.path} haven't been copied to $place. They're safe in the file, and will be copied when the site starts again.") }
+}

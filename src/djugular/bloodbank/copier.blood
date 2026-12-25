@@ -1,0 +1,383 @@
+namespace djugular.bloodbank
+
+// Copies the database while the site uses it. Every second it reads what's new in SQLite's log and sends that off.
+//
+// A log only grows until somebody starts it again, from the top of the same file. What isn't copied by then is lost to
+// us, so a reader of ours stays open to stop that (`Lines.guard`), and we start the log again ourselves (`recycle`).
+
+/// When to start the log again, in pages. It's when SQLite would.
+const LOG_PAGES: u64 = 1000
+/// If the copies can't be sent, the log grows. Past this, we let it go, and make a whole copy when we can.
+const LOG_MOST: u64 = 256_000_000
+/// Each start of a site numbers its copies from the next multiple of this. If two sites ever use one place, their copies
+/// can't be taken for each other's.
+const RUN: u64 = 4_294_967_296
+
+const SECOND: i64 = 1000
+const HOUR: i64 = 3_600_000
+const DAY: i64 = 86_400_000
+
+/// A file that's ready to send.
+struct Parcel { d: Deposit, bytes: Vec<u8> }
+
+/// Where we are in the log.
+enum Spot {
+    /// We've missed something, or have only just started. The next copy has to be a whole one.
+    Lost
+    /// There wasn't a log yet. The next one follows what we have.
+    Before
+    In { head: LogHead, at: u64, sum: Sum }
+}
+
+/// A whole copy that's being made, a piece at a time.
+struct Whole {
+    d: Deposit
+    /// Whether what comes after it has to wait for it.
+    first: bool
+    commit: u32, page: u64
+    /// Pages that are in the log and not in the database file yet, and where they are in `log`.
+    spots: Map<u32, u64>, log: std.bytes.Bytes
+    next: u32
+    w: Writer, buf: std.bytes.Bytes
+    up: Option<Upload>
+    /// A piece that's ready to send.
+    piece: Vec<u8>, last: bool
+}
+
+struct Copier {
+    path: str, shelf: Shelf, keep: i64, crc: Crc
+    log_pages: u64
+    /// The number of the last change we have, and when we got it.
+    txid: u64, changed_at: i64
+    page: u64
+    spot: Spot
+    /// We started the log again, and have all of the old one.
+    sealed: bool
+    waiting: Vec<Parcel>
+    whole: Option<Whole>
+    /// What's at the place, by level.
+    known: Vec<Vec<Deposit>>, loaded: bool
+    /// Copies we sent a moment ago, so that merging them doesn't mean fetching them.
+    near: Vec<Parcel>
+    whole_at: i64, merged_at: Vec<i64>, tidied_at: i64, looked_at: i64
+}
+
+/// Our own connections to the database.
+linear struct Lines { guard: Guard, still: Guard, other: bsqlite.Database }
+
+fn Lines.open(path: str) -> Lines needs { std.sys.Fs } fails { Trouble } {
+    let guard = Guard.open(path)?
+    errdefer guard.close()
+    let still = Guard.open(path)?
+    errdefer still.close()
+    let other = bsqlite.Database.open_rw_trusted(path) catch { e => fail sick(e) }
+    errdefer bsqlite.Database.close(move other)
+    other.set_busy_timeout(std.time.millis(100))
+    let _ = other.exec("PRAGMA wal_autocheckpoint = 0") catch { e => fail sick(e) }
+    Lines { guard, still, other }
+}
+fn Lines.close(move l: Lines) needs { std.sys.Fs } {
+    let Lines { guard, still, other } = move l
+    guard.close()
+    still.close()
+    bsqlite.Database.close(move other)
+}
+
+fn Copier.new(path: str, shelf: Shelf, keep_days: u64) -> Copier {
+    Copier {
+        path: path.clone(), shelf: shelf.clone(), keep: keep_days.to_i64() * DAY, crc: Crc.new(), log_pages: LOG_PAGES, txid: 0, changed_at: 0, page: 0, spot: .Lost, sealed: false, waiting: [], whole: .None
+        known: [[] for _ in 0..10], loaded: false, near: [], whole_at: 0, merged_at: [0, 0, 0, 0], tidied_at: 0, looked_at: 0
+    }
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Does whatever is due. Call it about once a second, or right away if it's true: there's more of a whole copy to send.
+fn Copier.tick(mut c: Copier, mut l: Lines, now: i64) -> bool needs { hemorm.Db, std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    if !c.loaded { c.load()? }
+    c.send()?
+    if c.spot is .Lost && c.whole is .None { c.start_whole(mut l, now, true)? }
+    // Nothing can follow the first copy until it's there.
+    if c.whole is .Some(w) && w.first {
+        c.add_to_whole(now)?
+        if c.whole is .Some(_) { return true }
+        l.still.let_go()?
+    }
+    c.sync(l.guard, now)?
+    if c.spot is .In { at, .. } && c.whole is .None && !c.sealed && (at - TOP) / (c.page + 24) > c.log_pages { c.recycle(mut l, now)?; c.sync(l.guard, now)? }
+    c.send()?
+    if c.whole is .Some(_) {
+        c.add_to_whole(now)?
+        if c.whole is .Some(_) { return true }
+        l.still.let_go()?
+    }
+    if now - c.whole_at >= DAY && c.txid > newest(c.known[WHOLE]) { c.start_whole(mut l, now, false)?; return true }
+    c.keep_house(now)?
+    false
+}
+
+/// Looks at what's there already, and picks a number that's past all of it.
+priv fn Copier.load(mut c: Copier) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    let most: u64 = 0
+    for level in LEVELS {
+        c.known[level] = c.shelf.list(level)?
+        most = std.num.max(most, newest(c.known[level]))
+    }
+    c.txid = if most == 0 { 0 } else { (most / RUN + 1) * RUN - 1 }
+    c.loaded = true
+}
+fn newest(all: Vec<Deposit>) -> u64 { let n: u64 = 0; for d in all { n = std.num.max(n, d.max) }; n }
+
+/// Sends what's waiting, in order.
+priv fn Copier.send(mut c: Copier) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    while c.waiting.len() > 0 {
+        c.shelf.put(c.waiting[0].d, c.waiting[0].bytes)?
+        let p = c.waiting.remove(0) catch { _ => return }
+        c.sent(move p)
+    }
+}
+fn Copier.sent(mut c: Copier, move p: Parcel) {
+    c.known[p.d.level].push(p.d)
+    // Files this small add up slowly. A bigger one is fetched if it's needed.
+    if p.bytes.len() < 4_000_000 { c.near.push(p) }
+    let total: u64 = 0
+    for n in c.near { total += n.bytes.len() }
+    while total > 32_000_000 { total -= c.near[0].bytes.len(); let _: Option<Parcel> = try c.near.remove(0) }
+}
+
+/// Packs up a stretch of the log, and moves past it.
+priv fn Copier.pack(mut c: Copier, h: LogHead, found: Found, now: i64) fails { Trouble } {
+    let n = c.txid + 1
+    let w = Writer.new(c.crc, Head { page: h.page, commit: found.commit, min: n, max: n, ms: now })
+    for (number, at) in found.in_order() { w.page(c.crc, number, found.bytes.view_of()[at..at + h.page])? }
+    w.finish(c.crc)
+    let bytes = w.take()
+    c.waiting.push(Parcel { d: Deposit { level: 0, min: n, max: n, size: bytes.len(), ms: now }, bytes })
+    c.txid = n
+    c.changed_at = now
+    c.spot = .In { head: h, at: found.end, sum: found.sum }
+}
+
+/// Opens the log. `None` if there isn't one.
+priv fn Copier.open_log(c: Copier) -> Option<std.os.Fd> from {} needs { std.sys.Fs } fails { Trouble } {
+    try { .Some(std.sys.Fs.open("${c.path}-wal", .Read)?) } catch { e => if e.kind is .NotFound { .None } else { fail disk(e) } }
+}
+
+/// Packs up whatever has been saved since last time.
+fn Copier.sync(mut c: Copier, guard: Guard, now: i64) needs { std.sys.Fs } fails { Trouble } {
+    if c.spot is .Lost { return }
+    let found = c.open_log()?
+    let .Some(fd) = move found else { return }
+    defer std.sys.Fs.close_quiet(move fd)
+    // Whoever starts the log again empties the file first, so there may be nothing in it for a moment.
+    let .Some(h) = LogHead.read(fd)? else { return }
+    match c.spot {
+        .Lost => return
+        // Nobody could have finished with a log while the guard was reading what was there before it.
+        .Before => c.spot = .In { head: h, at: TOP, sum: h.sum }
+        .In { head: old, .. } => {
+            if !h.same(old) && !c.follow(guard, fd, old, h, now)? { c.spot = .Lost; c.sealed = false; return }
+        }
+    }
+    let .In { at, sum, .. } = c.spot else { return }
+    let new = read_log(fd, h, at, sum)?
+    if new.end > at { c.pack(h, new, now)? }
+}
+
+/// The log was started again. What we hadn't copied of the old one is still further down the file, unless the new one
+/// has got that far. False if something is missing.
+priv fn Copier.follow(mut c: Copier, guard: Guard, fd: std.os.Fd, old: LogHead, h: LogHead, now: i64) -> bool needs { std.sys.Fs } fails { Trouble } {
+    guard.renew()?
+    // If more than one has started since, there's no telling what was in the others.
+    if !h.follows(old) || (!c.sealed && !c.seal(fd, old, now)?) { return false }
+    c.sealed = false
+    let again = LogHead.read(fd)?
+    if again is .Some(x) && x.same(h) { c.spot = .In { head: h, at: TOP, sum: h.sum }; true } else { false }
+}
+
+/// Packs up the end of a log that nobody will add to again. False if the next one may have covered some of it.
+priv fn Copier.seal(mut c: Copier, fd: std.os.Fd, old: LogHead, now: i64) -> bool needs { std.sys.Fs } fails { Trouble } {
+    let .In { at, sum, .. } = c.spot else { return false }
+    if log_size(fd)? < at { return false }
+    let rest = read_log(fd, old, at, sum)?
+    if LogHead.read(fd)? is .Some(h) && !h.same(old) && covered(fd, h, at)? > at { return false }
+    if rest.end > at { c.pack(old, rest, now)? }
+    true
+}
+
+/// Starts the log again. Nobody on this site can write until it's done.
+priv fn Copier.recycle(mut c: Copier, mut l: Lines, now: i64) needs { hemorm.Db, std.sys.Fs } fails { Trouble } {
+    // As much as possible before anybody has to wait.
+    let _ = l.other.query("PRAGMA wal_checkpoint(PASSIVE)") catch { e => fail sick(e) }
+    try { hemorm.hold_writes(|| { c.start_again(mut l, now)? })? } catch {
+        // Somebody has been writing for too long.
+        hemorm.Error.DatabaseError { .. } | hemorm.Error.Refused { .. } | hemorm.Error.IntegrityError { .. } | hemorm.Error.DoesNotExist | hemorm.Error.MultipleObjectsReturned => fail Trouble.Later
+        e => fail e
+    }
+}
+priv fn Copier.start_again(mut c: Copier, mut l: Lines, now: i64) needs { hemorm.Db, std.sys.Fs } fails { Trouble } {
+    c.sync(l.guard, now)?
+    let .In { head: old, .. } = c.spot else { return }
+    l.guard.let_go()?
+    // Another program may have written something in the meantime. Whatever happens, hold on to it again.
+    let sealed: Result<bool, Trouble> = if restart_ours() { try c.seal_now(old, now) } else { .Ok(false) }
+    l.guard.renew()?
+    c.sealed = sealed?
+}
+fn Copier.seal_now(mut c: Copier, old: LogHead, now: i64) -> bool needs { std.sys.Fs } fails { Trouble } {
+    let found = c.open_log()?
+    let .Some(fd) = move found else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    c.seal(fd, old, now)?
+}
+/// Starts it again on the site's own connection. If another one does it, Blood's SQLite looks through the whole file
+/// before the next save. False if somebody is still reading the old one.
+fn restart_ours() -> bool needs { hemorm.Db } {
+    try {
+        // Nobody can write in the meantime, so it can't wait long for whoever is reading.
+        let before = hemorm.raw_rows("PRAGMA busy_timeout", [])?
+        let _ = hemorm.execute("PRAGMA busy_timeout = 100", [])?
+        defer { if before.len() == 1 && before[0][0] is .Int(ms) { let _: Option<u64> = try hemorm.execute("PRAGMA busy_timeout = $ms", []) } }
+        let rows = hemorm.raw_rows("PRAGMA wal_checkpoint(RESTART)", [])?
+        rows.len() == 1 && rows[0][0] == .Int(0)
+    } catch { _ => false }
+}
+/// The same on a connection of ours, for when we let go.
+priv fn restart(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.query("PRAGMA wal_checkpoint(PASSIVE)")?
+    let rows = db.query("PRAGMA wal_checkpoint(RESTART)")?
+    rows.cell(0, 0) is .Some(b) && b is .Int(0)
+}
+
+/// Starts copying the whole database. `first` is for when we have no idea what changed since the last copy.
+priv fn Copier.start_whole(mut c: Copier, mut l: Lines, now: i64, first: bool) needs { hemorm.Db, std.sys.Fs } fails { Trouble } {
+    try { hemorm.hold_writes(|| { c.look_at_everything(l.guard, l.still, now, first)? })? } catch {
+        // Somebody has been writing for too long.
+        hemorm.Error.DatabaseError { .. } | hemorm.Error.Refused { .. } | hemorm.Error.IntegrityError { .. } | hemorm.Error.DoesNotExist | hemorm.Error.MultipleObjectsReturned => fail Trouble.Later
+        e => fail e
+    }
+}
+/// Nobody on this site is writing, and `still` keeps the database file from changing until the copy is made.
+priv fn Copier.look_at_everything(mut c: Copier, guard: Guard, still: Guard, now: i64, first: bool) needs { std.sys.Fs } fails { Trouble } {
+    if !first { c.sync(guard, now)? }
+    if first { guard.renew()? }
+    still.renew()?
+    let start = std.bytes.Bytes.new()
+    let main = std.sys.Fs.open(c.path, .Read) catch { e => fail disk(e) }
+    defer std.sys.Fs.close_quiet(move main)
+    if some(main, 0, 100, mut start)? < 100 { fail Trouble.Later }
+    let raw = std.bytes.load_u16_be(start.view_of(), 16)
+    let page: u64 = if raw == 1 { 65536 } else { raw.to_u64() }
+    let commit = (log_size(main)? / page).to_u32()
+    let spots: Map<u32, u64> = Map.new()
+    let log = std.bytes.Bytes.new()
+    let spot = Spot.Before
+    let found = c.open_log()?
+    if move found is .Some(fd) {
+        defer std.sys.Fs.close_quiet(move fd)
+        if LogHead.read(fd)? is .Some(h) {
+            let f = read_log(fd, h, TOP, h.sum)?
+            // Another program can start the log again, if everything in it is in the file already. Then this could be
+            // half of the old one.
+            let again = LogHead.read(fd)?
+            if again is .None || again is .Some(x) && !x.same(h) { fail Trouble.Later }
+            spot = .In { head: h, at: f.end, sum: f.sum }
+            if f.commit > 0 { commit = f.commit }
+            spots = f.pages.clone()
+            log = move f.bytes
+        } else if log_size(fd)? > 0 { fail Trouble.Later }
+    }
+    if first { c.spot = spot; c.sealed = false; c.waiting.clear() }
+    else {
+        // It has to be the database after change `txid`, no more and no less.
+        let same = match (c.spot, spot) { (.In { at: a, head: x, .. }, .In { at: b, head: y, .. }) => a == b && x.same(y), _ => false }
+        if !same { fail Trouble.Later }
+    }
+    c.page = page
+    let n = if first { c.txid + 1 } else { c.txid }
+    c.txid = n
+    if first { c.changed_at = now }
+    // Restoring says when the database was like this, so that's what goes in it.
+    let ms = c.changed_at
+    let d = Deposit { level: WHOLE, min: 1, max: n, size: 0, ms }
+    c.whole = .Some(Whole { d, first, commit, page, spots, log: move log, next: 1, w: Writer.new(c.crc, Head { page, commit, min: 1, max: n, ms }), buf: std.bytes.Bytes.new(), up: .None, piece: [], last: false })
+}
+
+/// Makes the next piece of a whole copy, and sends it. When it's done, `whole` is empty.
+priv fn Copier.add_to_whole(mut c: Copier, now: i64) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    let .Some(x) = std.mem.replace<Option<Whole>>(mut c.whole, .None) else { return }
+    // If this fails, the same piece goes again next time.
+    let sent: Result<bool, Trouble> = try { if x.piece.is_empty() { x.fill(c.crc, c.path)? }; x.send(c.shelf)? }
+    match sent {
+        .Ok(false) => c.whole = .Some(x)
+        .Ok(true) => {
+            c.known[WHOLE].push(x.d)
+            c.whole_at = now
+        }
+        .Err(t) => { c.whole = .Some(x); fail t.clone() }
+    }
+}
+
+priv fn Whole.fill(mut x: Whole, crc: Crc, path: str) needs { std.sys.Fs } fails { Trouble } {
+    let main = std.sys.Fs.open(path, .Read) catch { e => fail disk(e) }
+    defer std.sys.Fs.close_quiet(move main)
+    // SQLite keeps this page for its locks, and it's never part of a copy.
+    let locks = (0x40000000 / x.page + 1).to_u32()
+    let some_pages = std.num.max(1, 1_000_000 / x.page).to_u32()
+    if x.commit.to_u64() * x.page > PIECE { x.w.make_room() }
+    while x.next <= x.commit && x.w.ready() < PIECE {
+        let upto = std.num.min(x.commit, x.next + some_pages - 1)
+        x.buf.clear()
+        let start = (x.next.to_u64() - 1) * x.page
+        let _ = some(main, start, (upto - x.next + 1).to_u64() * x.page, mut x.buf)?
+        while x.next <= upto {
+            if x.next != locks {
+                if x.spots.lookup(x.next) is .Some(at) { x.w.page(crc, x.next, x.log.view_range(at, at + x.page))? }
+                else {
+                    let at = (x.next.to_u64() - 1) * x.page - start
+                    if at + x.page > x.buf.len() { fail Trouble.Stuck { why: "the database file is shorter than it says" } }
+                    x.w.page(crc, x.next, x.buf.view_range(at, at + x.page))?
+                }
+            }
+            x.next += 1
+        }
+    }
+    if x.next > x.commit { x.w.finish(crc); x.last = true }
+    x.piece = x.w.take()
+    x.d.size += x.piece.len()
+}
+
+/// True once all of it is there.
+priv fn Whole.send(mut x: Whole, shelf: Shelf) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    if x.last && x.up is .None { shelf.put(x.d, x.piece)?; return true }
+    let up = match std.mem.replace<Option<Upload>>(mut x.up, .None) { .Some(u) => u, .None => shelf.start_upload(x.d)? }
+    let sent: Result<(), Trouble> = try { if up.sent < x.d.size { shelf.add_piece(mut up, x.piece)? }; if x.last { up.d = x.d; shelf.finish_upload(up)? } }
+    x.up = .Some(up)
+    if sent is .Err(t) { fail t }
+    x.piece = []
+    x.last
+}
+
+/// Copies the last changes, as the site stops. False if there's no whole copy for them to follow.
+fn Copier.finish(mut c: Copier, l: Lines, now: i64) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    if c.whole is .Some(x) && x.up is .Some(u) { c.shelf.drop_upload(u) }
+    if c.spot is .Lost || c.whole is .Some(x) && x.first { return false }
+    c.sync(l.guard, now)?
+    c.send()?
+    true
+}
+
+/// How big the log is on disk.
+fn Copier.log_bytes(c: Copier) -> u64 needs { std.sys.Fs } { match try std.sys.Fs.stat("${c.path}-wal") { .Ok(st) => st.len, .Err(_) => 0 } }
+
+/// Stops holding the log, so that SQLite can start it again. After this the next copy is a whole one.
+fn Copier.let_go(mut c: Copier, mut l: Lines) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    if c.whole is .Some(x) && x.up is .Some(u) { c.shelf.drop_upload(u) }
+    c.whole = .None
+    c.waiting.clear()
+    c.spot = .Lost
+    c.sealed = false
+    l.still.let_go()?
+    l.guard.let_go()?
+    let _ = restart(mut l.other) catch { e => fail sick(e) }
+}

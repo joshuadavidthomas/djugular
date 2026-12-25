@@ -1,0 +1,141 @@
+namespace djugular.bloodbank
+
+// The few things a backup asks of S3. https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-auth-using-authorization-header.html
+
+struct Ask { method: http.Method, key: str = "", query: Vec<(str, str)> = [], headers: Vec<(str, str)> = [], body: Vec<u8> = [] }
+
+/// The bucket's host, what goes before the key, and whether it's `http` or `https`.
+priv fn address(b: djugular.files.Bucket) -> (str, str, str) {
+    if b.endpoint.is_empty() {
+        // Amazon's certificate is for one name in front, so a bucket with a dot in it goes after.
+        return if b.name.contains(".") { ("https", "s3.${b.location}.amazonaws.com", "/${b.name}") } else { ("https", "${b.name}.s3.${b.location}.amazonaws.com", "") }
+    }
+    let scheme = if b.endpoint.starts_with("http://") { "http" } else { "https" }
+    let rest = b.endpoint.replace("https://", "").replace("http://", "").trim()
+    while rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    let slash: Option<u64> = try rest.find("/")
+    match slash {
+        .Some(at) => (scheme, rest[0..at].clone(), "${rest[at..rest.len()]}/${b.name}")
+        .None => (scheme, rest, "/${b.name}")
+    }
+}
+
+priv fn escaped(s: str) -> str { let out = ""; std.enc.push_percent(mut out, s, .Component); out }
+priv fn escaped_path(s: str) -> str { std.text.join([escaped(part) for part in s.split("/")], "/") }
+priv fn hashed(b: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(b)[..]) }
+priv fn keyed(key: [u8], text: str) -> Vec<u8> {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(std.bytes.of_str(text).view_of())
+    m.finish()[..].to_vec()
+}
+
+/// The `Authorization` header. `when` is such as `20130524T000000Z`, and `headers` are in order, in lower case.
+fn signature(b: djugular.files.Bucket, method: str, path: str, query: str, headers: Vec<(str, str)>, hash: str, when: str) -> str {
+    let day = when[0..8].clone()
+    let names = std.text.join([h.0.clone() for h in headers], ";")
+    let lines = std.text.join(["${h.0}:${h.1.trim()}\n" for h in headers], "")
+    let whole = "$method\n$path\n$query\n$lines\n$names\n$hash"
+    let scope = "$day/${b.location}/s3/aws4_request"
+    let text = "AWS4-HMAC-SHA256\n$when\n$scope\n${hashed(std.bytes.of_str(whole).view_of())}"
+    let key = keyed(std.bytes.of_str("AWS4${b.secret}").view_of(), day)
+    for part in [b.location.clone(), "s3", "aws4_request"] { key = keyed(key.view_of(), part) }
+    "AWS4-HMAC-SHA256 Credential=${b.key}/$scope,SignedHeaders=$names,Signature=${std.enc.hex_str(keyed(key.view_of(), text).view_of())}"
+}
+
+priv fn stamp(t: std.time.Timestamp) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: t.ns - t.ns % 1_000_000_000 }).replace("-", "").replace(":", "") }
+
+/// Asks S3 for something, and answers whatever it says.
+fn ask(b: djugular.files.Bucket, move a: Ask) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Trouble } {
+    let (scheme, host, front) = address(b)
+    let path = "$front/${a.key}"
+    let safe = escaped_path(path)
+    a.query.sort_by_key() { q => q.0.clone() }
+    let query = std.text.join(["${escaped(q.0)}=${escaped(q.1)}" for q in a.query], "&")
+    let hash = hashed(a.body.view_of())
+    let when = stamp(std.sys.Clock.wall())
+    let signed = a.headers.clone()
+    signed.push(("host", host.clone()))
+    signed.push(("x-amz-content-sha256", hash.clone()))
+    signed.push(("x-amz-date", when.clone()))
+    signed.sort_by_key() { h => h.0.clone() }
+    let size = a.body.len()
+    let req = http.ClientRequest {
+        method: a.method
+        url: "$scheme://$host$safe${if query.is_empty() { "" } else { "?$query" }}"
+        body: if size == 0 { .Empty } else { .Bytes { data: std.mem.replace<Vec<u8>>(mut a.body, []) } }
+        // At least 100 KB a second.
+        timeout: http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000 + size / 100, total_ms: 90_000 + size / 100, idle_ms: 30_000 }
+        max_response_bytes: 200_000_000
+    }
+    try {
+        for h in signed { if h.0 != "host" { req.headers.append(h.0, h.1)? } }
+        if size > 0 { req.headers.set("content-type", "application/octet-stream")? }
+        req.headers.append("authorization", signature(b, http.method_name(a.method), safe, query, signed, hash, when))?
+    } catch { _ => fail Trouble.Stuck { why: "the bucket's `key` has something in it that can't go in a header" } }
+    http.Client.execute(req) catch {
+        http.ClientError.Request { kind, .. } => fail Trouble.Away { why: "couldn't reach $host: ${reason(kind)}" }
+        http.ClientError.Response { .. } => fail Trouble.Away { why: "$host broke off in the middle" }
+    }
+}
+priv fn reason(k: http.RequestError) -> str {
+    match k {
+        .Timeout { .. } => "it took too long"
+        .Dns { .. } => "there's no such name"
+        .Connect { .. } => "nobody answers"
+        .Tls { .. } => "its certificate is wrong"
+        .InvalidUrl { .. } | .BadRedirect { .. } => "that isn't an address"
+        _ => "the connection broke"
+    }
+}
+
+/// What's between `<name>` and `</name>`, from `at` on, and where it ends.
+priv fn element(xml: str, name: str, at: u64) -> Option<(str, u64)> {
+    let open = "<$name>"
+    let start: Option<u64> = try xml.find_from(open, at)
+    let .Some(s) = start else { return .None }
+    let from = s + open.len()
+    let end: Option<u64> = try xml.find_from("</$name>", from)
+    let .Some(e) = end else { return .None }
+    let inside = xml[from..e].clone()
+    .Some((inside.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#34;", "\"").replace("&apos;", "'").replace("&amp;", "&"), e))
+}
+fn text_of(r: http.ClientResponse) -> str { std.text.from_utf8_lossy(r.body) }
+
+/// What S3 meant by an answer that isn't a yes.
+fn refusal(r: http.ClientResponse) -> Trouble {
+    let code = match element(text_of(r), "Code", 0) { .Some((c, _)) => c, .None => "" }
+    let said = if code.is_empty() { "it answered ${r.status}" } else { "it said $code" }
+    if r.status == 412 || r.status == 409 { return Trouble.Taken }
+    if r.status == 403 || r.status == 401 {
+        return Trouble.Stuck { why: match code {
+            "RequestTimeTooSkewed" => "this computer's clock is wrong, so the bucket won't answer"
+            _ => "the bucket won't let us in ($said). Check its `key`, `secret` and `location`, and that the key may list, read, write and delete"
+        } }
+    }
+    if code == "NoSuchBucket" || r.status == 400 || r.status == 404 || r.status == 301 { return Trouble.Stuck { why: "the bucket can't be used ($said). Check its `name`, `location` and `endpoint`" } }
+    Trouble.Away { why: "the bucket has trouble of its own ($said)" }
+}
+
+/// Every key that starts with `prefix`, with its size, and when it was written.
+fn list_keys(b: djugular.files.Bucket, prefix: str) -> Vec<(str, u64, i64)> needs { http.Client, std.sys.Clock } fails { Trouble } {
+    let found: Vec<(str, u64, i64)> = []
+    let more: Option<str> = .None
+    loop {
+        let query: Vec<(str, str)> = [("list-type", "2"), ("prefix", prefix.clone())]
+        if more is .Some(token) { query.push(("continuation-token", token.clone())) }
+        let r = ask(b, Ask { method: .Get, query })?
+        if r.status != 200 { fail refusal(r) }
+        let xml = text_of(r)
+        let at: u64 = 0
+        while element(xml, "Contents", at) is .Some((one, end)) {
+            at = end
+            let key = match element(one, "Key", 0) { .Some((k, _)) => k, .None => continue }
+            let size: Option<u64> = try std.num.parse_u64(match element(one, "Size", 0) { .Some((n, _)) => n, .None => "" })
+            let when: Option<std.time.Timestamp> = try std.time.parse_rfc3339(match element(one, "LastModified", 0) { .Some((t, _)) => t, .None => "" })
+            found.push((key, size ?? 0, match when { .Some(t) => t.ns / 1_000_000, .None => 0 }))
+        }
+        more = match element(xml, "NextContinuationToken", 0) { .Some((t, _)) => .Some(t), .None => .None }
+        if more is .None { break }
+    }
+    found
+}

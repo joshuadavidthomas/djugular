@@ -1,0 +1,74 @@
+namespace djugular.bloodbank
+
+// Merging small copies into bigger ones, and throwing old ones away.
+
+/// How often to merge into each level, and how long each level is kept. `None` is as long as the site says.
+priv const EVERY: [i64; 4] = [0, 30 * SECOND, 300 * SECOND, HOUR]
+/// Merge no more than this at once. It has to fit in memory.
+priv const MOST: u64 = 128_000_000
+
+fn Copier.keep_house(mut c: Copier, now: i64) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    for level in 1u64..4 {
+        // On the clock, so every site's half minutes are the same ones.
+        if now / EVERY[level] == c.merged_at[level] / EVERY[level] { continue }
+        c.merge_into(level)?
+        c.merged_at[level] = now
+    }
+    if now - c.looked_at >= 60 * SECOND { c.look_for_others()?; c.looked_at = now }
+    if now - c.tidied_at >= 300 * SECOND { c.tidy(now)?; c.tidied_at = now }
+}
+
+/// Merges what's new in the level below.
+priv fn Copier.merge_into(mut c: Copier, level: u64) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    let have = newest(c.known[level])
+    let new = [d for d in c.known[level - 1] if d.min > have]
+    let i: u64 = 0
+    while i < new.len() {
+        let group: Vec<Deposit> = [new[i]]
+        let size = new[i].size
+        i += 1
+        // Changes have to follow each other. There's a gap where a site stopped and started. And they have to be from the
+        // same half minute, or whatever it is, even if we're late with this. You can only go back to where a file ends.
+        while i < new.len() && new[i].min == group[group.len() - 1].max + 1 && new[i].ms / EVERY[level] == group[0].ms / EVERY[level] && size + new[i].size <= MOST { group.push(new[i]); size += new[i].size; i += 1 }
+        let readers: Vec<Reader> = []
+        for d in group { readers.push(Reader.of(c.crc, c.fetch(d)?)?) }
+        let (h, bytes) = merge(c.crc, mut readers)?
+        let d = Deposit { level, min: h.min, max: h.max, size: bytes.len(), ms: h.ms }
+        c.shelf.put(d, bytes)?
+        c.near.retain(|p| p.d.level != level - 1 || p.d.max > h.max)
+        c.sent(Parcel { d, bytes })
+    }
+}
+priv fn Copier.fetch(c: Copier, d: Deposit) -> Vec<u8> needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    for p in c.near { if p.d.level == d.level && p.d.min == d.min && p.d.max == d.max { return p.bytes.clone() } }
+    c.shelf.read(d, 0, d.size)?
+}
+
+/// Whether another site has started copying to the same place.
+priv fn Copier.look_for_others(mut c: Copier) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    let mine = newest(c.known[WHOLE])
+    for d in c.shelf.list(WHOLE)? { if d.max > mine { fail Trouble.Taken } }
+}
+
+/// Which files nobody can need any more. A file is only here if something that's kept has the same changes in it.
+fn too_old(known: Vec<Vec<Deposit>>, now: i64, keep: i64) -> Vec<Deposit> {
+    let out: Vec<Deposit> = []
+    // To go back as far as we say, we need a whole copy from before that.
+    let base: u64 = 0
+    for d in known[WHOLE] { if d.ms < now - keep { base = std.num.max(base, d.max) } }
+    for level in LEVELS {
+        for d in known[level] {
+            let past = if level == WHOLE { d.max < base } else { d.max <= base }
+            let merged = level == 0 && d.ms < now - HOUR && d.max <= newest(known[1]) || level == 1 && d.ms < now - DAY && d.max <= newest(known[2])
+            if past || merged { out.push(d) }
+        }
+    }
+    out
+}
+priv fn Copier.tidy(mut c: Copier, now: i64) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    for d in too_old(c.known, now, c.keep) {
+        c.shelf.remove(d)?
+        c.known[d.level].retain(|x| x != d)
+        c.near.retain(|p| p.d != d)
+    }
+}

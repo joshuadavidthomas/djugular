@@ -1,0 +1,83 @@
+namespace djugular.bloodbank
+
+// Putting a database back together: a whole copy, and then the changes that follow it.
+
+fn everything(shelf: Shelf) -> Vec<Vec<Deposit>> needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    let known: Vec<Vec<Deposit>> = [[] for _ in 0..10]
+    for level in LEVELS { known[level] = shelf.list(level)? }
+    known
+}
+
+/// The files to put together, up to change `upto`. If some are missing, it stops before the gap. Empty if there's no
+/// whole copy to start from.
+fn plan(known: Vec<Vec<Deposit>>, upto: u64) -> Vec<Deposit> {
+    let base: Option<Deposit> = .None
+    for d in known[WHOLE] { if d.max <= upto && (base is .None || base is .Some(b) && d.max > b.max) { base = .Some(d) } }
+    let .Some(whole) = base else { return [] }
+    let out: Vec<Deposit> = [whole]
+    let at = whole.max
+    loop {
+        // Whichever goes furthest.
+        let best: Option<Deposit> = .None
+        for level in 0u64..WHOLE { for d in known[level] { if d.min <= at + 1 && d.max > at && d.max <= upto && (best is .None || best is .Some(b) && d.max > b.max) { best = .Some(d) } } }
+        let .Some(d) = best else { break }
+        out.push(d)
+        at = d.max
+    }
+    out
+}
+
+/// When a copy was made, by its own account.
+priv fn made_at(shelf: Shelf, d: Deposit) -> i64 needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } { Head.read(shelf.read(d, 0, HEAD)?.view_of())?.ms }
+
+/// The last change that had been copied by `ms`. `None` if that's before the oldest copy.
+fn last_by(shelf: Shelf, known: Vec<Vec<Deposit>>, ms: i64) -> Option<u64> needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    let found: Option<u64> = .None
+    for level in LEVELS {
+        // They're in order, so this only has to look at a few.
+        let low: u64 = 0
+        let high = known[level].len()
+        while low < high {
+            let mid = (low + high) / 2
+            if made_at(shelf, known[level][mid])? <= ms { low = mid + 1 } else { high = mid }
+        }
+        if low > 0 { found = .Some(std.num.max(found ?? 0, known[level][low - 1].max)) }
+    }
+    found
+}
+
+/// Puts `files` together at `path`, where there can't be a file yet. Answers when the last one was made.
+fn rebuild(shelf: Shelf, files: Vec<Deposit>, path: str) -> i64 needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    let part = "$path.restoring"
+    let ms = try { build_part(shelf, files, part)? } catch { t => { let _: Option<()> = try std.sys.Fs.remove(part); fail t } }
+    // It took a while, so look again.
+    if !(std.sys.Fs.exists(path) catch { e => fail disk(e) }) { std.sys.Fs.rename(part, path) catch { e => fail disk(e) }; return ms }
+    let _: Option<()> = try std.sys.Fs.remove(part)
+    fail Trouble.Stuck { why: "somebody has made $path in the meantime" }
+}
+
+priv fn build_part(shelf: Shelf, files: Vec<Deposit>, part: str) -> i64 needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    let crc = Crc.new()
+    let fd = std.sys.Fs.open(part, .ReadWriteCreateTrunc) catch { e => fail disk(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let at: u64 = 0
+    let last: Option<Head> = .None
+    let raw: Vec<u8> = []
+    for d in files {
+        let r = Reader.open(crc, shelf, d)?
+        // What it says inside has to match its name, and follow the one before.
+        if r.head.min != d.min || r.head.max != d.max || d.min > at + 1 || last is .Some(h) && h.page != r.head.page { fail damaged() }
+        loop {
+            let n = r.next(crc, mut raw)?
+            if n == 0 { break }
+            let start = (n.to_u64() - 1) * r.head.page
+            let done: u64 = 0
+            while done < raw.len() { done += std.sys.Fs.write_at(fd, start + done, raw.view_of()[done..raw.len()]) catch { e => fail disk(e) } }
+        }
+        at = d.max
+        last = .Some(r.head)
+    }
+    let .Some(h) = last else { fail damaged() }
+    try { std.sys.Fs.truncate(fd, h.commit.to_u64() * h.page)?; std.sys.Fs.sync(fd, .Stable)? } catch { e => fail disk(e) }
+    h.ms
+}

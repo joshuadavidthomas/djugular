@@ -1,0 +1,214 @@
+namespace djugular.bloodbank
+
+// LTX, the format of Litestream's copies: a header, the pages that changed, an index of them, and a checksum.
+// Adapted from https://github.com/superfly/ltx, which is under the Apache License 2.0. See LICENSE-ltx in this folder.
+
+/// Why something couldn't be copied or fetched.
+@derive(Eq, Show)
+enum Trouble {
+    /// It might work in a while.
+    Away { why: str }
+    /// Somebody has to do something about it.
+    Stuck { why: str }
+    /// There's a different file with this name.
+    Taken
+    /// The database is busy.
+    Later
+}
+fn Trouble.message(t: Trouble) -> str {
+    match t { .Away { why } | .Stuck { why } => why.clone(), .Taken => "something else has written there", .Later => "the database is busy" }
+}
+
+/// CRC-64-ISO, eight bytes at a time.
+struct Crc { priv t: Vec<u64> }
+fn Crc.new() -> Crc {
+    let t: Vec<u64> = []
+    for i in 0u64..256 {
+        let c = i
+        for _ in 0..8 { c = if c & 1 == 1 { (c >> 1) ^ 0xD800000000000000 } else { c >> 1 } }
+        t.push(c)
+    }
+    for i in 256u64..2048 { let before = t[i - 256]; t.push((before >> 8) ^ t[before & 0xff]) }
+    Crc { t }
+}
+fn Crc.add(c: Crc, start: u64, b: [u8]) -> u64 {
+    let sum = start
+    let i: u64 = 0
+    while i + 8 <= b.len {
+        let x = sum ^ std.bytes.load_u64_le(b, i)
+        sum = c.t[1792 + (x & 0xff)] ^ c.t[1536 + ((x >> 8) & 0xff)] ^ c.t[1280 + ((x >> 16) & 0xff)] ^ c.t[1024 + ((x >> 24) & 0xff)]
+            ^ c.t[768 + ((x >> 32) & 0xff)] ^ c.t[512 + ((x >> 40) & 0xff)] ^ c.t[256 + ((x >> 48) & 0xff)] ^ c.t[x >> 56]
+        i += 8
+    }
+    while i < b.len { sum = c.t[(sum ^ b[i].to_u64()) & 0xff] ^ (sum >> 8); i += 1 }
+    sum
+}
+
+/// What a file says about itself. `min` and `max` number the changes in it, and `commit` is the database's size in pages.
+@derive(Copy, Eq, Show)
+struct Head { page: u64, commit: u32, min: u64, max: u64, ms: i64 }
+const HEAD: u64 = 100
+const TAIL: u64 = 16
+
+fn Head.read(b: [u8]) -> Head fails { Trouble } {
+    if b.len < HEAD || b[0..4] != std.bytes.of_str("LTX1").view_of() { fail Trouble.Stuck { why: "a file there isn't a copy of a database" } }
+    let h = Head {
+        page: std.bytes.load_u32_be(b, 8).to_u64()
+        commit: std.bytes.load_u32_be(b, 12)
+        min: std.bytes.load_u64_be(b, 16)
+        max: std.bytes.load_u64_be(b, 24)
+        ms: std.bytes.load_u64_be(b, 32).to_i64()
+    }
+    if h.page < 512 || h.page > 65536 || h.page & (h.page - 1) != 0 { fail damaged() }
+    h
+}
+fn damaged() -> Trouble { Trouble.Stuck { why: "one of the copies is damaged" } }
+
+/// Writes a file a page at a time. `take` hands over what's ready, so a big one never has to fit in memory.
+struct Writer { priv out: std.bytes.Bytes, priv gone: u64, priv sum: u64, priv index: std.bytes.Bytes, priv scratch: lz4.CompressScratch, priv packed: Vec<u8> }
+
+fn Writer.new(crc: Crc, h: Head) -> Writer {
+    let out = std.bytes.Bytes.new()
+    out.push_str("LTX1")
+    // There's no checksum of the whole database. Litestream leaves it out too.
+    out.push_u32_be(2)
+    out.push_u32_be(h.page.to_u32())
+    out.push_u32_be(h.commit)
+    out.push_u64_be(h.min)
+    out.push_u64_be(h.max)
+    out.push_u64_be(h.ms.to_u64())
+    while out.len() < HEAD { out.push_byte(0) }
+    let sum = crc.add(std.u64.MAX, out.view_of())
+    Writer { out: move out, gone: 0, sum, index: std.bytes.Bytes.new(), scratch: lz4.CompressScratch.new(), packed: [] }
+}
+
+/// Pages have to come in order.
+fn Writer.page(mut w: Writer, crc: Crc, number: u32, raw: [u8]) fails { Trouble } {
+    let start = w.out.len()
+    w.packed.clear()
+    let _ = lz4.compress_block_into(raw, mut w.scratch, mut w.packed) catch { _ => fail Trouble.Stuck { why: "a page couldn't be compressed" } }
+    w.out.push_u32_be(number)
+    w.out.push_u16_be(1)
+    w.out.push_u32_be(w.packed.len().to_u32())
+    w.sum = crc.add(w.sum, w.out.view_range(start, w.out.len()))
+    w.sum = crc.add(w.sum, raw)
+    w.out.push_bytes(w.packed.view_of())
+    varint(mut w.index, number.to_u64())
+    varint(mut w.index, w.gone + start)
+    varint(mut w.index, w.out.len() - start)
+}
+
+fn Writer.finish(mut w: Writer, crc: Crc) {
+    let start = w.out.len()
+    for _ in 0..6 { w.out.push_byte(0) }
+    varint(mut w.index, 0)
+    w.out.push_bytes(w.index.view_of())
+    w.out.push_u64_be(w.index.len())
+    w.out.push_u64_be(0)
+    w.sum = crc.add(w.sum, w.out.view_range(start, w.out.len()))
+    w.out.push_u64_be((w.sum ^ std.u64.MAX) | 0x8000000000000000)
+}
+
+/// How much is ready.
+fn Writer.ready(w: Writer) -> u64 { w.out.len() }
+fn Writer.take(mut w: Writer) -> Vec<u8> {
+    w.gone += w.out.len()
+    std.bytes.Bytes.into_vec(std.mem.replace<std.bytes.Bytes>(mut w.out, std.bytes.Bytes.new()))
+}
+
+/// Gets the memory for a piece all at once, which leaves less behind than growing into it.
+fn Writer.make_room(mut w: Writer) { w.out.reserve(PIECE + 2_000_000) }
+
+priv fn varint(mut b: std.bytes.Bytes, n: u64) {
+    let v = n
+    while v >= 128 { b.push_byte(((v & 127) | 128).to_u8()); v >>= 7 }
+    b.push_byte(v.to_u8())
+}
+
+/// Reads a file a page at a time, fetching more of it as it goes.
+struct Reader { head: Head, priv from: Option<(Shelf, Deposit)>, priv got: u64, priv buf: Vec<u8>, priv at: u64, priv sum: u64, priv done: bool }
+
+/// How much of a big file to fetch at once.
+const PIECE: u64 = 8_000_000
+
+/// Reads one that's already here.
+fn Reader.of(crc: Crc, move bytes: Vec<u8>) -> Reader fails { Trouble } {
+    let head = Head.read(bytes.view_of())?
+    let sum = crc.add(std.u64.MAX, bytes.view_of()[0..HEAD])
+    Reader { head, from: .None, got: bytes.len(), buf: move bytes, at: HEAD, sum, done: false }
+}
+fn Reader.open(crc: Crc, shelf: Shelf, d: Deposit) -> Reader needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    let r = Reader.of(crc, shelf.read(d, 0, PIECE)?)?
+    if r.got < d.size { r.from = .Some((shelf.clone(), d)) }
+    r
+}
+
+/// Makes sure the next `n` bytes are here.
+priv fn Reader.want(mut r: Reader, n: u64) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    while r.buf.len() - r.at < n {
+        let .Some((shelf, d)) = r.from else { fail damaged() }
+        if r.got >= d.size { fail damaged() }
+        let more = shelf.read(d, r.got, std.num.max(PIECE, n))?
+        if more.is_empty() { fail damaged() }
+        r.got += more.len()
+        let both = std.bytes.Bytes.with_capacity(r.buf.len() - r.at + more.len())
+        both.push_bytes(r.buf.view_of()[r.at..r.buf.len()])
+        both.push_bytes(more.view_of())
+        r.buf = std.bytes.Bytes.into_vec(move both)
+        r.at = 0
+    }
+}
+
+/// The next page's number, with the page itself in `raw`. It's 0 after the last one, once the checksum is right.
+fn Reader.next(mut r: Reader, crc: Crc, mut raw: Vec<u8>) -> u32 needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    if r.done { return 0 }
+    r.want(6)?
+    let number = std.bytes.load_u32_be(r.buf.view_of(), r.at)
+    let flags = std.bytes.load_u16_be(r.buf.view_of(), r.at + 4)
+    if number == 0 { r.end(crc)?; return 0 }
+    if flags & 1 == 0 { fail Trouble.Stuck { why: "one of the copies is from an old Litestream. Restore it with Litestream's own program" } }
+    r.want(10)?
+    let packed = std.bytes.load_u32_be(r.buf.view_of(), r.at + 6).to_u64()
+    if packed > lz4.compress_bound(r.head.page) { fail damaged() }
+    r.want(10 + packed)?
+    raw.clear()
+    let block = r.buf.view_of()[r.at + 10..r.at + 10 + packed]
+    let n = lz4.decompress_block_into(block, r.head.page, mut raw) catch { _ => fail damaged() }
+    if n != r.head.page { fail damaged() }
+    r.sum = crc.add(crc.add(r.sum, r.buf.view_of()[r.at..r.at + 10]), raw.view_of())
+    r.at += 10 + packed
+    number
+}
+
+/// Reads the rest: the index, and the checksum of everything.
+priv fn Reader.end(mut r: Reader, crc: Crc) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    if r.from is .Some((_, d)) { while r.got < d.size { r.want(r.buf.len() - r.at + 1)? } }
+    let b = r.buf.view_of()
+    if b.len - r.at < 6 + TAIL { fail damaged() }
+    let sum = crc.add(r.sum, b[r.at..b.len - 8])
+    if (sum ^ std.u64.MAX) | 0x8000000000000000 != std.bytes.load_u64_be(b, b.len - 8) { fail damaged() }
+    r.done = true
+}
+
+/// Makes one file of several that follow each other. Each page is the newest of them.
+fn merge(crc: Crc, mut all: Vec<Reader>) -> (Head, Vec<u8>) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    let last = all[all.len() - 1].head
+    let head = Head { page: last.page, commit: last.commit, min: all[0].head.min, max: last.max, ms: last.ms }
+    for i in 1..all.len() { if all[i].head.min != all[i - 1].head.max + 1 || all[i].head.page != head.page { fail damaged() } }
+    let w = Writer.new(crc, head)
+    let raws: Vec<Vec<u8>> = [[] for _ in all]
+    let now: Vec<u32> = []
+    for i in 0..all.len() { now.push(all[i].next(crc, mut raws[i])?) }
+    loop {
+        let low: u32 = 0
+        for n in now { if n != 0 && (low == 0 || n < low) { low = n } }
+        if low == 0 { break }
+        let newest: Option<u64> = .None
+        for i in 0..all.len() { if now[i] == low { newest = .Some(i) } }
+        // The database may have shrunk since.
+        if newest is .Some(i) && low <= head.commit { w.page(crc, low, raws[i].view_of())? }
+        for i in 0..all.len() { if now[i] == low { now[i] = all[i].next(crc, mut raws[i])? } }
+    }
+    w.finish(crc)
+    (head, w.take())
+}
