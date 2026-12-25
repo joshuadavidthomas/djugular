@@ -32,7 +32,7 @@ pub layer CampTasks: djugular.drip.Runner needs { hemorm.Db, djugular.mail.Maile
         match next {
             .Welcome { user_id } => {
                 let user = djugular.auth.User.objects().filter { u => u.id.eq(user_id) }.get()?
-                djugular.mail.send(djugular.mail.Message { to: [user.email], subject: "Welcome", body: "Lights out at nine." })?
+                djugular.mail.send(.{ to: [user.email], subject: "Welcome", body: "Lights out at nine." })?
             }
             .BuryTheRest => {
                 let _ = Incident.objects().filter { i => i.status.eq(.Unexplained) }.delete()?

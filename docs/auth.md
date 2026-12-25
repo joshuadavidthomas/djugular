@@ -40,7 +40,7 @@ In a template, `user` is always there:
 
 ## Login pages
 
-Mount `djugular.auth.Accounts` at `/accounts`, as [the tutorial](tutorial.md#put-it-together) does, and you have pages to log in, log out, change a password and reset a forgotten one. They're plain until you add your own, under the names Django uses:
+Mount `djugular.auth.Accounts` at `/accounts`, as [the tutorial](tutorial.md#put-it-together) does, and you have pages to log in, log out, change a password and [reset a forgotten one](#forgotten-passwords). They're plain until you add your own, under the names Django uses:
 
 | Template | Gets |
 |---|---|
@@ -48,6 +48,10 @@ Mount `djugular.auth.Accounts` at `/accounts`, as [the tutorial](tutorial.md#put
 | `registration/logged_out.html` | |
 | `registration/password_change_form.html` | `form` |
 | `registration/password_change_done.html` | |
+| `registration/password_reset_form.html` | `form` |
+| `registration/password_reset_done.html` | |
+| `registration/password_reset_confirm.html` | `form`, or no `form` if the link is no good |
+| `registration/password_reset_complete.html` | |
 
 To log out, send a form:
 
@@ -74,6 +78,23 @@ fn log_out() needs { djugular.Web } fails { hemorm.Error } {
 
 `login` gives the session a new key, and `logout` throws the session away. When somebody changes their password, every other place they were logged in is logged out.
 
+## Forgotten passwords
+
+The login page links to `/accounts/password_reset/`, which asks for an address and sends a link to it. The pages come with `djugular.auth.Accounts`. They send mail, so a site that has them needs [a way to send it](email.md#say-how-to-send-it), or it doesn't compile. [The tutorial](tutorial.md#put-it-together) has all of it: `djugular.mail.Mailer` in the `needs` of `Urls` and `visitors`, and a `Sender` in `main`.
+
+- **A link works once,** for three days, or `password_reset_timeout`. It also stops working if the person logs in or changes their password.
+- **A stranger can't use it to find out who has an account.** The page says the same thing either way, and takes as long.
+- **If several people share an address,** each gets a link of their own.
+- **The link goes to the name the visitor used,** so list only your own in `allowed_hosts`.
+
+To write the mail yourself, add these templates. They get `user`, `host` and `link`:
+
+| Template | |
+|---|---|
+| `registration/password_reset_subject.txt` | One line |
+| `registration/password_reset_email.txt` | The text |
+| `registration/password_reset_email.html` | The same as HTML, if you want any |
+
 ## Log in with another site
 
 List the sites in your settings, and the login page gets a button for each:
@@ -93,7 +114,22 @@ A newcomer gets an account. Somebody whose address already has one has to log in
 
 ## Confirm an email address
 
-Set `confirm_email: true`, and people who sign up can't log in until they open the link they're sent. It works for three days, and only once. Without it, treat `user.email` as something a stranger typed.
+Anybody can type anybody's address. To find out whether it's theirs, send them a link when they sign up:
+
+```blood
+fn sign_up(data: SignUpForm) -> http.Response needs { djugular.Web, djugular.mail.Mailer } fails { djugular.Error, hemorm.Error } {
+    let user = djugular.auth.create_user(data.email, data.email, data.password)?
+    djugular.auth.send_confirmation(user)?
+    djugular.messages.info("Check your mail. Do it before dark.")?
+    djugular.redirect("/")
+}
+```
+
+The link opens a page of `djugular.auth.Accounts` with a button to press, because some mail programs open every link before you do. It works for three days, and only for the address it was sent to. `user.has_confirmed_email()` says whether they pressed it. If somebody's address changes, they have to confirm the new one.
+
+Set `confirm_email: true`, and nobody can log in before they've confirmed. Somebody who tries gets a new link, if the password is right. `createsuperuser` counts the address you give it as confirmed.
+
+The page is `registration/confirm_email.html`, and the mail is `confirm_email_subject.txt` and `confirm_email.txt` in the same folder.
 
 ## Ask for a second step
 

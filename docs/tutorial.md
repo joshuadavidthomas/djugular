@@ -280,7 +280,7 @@ pub service Site {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-layer Urls: Site needs { djugular.Web } {
+layer Urls: Site needs { djugular.Web, djugular.mail.Mailer } {
     fn camp(mut r: http.At<Incidents.Routes>) -> http.Response {
         provide { IncidentViews } { Incidents.handle(mut r) }
     }
@@ -309,7 +309,7 @@ Every request goes through one function, which passes it on to those URLs:
 
 ```blood
 @derive(djugular.Serve)
-fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.mail.Mailer } {
     provide { Urls, Site.App } { http.App.handle(mut req) }
 }
 ```
@@ -336,6 +336,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
+        djugular.mail.Sender(.Console)
         visitors.Server
     } {
         djugular.manage()?
@@ -343,7 +344,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-`sql.sqlite.Open` and `hemorm.Sql` open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it. `djugular.Workers` lets the site answer several visitors at once, and `visitors.Server` is the site itself, made from `visitors`. More in [project](project.md).
+`sql.sqlite.Open` and `hemorm.Sql` open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it. The account pages can [reset a forgotten password](auth.md#forgotten-passwords), so they need a way to send mail. `.Console` prints it, which will do until you have real counselors. `djugular.Workers` lets the site answer several visitors at once, and `visitors.Server` is the site itself, made from `visitors`. More in [project](project.md).
 
 ## Run it
 
@@ -370,6 +371,7 @@ test "an incident needs a title" {
         djugular.Config(settings("test"))
         hemorm.Memory
         templatelet.Dir("templates")
+        djugular.mail.Memory
         visitors.Server
     } {
         djugular.testing.create_tables()?

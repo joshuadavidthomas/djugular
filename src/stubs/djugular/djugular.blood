@@ -26,6 +26,8 @@ namespace djugular.auth
 pub struct Provider { pub name: str, pub url: str, pub id: str, pub secret: str }
 pub fn openid(name: str, url: str, id: str, secret: str) -> Provider { Provider { name: name.clone(), url: url.clone(), id: id.clone(), secret: secret.clone() } }
 pub fn github(id: str, secret: str) -> Provider { openid("github", "https://github.com", id, secret) }
+pub fn send_confirmation(user: User) needs { djugular.Web, djugular.mail.Mailer } fails { djugular.Error, hemorm.Error } { djugular.mail.send(.{ to: [user.email.clone()] })? }
+pub fn User.has_confirmed_email(user: User) -> bool { !user.email.is_empty() }
 pub fn second_step_required() -> User needs { djugular.Web } fails { djugular.Error, hemorm.Error } { login_required()? }
 
 namespace djugular.morgue
@@ -48,13 +50,26 @@ pub service Admin { @http.get(path: "/") fn index() -> http.Response }
 pub layer AdminViews: Admin needs { djugular.Web } { fn index() -> http.Response { http.Response.ok("admin") } }
 
 namespace djugular.mail
-pub struct Message { pub to: Vec<str>, pub subject: str, pub body: str, pub html: Option<str> = .None, pub from_email: Option<str> = .None }
+pub struct Attachment { pub name: str, pub bytes: Vec<u8> }
+pub struct Message {
+    pub to: Vec<str> = [], pub cc: Vec<str> = [], pub bcc: Vec<str> = [], pub subject: str = "", pub body: str = "", pub html: Option<str> = .None
+    pub from_email: Option<str> = .None, pub reply_to: Vec<str> = [], pub attachments: Vec<Attachment> = [], pub headers: Vec<(str, str)> = []
+}
+pub enum Way { Smtp(str), Console }
 pub service Mailer { fn send(message: Message) -> () fails { djugular.Error } }
 pub fn send(message: Message) needs { Mailer } fails { djugular.Error } { Mailer.send(message)? }
-pub layer Smtp(url: str): Mailer needs { std.sys.Net } { fn send(_m: Message) -> () fails { djugular.Error } { let _ = url.len() } }
-pub layer Console: Mailer { fn send(_m: Message) -> () fails { djugular.Error } { () } }
+pub fn address(name: str, email: str) -> str { "$name <$email>" }
+pub fn template<T: templatelet.Context>(name: str, context: T) -> Message needs { templatelet.Templates } fails { djugular.Error } {
+    let body = try { templatelet.render("$name.txt", context)? } catch { e => fail djugular.Error.Broken { message: templatelet.Error.message(e) } }
+    Message { body }
+}
+pub layer Sender(way: Way): Mailer needs { std.sys.Net, std.sys.Stdio, djugular.Configuration } { fn send(_m: Message) -> () fails { djugular.Error } { let _ = match way { .Smtp(url) => url.len(), .Console => 0 } } }
 pub layer Memory: Mailer { fn send(_m: Message) -> () fails { djugular.Error } { () } }
 pub fn outbox() -> Vec<Message> needs { Mailer } { [] }
+pub layer ErrorReports(to: Vec<str>): djugular.Website needs { djugular.Website, Mailer } {
+    fn handle(mut req: http.Request) -> http.Response { let _ = to.len(); djugular.Website.handle(mut req) }
+    ..
+}
 
 namespace djugular.cache
 pub service Cache { fn read(key: str) -> Option<str> fails { djugular.Error }; fn write(key: str, value: str, seconds: u64) -> () fails { djugular.Error } }

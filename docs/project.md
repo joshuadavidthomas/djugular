@@ -81,7 +81,8 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `csrf_exempt`, `csrf_trusted_origins` | `[]` | Paths that don't need a [CSRF token](middleware.md#csrf), and other sites that may post to yours |
 | `time_zone`, `language`, `languages`, `locale_dirs` | `UTC`, `en`, `["en"]`, `["locale"]` | See [translation](i18n.md) |
 | `internal_ips` | `["127.0.0.1", "::1"]` | Who sees [the debug toolbar](vitals.md) when `debug` is on |
-| `admins`, `from_email` | `[]`, `webmaster@localhost` | Who hears about errors, and who mail comes from |
+| `from_email` | `webmaster@localhost` | Who [mail](email.md) comes from |
+| `password_reset_timeout` | `259200` | How long a link to [reset a password](auth.md#forgotten-passwords) works. Three days, in seconds |
 
 What Django puts in settings as a class name, you provide:
 
@@ -89,7 +90,8 @@ What Django puts in settings as a class name, you provide:
 |---|---|
 | `DATABASES` | [`hemorm.Postgres(..)`, `hemorm.Sql` on a SQLite file, `hemorm.Memory`](hemorm.md#connect-to-a-database) |
 | `TEMPLATES` | `templatelet.Dir(..)`, `templatelet.Engine(..)`, `templatelet.Memory(..)` |
-| `EMAIL_BACKEND` | `djugular.mail.Smtp(..)`, `.Console`, `.Memory` |
+| `EMAIL_BACKEND` | [`djugular.mail.Sender(..)`, `djugular.mail.Memory`](email.md#say-how-to-send-it) |
+| `ADMINS` | [`djugular.mail.ErrorReports(..)`](email.md#hear-about-errors) |
 | `CACHES` | `djugular.cache.Memory`, `.Database`, `.Redis(..)` |
 | `TASKS` | `djugular.drip.Database`, `.Immediate` |
 | `STORAGES` | `djugular.files.Dir(..)`, `.S3(..)`, `.Memory` |
