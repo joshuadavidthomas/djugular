@@ -8,7 +8,7 @@ If you've read Adam Hill's [guide to SQLite with Django](https://dev.to/adamghil
 
 - **Your site runs on more than one computer.** They can't share the file.
 - **Many people save things at the same moment.** SQLite writes for one of them at a time. Reading doesn't wait.
-- **You can't lose the last few writes if the power goes out.** The file will be fine, but they might not be in it, or in [the backup](backups.md).
+- **You can't lose the last few writes if the power goes out.** The file will be fine, but they might not be in it, or in [the backup](bloodbank.md).
 
 ## Set it up
 
@@ -63,7 +63,7 @@ So keep anything slow out of the block, such as hashing a password or asking ano
 
 ## Back it up
 
-[`djugular.Backups`](backups.md) copies every change to S3, or somewhere like it, and fetches the newest copy on a computer that doesn't have the file.
+[bloodbank](bloodbank.md) copies every change to S3, or somewhere like it, and fetches the newest copy on a computer that doesn't have the file.
 
 ## Use a file from somewhere else
 

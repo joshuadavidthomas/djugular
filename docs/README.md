@@ -10,7 +10,8 @@ New here? Start with [the tutorial](tutorial.md), and bring a flashlight. The ex
 - [Project](project.md): settings, apps, commands, static files and deployment
 - [Models and queries](hemorm.md), with hemorm
 - [Migrations](bloodline.md), with bloodline
-- [SQLite in production](sqlite.md), and its [backups](backups.md)
+- [SQLite in production](sqlite.md)
+- [Backups](bloodbank.md), with bloodbank
 - [Views](views.md): URLs, requests and responses
 - [JSON APIs](api.md)
 - [Templates](templatelet.md), in Jinja, with templatelet

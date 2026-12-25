@@ -1,15 +1,15 @@
 # Backups
 
 > [!WARNING]
-> Backups aren't built yet. This page describes the plan. Until then, [Litestream](#use-litestream-instead) does the same job.
+> bloodbank isn't built yet. This page describes the plan. Until then, [Litestream](#use-litestream-instead) does the same job.
 
-djugular copies your SQLite database somewhere else, about a second after anything changes. If the computer ends up at the bottom of the lake, start your site on another one, and it fetches the copy before it opens.
+bloodbank is backups. It copies your SQLite database somewhere else, about a second after anything changes. If the computer ends up at the bottom of the lake, start your site on another one, and it fetches the copy before it opens.
 
 This is for [SQLite](sqlite.md). Whoever runs your PostgreSQL server should have backups of their own.
 
 ## Turn them on
 
-Say where the copies go, with a [bucket](files.md#keep-them-in-the-cloud) that has nothing else in it. Then provide `djugular.Backups` before the database:
+Say where the copies go, with a [bucket](files.md#keep-them-in-the-cloud) that has nothing else in it. Then provide `djugular.bloodbank.Backups` before the database:
 
 ```blood
 fn boathouse() -> djugular.files.Bucket needs { djugular.Host } fails { djugular.Error } {
@@ -24,11 +24,11 @@ fn boathouse() -> djugular.files.Bucket needs { djugular.Host } fails { djugular
 
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     let settings = settings()
-    let place: djugular.Place = if settings.debug { .Nowhere } else { .S3(boathouse()?) }
+    let place: djugular.bloodbank.Place = if settings.debug { .Nowhere } else { .S3(boathouse()?) }
     provide {
         djugular.Config(settings)
         djugular.Workers
-        djugular.Backups("camp.db", to: place)
+        djugular.bloodbank.Backups("camp.db", to: place)
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
@@ -52,7 +52,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 
 ## What it keeps
 
-Seven days, unless you say: `djugular.Backups("camp.db", to: place, keep_days: 30)`. The further back you go, the bigger the steps:
+Seven days, unless you say: `djugular.bloodbank.Backups("camp.db", to: place, keep_days: 30)`. The further back you go, the bigger the steps:
 
 | How long ago | You can go back to |
 |---|---|
@@ -81,7 +81,7 @@ Full copies: 8
 
 ## Get it back
 
-**On a new computer,** start your site as usual. If `camp.db` isn't there, `djugular.Backups` fetches the newest copy, whichever command you run first. If there's no copy either, this is a new camp, and it starts with an empty database.
+**On a new computer,** start your site as usual. If `camp.db` isn't there, `djugular.bloodbank.Backups` fetches the newest copy, whichever command you run first. If there's no copy either, this is a new camp, and it starts with an empty database.
 
 **After a mistake,** such as deleting the whole cabin, go back to just before it:
 
@@ -121,7 +121,7 @@ The copies are in [Litestream](https://litestream.io)'s format, LTX. Its own pro
 litestream restore -o camp.db s3://redwater-backups/camp.db
 ```
 
-It can make them too. Leave out `djugular.Backups`, and start your site this way:
+It can make them too. Leave out `djugular.bloodbank.Backups`, and start your site this way:
 
 ```sh
 litestream restore -if-db-not-exists -if-replica-exists -o camp.db s3://redwater-backups/camp.db

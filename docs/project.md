@@ -122,7 +122,7 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 | `createsuperuser`, `changepassword` | See [users](auth.md) |
 | `check`, `check --deploy` | Looks for mistakes, and for settings that aren't safe in public |
 | `collectstatic` | See [static files](#static-files) |
-| `backups`, `restore` | See [backups](backups.md) |
+| `backups`, `restore` | See [backups](bloodbank.md) |
 | `dumpdata`, `loaddata`, `flush` | Save rows as JSON, load them, or delete them all |
 | `runworker` | Runs [background tasks](drip.md), and queues the ones on a schedule |
 | `flag` | Turns [a feature flag](flags.md) on or off |
@@ -205,7 +205,7 @@ blood build camp.main -o camp-site
 ./camp-site runserver 8000
 ```
 
-The program is one file, but it reads `templates/` and `migrate` needs the database. If that's a SQLite file, read [SQLite in production](sqlite.md) first, and turn on its [backups](backups.md). Put a server such as Caddy or nginx in front to handle HTTPS, and set `https: true` in your [settings](#settings). Blood's own TLS hasn't been audited.
+The program is one file, but it reads `templates/` and `migrate` needs the database. If that's a SQLite file, read [SQLite in production](sqlite.md) first, and turn on its [backups](bloodbank.md). Put a server such as Caddy or nginx in front to handle HTTPS, and set `https: true` in your [settings](#settings). Blood's own TLS hasn't been audited.
 
 Unlike Django's, `runserver` is the real server. There's no Gunicorn to add. Run it under something that starts it again if it stops, such as systemd or your container's restart policy. In Python a mistake like dividing by zero ends one request. In Blood it ends the program, and every request it was answering.
 
