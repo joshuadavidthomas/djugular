@@ -33,8 +33,8 @@ pub enum Val {
     Float { value: f64 }
     Text { value: str }
     Time { value: std.time.Timestamp }
-    /// The time when the query runs. Only the database layer knows it.
-    Now
+    /// The time when the query runs. Only the database layer knows it. `was` is what the field has until then.
+    Now { was: Option<std.time.Timestamp> }
 }
 
 /// `Other` is transactions, creating tables, and SQL written by hand.
@@ -117,30 +117,32 @@ pub fn Query.update_instead<M: Model>(mut q: Query, sets: [Set<M>]) {
 pub fn Query.new_rows<M: Model>(q: Query) -> Vec<M> fails { Error } {
     if q.kind != .Insert || q.table != Model.table<M>() { return [] }
     let found: Vec<M> = []
-    for r in q.rows { found.push(Model.from_row<M>([if v is .Now { Val.Null } else { v.clone() } for v in r])?) }
+    for r in q.rows { found.push(Model.from_row<M>([until_then(v) for v in r])?) }
     found
 }
 
-/// Each value that an insert or an update is about to put in a field. `None` is one that's left empty, or that the
-/// database fills in. It fails for an `add`, because only the database knows what that comes to.
-pub fn Query.written<M: Model, V: Column>(q: Query, f: Field<M, V>) -> Vec<Option<V>> fails { Error } {
-    let found: Vec<Option<V>> = []
+/// Each value that an insert or an update is about to put in a field. It fails for an `add`, because only the database
+/// knows what that comes to.
+pub fn Query.written<M: Model, V, S: Column>(q: Query, f: Field<M, V, S>) -> Vec<S> fails { Error } {
+    let found: Vec<S> = []
     if q.table != Model.table<M>() { return found }
     let name = f.name()
     if q.kind == .Insert {
         let columns = stored<M>()
-        for i in 0..columns.len() { if columns[i] == name { for r in q.rows { found.push(put_in(r[i])?) } } }
+        for i in 0..columns.len() { if columns[i] == name { for r in q.rows { found.push(Column.from_val<S>(until_then(r[i]))?) } } }
     }
     if q.kind == .Update {
         for c in q.changes {
             if c.column != name { continue }
             if c.add { fail Error.DatabaseError { message: "`add` changes $name, and only the database knows what that comes to" } }
-            found.push(put_in(c.value)?)
+            found.push(Column.from_val<S>(until_then(c.value))?)
         }
     }
     found
 }
-priv fn put_in<V: Column>(v: Val) -> Option<V> fails { Error } { if v is .Null | .Now { .None } else { .Some(Column.from_val<V>(v)?) } }
+
+/// A value before the query runs: a time that sets itself hasn't yet.
+priv fn until_then(v: Val) -> Val { match v { .Now { was: .Some(value) } => .Time { value }, .Now { .. } => .Null, _ => v.clone() } }
 
 /// The rows a query is about to touch, as they are now.
 pub fn matching<M: Model>(q: Query) -> Vec<M> needs { Db } fails { Error } {

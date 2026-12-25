@@ -12,7 +12,7 @@ What to build next. Update it in the same commit as the code.
 - [x] 4. Handle each request [in one place](parts/views.md#around-the-views), with a function, `visitors`, in place of a list of middleware. It fixed a 404 in JSON that became HTML, and a form's body that was read twice.
 - [x] 5. Answer [several requests at once](parts/views.md#several-requests-at-once), 8 unless you say. Template filters became layers for it.
 - [x] Then [bloodbank](parts/bloodbank.md), backups, which Josh [added](sources/2026-12-23-josh-backups.md): what Litestream does, in Blood.
-- [ ] 6. Make fields keep their types: no `.clear()` on a required field, `values_list` with an empty column, and `filter(..).create(..)`, which ignores its filter.
+- [x] 6. Make [fields keep their types](parts/hemorm.md#in-the-framework-today), and put `create` [on the model](parts/hemorm.md#what-goes-where). A required field can't be emptied, and a query can't create a row and ignore its filter.
 - [ ] 7. Mail, then the admin.
 
 ## The docs

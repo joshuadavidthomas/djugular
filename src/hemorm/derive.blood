@@ -98,6 +98,8 @@ priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let set_def = std.meta.declared_use(s, "hemorm.QuerySet")?
     let info_def = std.meta.declared_use(s, "hemorm.ModelInfo")?
     let options_def = std.meta.declared_use(s, "hemorm.FieldOptions")?
+    let on_delete_def = std.meta.declared_use(s, "hemorm.OnDelete")?
+    let kind_def = std.meta.declared_use(s, "hemorm.Kind")?
     let now_fn = std.meta.declared_use(s, "hemorm.now")?
     let key_def = std.meta.declared_use(s, "hemorm.ForeignKey")?
     let field_fn = std.meta.declared_use(s, "hemorm.field")?
@@ -105,6 +107,8 @@ priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let field_info_fn = std.meta.declared_use(s, "hemorm.field_info")?
     let many_info_fn = std.meta.declared_use(s, "hemorm.many_info")?
     let many_fn = std.meta.declared_use(s, "hemorm.many_of")?
+    let create_fn = std.meta.declared_use(s, "hemorm.create")?
+    let bulk_fn = std.meta.declared_use(s, "hemorm.bulk_create")?
     let save_fn = std.meta.declared_use(s, "hemorm.save")?
     let delete_fn = std.meta.declared_use(s, "hemorm.delete")?
     let key_fn = std.meta.declared_use(s, "hemorm.key")?
@@ -129,6 +133,7 @@ priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let set_ty = std.meta.push_ty(mut b, .Named { def: set_def, args: [me, handles] })
     let info_ty = std.meta.push_ty(mut b, .Named { def: info_def, args: [] })
     let key_ty = std.meta.push_ty(mut b, .Named { def: key_def, args: [me] })
+    let many_me = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "std.Vec")?, args: [me] })
     let number = std.meta.push_ty(mut b, .Scalar { kind: .U64 })
     let whole = std.meta.push_ty(mut b, .Scalar { kind: .I64 })
     let unit_ty = std.meta.push_ty(mut b, .Unit)
@@ -180,10 +185,10 @@ priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         if name == "id" && (column != "id" || !(s.types[f.ty.id] is .Scalar { kind: .I64 })) { fail no(name, "a model's `id` is `id: i64 = 0`") }
         let here = if p.inside.is_empty() { quote { $first.$(name) } } else { quote { $first.$(p.inside).$(name) } }
 
-        let handle = std.meta.push_ty(mut b, .Named { def: field_def, args: [me, inner] })
+        let handle = std.meta.push_ty(mut b, .Named { def: field_def, args: [me, inner, f.ty] })
         handle_fields.push(std.meta.StructField { name: name.clone(), ty: handle })
-        inits.push(std.meta.FieldInit { name: name.clone(), value: quote { $(field_fn)::<$(me), $(inner)>($at) } })
-        again.push(std.meta.FieldInit { name: name.clone(), value: quote { $(field_fn)::<$(me), $(inner)>($at) } })
+        inits.push(std.meta.FieldInit { name: name.clone(), value: quote { $(field_fn)::<$(me), $(inner), $(f.ty)>($at) } })
+        again.push(std.meta.FieldInit { name: name.clone(), value: quote { $(field_fn)::<$(me), $(inner), $(f.ty)>($at) } })
         if !std.meta.attr_bool(f.attrs, "secret")? { entries.push(quote { $(entry_fn)::<$(f.ty)>($name, $here) }) }
         if name == shown_by && !is_key && !is_many { stands_for = quote { $(words_fn)($(put_fn)::<$(f.ty)>($here)) } }
         if is_key {
@@ -201,6 +206,8 @@ priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         let help_text = std.meta.attr_str(f.attrs, "help_text", "")?
         let blank = std.meta.attr_bool(f.attrs, "blank")?
         let editable = !auto_now && !auto_add && (!std.meta.has_attr(f.attrs, "editable")? || std.meta.attr_bool(f.attrs, "editable")?)
+        let on_delete = std.meta.enum_unit(mut b, on_delete_def, if on_delete.is_empty() { "DoNothing" } else { on_delete })
+        let form_kind = std.meta.enum_unit(mut b, kind_def, form_kind)
         let options = quote { $(options_def) { max_length: $max_length, unique: $unique, index: $index, on_delete: $on_delete, kind: $form_kind, label: $label, help_text: $help_text, blank: $blank, editable: $editable } }
 
         names.push(name.clone())
@@ -224,7 +231,7 @@ priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
             stored.push(column.clone())
             infos.push(quote { $(field_info_fn)::<$(f.ty)>($name, $column, $options) })
             let plain = quote { $(put_fn)::<$(f.ty)>($here) }
-            puts.push(if auto_now { quote { $(now_fn)() } } else if auto_add { quote { if $second { $(now_fn)() } else { $plain } } } else { plain })
+            puts.push(if auto_now { quote { $(now_fn)::<$(f.ty)>($here) } } else if auto_add { quote { if $second { $(now_fn)::<$(f.ty)>($here) } else { $plain } } } else { plain })
             made = quote { $(cell_fn)::<$(f.ty)>($first, $place, $name)? }
             if name == "id" || auto_now || auto_add { takes.push(quote { $here = $(cell_fn)::<$(f.ty)>($second, $place, $name)? }) }
         }
@@ -268,6 +275,8 @@ priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         method("$target.fields", [], handles, quote { $handles_def { ..$inits } })
         method("$target.objects", [], set_ty, quote { $(objects_fn)::<$(me), $(handles)>($handles_def { ..$again }) })
         method("$target.model", [], info_ty, std.meta.trait_call_typed(mut b, s.trait_def, "info", [me], []))
+        method("$target.create", [param_sig("row", me, .Move)], me, quote { $(create_fn)::<$(me)>(move $first)? })
+        method("$target.bulk_create", [param_sig("rows", many_me, .Move)], many_me, quote { $(bulk_fn)::<$(me)>(move $first)? })
         method("$target.save", [param_sig("row", me, .Inout)], unit_ty, quote { $(save_fn)::<$(me)>(mut $first)? })
         method("$target.delete", [param_sig("row", me, .Read)], unit_ty, quote { $(delete_fn)::<$(me)>($first)? })
         method("$target.key", [param_sig("row", me, .Read)], key_ty, quote { $(key_fn)::<$(me)>($first.id) })
@@ -312,6 +321,7 @@ priv fn choices_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     if variants.is_empty() { fail no("", "an enum needs at least one choice") }
     let error_def = std.meta.declared_use(s, "hemorm.Error")?
     let option_def = std.meta.declared_use(s, "std.Option")?
+    let type_def = std.meta.declared_use(s, "hemorm.FieldType")?
     let text_val = std.meta.declared_use(s, "hemorm.text_val")?
     let choice_text = std.meta.declared_use(s, "hemorm.choice_text")?
     let text_fn = std.meta.declared_use(s, "templatelet.text")?
@@ -347,7 +357,7 @@ priv fn choices_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     let items: Vec<std.meta.Item> = [
         .Impl { trait_def: s.trait_def, self_type: me, fns: [impl_fn("names", quote { [..$names] })] }
         .Impl { trait_def: std.meta.declared_use(s, "hemorm.Column")?, self_type: me, fns: [
-            impl_fn("kind", quote { "choice" })
+            impl_fn("kind", std.meta.enum_unit(mut b, type_def, "Choice"))
             impl_fn("to_val", to_val)
             impl_fn("from_val", from_val)
             impl_fn("choices", quote { [..$again] })

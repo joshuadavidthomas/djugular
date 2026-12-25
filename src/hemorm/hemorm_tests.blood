@@ -49,9 +49,9 @@ fn tables() needs { Db } fails { Error } { create_tables([Counselor.model(), Wea
 /// Robin and Casey, and three incidents: `bell` 13, `Blood` 3 and `lights` 0 screams.
 fn camp() -> (Counselor, Counselor) needs { Db } fails { Error } {
     tables()?
-    let robin = Counselor.objects().create(Counselor { username: "robin" })?
-    let casey = Counselor.objects().create(Counselor { username: "casey", is_active: false })?
-    let _ = Incident.objects().bulk_create([
+    let robin = Counselor.create(Counselor { username: "robin" })?
+    let casey = Counselor.create(Counselor { username: "casey", is_active: false })?
+    let _ = Incident.bulk_create([
         Incident { title: "lights", reporter: casey.key() }
         Incident { title: "Blood", reporter: robin.key(), screams: 3, witness: .Some(casey.key()) }
         Incident { title: "bell", reporter: robin.key(), screams: 13, status: .Explained, explained_at: .Some(std.time.Timestamp { ns: 329702400123456000 }) }
@@ -150,8 +150,8 @@ fn saving_and_deleting() needs { Db } fails { Error } {
     let gone = try { i.save()?; "saved" } catch { Error.DoesNotExist => "gone", _ => "other" }
     assert gone == "gone"
     // A row with an `id` of its own keeps it.
-    let w = Weapon.objects().create(Weapon { id: 40, name: "rope" })?
-    assert w.id == 40 && Weapon.objects().create(Weapon { name: "oar" })?.id != 40
+    let w = Weapon.create(Weapon { id: 40, name: "rope" })?
+    assert w.id == 40 && Weapon.create(Weapon { name: "oar" })?.id != 40
     let new = Weapon { name: "bell" }
     new.save()?
     assert Weapon.objects().filter { x => x.id.eq(new.id) }.get()?.name == "bell"
@@ -162,22 +162,75 @@ fn many_rows_at_once() needs { Db } fails { Error } {
     let _ = camp()?
     assert Incident.objects().filter { i => i.screams.lt(5) }.update { i => [i.screams.add(1), i.status.set(.Explained)] }? == 2
     assert Incident.objects().values_list { i => i.screams }? == [13, 4, 1]
-    assert Incident.objects().update { i => [i.explained_at.clear()] }? == 3
+    assert Incident.objects().update { i => [i.explained_at.set(.None)] }? == 3
     assert Incident.objects().order_by { i => [i.title.asc()] }.limit(1).update { i => [i.screams.set(0)] }? == 1
     assert Incident.objects().filter { i => i.title.eq("Blood") }.get()?.screams == 0
     assert Incident.objects().filter { i => i.screams.gt(5) }.delete()? == 1
     let lots: Vec<Weapon> = []
     for n in 0..20000 { lots.push(Weapon { name: "arrow $n" }) }
-    let made = Weapon.objects().bulk_create(lots)?
+    let made = Weapon.bulk_create(lots)?
     assert Weapon.objects().count()? == 20000 && made[19999].id == 20000 && made[19999].name == "arrow 19999"
 }
 test "many rows at once" { provide { std.sys.Clock.Fixed, Memory } { many_rows_at_once()? } }
+
+fn deleting_everything_takes_asking() needs { Db } fails { Error } {
+    let _ = camp()?
+    let why = try { let _ = Incident.objects().order_by { i => [i.id.asc()] }.everything().delete()?; "" } catch { Error.DatabaseError { message } => message, _ => "other" }
+    same(why, "`delete` needs a filter. To delete every row, use `delete_all`")
+    assert Incident.objects().count()? == 3
+    assert Incident.objects().order_by { i => [i.screams.asc()] }.limit(1).delete()? == 1
+    assert Incident.objects().exclude { i => i.title.eq("bell") }.delete()? == 1
+    assert Incident.objects().delete_all()? == 1 && Incident.objects().count()? == 0
+}
+test "deleting everything takes asking" { provide { std.sys.Clock.Fixed, Memory } { deleting_everything_takes_asking()? } }
+
+fn fields_that_can_be_empty() needs { Db } fails { Error } {
+    let (robin, casey) = camp()?
+    let times: Vec<Option<std.time.Timestamp>> = Incident.objects().values_list { i => i.explained_at }?
+    assert times == [.Some(std.time.Timestamp { ns: 329702400123456000 }), .None, .None]
+    let witnesses: Vec<Option<ForeignKey<Counselor>>> = Incident.objects().values_list { i => i.witness }?
+    assert witnesses == [.None, .Some(casey.key()), .None]
+    let reporters: Vec<ForeignKey<Counselor>> = Incident.objects().values_list { i => i.reporter }?
+    assert reporters == [robin.key(), robin.key(), casey.key()]
+
+    let noon = std.time.Timestamp { ns: 1000000000 }
+    assert Incident.objects().filter { i => i.explained_at.is_null() }.update { i => [i.explained_at.set(.Some(noon)), i.witness.set(.Some(robin.key()))] }? == 2
+    assert Incident.objects().filter { i => i.explained_at.eq(noon).and(i.witness.eq(robin.key())) }.count()? == 2
+    assert Incident.objects().update { i => [i.explained_at.set(.None), i.witness.set(.None)] }? == 3
+    assert Incident.objects().filter { i => i.explained_at.is_null().and(i.witness.is_null()) }.count()? == 3
+}
+test "fields that can be empty" { provide { std.sys.Clock.Fixed, Memory } { fields_that_can_be_empty()? } }
+
+@derive(Model)
+pub struct Bunk { id: i64 = 0, name: str, @Model(auto_now_add: true) made_at: std.time.Timestamp = std.time.Timestamp { ns: 0 } }
+
+/// Reads every new bunk before it's saved.
+layer Inspected(): Db needs { Db } {
+    fn run(query: Query) -> Answer fails { Error } {
+        for bunk in query.new_rows<Bunk>()? { if bunk.made_at.ns != 0 { fail Error.Refused { message: "${bunk.name} is made already" } } }
+        for t in query.written(Bunk.fields().made_at)? { if t.ns != 0 { fail Error.Refused { message: "somebody set the time" } } }
+        Db.run(query)?
+    }
+}
+fn a_layer_reads_a_time_that_is_not_set_yet() needs { Db } fails { Error } {
+    create_tables([Bunk.model()])?
+    provide { Inspected() } { assert Bunk.create(.{ name: "top" })?.made_at.ns > 0 }
+}
+test "a layer reads a time that isn't set yet" { provide { std.sys.Clock.Fixed, Memory } { a_layer_reads_a_time_that_is_not_set_yet()? } }
 
 fn get_or_create() needs { Db } fails { Error } {
     tables()?
     let (rope, created) = Weapon.objects().filter { w => w.name.eq("rope") }.get_or_create(Weapon { name: "rope" })?
     let (again, twice) = Weapon.objects().filter { w => w.name.eq("rope") }.get_or_create(Weapon { name: "rope" })?
     assert created && !twice && again.id == rope.id
+    // The new row has to be one the filter finds, and there has to be a filter.
+    let other = try { let _ = Weapon.objects().filter { w => w.name.eq("canoe") }.get_or_create(.{ name: "oar" })?; "" } catch { Error.DatabaseError { message } => message, _ => "other" }
+    let open = try { let _ = Weapon.objects().get_or_create(.{ name: "oar" })?; "" } catch { Error.DatabaseError { message } => message, _ => "other" }
+    same("$other|$open", "`get_or_create` made a row that its filter doesn't find, so it wasn't saved|`get_or_create` needs a filter, to know which row to look for")
+    assert Weapon.objects().count()? == 1
+    // What the database decides for itself counts too.
+    let (_, quiet) = Rumor.objects().filter { r => r.weight.gt(0.1).and(r.created_at.is_not_null()) }.get_or_create(.{ text: "a bear" })?
+    assert quiet
 }
 test "a row that may be there already" { provide { std.sys.Clock.Fixed, Memory } { get_or_create()? } }
 
@@ -185,9 +238,9 @@ fn adding_up() needs { Db } fails { Error } {
     tables()?
     let none: Option<i64> = Incident.objects().aggregate { i => i.screams.max() }?
     assert none is .None
-    let robin = Counselor.objects().create(Counselor { username: "robin" })?
-    let _ = Counselor.objects().create(Counselor { username: "alex" })?
-    for n in [1i64, 2, 6] { let _ = Incident.objects().create(Incident { title: "$n", screams: n, reporter: robin.key() })? }
+    let robin = Counselor.create(Counselor { username: "robin" })?
+    let _ = Counselor.create(Counselor { username: "alex" })?
+    for n in [1i64, 2, 6] { let _ = Incident.create(Incident { title: "$n", screams: n, reporter: robin.key() })? }
     assert Incident.objects().aggregate { i => i.screams.max() }? == .Some(6)
     assert Incident.objects().aggregate { i => i.screams.min() }? == .Some(1)
     assert Incident.objects().aggregate { i => i.screams.sum() }? == .Some(9)
@@ -223,7 +276,7 @@ test "foreign keys" { provide { std.sys.Clock.Fixed, Memory } { foreign_keys()? 
 
 fn many_to_many() needs { Db } fails { Error } {
     let _ = camp()?
-    let made = Weapon.objects().bulk_create([Weapon { name: "machete" }, Weapon { name: "canoe paddle" }, Weapon { name: "rope" }])?
+    let made = Weapon.bulk_create([Weapon { name: "machete" }, Weapon { name: "canoe paddle" }, Weapon { name: "rope" }])?
     let bell = Incident.objects().filter { i => i.title.eq("bell") }.get()?
     assert bell.weapons.all()?.is_empty()
     bell.weapons.add(made[0])?
@@ -239,7 +292,7 @@ fn many_to_many() needs { Db } fails { Error } {
     assert titles(Incident.objects().filter { i => i.weapons.any(Weapon.fields().name.eq("rope")) })? == "bell,lights"
     assert titles(Incident.objects().exclude { i => i.weapons.any(Weapon.fields().name.eq("rope")) })? == "Blood"
     let rows = Incident.objects().prefetch_related { i => i.weapons }.all()?
-    let _ = Weapon.objects().delete()?
+    let _ = Weapon.objects().delete_all()?
     assert [r.weapons.all()?.len() for r in rows] == [2, 0, 1]
     let unsaved = Incident { title: "new", reporter: key(1) }
     assert (try unsaved.weapons.all()).ok() is .None
@@ -248,11 +301,11 @@ test "many to many" { provide { std.sys.Clock.Fixed, Memory } { many_to_many()? 
 
 fn constraints() needs { Db } fails { Error } {
     let (robin, _) = camp()?
-    let twice = try { let _ = Counselor.objects().create(Counselor { username: "robin" })?; "" } catch { Error.IntegrityError { message } => message, _ => "other" }
+    let twice = try { let _ = Counselor.create(Counselor { username: "robin" })?; "" } catch { Error.IntegrityError { message } => message, _ => "other" }
     assert twice.contains("already")
-    let together = try { let _ = Incident.objects().create(Incident { title: "bell", reporter: robin.key() })?; "" } catch { Error.IntegrityError { .. } => "refused", _ => "other" }
+    let together = try { let _ = Incident.create(Incident { title: "bell", reporter: robin.key() })?; "" } catch { Error.IntegrityError { .. } => "refused", _ => "other" }
     assert together == "refused"
-    let nobody = try { let _ = Incident.objects().create(Incident { title: "x", reporter: key(99) })?; "" } catch { Error.IntegrityError { message } => message, _ => "other" }
+    let nobody = try { let _ = Incident.create(Incident { title: "x", reporter: key(99) })?; "" } catch { Error.IntegrityError { message } => message, _ => "other" }
     assert nobody.contains("foreign key")
 }
 test "a constraint says no" { provide { std.sys.Clock.Fixed, Memory } { constraints()? } }
@@ -261,13 +314,13 @@ fn a_transaction_is_all_or_nothing() needs { Db } fails { Error } {
     tables()?
     let kept = 0u64
     atomic(|| {
-        let _ = Weapon.objects().create(Weapon { name: "rope" })?
+        let _ = Weapon.create(Weapon { name: "rope" })?
         kept = Weapon.objects().count()?
     })?
     assert kept == 1
     let failed = try {
         atomic(|| {
-            let _ = Weapon.objects().create(Weapon { name: "oar" })?
+            let _ = Weapon.create(Weapon { name: "oar" })?
             fail Error.Refused { message: "no" }
         })?
         false
@@ -275,12 +328,12 @@ fn a_transaction_is_all_or_nothing() needs { Db } fails { Error } {
     assert failed && Weapon.objects().count()? == 1
     // One inside another fails alone.
     atomic(|| {
-        let _ = Weapon.objects().create(Weapon { name: "bell" })?
+        let _ = Weapon.create(Weapon { name: "bell" })?
         let _ = try atomic(|| {
-            let _ = Weapon.objects().create(Weapon { name: "axe" })?
+            let _ = Weapon.create(Weapon { name: "axe" })?
             fail Error.Refused { message: "no" }
         })
-        let _ = Weapon.objects().create(Weapon { name: "hook" })?
+        let _ = Weapon.create(Weapon { name: "hook" })?
     })?
     assert Weapon.objects().values_list { w => w.name }? == ["rope", "bell", "hook"]
 }
@@ -300,23 +353,23 @@ fn carrying_on_after_a_failure() needs { Db } fails { Error } {
     }
     let now = Weapon.objects().count()?
     atomic(|| {
-        let _ = Weapon.objects().create(Weapon { name: "oar" })?
+        let _ = Weapon.create(Weapon { name: "oar" })?
         let twin: Option<()> = try a_twin_by_itself()
         assert twin is .None
-        let _ = Weapon.objects().create(Weapon { name: "bell" })?
+        let _ = Weapon.create(Weapon { name: "bell" })?
     })?
     assert Weapon.objects().count()? == now + 2
 }
 fn add_two_and_a_twin() needs { Db } fails { Error } {
     atomic(|| {
-        let _ = Weapon.objects().create(Weapon { name: "oar" })?
-        let twin: Option<Counselor> = try Counselor.objects().create(Counselor { username: "robin" })
+        let _ = Weapon.create(Weapon { name: "oar" })?
+        let twin: Option<Counselor> = try Counselor.create(Counselor { username: "robin" })
         assert twin is .None
         // On PostgreSQL this one fails too, because the transaction is already lost.
-        let _: Option<Weapon> = try Weapon.objects().create(Weapon { name: "bell" })
+        let _: Option<Weapon> = try Weapon.create(Weapon { name: "bell" })
     })?
 }
-fn a_twin_by_itself() needs { Db } fails { Error } { atomic(|| { let _ = Counselor.objects().create(Counselor { username: "robin" })? })? }
+fn a_twin_by_itself() needs { Db } fails { Error } { atomic(|| { let _ = Counselor.create(Counselor { username: "robin" })? })? }
 test "carrying on after a failure" { provide { std.sys.Clock.Fixed, Memory } { carrying_on_after_a_failure()? } }
 
 /// Saves rows in transactions inside transactions, some of which fail, and notes in `want` what should be left.
@@ -330,7 +383,7 @@ fn play(mut t: std.Tape, depth: u64, mut want: Vec<str>) needs { Db } fails { Er
             if stop { want = before }
         } else {
             let name = "$depth-${t.pick(1000000)}"
-            let _ = Weapon.objects().create(Weapon { name: name.clone() })?
+            let _ = Weapon.create(Weapon { name: name.clone() })?
             want.push(name)
         }
     }
@@ -343,7 +396,7 @@ fn play_inside(mut t: std.Tape, depth: u64, mut want: Vec<str>, stop: bool) need
 }
 fn transactions_at_random(seed: u64) needs { Db } fails { Error } {
     let t = std.tape.fresh(seed)
-    let _ = Weapon.objects().delete()?
+    let _ = Weapon.objects().delete_all()?
     let want: Vec<str> = []
     play(mut t, 0, mut want)?
     assert Weapon.objects().values_list { w => w.name }? == want
@@ -370,19 +423,19 @@ fn a_task(who: u64) -> str needs { Db } {
 }
 fn a_turn(name: str) -> bool needs { Db } fails { Error } {
     atomic(|| {
-        let _ = Weapon.objects().create(Weapon { name: name.clone() })?
+        let _ = Weapon.create(Weapon { name: name.clone() })?
         let inside: Option<()> = try lose(name)
         inside is .None && Weapon.objects().filter { w => w.name.eq(name) }.count()? == 1
     })?
 }
 fn lose(name: str) needs { Db } fails { Error } {
-    atomic(|| { let _ = Weapon.objects().create(Weapon { name: name.clone() })?; fail Error.Refused { message: "no" } })?
+    atomic(|| { let _ = Weapon.create(Weapon { name: name.clone() })?; fail Error.Refused { message: "no" } })?
 }
 
 fn hooks_included_fields_and_times_that_set_themselves() needs { Db } fails { Error } {
     tables()?
     assert Rumor.model().table == "gossip" && [f.column.clone() for f in Rumor.model().fields] == ["id", "words", "weight", "created_at", "updated_at"]
-    let r = Rumor.objects().create(Rumor { text: "  It's in the lake. " })?
+    let r = Rumor.create(Rumor { text: "  It's in the lake. " })?
     assert r.text == "It's in the lake." && r.weight == 0.5
     assert r.stamps.created_at is .Some(_)
     r.stamps.created_at = .Some(std.time.Timestamp { ns: 0 })
@@ -425,14 +478,14 @@ test "a layer hides rows wherever they're used" { provide { std.sys.Clock.Fixed,
 
 fn refused() needs { Db } fails { Error } {
     tables()?
-    let why = try { let _ = Rumor.objects().create(Rumor { text: "  " })?; "" } catch { Error.Refused { message } => message, e => fail e }
+    let why = try { let _ = Rumor.create(Rumor { text: "  " })?; "" } catch { Error.Refused { message } => message, e => fail e }
     same(why, "nobody said anything")
-    let kept = Rumor.objects().create(Rumor { text: "x" })?
+    let kept = Rumor.create(Rumor { text: "x" })?
     kept.text = " "
     let again = try { kept.save()?; "" } catch { Error.Refused { message } => message, e => fail e }
     same(again, "nobody said anything")
     // One bad row stops them all.
-    let many = try { let _ = Rumor.objects().bulk_create([Rumor { text: "y" }, Rumor { text: "" }])?; "" } catch { Error.Refused { message } => message, e => fail e }
+    let many = try { let _ = Rumor.bulk_create([Rumor { text: "y" }, Rumor { text: "" }])?; "" } catch { Error.Refused { message } => message, e => fail e }
     same(many, "nobody said anything")
     let left = std.text.join(Rumor.objects().values_list { r => r.text }?, ",")
     same(left, "x")
@@ -449,7 +502,7 @@ layer Overheard(): Db needs { Db } {
             let saved: Vec<Rumor> = answer.saved()?
             let others: Vec<Counselor> = answer.saved()?
             for r in saved {
-                let _ = Weapon.objects().create(Weapon { name: "${r.id} ${r.text} ${made.len()}/${saved.len()}/${others.len()}" })?
+                let _ = Weapon.create(Weapon { name: "${r.id} ${r.text} ${made.len()}/${saved.len()}/${others.len()}" })?
                 if r.text == "jason" { fail Error.Refused { message: "don't say it" } }
             }
             answer
@@ -460,16 +513,16 @@ layer Overheard(): Db needs { Db } {
 fn heard() needs { Db } fails { Error } {
     tables()?
     provide { Overheard() } {
-        let first = Rumor.objects().create(Rumor { text: " a " })?
+        let first = Rumor.create(Rumor { text: " a " })?
         first.text = "b"
         first.save()?
-        let _ = Rumor.objects().bulk_create([Rumor { text: "c" }, Rumor { text: "d" }])?
+        let _ = Rumor.bulk_create([Rumor { text: "c" }, Rumor { text: "d" }])?
         // The rows that `update` changes don't come back, and neither do the ones that go.
         let _ = Rumor.objects().filter { r => r.id.eq(1) }.update { r => [r.weight.set(1.0)] }?
         let _ = Rumor.objects().filter { r => r.text.eq("c") }.update { r => [r.weight.set(1.0)] }?
         let _ = Rumor.objects().filter { r => r.text.eq("c") }.delete()?
         // What the layer refuses takes the row, and what the layer did, with it.
-        let why = try { let _ = Rumor.objects().create(Rumor { text: "jason" })?; "" } catch { Error.Refused { message } => message, e => fail e }
+        let why = try { let _ = Rumor.create(Rumor { text: "jason" })?; "" } catch { Error.Refused { message } => message, e => fail e }
         same(why, "don't say it")
         let log = std.text.join(Weapon.objects().order_by { w => [w.id.asc()] }.values_list { w => w.name }?, ",")
         same(log, "1 a 1/1/0,1 b 0/1/0,2 c 2/2/0,3 d 2/2/0")
@@ -492,7 +545,7 @@ layer Hushed(): Db needs { Db } {
 test "a layer reaches many-to-many rows and counts" { provide { std.sys.Clock.Fixed, Memory } { reaches()? } }
 fn reaches() needs { Db } fails { Error } {
     let (robin, casey) = camp()?
-    let made = Weapon.objects().bulk_create([Weapon { name: "machete" }, Weapon { name: "rope" }])?
+    let made = Weapon.bulk_create([Weapon { name: "machete" }, Weapon { name: "rope" }])?
     let everything = Incident.objects().all()?
     for i in mut everything { i.weapons.set(made)? }
     provide { Hushed() } {
@@ -528,8 +581,8 @@ layer Checked(): Db needs { Db } {
 fn a_layer_reads_what_a_query_is_about_to_do() needs { Db } fails { Error } {
     let _ = camp()?
     provide { Checked() } {
-        let jason = try { let _ = Counselor.objects().create(Counselor { username: "jason" })?; "" } catch { Error.Refused { message } => message, _ => "other" }
-        let all = try { let _ = Counselor.objects().delete()?; "" } catch { Error.Refused { message } => message, _ => "other" }
+        let jason = try { let _ = Counselor.create(Counselor { username: "jason" })?; "" } catch { Error.Refused { message } => message, _ => "other" }
+        let all = try { let _ = Counselor.objects().delete_all()?; "" } catch { Error.Refused { message } => message, _ => "other" }
         assert jason == "not him" && all == "that's 2 of them"
         assert Counselor.objects().filter { c => c.username.eq("casey") }.delete()? == 1
     }
@@ -538,7 +591,7 @@ fn a_layer_reads_what_a_query_is_about_to_do() needs { Db } fails { Error } {
 layer Own(id: i64): Db needs { Db } {
     fn run(query: Query) -> Answer fails { Error } {
         for reporter in query.written(Incident.fields().reporter)? {
-            if reporter != .Some(ForeignKey { id }) { fail Error.Refused { message: "that isn't your name" } }
+            if reporter != key(id) { fail Error.Refused { message: "that isn't your name" } }
         }
         for witness in query.written(Incident.fields().witness)? { if witness is .None && query.kind == .Update { fail Error.Refused { message: "somebody saw it" } } }
         let _ = query.written(Incident.fields().screams)?
@@ -555,8 +608,8 @@ fn as_robin(casey: Counselor, theirs: Incident) needs { Db } fails { Error } {
     mine.reporter = casey.key()
     let saved = try { mine.save()?; "" } catch { Error.Refused { message } => message, _ => "other" }
     let updated = try { let _ = Incident.objects().update { i => [i.reporter.set(casey.key())] }?; "" } catch { Error.Refused { message } => message, _ => "other" }
-    let made = try { let _ = Incident.objects().create(Incident { title: "x", reporter: casey.key() })?; "" } catch { Error.Refused { message } => message, _ => "other" }
-    let cleared = try { let _ = Incident.objects().update { i => [i.witness.clear()] }?; "" } catch { Error.Refused { message } => message, _ => "other" }
+    let made = try { let _ = Incident.create(Incident { title: "x", reporter: casey.key() })?; "" } catch { Error.Refused { message } => message, _ => "other" }
+    let cleared = try { let _ = Incident.objects().update { i => [i.witness.set(.None)] }?; "" } catch { Error.Refused { message } => message, _ => "other" }
     let added = try { let _ = Incident.objects().update { i => [i.screams.add(1)] }?; "" } catch { Error.DatabaseError { message } => message, _ => "other" }
     same("$saved|$updated|$made|$cleared|$added", "that isn't your name|that isn't your name|that isn't your name|somebody saw it|`add` changes screams, and only the database knows what that comes to")
     // What isn't theirs is out of reach.
@@ -601,9 +654,9 @@ test "SQL written by hand" { provide { std.sys.Clock.Fixed, Memory } { sql_writt
 test "what a model says about itself" {
     let m = Incident.model()
     assert m.name == "Incident" && m.table == "hemorm_incident" && m.ordering == "-screams,title" && m.unique_together == ["reporter_id", "title"]
-    assert [f.kind.clone() for f in m.fields] == ["i64", "str", "choice", "i64", "timestamp", "many", "key", "key"]
+    assert [f.kind for f in m.fields] == [.I64, .Str, .Choice, .I64, .Timestamp, .ManyToMany, .ForeignKey, .ForeignKey]
     assert m.fields[1].options.max_length == 200 && m.fields[2].choices == ["Unexplained", "Explained"]
-    assert m.fields[4].optional && m.fields[6].to == "hemorm_counselor" && m.fields[6].options.on_delete == "Cascade"
+    assert m.fields[4].optional && m.fields[6].to == "hemorm_counselor" && m.fields[6].options.on_delete == .Cascade
     assert !Rumor.model().fields[3].options.editable && Rumor.model().fields[1].options.editable
     assert [(f.default ?? "-").clone() for f in m.fields] == ["0", "-", "Unexplained", "0", "-", "-", "-", "-"]
     assert [(f.default ?? "-").clone() for f in Rumor.model().fields] == ["0", "-", "0.5", "-", "-"]
@@ -630,7 +683,7 @@ struct Shown { incident: Incident }
 fn in_a_block(busy: str) needs { Db, std.tasks.Tasks } fails { Error } {
     tables()?
     atomic(|| {
-        let _ = Weapon.objects().create(Weapon { name: "oar" })?
+        let _ = Weapon.create(Weapon { name: "oar" })?
         let seen = scope { let t = fork { peek() }; std.tasks.Task.join_ok(move t) }
         assert seen == "0 $busy"
     })?
@@ -638,7 +691,7 @@ fn in_a_block(busy: str) needs { Db, std.tasks.Tasks } fails { Error } {
 /// What another task can see and do while a block is open.
 fn peek() -> str needs { Db } {
     let n: Option<u64> = try Weapon.objects().count()
-    let saved = try { let _ = Weapon.objects().create(Weapon { name: "bell" })?; "saved" } catch { e => Error.message(e) }
+    let saved = try { let _ = Weapon.create(Weapon { name: "bell" })?; "saved" } catch { e => Error.message(e) }
     "${n ?? 99} $saved"
 }
 
@@ -648,7 +701,7 @@ fn adding(stop: std.sync.Shared<std.sync.Latch>) -> str needs { Db } {
     loop {
         if std.sync.Shared.with(stop, |l| l.try_wait()) { return "" }
         let one = n
-        let done: Result<(), Error> = try { if one % 2 == 0 { let _ = Weapon.objects().create(Weapon { name: "a" })? } else { atomic(|| { let _ = Weapon.objects().create(Weapon { name: "b" })?; let _ = Weapon.objects().create(Weapon { name: "c" })? })? } }
+        let done: Result<(), Error> = try { if one % 2 == 0 { let _ = Weapon.create(Weapon { name: "a" })? } else { atomic(|| { let _ = Weapon.create(Weapon { name: "b" })?; let _ = Weapon.create(Weapon { name: "c" })? })? } }
         if done is .Err(e) { return Error.message(e) }
         n += 1
     }
@@ -670,8 +723,8 @@ fn holding() needs { Db, std.tasks.Tasks, std.sys.Clock } fails { Error } {
                 std.sys.Clock.sleep(std.time.millis(3))
                 if Weapon.objects().count()? != before { wrong.push("somebody wrote") }
                 // Whoever holds them can still write, with a transaction or without.
-                let _ = Weapon.objects().create(Weapon { name: "held" })?
-                atomic(|| { let _ = Weapon.objects().create(Weapon { name: "held too" })?; () })?
+                let _ = Weapon.create(Weapon { name: "held" })?
+                atomic(|| { let _ = Weapon.create(Weapon { name: "held too" })?; () })?
                 if Weapon.objects().count()? != before + 2 { wrong.push("somebody wrote, or the holder couldn't") }
             })?
         }
@@ -681,7 +734,7 @@ fn holding() needs { Db, std.tasks.Tasks, std.sys.Clock } fails { Error } {
     let inside: Option<()> = try atomic(|| { hold_writes(|| { () })? })
     assert inside is .None
     // And everything still works after that.
-    let _ = Weapon.objects().create(Weapon { name: "oar" })?
+    let _ = Weapon.create(Weapon { name: "oar" })?
 }
 
 test "tasks have transactions of their own, on a file" {
@@ -705,7 +758,7 @@ test "a file keeps its rows" {
         provide { sql.sqlite.Open(path, readers: 4), Sql } { let _ = camp()? }
         provide { sql.sqlite.Open(path, readers: 4), Sql } {
             assert titles(Incident.objects())? == "bell,Blood,lights"
-            let r = Rumor.objects().create(Rumor { text: "x" })?
+            let r = Rumor.create(Rumor { text: "x" })?
             assert r.stamps.created_at is .Some(at) && at.ns > 1780000000000000000
         }
     }
@@ -743,6 +796,12 @@ test "PostgreSQL agrees" {
             try { many_rows_at_once()? } catch { e => assert "many_rows_at_once: $e" == "" }
             fresh()?
             try { get_or_create()? } catch { e => assert "get_or_create: $e" == "" }
+            fresh()?
+            try { deleting_everything_takes_asking()? } catch { e => assert "deleting_everything_takes_asking: $e" == "" }
+            fresh()?
+            try { fields_that_can_be_empty()? } catch { e => assert "fields_that_can_be_empty: $e" == "" }
+            fresh()?
+            try { a_layer_reads_a_time_that_is_not_set_yet()? } catch { e => assert "a_layer_reads_a_time_that_is_not_set_yet: $e" == "" }
             fresh()?
             try { adding_up()? } catch { e => assert "adding_up: $e" == "" }
             fresh()?

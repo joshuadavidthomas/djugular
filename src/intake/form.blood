@@ -1,5 +1,6 @@
 namespace intake
 
+@derive(Copy, Eq, Show)
 pub enum Widget { Auto, Text, Textarea, Password, Hidden, Checkbox, Select, Radio, Number, Date, DateTime }
 
 /// Options for a field: `@intake.Form(max_length: 100)`.
@@ -10,7 +11,7 @@ pub struct FormAttrs {
 
 /// The same options, once the program runs. `min` and `max` are empty when there's no limit.
 pub struct Options {
-    pub label: str = "", pub help_text: str = "", pub kind: str = "Plain", pub widget: str = "Auto"
+    pub label: str = "", pub help_text: str = "", pub kind: hemorm.Kind = hemorm.Kind.Plain, pub widget: Widget = Widget.Auto
     pub min_length: u64 = 0, pub max_length: u64 = 0, pub min: str = "", pub max: str = ""
 }
 
@@ -18,8 +19,7 @@ pub struct Options {
 pub struct Field {
     pub name: str
     priv options: Options
-    /// What hemorm calls the type, such as `str` or `key`.
-    priv kind: str
+    priv kind: hemorm.FieldType
     priv required: bool
     /// What it starts with.
     priv start: str = ""
@@ -34,7 +34,7 @@ pub fn Errors.add(mut e: Errors, field: str, message: str) { e.items.push((field
 pub fn Errors.is_empty(e: Errors) -> bool { e.items.is_empty() }
 
 /// A struct that's a form. `@derive(intake.Form)` writes all of this.
-@deriver(derive_form, attrs: FormAttrs, outputs: ["default", "fn {T}.blank", "fn {T}.bind", "fn {T}.initial"], uses: [Bound, Options, blank, bind, initial, take, field, hemorm.value, hemorm.sample, std.Vec])
+@deriver(derive_form, attrs: FormAttrs, outputs: ["default", "fn {T}.blank", "fn {T}.bind", "fn {T}.initial"], uses: [Bound, Options, Widget, hemorm.Kind, blank, bind, initial, take, field, hemorm.value, hemorm.sample, std.Vec])
 pub trait Form {
     fn fields() -> Vec<Field>
     /// A form with its defaults, and anything at all in the fields that have none.
@@ -59,7 +59,7 @@ pub struct Bound<T> {
 // For the derive.
 pub fn field<V: hemorm.Column>(name: str, move options: Options, defaulted: bool) -> Field {
     let kind = hemorm.Column.kind<V>()
-    Field { name: name.clone(), options, kind: kind.clone(), required: kind != "bool" && !hemorm.Column.is_optional<V>(), has_start: defaulted, choices: [(c.clone(), words(c)) for c in hemorm.Column.choices<V>()] }
+    Field { name: name.clone(), options, kind, required: kind != .Bool && !hemorm.Column.is_optional<V>(), has_start: defaulted, choices: [(c.clone(), words(c)) for c in hemorm.Column.choices<V>()] }
 }
 pub fn take<V: hemorm.FromText>(texts: Vec<str>, at: u64) -> Option<V> { hemorm.FromText.from_text<V>(texts[at]) }
 
@@ -81,11 +81,11 @@ priv fn label_from(name: str) -> str {
 }
 
 /// A value as an input shows it.
-priv fn shown(v: hemorm.Val, kind: str) -> str {
+priv fn shown(v: hemorm.Val, kind: hemorm.FieldType) -> str {
     match v {
-        .Null | .Now => ""
+        .Null | .Now { .. } => ""
         .Bool { value } => if value { "on" } else { "" }
-        .Int { value } => if kind == "key" && value == 0 { "" } else { "$value" }
+        .Int { value } => if kind == .ForeignKey && value == 0 { "" } else { "$value" }
         .Float { value } => { let text = "$value"; text.strip_suffix(".0") ?? text.clone() }
         .Text { value } => value.clone()
         .Time { value } => {
@@ -122,7 +122,7 @@ pub fn Bound.model<T>(move f: Bound<T>, model: hemorm.ModelInfo) -> Bound<T> {
             if o.label.is_empty() { o.label = m.options.label.clone() }
             if o.help_text.is_empty() { o.help_text = m.options.help_text.clone() }
             if o.max_length == 0 { o.max_length = m.options.max_length }
-            if o.kind == "Plain" { o.kind = m.options.kind.clone() }
+            if o.kind == .Plain { o.kind = m.options.kind }
             f.fields[i].options = o
             if m.options.blank { f.fields[i].required = false }
         }
@@ -195,7 +195,7 @@ priv fn check_unique<T>(mut f: Bound<T>, vals: Vec<hemorm.Val>) needs { hemorm.D
     let columns: Vec<str> = []
     for i in 0..f.fields.len() {
         let column = ""
-        for x in m.fields { if x.name == f.fields[i].name && x.kind != "many" { column = x.column.clone(); if x.options.unique && is_taken(m, f.row, [x.column.clone()], [vals[i].clone()])? { f.errors.add(x.name, "$title with this ${f.fields[i].label()} already exists.") } } }
+        for x in m.fields { if x.name == f.fields[i].name && x.kind != .ManyToMany { column = x.column.clone(); if x.options.unique && is_taken(m, f.row, [x.column.clone()], [vals[i].clone()])? { f.errors.add(x.name, "$title with this ${f.fields[i].label()} already exists.") } } }
         names.push(f.fields[i].label())
         columns.push(column)
     }
@@ -228,20 +228,20 @@ fn Field.label(f: Field) -> str { if f.options.label.is_empty() { label_from(f.n
 
 /// The text that `read` gets, and everything that's wrong with it, in Django's words.
 fn Field.checked(f: Field, typed: str) -> (str, Vec<str>) {
-    if f.kind == "bool" { return (if typed.is_empty() || typed == "false" || typed == "False" || typed == "0" { "" } else { "true" }, []) }
-    let text = if f.options.widget == "Password" { typed.clone() } else { typed.trim() }
-    if f.kind == "str" && f.options.kind == "Url" { text = with_scheme(text) }
+    if f.kind == .Bool { return (if typed.is_empty() || typed == "false" || typed == "False" || typed == "0" { "" } else { "true" }, []) }
+    let text = if f.options.widget == .Password { typed.clone() } else { typed.trim() }
+    if f.kind == .Str && f.options.kind == .Url { text = with_scheme(text) }
     if text.is_empty() { return ("", if f.required { ["This field is required."].to_vec() } else { [] }) }
     if text.contains("\0") { return ("", ["Null characters are not allowed."]) }
     let wrong: Vec<str> = []
     match f.kind {
-        "i64" | "i32" | "i16" => {
+        .I64 | .I32 | .I16 => {
             // `1.00` is a whole number too.
             let dot = text.find(".") ?? text.len()
             let whole = if dot < text.len() && text[dot + 1..text.len()].clone().replace("0", "").is_empty() { text[0..dot].clone() } else { text.clone() }
             let n: Option<i64> = try std.num.parse_i64(whole.strip_prefix("+") ?? whole.clone())
             let .Some(value) = n else { return ("", ["Enter a whole number."]) }
-            let (low, high): (i64, i64) = match f.kind { "i32" => (-2147483648, 2147483647), "i16" => (-32768, 32767), _ => (std.i64.MIN, std.i64.MAX) }
+            let (low, high): (i64, i64) = match f.kind { .I32 => (-2147483648, 2147483647), .I16 => (-32768, 32767), _ => (std.i64.MIN, std.i64.MAX) }
             // The type has limits too, and a wider one can't be asked for.
             let min = std.num.max(std.num.parse_i64(f.options.min) ?? low, low)
             let max = std.num.min(std.num.parse_i64(f.options.max) ?? high, high)
@@ -249,7 +249,7 @@ fn Field.checked(f: Field, typed: str) -> (str, Vec<str>) {
             if value > max { wrong.push("Ensure this value is less than or equal to $max.") }
             text = "$value"
         }
-        "f64" => {
+        .F64 => {
             let n: Option<f64> = try std.num.parse_f64(text.strip_prefix("+") ?? text.clone())
             let .Some(value) = n else { return ("", ["Enter a number."]) }
             if !value.is_finite() { return ("", ["Enter a number."]) }
@@ -259,17 +259,17 @@ fn Field.checked(f: Field, typed: str) -> (str, Vec<str>) {
             if max is .Some(m) { if value > m { wrong.push("Ensure this value is less than or equal to ${f.options.max}.") } }
             text = "$value"
         }
-        "timestamp" => if hemorm.FromText.from_text<std.time.Timestamp>(text) is .None { wrong.push("Enter a valid date/time.") }
-        "choice" | "key" => {
+        .Timestamp => if hemorm.FromText.from_text<std.time.Timestamp>(text) is .None { wrong.push("Enter a valid date/time.") }
+        .Choice | .ForeignKey => {
             let known = false
             for c in f.choices { if c.0 == text { known = true } }
-            if !known { wrong.push(if f.kind == "key" { "Select a valid choice. That choice is not one of the available choices." } else { "Select a valid choice. $text is not one of the available choices." }) }
+            if !known { wrong.push(if f.kind == .ForeignKey { "Select a valid choice. That choice is not one of the available choices." } else { "Select a valid choice. $text is not one of the available choices." }) }
         }
         _ => {
             match f.options.kind {
-                "Email" => if !is_email(text) { wrong.push("Enter a valid email address.") }
-                "Url" => if !is_url(text) { wrong.push("Enter a valid URL.") }
-                "Slug" => if !is_slug(text) { wrong.push("Enter a valid “slug” consisting of letters, numbers, underscores or hyphens.") }
+                .Email => if !is_email(text) { wrong.push("Enter a valid email address.") }
+                .Url => if !is_url(text) { wrong.push("Enter a valid URL.") }
+                .Slug => if !is_slug(text) { wrong.push("Enter a valid “slug” consisting of letters, numbers, underscores or hyphens.") }
                 _ => ()
             }
             let n = text.char_count()
@@ -283,4 +283,4 @@ fn Field.checked(f: Field, typed: str) -> (str, Vec<str>) {
 }
 
 /// The longest it can be, or 0. An email address has a limit of its own.
-fn Field.most(f: Field) -> u64 { if f.options.max_length == 0 && f.options.kind == "Email" { 320 } else { f.options.max_length } }
+fn Field.most(f: Field) -> u64 { if f.options.max_length == 0 && f.options.kind == .Email { 320 } else { f.options.max_length } }

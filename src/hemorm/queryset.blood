@@ -46,7 +46,7 @@ pub fn QuerySet.select_for_update<M, F>(move q: QuerySet<M, F>) -> QuerySet<M, F
 
 /// Loads the row on the other side of a foreign key too, in the same query.
 @inline
-pub fn QuerySet.select_related<M: Model, F, T: Model>(move q: QuerySet<M, F>, by: F -> Field<M, ForeignKey<T>>) -> QuerySet<M, F> {
+pub fn QuerySet.select_related<M: Model, F, T: Model, S>(move q: QuerySet<M, F>, by: F -> Field<M, ForeignKey<T>, S>) -> QuerySet<M, F> {
     let f = by(q.f)
     q.query.joins.push(Join { field: f.at, column: f.name(), table: Model.table<T>(), columns: stored<T>() })
     q
@@ -54,7 +54,7 @@ pub fn QuerySet.select_related<M: Model, F, T: Model>(move q: QuerySet<M, F>, by
 
 /// Loads the rows of a many-to-many field too, in one more query.
 @inline
-pub fn QuerySet.prefetch_related<M: Model, F, T: Model>(move q: QuerySet<M, F>, by: F -> Field<M, ManyToMany<T>>) -> QuerySet<M, F> {
+pub fn QuerySet.prefetch_related<M: Model, F, T: Model, S>(move q: QuerySet<M, F>, by: F -> Field<M, ManyToMany<T>, S>) -> QuerySet<M, F> {
     let f = by(q.f)
     q.prefetches.push(Prefetch { field: f.at, link: link_of(f), query: select<T>() })
     q
@@ -129,15 +129,12 @@ priv fn only_value(a: Answer) -> Val { if a.rows.is_empty() || a.rows[0].is_empt
 pub fn QuerySet.count<M: Model, F>(q: QuerySet<M, F>) -> u64 needs { Db } fails { Error } { Column.from_val<i64>(only_value(Db.run(asking(q, .Count))?))?.to_u64() }
 pub fn QuerySet.exists<M: Model, F>(q: QuerySet<M, F>) -> bool needs { Db } fails { Error } { !Db.run(asking(q, .Exists))?.rows.is_empty() }
 
-/// One field of every row.
+/// One field of every row: an `Option` if it can be empty.
 @inline
-pub fn QuerySet.values_list<M: Model, F, V: Column>(q: QuerySet<M, F>, by: F -> Field<M, V>) -> Vec<V> needs { Db } fails { Error } {
+pub fn QuerySet.values_list<M: Model, F, V, S: Column>(q: QuerySet<M, F>, by: F -> Field<M, V, S>) -> Vec<S> needs { Db } fails { Error } {
     let name = by(q.f).name()
-    let found: Vec<V> = []
-    for r in Db.run(asking(q, .Column { name: name.clone() }))?.rows {
-        if r[0] is .Null { fail Error.DatabaseError { message: "some rows have no $name. Leave them out with `is_not_null`" } }
-        found.push(Column.from_val<V>(r[0])?)
-    }
+    let found: Vec<S> = []
+    for r in Db.run(asking(q, .Column { name: name.clone() }))?.rows { found.push(cell(r, 0, name)?) }
     found
 }
 
@@ -171,23 +168,40 @@ pub fn QuerySet.update<M: Model, F>(q: QuerySet<M, F>, by: F -> Vec<Set<M>>) -> 
     Db.run(query)?.changed
 }
 
-/// Deletes every row, and says how many there were. It doesn't count rows that went along with them.
+/// Whether the query asks for some of the rows, and not all of them.
+priv fn is_narrowed(q: Query) -> bool { !q.wheres.is_empty() || q.limit.is_some() || q.offset > 0 }
+
+/// Deletes the rows the query finds, and says how many there were. It doesn't count rows that went along with them. A
+/// query for the whole table is an error: that's [[QuerySet.delete_all]].
 pub fn QuerySet.delete<M: Model, F>(q: QuerySet<M, F>) -> u64 needs { Db } fails { Error } {
+    if !is_narrowed(q.query) { fail Error.DatabaseError { message: "`delete` needs a filter. To delete every row, use `delete_all`" } }
+    q.delete_all()?
+}
+
+/// Deletes every row the query finds, the whole table included.
+pub fn QuerySet.delete_all<M: Model, F>(q: QuerySet<M, F>) -> u64 needs { Db } fails { Error } {
     let query = asking(q, .Rows)
     query.kind = .Delete
     Db.run(query)?.changed
 }
 
-/// Saves a new row, and gives it back with its `id`.
-pub fn QuerySet.create<M: Model, F>(_q: QuerySet<M, F>, move row: M) -> M needs { Db } fails { Error } {
+/// Saves a new row, and gives it back with its `id`. The derive makes this `Incident.create`.
+pub fn create<M: Model>(move row: M) -> M needs { Db } fails { Error } {
     insert(mut row)?
     row
 }
 
-/// The row that matches the filters, or `row` if there isn't one. Says whether it was created.
+/// The row that matches the filter, or `row` if there isn't one. Says whether it was created.
 pub fn QuerySet.get_or_create<M: Model, F>(q: QuerySet<M, F>, move row: M) -> (M, bool) needs { Db } fails { Error } {
+    if q.query.wheres.is_empty() { fail Error.DatabaseError { message: "`get_or_create` needs a filter, to know which row to look for" } }
     if existing(q)? is .Some(found) { return (found, false) }
-    let made: Result<(), Error> = try atomic(|| { insert(mut row)? })
+    let made: Result<(), Error> = try atomic(|| {
+        insert(mut row)?
+        // If the filter can't find it now, it won't next time either, and every call would add another.
+        let look = asking(q, .Exists)
+        look.wheres.push(with_id(Model.id_of(row)))
+        if Db.run(look)?.rows.is_empty() { fail Error.DatabaseError { message: "`get_or_create` made a row that its filter doesn't find, so it wasn't saved" } }
+    })
     match made {
         .Ok(_) => (row, true)
         // Somebody else may have just made it.
@@ -206,7 +220,7 @@ priv fn existing<M: Model, F>(q: QuerySet<M, F>) -> Option<M> needs { Db } fails
 priv const MOST_VALUES: u64 = 30000
 
 /// Saves many new rows in as few queries as it can.
-pub fn QuerySet.bulk_create<M: Model, F>(_q: QuerySet<M, F>, move rows: Vec<M>) -> Vec<M> needs { Db } fails { Error } {
+pub fn bulk_create<M: Model>(move rows: Vec<M>) -> Vec<M> needs { Db } fails { Error } {
     if rows.is_empty() { return rows }
     let columns = stored<M>()
     let each = MOST_VALUES / columns.len()

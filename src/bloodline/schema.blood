@@ -17,8 +17,8 @@ fn State.described(s: State, m: ModelState) -> hemorm.ModelInfo fails { Error } 
 fn State.field_info(s: State, m: ModelState, f: Column) -> hemorm.FieldInfo fails { Error } {
     let options = hemorm.FieldOptions { unique: f.unique, index: f.index }
     if f.kind is .Char { max_length } { options.max_length = max_length }
-    if f.kind is .ForeignKey { on_delete, .. } { options.on_delete = delete_name(on_delete) }
-    let out = hemorm.FieldInfo { name: f.name.clone(), column: f.column_name(), kind: kind_name(f.kind), optional: f.null, options }
+    if f.kind is .ForeignKey { on_delete, .. } { options.on_delete = on_delete }
+    let out = hemorm.FieldInfo { name: f.name.clone(), column: f.column_name(), kind: type_of(f.kind), optional: f.null, options }
     let target = match f.kind { .ForeignKey { to, .. } | .ManyToMany { to } => to.clone(), _ => return out }
     let other = s.models[s.find(target) ?? fail stop("${m.key()}.${f.name} points at $target, which no migration has created yet")].clone()
     out.to = other.table_name()
@@ -30,21 +30,19 @@ fn State.field_info(s: State, m: ModelState, f: Column) -> hemorm.FieldInfo fail
     out
 }
 
-priv fn kind_name(k: Kind) -> str {
+priv fn type_of(k: Kind) -> hemorm.FieldType {
     match k {
-        .BigAuto | .BigInt => "i64"
-        .Integer => "i32"
-        .SmallInt => "i16"
-        .Float => "f64"
-        .Char { .. } | .Text => "str"
-        .Bool => "bool"
-        .DateTime => "timestamp"
-        .ForeignKey { .. } => "key"
-        .ManyToMany { .. } => "many"
+        .BigAuto | .BigInt => .I64
+        .Integer => .I32
+        .SmallInt => .I16
+        .Float => .F64
+        .Char { .. } | .Text => .Str
+        .Bool => .Bool
+        .DateTime => .Timestamp
+        .ForeignKey { .. } => .ForeignKey
+        .ManyToMany { .. } => .ManyToMany
     }
 }
-
-priv fn delete_name(d: OnDelete) -> str { match d { .Cascade => "Cascade", .Protect => "Protect", .Restrict => "Restrict", .SetNull => "SetNull", .DoNothing => "DoNothing" } }
 
 fn State.tables(s: State) -> Vec<Table> fails { Error } {
     let all: Vec<Table> = []
@@ -167,7 +165,7 @@ priv fn table_changes(old: Table, new: Table, moved: Vec<(str, str)>, app: str, 
         let (a, b) = (old.info.fields[o].clone(), new.info.fields[n].clone())
         if a.column != b.column { out.push("ALTER TABLE $table RENAME COLUMN ${hemorm.quoted(a.column)} TO ${hemorm.quoted(b.column)}") }
         let (x, y) = (hemorm.key_name(old.info.table, a.column), hemorm.key_name(new.info.table, b.column))
-        if dialect == .Postgres && a.kind == "key" && x != y { out.push("ALTER TABLE $table RENAME CONSTRAINT ${hemorm.quoted(x)} TO ${hemorm.quoted(y)}") }
+        if dialect == .Postgres && a.kind == .ForeignKey && x != y { out.push("ALTER TABLE $table RENAME CONSTRAINT ${hemorm.quoted(x)} TO ${hemorm.quoted(y)}") }
     }
     for n in added {
         let f = new.info.fields[n].clone()
@@ -211,7 +209,7 @@ priv fn mark_after(mark: str, key: str, app: str, op: Operation) -> str {
 
 /// Whether two columns differ in nothing but their names and indexes.
 priv fn alike(a: hemorm.FieldInfo, b: hemorm.FieldInfo, moved: Vec<(str, str)>, dialect: hemorm.Dialect) -> bool {
-    a.optional == b.optional && hemorm.column_type(a, dialect) == hemorm.column_type(b, dialect) && (a.kind == "key") == (b.kind == "key") && table_after(a.to, moved) == b.to && hemorm.on_delete_sql(a) == hemorm.on_delete_sql(b)
+    a.optional == b.optional && hemorm.column_type(a, dialect) == hemorm.column_type(b, dialect) && (a.kind == .ForeignKey) == (b.kind == .ForeignKey) && table_after(a.to, moved) == b.to && hemorm.on_delete_sql(a) == hemorm.on_delete_sql(b)
 }
 
 /// SQLite can't change a column, so the table is made again and the rows are copied over. This is what Django does.
@@ -248,8 +246,8 @@ priv fn postgres_alter(a: hemorm.FieldInfo, b: hemorm.FieldInfo, table: str, mov
     let out: Vec<str> = []
     let (t, c) = (hemorm.quoted(table), hemorm.quoted(b.column))
     let name = hemorm.quoted(hemorm.key_name(table, b.column))
-    let new_key = (a.kind == "key") != (b.kind == "key") || table_after(a.to, moved) != b.to || hemorm.on_delete_sql(a) != hemorm.on_delete_sql(b)
-    if new_key && a.kind == "key" { out.push("ALTER TABLE $t DROP CONSTRAINT $name") }
+    let new_key = (a.kind == .ForeignKey) != (b.kind == .ForeignKey) || table_after(a.to, moved) != b.to || hemorm.on_delete_sql(a) != hemorm.on_delete_sql(b)
+    if new_key && a.kind == .ForeignKey { out.push("ALTER TABLE $t DROP CONSTRAINT $name") }
     let kind = hemorm.column_type(b, .Postgres)
     if hemorm.column_type(a, .Postgres) != kind { out.push("ALTER TABLE $t ALTER COLUMN $c TYPE $kind USING $c::$kind") }
     if a.optional && !b.optional {
@@ -257,21 +255,21 @@ priv fn postgres_alter(a: hemorm.FieldInfo, b: hemorm.FieldInfo, table: str, mov
         out.push("ALTER TABLE $t ALTER COLUMN $c SET NOT NULL")
     }
     if !a.optional && b.optional { out.push("ALTER TABLE $t ALTER COLUMN $c DROP NOT NULL") }
-    if new_key && b.kind == "key" { out.push("ALTER TABLE $t ADD CONSTRAINT $name FOREIGN KEY ($c) REFERENCES ${hemorm.quoted(b.to)} (\"id\")${hemorm.on_delete_sql(b)}") }
+    if new_key && b.kind == .ForeignKey { out.push("ALTER TABLE $t ADD CONSTRAINT $name FOREIGN KEY ($c) REFERENCES ${hemorm.quoted(b.to)} (\"id\")${hemorm.on_delete_sql(b)}") }
     out
 }
 
 /// A default as SQL.
 priv fn literal(text: str, f: hemorm.FieldInfo, dialect: hemorm.Dialect) -> str fails { Error } {
     match f.kind {
-        "i64" | "i32" | "i16" | "key" => { let n: Option<i64> = try std.num.parse_i64(text); "${n ?? fail stop("`$text` isn't a whole number, for ${f.name}")}" }
-        "f64" => { let n: Option<f64> = try std.num.parse_f64(text); "${n ?? fail stop("`$text` isn't a number, for ${f.name}")}" }
-        "bool" => match text {
+        .I64 | .I32 | .I16 | .ForeignKey => { let n: Option<i64> = try std.num.parse_i64(text); "${n ?? fail stop("`$text` isn't a whole number, for ${f.name}")}" }
+        .F64 => { let n: Option<f64> = try std.num.parse_f64(text); "${n ?? fail stop("`$text` isn't a number, for ${f.name}")}" }
+        .Bool => match text {
             "true" => if dialect == .Sqlite { "1" } else { "true" }
             "false" => if dialect == .Sqlite { "0" } else { "false" }
             _ => fail stop("`$text` isn't true or false, for ${f.name}")
         }
-        "timestamp" if text == "now" => "CURRENT_TIMESTAMP"
+        .Timestamp if text == "now" => "CURRENT_TIMESTAMP"
         _ => "'${text.replace("'", "''")}'"
     }
 }

@@ -9,6 +9,9 @@ Built, and [the docs](../../docs/hemorm.md) describe it. It's in [src/hemorm/](.
 - **A query is data until the last moment.** `Query` holds conditions, joins and changes, and [sql.blood](../../src/hemorm/sql.blood) turns it into SQL for either database. A layer's `only` is kept as a rule for one table, and the writer applies it wherever that table comes up: the rows, `has`, `any`, `select_related`, `prefetch_related` and counts. It isn't applied inside another rule.
 - **It runs on Blood's `sql` package,** which has the connections: one that writes and several that read for SQLite, and a pool for PostgreSQL. [How, and what it cost](#moving-to-bloods-sql).
 - **A transaction belongs to the task that started it.** One layer in `main` serves every task, and looks up whose transaction is whose with `std.tasks.job_id()`. On a computer so old that every task's number is 0, `atomic` is an error.
+- **A field knows two types:** what it's compared with, and what a row holds, which is an `Option` if it can be empty. So `values_list` and `written` give an `Option` for those, `set` takes one, and `is_null` compiles only for them.
+- **What a field is, is an enum,** `FieldType`. Forms and migrations `match` on it, and Blood lists the ones a `match` forgot.
+- **A time that sets itself** has the row's own value until the query runs, so a layer can read a new row whose time is required.
 - **A row in a template is more than a map.** It prints as its `display`, equals another row by table and id, and leaves out fields marked `secret`, such as a password's hash. templatelet has a kind of value for it.
 - **Deleting is the database's job,** through `ON DELETE`. Django finds the rows itself. It's faster, but a layer doesn't see what goes along.
 - **Speed,** on an M-series Mac in a release build: about 8 µs to insert a row in memory, 60 µs in a file, 12 µs to get one by its id from a file, and 0.3 ms for 1,000 rows with their authors. Moving to `sql` added a few microseconds to each query.
@@ -42,6 +45,23 @@ A model class describes a table, and a `QuerySet` builds a query a step at a tim
 - **Templates.** A model can be a template's value, so hemorm has to know templatelet's value type.
 - **Transactions.** `transaction.atomic()` becomes a function that takes a block. A layer [can't do it](../raw/2026-12-23-blood-api-probes.md#the-transaction-as-a-layer), and queries in the block still go to the database outside it, so hemorm's own database layer has to know a transaction is open.
 - **Databases.** SQLite and PostgreSQL only, unless djugular writes an adapter.
+
+## What goes where
+
+Josh asked whether `objects` belongs in Blood, and [agreed to this](../sources/2026-12-25-josh-create.md#what-josh-decided) after Fable 5.2 [advised it](../raw/2026-12-25-create-advice-fable.md):
+
+| On | What | Such as |
+|---|---|---|
+| The model | What needs no row and no filter | `objects`, `create`, `bulk_create` |
+| A row | What's done to that row | `save`, `delete`, `key` |
+| A query | What uses its filter | `get_or_create`, `update`, `delete` |
+
+- **`create` isn't on a query,** because there it ignored the filter. Django's does too.
+- **`objects()` stays.** A query has to start somewhere the derive writes, because only the derive knows the type of the model's fields. Without it, every query method would be on every model.
+- **Each name on the model can clash.** A project's own function called `Incident.create` doesn't compile. A field called `create` is fine. If the model needs many more of these, `hemorm.create(..)` is the better shape, which Fable gave as the case against this one.
+- **`delete` wants a filter,** and `delete_all` doesn't. Django makes you write `.all().delete()`. `update` works on the whole table without asking, as Django's does. Fable would have refused that too.
+- **`get_or_create` looks for the row it just made,** with the same filter, and undoes it if it isn't found. That's one more query, only when it creates.
+- **A deleted row can still be used.** Blood could refuse that, but it would also refuse a message with the row's title.
 
 ## What replaces inheritance
 

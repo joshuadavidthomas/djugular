@@ -130,6 +130,8 @@ incident.delete()?
 
 `create` gives you the saved row, with its `id`. The `.{ .. }` is short for `Incident { .. }`, because Blood knows which struct goes there. `robin.key()` is a foreign key to Robin. If you only have an id, use `hemorm.key(id)`. If somebody else has deleted the row, `save` fails with `DoesNotExist`.
 
+`save` writes every column, as in Django. If two people edit the same row, the later save undoes the earlier one, even in fields the second person didn't touch. To change one field and leave the rest alone, use [`update`](#change-many-rows).
+
 Saving doesn't check `max_length` and the like. As in Django, that's the job of [a form](intake.md).
 
 ```blood
@@ -139,7 +141,7 @@ let (weapon, created) = Weapon.objects()
     .get_or_create(.{ name: "rope" })?
 ```
 
-`get_or_create` gives you the row that matches the filter. If there isn't one, it saves the row you gave it.
+`get_or_create` gives you the row that matches the filter. If there isn't one, it saves the row you gave it. It fails, and saves nothing, if the filter wouldn't find that row, because then every call would add another. It also fails without a filter.
 
 ### Before a row is saved
 
@@ -315,6 +317,8 @@ let buried = Incident.objects().filter { i => i.status.eq(.Unexplained) }.delete
 ```blood
 let _ = Incident.objects().filter { i => i.id.eq(2) }.update { i => [i.explained_at.set(.None)] }?
 ```
+
+`delete` fails without a `filter`, an `exclude` or a `limit`. If you do want to empty the table, say `Incident.objects().delete_all()?`.
 
 `add` happens in the database, like Django's `F("screams") + 1`, so two screams at once both count.
 
