@@ -1,0 +1,66 @@
+namespace djugular.mail
+
+fn basic() -> Message { Message { to: ["robin@example.com"], from_email: .Some("Camp Redwater <office@example.com>"), subject: "Hello", body: "Lights out at nine." } }
+fn problem_of(m: Message) -> str { problem(m) ?? "" }
+
+fn read(text: str) -> str { match read_address(text) { .Some(m) => "${m.name}|${m.email}", .None => "no" } }
+
+test "reading addresses" {
+    assert read("robin@example.com") == "|robin@example.com"
+    assert read(" Robin Banks <robin@example.com> ") == "Robin Banks|robin@example.com"
+    assert read("\"Banks, Robin \\\"R\\\"\" <robin@example.com>") == "Banks, Robin \"R\"|robin@example.com"
+    assert read("Zoë <zoe@bücher.example>") == "Zoë|zoe@xn--bcher-kva.example"
+    assert read("office@localhost") == "|office@localhost"
+    for bad in ["", "robin", "a@example.com, b@example.com", "a@example.com b@example.com", "Banks, Robin <robin@example.com>", "a@example.com <b@example.com>", "<a@example.com> <b@example.com>", "A <a@example.com>, B <b@example.com>", "\"A\" <a@example.com>, <b@example.com>", "a@example.com\nBcc: b@example.com", "A\r\nBcc: b@example.com <a@example.com>", "zoë@example.com", "\"a b\"@example.com", "a@exa mple.com", "\"A <a@example.com>", "a@example.com\0"] { assert "$bad: ${read(bad)}" == "$bad: no" }
+}
+
+test "putting an address together" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    for _ in 0..40 {
+        let name = ""
+        for _ in 0..tape.pick(12) { name.push(["a", " ", ",", "\"", "\\", "<", ">", "@", ";", "é", "\n", "\r", "("][tape.pick(13)]) }
+        let whole = address(name, "robin@example.com")
+        let .Some(back) = read_address(whole) else { fail std.Malformed { at: 0 } }
+        assert back.email == "robin@example.com" && back.name == name.trim().replace("\n", " ").replace("\r", " ").trim()
+    }
+}
+
+test "a message as mail servers see it" {
+    provide { djugular.Config.Default } {
+        assert as_text(basic()) == "From: \"Camp Redwater\" <office@example.com>\r\nTo: robin@example.com\r\nSubject: Hello\r\nDate: Wed, 23 Dec 2026 12:00:00 +0000\r\nMessage-ID: <abcdefghijklmnopqrstuvwxyz012345@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\nLights out at nine.\r\n"
+        let m = basic()
+        m.cc = ["Zoë <zoe@example.com>", "casey@example.com"]
+        m.bcc = ["sheriff@example.com"]
+        m.subject = "Café — closed until further notice, on account of the smell"
+        m.html = .Some("<p>Lights out.</p>")
+        m.attachments = [Attachment { name: "Zoë.csv", bytes: std.bytes.of_str("a,b\n") }, Attachment { name: "x.eml", bytes: [1, 2] }]
+        m.headers = [("List-Unsubscribe", "<https://example.com/stop/>"), ("date", "Fri, 13 Jun 1980 00:00:00 +0000")]
+        let text = as_text(m)
+        assert text.is_ascii() && !text.contains("sheriff") && !text.contains("Wed, 23")
+        assert text.contains("Cc: =?utf-8?B?Wm/Dqw==?= <zoe@example.com>, casey@example.com\r\n")
+        assert text.contains("Subject: =?utf-8?B?Q2Fmw6kg4oCUIGNsb3NlZCB1bnRpbCBmdXJ0aGVyIG5vdGljZSwg?=\r\n =?utf-8?B?")
+        assert text.contains("Content-Type: text/csv; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment;\r\n filename*=utf-8''Zo%C3%AB.csv\r\n\r\nYSxiCg==\r\n")
+        assert text.contains("Content-Type: application/octet-stream\r\n") && text.contains("multipart/mixed") && text.contains("multipart/alternative")
+        for line in text.split("\r\n") { assert line.len() <= 78 }
+        m.to = []
+        m.cc = []
+        assert as_text(m).contains("To: undisclosed-recipients:;\r\n")
+    }
+}
+
+test "what's wrong with a message" {
+    assert problem(basic()) is .None
+    let m = basic(); m.to = []
+    assert problem_of(m).contains("nobody")
+    m.bcc = ["robin@example.com"]
+    assert problem(m) is .None
+    let m = basic(); m.reply_to = ["a@example.com, b@example.com"]
+    assert problem_of(m).contains("isn't one address")
+    for subject in ["", " ", "a\nBcc: b@example.com", "a\rb", "a\0"] { let m = basic(); m.subject = subject.clone(); assert problem(m).is_some() }
+    for h in [("Bcc", "b@example.com"), ("bcc", "b@example.com"), ("X-A: b\r\nBcc", "c"), ("X-A", "b\r\nBcc: c@example.com"), ("Content-Type", "text/html"), ("", "x"), ("X A", "x")] { let m = basic(); m.headers = [(h.0.clone(), h.1.clone())]; assert problem(m).is_some() }
+    let m = basic(); m.body = "\n"
+    assert problem_of(m) == "The message is empty."
+    m.attachments = [Attachment { name: "a.txt", bytes: [] }]
+    assert problem(m) is .None
+    for a in [Attachment { name: "", bytes: [] }, Attachment { name: "a\r\nb", bytes: [] }, Attachment { name: "a", bytes: [], content_type: .Some("text") }, Attachment { name: "a", bytes: [], content_type: .Some("text/plain\r\nBcc: x") }] { let m = basic(); m.attachments = [a.clone()]; assert problem(m).is_some() }
+}

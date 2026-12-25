@@ -1,0 +1,101 @@
+namespace djugular.mail
+
+/// The letters about errors that wait to be sent. They're in memory, because the database may be what broke.
+pub service ErrorLetters default NoErrorReports {
+    /// Whether anybody wants them.
+    fn wanted() -> bool
+    fn send_waiting()
+}
+pub layer NoErrorReports: ErrorLetters {
+    fn wanted() -> bool { false }
+    fn send_waiting() { () }
+}
+
+/// Writes to you when a page fails with a 500, or a message can't be sent. It still prints them too. Provide it before
+/// the site.
+///
+/// It sends at most one letter an hour about the same view, and 20 an hour in all, and none while `debug` is on.
+pub layer ErrorReports(to: Vec<str>): djugular.Reports, ErrorLetters needs { djugular.Reports, djugular.Configuration, Mailer, std.sys.Stdio } {
+    let tally: std.sync.Shared<std.sync.Mutex<Tally>> = new_tally()
+    defer drop_tally(move tally)
+    fn failed(report: djugular.Report) {
+        djugular.Reports.failed(report)
+        if !djugular.Configuration.debug() { count_error(tally, report, djugular.Configuration.now()) }
+    }
+    fn wanted() -> bool { !to.is_empty() && !djugular.Configuration.debug() }
+    fn send_waiting() { write_letters(tally, to) }
+}
+
+priv const HOUR: i64 = 60 * MINUTE
+priv const MOST: u64 = 20
+
+/// One view's errors.
+priv struct Case { about: str, last: djugular.Report, at: std.time.Timestamp, times: u64, written_at: i64 }
+priv struct Tally { cases: Vec<Case>, letters: Vec<i64> }
+
+priv fn new_tally() -> std.sync.Shared<std.sync.Mutex<Tally>> { std.sync.Shared.new_mutex(Tally { cases: [], letters: [] }) }
+priv fn drop_tally(move t: std.sync.Shared<std.sync.Mutex<Tally>>) { std.sync.Shared.release_mutex(move t) }
+
+/// The view, as it's written in the code. Without one, every such error is the same case, or strangers could make as many
+/// as they like.
+priv fn about(r: djugular.Report) -> str { r.route.clone() ?? (if r.method.is_empty() { "mail" } else { "a page without a view" }) }
+
+priv fn count_error(t: std.sync.Shared<std.sync.Mutex<Tally>>, r: djugular.Report, now: std.time.Timestamp) {
+    std.sync.Shared.with_mutex(t) { mut t =>
+        let which = about(r)
+        for i in 0..t.cases.len() {
+            if t.cases[i].about == which { t.cases[i].last = r.clone(); t.cases[i].at = now; t.cases[i].times += 1; return }
+        }
+        t.cases.push(Case { about: which, last: r.clone(), at: now, times: 1, written_at: 0 })
+    }
+}
+
+/// The next one that's due, which then counts as written.
+priv fn take_case(t: std.sync.Shared<std.sync.Mutex<Tally>>, now: i64) -> Option<Case> {
+    std.sync.Shared.with_mutex(t) { mut t =>
+        t.letters = [at for at in t.letters if now - at < HOUR]
+        if t.letters.len() >= MOST { return .None }
+        for i in 0..t.cases.len() {
+            if t.cases[i].times == 0 || (t.cases[i].written_at != 0 && now - t.cases[i].written_at < HOUR) { continue }
+            let found = t.cases[i].clone()
+            t.cases[i].times = 0
+            t.cases[i].written_at = now
+            t.letters.push(now)
+            return .Some(found)
+        }
+        .None
+    }
+}
+/// It wasn't sent after all, so it's due again in a minute.
+priv fn give_back(t: std.sync.Shared<std.sync.Mutex<Tally>>, c: Case, now: i64) {
+    std.sync.Shared.with_mutex(t) { mut t =>
+        for i in 0..t.cases.len() { if t.cases[i].about == c.about { t.cases[i].times += c.times; t.cases[i].written_at = now - HOUR + MINUTE } }
+    }
+}
+
+priv fn write_letters(t: std.sync.Shared<std.sync.Mutex<Tally>>, to: Vec<str>) needs { djugular.Configuration, Mailer, std.sys.Stdio } {
+    let wrote = false
+    while take_case(t, djugular.Configuration.now().ns) is .Some(c) {
+        wrote = true
+        let sent = try send(letter_about(c, to, djugular.Configuration.site_url()))
+        if sent is .Err(e) {
+            give_back(t, c, djugular.Configuration.now().ns)
+            std.sys.Stdio.eprintln(djugular.printed("A letter about an error wasn't sent: ${Error.message(e)}"))
+            // The others would go the same way.
+            break
+        }
+    }
+    if wrote { Mailer.done() }
+}
+
+priv fn letter_about(c: Case, to: Vec<str>, site: str) -> Message {
+    let r = c.last
+    let host = djugular.host_of(site)
+    let place = if host.is_empty() { "your site" } else { host }
+    let text = ""
+    if !r.method.is_empty() { text.push("${r.method} $site${r.path}\n") }
+    let when = std.time.format_rfc3339(c.at)
+    text.push("${when[0..10]} ${when[11..19]} UTC\n\n${djugular.printed(r.error)}\n")
+    if c.times > 1 { text.push("\nThis happened ${c.times} times${if c.written_at == 0 { "" } else { " since the last letter about it" }}. Above is the last one.\n") }
+    Message { to: to.clone(), subject: djugular.printed("Error on $place: ${c.about}"), body: text }
+}

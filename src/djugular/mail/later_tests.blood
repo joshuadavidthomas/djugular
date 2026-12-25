@@ -1,0 +1,258 @@
+namespace djugular.mail
+
+/// How far ahead the clock is.
+shareable service Watch { fn forward(ns: i64); fn ahead() -> i64 }
+layer Ahead: Watch {
+    let by: std.sync.Shared<std.sync.Mutex<i64>> = new_ahead()
+    defer drop_ahead(move by)
+    fn forward(ns: i64) { std.sync.Shared.with_mutex(by) { mut a => a += ns } }
+    fn ahead() -> i64 { std.sync.Shared.with_mutex(by) { mut a => a } }
+}
+fn new_ahead() -> std.sync.Shared<std.sync.Mutex<i64>> { std.sync.Shared.new_mutex<i64>(0) }
+fn drop_ahead(move by: std.sync.Shared<std.sync.Mutex<i64>>) { std.sync.Shared.release_mutex(move by) }
+/// A clock that a test can put forward.
+layer Wound: std.sys.Clock needs { std.sys.Clock, Watch } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + Watch.ahead() } }
+    ..
+}
+
+/// What goes wrong with the next messages, and what's been reported.
+service Troubles {
+    fn plan(errors: Vec<Error>)
+    fn take() -> Option<Error>
+    fn reported() -> Vec<str>
+}
+struct Notes { errors: Vec<Error>, reports: Vec<str> }
+fn new_notes() -> std.sync.Shared<std.sync.Mutex<Notes>> { std.sync.Shared.new_mutex(Notes { errors: [], reports: [] }) }
+fn drop_notes(move notes: std.sync.Shared<std.sync.Mutex<Notes>>) { std.sync.Shared.release_mutex(move notes) }
+layer Trial: Troubles, djugular.Reports {
+    let notes: std.sync.Shared<std.sync.Mutex<Notes>> = new_notes()
+    defer drop_notes(move notes)
+    fn plan(errors: Vec<Error>) { std.sync.Shared.with_mutex(notes) { mut n => n.errors = errors.clone() } }
+    fn take() -> Option<Error> { std.sync.Shared.with_mutex(notes) { mut n => n.errors.try_remove(0) } }
+    fn reported() -> Vec<str> { std.sync.Shared.with_mutex(notes) { mut n => n.reports.clone() } }
+    fn failed(report: djugular.Report) { std.sync.Shared.with_mutex(notes) { mut n => n.reports.push(report.error.clone()) } }
+}
+layer Moody: Mailer needs { Mailer, Troubles } {
+    fn send(message: Message) -> () fails { Error } {
+        if Troubles.take() is .Some(e) { fail e }
+        Mailer.send(message)?
+    }
+    fn done() { () }
+}
+
+fn lake() -> djugular.Settings { djugular.Settings { apps: [djugular.auth.app(), app()], urls: djugular.auth.Logins.urls(), secret_key: "x", allowed_hosts: ["localhost"], site_url: "https://camp.example.com" } }
+fn note(n: str) -> Message { Message { to: ["robin@example.com"], subject: n.clone(), body: "Lights out." } }
+fn subjects() -> str needs { Outbox } { std.text.join([m.subject.clone() for m in outbox()], ",") }
+
+test "a message that's saved is sent whole" {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(lake()), templatelet.Memory([]), Memory, Trial } {
+        djugular.testing.create_tables()?
+        let m = Message {
+            to: ["Robin <robin@example.com>", "casey@example.com"], cc: ["ash@example.com"], bcc: ["lee@example.com"], subject: "Zoë's ☠ \"canoe\"", body: "Two\nlines", html: .Some("<b>é</b>")
+            from_email: .Some("lake@example.com"), reply_to: ["office@example.com"], headers: [("X-Cabin", "Heron")]
+            attachments: [Attachment { name: "a.bin", bytes: [0, 255, 10, 13, 0], content_type: .Some("application/x-lake") }, Attachment { name: "b.txt", bytes: [] }]
+        }
+        send_later(m)?
+        assert outbox().is_empty() && Waiting.objects().count()? == 1
+        assert send_next()? == .Sent && send_next()? == .Nothing && Waiting.objects().count()? == 0
+        let got = outbox()[0].clone()
+        assert got.headers.len() == 3 && got.headers[1].0 == "Date" && got.headers[2].0 == "Message-ID" && got.headers[2].1.ends_with("@camp.example.com>")
+        got.headers = [got.headers[0].clone()]
+        assert got == m
+        // What can't be sent isn't saved.
+        let refused = try { send_later(Message { to: [], subject: "x", body: "y" })?; "" } catch { djugular.Error.Broken { message } => message, _ => "other" }
+        assert refused.starts_with("A message can't be sent.")
+        assert Waiting.objects().count()? == 0
+    }
+}
+
+test "a message is saved with everything else, or not at all" {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(lake()), templatelet.Memory([]), Memory, Trial } {
+        djugular.testing.create_tables()?
+        let failed = try { hemorm.atomic(|| { send_later(note("gone"))?; fail djugular.Error.Broken { message: "no" } })?; false } catch { djugular.Error.Broken { .. } => true, _ => false }
+        assert failed && Waiting.objects().count()? == 0
+        hemorm.atomic(|| { send_later(note("kept"))? })?
+        djugular.testing.deliver_mail()?
+        assert subjects() == "kept" && Waiting.objects().count()? == 0
+    }
+}
+
+test "trying again, and giving up" {
+    provide { std.sys.Host } { provide { Ahead, Wound, std.sys.Stdio.Capture, sql.sqlite.Memory, hemorm.Sql, djugular.Config(lake()), templatelet.Memory([]), Memory, Trial, Moody } {
+        djugular.testing.create_tables()?
+        let away = Error.Unreachable { message: "the lake is frozen" }
+        // It waits a minute, and then the message arrives, with the same number it had at first.
+        Troubles.plan([away.clone(), Error.Unsure { message: "who knows" }])
+        send_later(note("one"))?
+        assert send_next()? == .Later && send_next()? == .Nothing
+        let w = Waiting.objects().first()? ?? fail hemorm.Error.DoesNotExist
+        assert w.tries == 1 && w.problem.contains("the lake is frozen") && w.state == "waiting"
+        Watch.forward(59_000_000_000)
+        assert send_next()? == .Nothing
+        Watch.forward(MINUTE)
+        assert send_next()? == .Later
+        Watch.forward(4 * MINUTE)
+        assert send_next()? == .Nothing
+        Watch.forward(2 * MINUTE)
+        assert send_next()? == .Sent && subjects() == "one" && Waiting.objects().count()? == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("djugular tries again in a minute.") && std.sys.Stdio.Capture.stderr_text()?.contains("djugular tries again in 5 minutes.")
+        assert Troubles.reported().is_empty()
+
+        // After a day it gives up, says so, and keeps the message.
+        send_later(note("two"))?
+        let (rounds, went) = (0u64, Went.Later)
+        while went == .Later {
+            Troubles.plan([away.clone()])
+            went = send_next()?
+            rounds += 1
+            Watch.forward(241 * MINUTE)
+        }
+        assert went == .GaveUp && rounds >= 6 && rounds < 15 && subjects() == "one"
+        assert Troubles.reported().len() == 1 && Troubles.reported()[0].contains("djugular won't try again") && Troubles.reported()[0].contains("the lake is frozen")
+        let kept = Waiting.objects().get()?
+        assert kept.state == "gave up" && unsaved(kept.data) is .Some(m) && m.subject == "two"
+        Troubles.plan([])
+        assert send_next()? == .Nothing
+
+        // A refusal for now is tried again, and one for good isn't.
+        for (temporary, want) in [(true, Went.Later), (false, Went.GaveUp)] {
+            Troubles.plan([Error.Refused { addresses: ["robin@example.com"], message: "nobody here", temporary }])
+            send_later(note("three"))?
+            assert send_next()? == want
+        }
+        assert Troubles.reported().len() == 2
+    } }
+}
+
+test "one bad message doesn't hold up the rest" {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Capture, sql.sqlite.Memory, hemorm.Sql, djugular.Config(lake()), templatelet.Memory([]), Memory, Trial, Moody } {
+        djugular.testing.create_tables()?
+        for n in ["a", "b", "c"] { send_later(note(n))? }
+        leave("message", "", "not json")?
+        leave("nonsense", "", "")?
+        send_later(note("d"))?
+        Troubles.plan([Error.Refused { addresses: [], message: "no", temporary: false }])
+        let seen: Vec<Went> = []
+        for _ in 0..7 { seen.push(send_next()?) }
+        assert seen == [.GaveUp, .Sent, .Sent, .GaveUp, .Later, .Sent, .Nothing] && subjects() == "b,c,d"
+    } }
+}
+
+test "two programs don't send the same message" {
+    provide { std.sys.Host } { provide { Ahead, Wound, std.sys.Stdio.Capture, sql.sqlite.Memory, hemorm.Sql, djugular.Config(lake()), templatelet.Memory([]), Memory, Trial } {
+        djugular.testing.create_tables()?
+        send_later(note("one"))?
+        // Another has just taken it, and may still be sending it.
+        let soon = std.time.Timestamp { ns: djugular.Configuration.now().ns + HOLD }
+        let _ = Waiting.objects().everything().update { w => [w.tries.set(1), w.next_try.set(.Some(soon))] }?
+        assert send_next()? == .Nothing
+        // It never finished, so this one takes over.
+        Watch.forward(HOLD + 1)
+        assert send_next()? == .Sent && subjects() == "one"
+    } }
+}
+
+test "an address gets one letter a minute and five an hour" {
+    provide { std.sys.Host } { provide { Ahead, Wound, sql.sqlite.Memory, hemorm.Sql, djugular.Config(lake()) } {
+        djugular.testing.create_tables()?
+        for _ in 0..3 { leave_a_few("forgotten", "Robin@Example.com", "")? }
+        assert Waiting.objects().count()? == 1
+        leave_a_few("forgotten", "casey@example.com", "")?
+        leave_a_few("confirm", "robin@example.com", "{}")?
+        assert Waiting.objects().count()? == 3
+        for _ in 0..8 { Watch.forward(MINUTE + 1); leave_a_few("forgotten", "robin@example.com", "")? }
+        assert Waiting.objects().filter { w => w.address.eq("robin@example.com").and(w.kind.eq("forgotten")) }.count()? == 5
+        // Letters that are sent count too, until they're an hour old.
+        let _ = Waiting.objects().everything().update { w => [w.state.set("sent")] }?
+        clear_sent()?
+        assert Waiting.objects().count()? == 7
+        Watch.forward(60 * MINUTE)
+        clear_sent()?
+        assert Waiting.objects().count()? == 0
+    } }
+}
+
+@derive(templatelet.Context)
+struct Cabin { who: str }
+
+test "a message from templates" {
+    let files: Vec<(str, str)> = [
+        ("email/hi.txt", "Hello {{ who }}, see {{ url(\"login\") }} {{ static(\"a.css\") }}"), ("email/hi.html", "<p>{{ who }} {{ url(\"login\") }}</p>"), ("email/hi_subject.txt", "For {{ who }}\n\n")
+        ("email/plain.txt", "Just text"), ("email/broken.txt", "{% include \"gone.txt\" %}"), ("email/half.txt", "x"), ("email/half.html", "{{ gone.x }}")
+    ]
+    for (site, start) in [("https://camp.example.com/", "https://camp.example.com"), ("", "")] {
+        let settings = lake()
+        settings.site_url = site.clone()
+        provide { std.sys.Host, hemorm.Memory, djugular.Config(settings), templatelet.Memory(files.clone()) } {
+            let made = try template("email/hi", Cabin { who: "O'Brien & <co>" })
+            if start.is_empty() { assert made is .Err(.Broken { message }) && message.contains("`site_url` is empty"); continue }
+            let m = made?
+            assert m.body == "Hello O'Brien & <co>, see $start/login/ $start/static/a.css"
+            assert m.html == .Some("<p>O&#x27;Brien &amp; &lt;co&gt; $start/login/</p>") && m.subject == "For O'Brien & <co>"
+            let p = template("email/plain", Cabin { who: "x" })?
+            assert p.body == "Just text" && p.html is .None && p.subject == ""
+            for (name, why) in [("email/none", "There's no template called email/none.txt"), ("email/broken", "gone.txt"), ("email/half", "gone")] {
+                assert (try template(name, Cabin { who: "x" })) is .Err(.Broken { message }) && message.contains(why)
+            }
+        }
+    }
+}
+
+test "letters about errors" {
+    provide { std.sys.Host } { provide { Ahead, Wound, std.sys.Stdio.Capture, djugular.Config(lake()), Memory, Trial, Moody, ErrorReports(["robin@example.com"]) } {
+        let oops = djugular.Report { method: "GET", path: "/incidents/4/", route: .Some("/incidents/{id}/"), error: "no\nlake" }
+        assert ErrorLetters.wanted()
+        for _ in 0..3 { djugular.Reports.failed(oops) }
+        ErrorLetters.send_waiting()
+        let m = outbox()[0].clone()
+        assert outbox().len() == 1 && m.subject == "Error on camp.example.com: /incidents/{id}/" && m.to == ["robin@example.com"]
+        assert m.body.starts_with("GET https://camp.example.com/incidents/4/\n") && m.body.contains("UTC\n\nno\n    lake\n") && m.body.contains("This happened 3 times")
+        // They're still printed.
+        assert Troubles.reported().len() == 3
+        // The same view waits for an hour. Another doesn't.
+        djugular.Reports.failed(oops)
+        djugular.Reports.failed(djugular.Report { method: "", path: "", error: "Message 4 wasn't sent" })
+        ErrorLetters.send_waiting()
+        assert subjects().ends_with(",Error on camp.example.com: mail") && outbox().len() == 2
+        Watch.forward(61 * MINUTE)
+        // When it can't be sent, it's tried again a minute later.
+        Troubles.plan([Error.Unreachable { message: "x" }])
+        ErrorLetters.send_waiting()
+        ErrorLetters.send_waiting()
+        assert outbox().len() == 2
+        Watch.forward(2 * MINUTE)
+        ErrorLetters.send_waiting()
+        assert outbox().len() == 3 && !outbox()[2].body.contains("times")
+        // Twenty an hour, whatever happens.
+        Watch.forward(61 * MINUTE)
+        for i in 0..30 { djugular.Reports.failed(djugular.Report { method: "GET", path: "/", route: .Some("/$i/"), error: "x" }) }
+        ErrorLetters.send_waiting()
+        assert outbox().len() == 23
+        Watch.forward(61 * MINUTE)
+        ErrorLetters.send_waiting()
+        assert outbox().len() == 33
+    } }
+}
+
+test "no letters about errors while you work on the site" {
+    let settings = lake()
+    settings.debug = true
+    provide { std.sys.Host, djugular.Config(settings), Memory, Trial, ErrorReports(["robin@example.com"]) } {
+        djugular.Reports.failed(djugular.Report { method: "GET", path: "/", error: "x" })
+        ErrorLetters.send_waiting()
+        assert !ErrorLetters.wanted() && outbox().is_empty() && Troubles.reported() == ["x"]
+    }
+}
+
+/// Part of the test on PostgreSQL.
+fn waiting_on_postgres(url: str) needs { std.sys.Host } fails { djugular.Error, hemorm.Error } {
+    provide { hemorm.Postgres(url), djugular.Config(lake()), templatelet.Memory([]), Memory, Trial, Moody, std.sys.Stdio.Capture } {
+        djugular.testing.run_migrations()?
+        for n in ["a", "b"] { send_later(note(n))? }
+        for _ in 0..3 { leave_a_few("forgotten", "Robin@example.com", "")? }
+        Troubles.plan([Error.Unreachable { message: "x" }])
+        assert Waiting.objects().count()? == 3 && send_next()? == .Later && send_next()? == .Sent && send_next()? == .Sent && send_next()? == .Nothing
+        assert subjects() == "b" && Waiting.objects().count()? == 2
+    }
+}

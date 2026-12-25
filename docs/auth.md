@@ -1,7 +1,7 @@
 # Users, sessions and permissions
 
 > [!WARNING]
-> Users, sessions, permissions and messages work. Resetting a forgotten password isn't built, because it needs [mail](email.md), and neither are [logging in with another site](#log-in-with-another-site), [confirming an address](#confirm-an-email-address) and [a second step](#ask-for-a-second-step).
+> [Logging in with another site](#log-in-with-another-site) and [a second step](#ask-for-a-second-step) aren't built. Everything else on this page is.
 
 > [!CAUTION]
 > Passwords are hashed with Blood's Argon2, and sessions are signed with its other cryptography. Blood says nobody has audited either, and not to use them in production. Don't ask real people for a password yet. Nothing slows down somebody who keeps guessing either.
@@ -44,7 +44,7 @@ Mount `djugular.auth.Accounts` at `/accounts`, as [the tutorial](tutorial.md#put
 
 | Template | Gets |
 |---|---|
-| `registration/login.html` | `form`, `next` |
+| `registration/login.html` | `form`, `next`, and `can_reset`: whether the site has the page for a forgotten password |
 | `registration/logged_out.html` | |
 | `registration/password_change_form.html` | `form` |
 | `registration/password_change_done.html` | |

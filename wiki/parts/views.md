@@ -12,7 +12,7 @@ Enough to serve a page, in [src/djugular/](../../src/djugular). [src/camp/](../.
 - **[Projects](../../docs/project.md):** the settings those need, `Shared`, `runserver`, and [bloodline's commands](bloodline.md).
 - **With a database:** `get_object_or_404`, `paginate`, and pages for hemorm's errors.
 
-Not built: resetting a password, which waits for mail, other sites' logins, a second step, `collectstatic`, and the other commands.
+Not built: other sites' logins, a second step, `collectstatic`, and the other commands.
 
 - **`djugular.Views` changes five of `http.Api`'s calls,** not only the one for errors. Blood turns the `/` of an app at `/camp` into `/camp`, drops the mount's name from its views' names, and answers a bad value in a path with JSON. So a project's own URLs derive `djugular.Views` too.
 - **An error leaves its view as an unfinished answer,** and `djugular.finish` makes it a page, or JSON if the view answers with data. That happens after `visitors`, so a rule of the project's sees the status and not the page. A derive can only turn an error into a response, without the templates or settings a page needs.

@@ -1,8 +1,43 @@
 namespace djugular.auth
 
-/// The pages to log in, log out and change a password. Mount them at `/accounts`.
+/// The pages to log in, log out, and change, reset or confirm things. Mount them at `/accounts`. They send mail.
 @derive(djugular.Views)
 pub service Accounts {
+    @http.get(path: "/login/")
+    fn login() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.post(path: "/login/")
+    fn log_in() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.post(path: "/logout/")
+    fn logout() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.get(path: "/password_change/")
+    fn password_change() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.post(path: "/password_change/")
+    fn change_password() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.get(path: "/password_change/done/")
+    fn password_change_done() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.get(path: "/password_reset/")
+    fn password_reset() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.post(path: "/password_reset/")
+    fn ask_for_reset() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.get(path: "/password_reset/done/")
+    fn password_reset_done() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.get(path: "/reset/{token}/")
+    fn password_reset_confirm(token: str) -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.post(path: "/reset/{token}/")
+    fn reset_password(token: str) -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.get(path: "/reset/done/")
+    fn password_reset_complete() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.get(path: "/confirm_email/{token}/")
+    fn confirm_email(token: str) -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.post(path: "/confirm_email/{token}/")
+    fn confirm_address(token: str) -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.get(path: "/confirm_email/done/")
+    fn confirm_email_done() -> http.Response fails { djugular.Error, hemorm.Error }
+}
+
+/// The pages to log in, log out and change a password, for a site without mail.
+@derive(djugular.Views)
+pub service Logins {
     @http.get(path: "/login/")
     fn login() -> http.Response fails { djugular.Error, hemorm.Error }
     @http.post(path: "/login/")
@@ -30,64 +65,188 @@ pub struct PasswordForm {
     @intake.Form(widget: .Password, label: "New password again") new_password2: str
 }
 
+@derive(intake.Form)
+pub struct ForgottenForm { @intake.Form(kind: .Email, max_length: 254, label: "Email address") email: str }
+
+@derive(intake.Form)
+pub struct NewPasswordForm {
+    @intake.Form(widget: .Password, label: "New password") new_password1: str
+    @intake.Form(widget: .Password, label: "New password again") new_password2: str
+}
+
 @derive(templatelet.Context)
-struct LoginPage { form: intake.Bound<LoginForm>, next: str }
+struct LoginPage { form: intake.Bound<LoginForm>, next: str, can_reset: bool }
 @derive(templatelet.Context)
 struct PasswordPage { form: intake.Bound<PasswordForm> }
+@derive(templatelet.Context)
+struct ForgottenPage { form: intake.Bound<ForgottenForm> }
+@derive(templatelet.Context)
+struct ResetPage { form: Option<intake.Bound<NewPasswordForm>> }
+@derive(templatelet.Context)
+struct ConfirmPage { address: Option<str> }
 
-pub layer AccountsViews: Accounts needs { djugular.Web } {
-    fn login() -> http.Response fails { djugular.Error, hemorm.Error } {
-        djugular.render("registration/login.html", LoginPage { form: LoginForm.blank(), next: own_address(djugular.Request.get("next")) })?
-    }
-
+pub layer AccountsViews: Accounts needs { djugular.Web, djugular.mail.Mailer } {
+    fn login() -> http.Response fails { djugular.Error, hemorm.Error } { login_page(true)? }
     fn log_in() -> http.Response fails { djugular.Error, hemorm.Error } {
-        let sent = djugular.Request.post()
-        let next = own_address(if djugular.last_of(sent, "next") is .Some(n) { .Some(n) } else { djugular.Request.get("next") })
-        let form = LoginForm.bind(sent)
-        if form.clean() is .Some(data) {
-            if authenticate(data.username, data.password)? is .Some(u) {
-                login(u)?
-                return djugular.redirect(if next.is_empty() { djugular.Configuration.login_redirect_url() } else { next })
+        match read_login()? {
+            .Done { response } => response.clone()
+            .Unconfirmed { form, user } => {
+                // They had the right password, so this tells nobody anything new.
+                if !user.email.is_empty() { send_confirmation(user)? }
+                refuse_login(form, if user.email.is_empty() { "Your account has no email address, so you can't confirm it. Ask whoever runs this site." } else { "Confirm your email address first. There's a link in the mail we've sent you." }, true)?
             }
-            form.add_error("", "Please enter a correct username and password. Note that both fields may be case-sensitive.")
+            .Wrong { form } => refuse_login(form, "", true)?
         }
-        djugular.render("registration/login.html", LoginPage { form, next })?
     }
+    fn logout() -> http.Response fails { djugular.Error, hemorm.Error } { logged_out()? }
+    fn password_change() -> http.Response fails { djugular.Error, hemorm.Error } { password_page()? }
+    fn change_password() -> http.Response fails { djugular.Error, hemorm.Error } { new_password_page()? }
+    fn password_change_done() -> http.Response fails { djugular.Error, hemorm.Error } { password_changed()? }
 
-    fn logout() -> http.Response fails { djugular.Error, hemorm.Error } {
-        logout()?
-        djugular.render("registration/logged_out.html", templatelet.Value.Map { entries: [] })?
-    }
-
-    fn password_change() -> http.Response fails { djugular.Error, hemorm.Error } {
-        let _ = login_required()?
-        djugular.render("registration/password_change_form.html", PasswordPage { form: PasswordForm.blank() })?
-    }
-
-    fn change_password() -> http.Response fails { djugular.Error, hemorm.Error } {
-        let u = login_required()?
-        let form = PasswordForm.bind(djugular.Request.post())
+    fn password_reset() -> http.Response fails { djugular.Error, hemorm.Error } { djugular.render("registration/password_reset_form.html", ForgottenPage { form: ForgottenForm.blank() })? }
+    fn ask_for_reset() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let form = ForgottenForm.bind(djugular.Request.post())
         if form.clean() is .Some(data) {
-            if !u.check_password(data.old_password) { form.add_error("old_password", "Your old password was entered incorrectly. Please enter it again.") }
+            forgot(data.email.trim())?
+            return djugular.redirect("${djugular.Request.path()}done/")
+        }
+        djugular.render("registration/password_reset_form.html", ForgottenPage { form })?
+    }
+    fn password_reset_done() -> http.Response fails { djugular.Error, hemorm.Error } { plain("registration/password_reset_done.html")? }
+
+    fn password_reset_confirm(token: str) -> http.Response fails { djugular.Error, hemorm.Error } {
+        if token != IN_SESSION {
+            if reset_user(token)? is .None { return reset_page(.None)? }
+            // From here on it isn't in the address, where other sites and the browser's history could see it.
+            djugular.session.set(RESET, token)?
+            return private(djugular.redirect("${before_token(token)}$IN_SESSION/"))
+        }
+        reset_page(if reset_user(djugular.session.get(RESET)? ?? "")? is .Some(_) { .Some(NewPasswordForm.blank()) } else { .None })?
+    }
+    fn reset_password(token: str) -> http.Response fails { djugular.Error, hemorm.Error } {
+        let .Some(u) = reset_user(if token == IN_SESSION { djugular.session.get(RESET)? ?? "" } else { "" })? else { return reset_page(.None)? }
+        let form = NewPasswordForm.bind(djugular.Request.post())
+        if form.clean() is .Some(data) {
             if data.new_password1 != data.new_password2 { form.add_error("new_password2", "The two password fields didn’t match.") } else {
                 for p in password_problems(data.new_password1, u) { form.add_error("new_password2", p) }
             }
             if form.errors().is_empty() {
+                let (id, old, address) = (u.id, u.password.clone(), u.email.clone())
                 u.set_password(data.new_password1)?
-                u.save()?
-                // Everywhere else, they have to log in again.
-                login(u)?
-                return djugular.redirect("${djugular.Request.path()}done/")
+                let new = u.password.clone()
+                // They could read the letter, so the address is theirs.
+                let changed = User.objects().filter { x => x.id.eq(id).and(x.password.eq(old)).and(x.email.eq(address)) }.update { x => [x.password.set(new), x.confirmed_email.set(address)] }?
+                djugular.session.delete(RESET)?
+                // Somebody used the link a moment ago.
+                if changed == 0 { return reset_page(.None)? }
+                return djugular.redirect("${before_token(token)}done/")
             }
         }
-        djugular.render("registration/password_change_form.html", PasswordPage { form })?
+        reset_page(.Some(form))?
     }
+    fn password_reset_complete() -> http.Response fails { djugular.Error, hemorm.Error } { plain("registration/password_reset_complete.html")? }
 
-    fn password_change_done() -> http.Response fails { djugular.Error, hemorm.Error } {
-        let _ = login_required()?
-        djugular.render("registration/password_change_done.html", templatelet.Value.Map { entries: [] })?
+    fn confirm_email(token: str) -> http.Response fails { djugular.Error, hemorm.Error } {
+        let address: Option<str> = match confirm_user(token)? { .Some(found) => .Some(found.1.clone()), .None => .None }
+        private(djugular.render("registration/confirm_email.html", ConfirmPage { address })?)
     }
+    fn confirm_address(token: str) -> http.Response fails { djugular.Error, hemorm.Error } {
+        if confirm_user(token)? is .Some(found) && confirm(found.0, found.1)? { return djugular.redirect("${before_token(token)}done/") }
+        private(djugular.render("registration/confirm_email.html", ConfirmPage { address: .None })?)
+    }
+    fn confirm_email_done() -> http.Response fails { djugular.Error, hemorm.Error } { plain("registration/confirm_email_done.html")? }
 }
+
+pub layer LoginsViews: Logins needs { djugular.Web } {
+    fn login() -> http.Response fails { djugular.Error, hemorm.Error } { login_page(false)? }
+    fn log_in() -> http.Response fails { djugular.Error, hemorm.Error } {
+        match read_login()? {
+            .Done { response } => response.clone()
+            .Unconfirmed { form, .. } => refuse_login(form, "Confirm your email address first.", false)?
+            .Wrong { form } => refuse_login(form, "", false)?
+        }
+    }
+    fn logout() -> http.Response fails { djugular.Error, hemorm.Error } { logged_out()? }
+    fn password_change() -> http.Response fails { djugular.Error, hemorm.Error } { password_page()? }
+    fn change_password() -> http.Response fails { djugular.Error, hemorm.Error } { new_password_page()? }
+    fn password_change_done() -> http.Response fails { djugular.Error, hemorm.Error } { password_changed()? }
+}
+
+// ── What both have ──────────────────────────────────────────────────────────
+
+priv fn plain(name: str) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } { djugular.render(name, templatelet.Value.Map { entries: [] })? }
+priv fn login_page(can_reset: bool) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } { djugular.render("registration/login.html", LoginPage { form: LoginForm.blank(), next: own_address(djugular.Request.get("next")), can_reset })? }
+
+/// How a login went.
+enum Attempt { Done { response: http.Response }, Unconfirmed { form: intake.Bound<LoginForm>, user: User }, Wrong { form: intake.Bound<LoginForm> } }
+
+/// Where to go after logging in, if the form or the address says.
+priv fn next_page() -> str needs { djugular.Request } { own_address(if djugular.last_of(djugular.Request.post(), "next") is .Some(n) { .Some(n) } else { djugular.Request.get("next") }) }
+
+priv fn read_login() -> Attempt needs { djugular.Web } fails { hemorm.Error } {
+    let form = LoginForm.bind(djugular.Request.post())
+    let .Some(data) = form.clean() else { return .Wrong { form } }
+    let .Some(u) = recognize(data.username, data.password)? else {
+        form.add_error("", "Please enter a correct username and password. Note that both fields may be case-sensitive.")
+        return .Wrong { form }
+    }
+    if !may_log_in(u) { return .Unconfirmed { form, user: u } }
+    login(u)?
+    let next = next_page()
+    .Done { response: djugular.redirect(if next.is_empty() { djugular.Configuration.login_redirect_url() } else { next }) }
+}
+priv fn refuse_login(form: intake.Bound<LoginForm>, why: str, can_reset: bool) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let shown = form.clone()
+    if !why.is_empty() { shown.add_error("", why) }
+    djugular.render("registration/login.html", LoginPage { form: shown, next: next_page(), can_reset })?
+}
+
+priv fn logged_out() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    logout()?
+    plain("registration/logged_out.html")?
+}
+
+priv fn password_page() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let _ = login_required()?
+    djugular.render("registration/password_change_form.html", PasswordPage { form: PasswordForm.blank() })?
+}
+priv fn new_password_page() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let u = login_required()?
+    let form = PasswordForm.bind(djugular.Request.post())
+    if form.clean() is .Some(data) {
+        if !u.check_password(data.old_password) { form.add_error("old_password", "Your old password was entered incorrectly. Please enter it again.") }
+        if data.new_password1 != data.new_password2 { form.add_error("new_password2", "The two password fields didn’t match.") } else {
+            for p in password_problems(data.new_password1, u) { form.add_error("new_password2", p) }
+        }
+        if form.errors().is_empty() {
+            u.set_password(data.new_password1)?
+            u.save()?
+            // Everywhere else, they have to log in again.
+            login(u)?
+            return djugular.redirect("${djugular.Request.path()}done/")
+        }
+    }
+    djugular.render("registration/password_change_form.html", PasswordPage { form })?
+}
+priv fn password_changed() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let _ = login_required()?
+    plain("registration/password_change_done.html")?
+}
+
+// ── Pages with a link's token in their address ──────────────────────────────
+
+/// What the session calls it, and what the address has in its place.
+priv const RESET: str = "_password_reset_token"
+priv const IN_SESSION: str = "set-password"
+
+priv fn reset_page(form: Option<intake.Bound<NewPasswordForm>>) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } { private(djugular.render("registration/password_reset_confirm.html", ResetPage { form: form.clone() })?) }
+/// The part of this page's path in front of the token.
+priv fn before_token(token: str) -> str needs { djugular.Request } {
+    let path = djugular.Request.path()
+    path[0..path.len() - token.len() - 1].clone()
+}
+/// Not for keeping, by browsers or anything on the way.
+priv fn private(move r: http.Response) -> http.Response { r.with_header("Cache-Control", "no-store") }
 
 /// An address on this site, or nothing. Anybody can write a link to the login page, and it mustn't send people elsewhere.
 priv fn own_address(next: Option<str>) -> str {
@@ -105,9 +264,15 @@ priv const START: str = "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"ut
 /// Pages that a project gets without writing them.
 fn plain_pages() -> Vec<(str, str)> {
     [
-        ("registration/login.html", "$START<title>Log in</title>\n<h1>Log in</h1>\n<form method=\"post\">\n{{ csrf_input }}<input type=\"hidden\" name=\"next\" value=\"{{ next }}\">\n{{ form.non_field_errors }}\n{{ form.username.label_tag }}{{ form.username.errors }}<input type=\"text\" name=\"username\" value=\"{{ form.username.value }}\" maxlength=\"150\" autocapitalize=\"none\" autocomplete=\"username\" required autofocus id=\"id_username\">\n{{ form.password.label_tag }}{{ form.password.errors }}<input type=\"password\" name=\"password\" autocomplete=\"current-password\" required id=\"id_password\">\n<button>Log in</button>\n</form>\n</html>\n")
+        ("registration/login.html", "$START<title>Log in</title>\n<h1>Log in</h1>\n<form method=\"post\">\n{{ csrf_input }}<input type=\"hidden\" name=\"next\" value=\"{{ next }}\">\n{{ form.non_field_errors }}\n{{ form.username.label_tag }}{{ form.username.errors }}<input type=\"text\" name=\"username\" value=\"{{ form.username.value }}\" maxlength=\"150\" autocapitalize=\"none\" autocomplete=\"username\" required autofocus id=\"id_username\">\n{{ form.password.label_tag }}{{ form.password.errors }}<input type=\"password\" name=\"password\" autocomplete=\"current-password\" required id=\"id_password\">\n<button>Log in</button>\n</form>\n{% if can_reset %}<p><a href=\"../password_reset/\">Forgot your password?</a></p>\n{% endif %}</html>\n")
         ("registration/logged_out.html", "$START<title>Logged out</title>\n<h1>Logged out</h1>\n<p>You're logged out. <a href=\"/\">Go to the front page</a></p>\n</html>\n")
         ("registration/password_change_form.html", "$START<title>Change your password</title>\n<h1>Change your password</h1>\n<form method=\"post\">\n{{ csrf_input }}\n{{ form }}\n<button>Change it</button>\n</form>\n</html>\n")
         ("registration/password_change_done.html", "$START<title>Password changed</title>\n<h1>Password changed</h1>\n<p>Everywhere else you were logged in, you'll have to log in again.</p>\n</html>\n")
+        ("registration/password_reset_form.html", "$START<title>Forgot your password?</title>\n<h1>Forgot your password?</h1>\n<p>Type your email address, and we'll send you a link to pick a new one.</p>\n<form method=\"post\">\n{{ csrf_input }}\n{{ form }}\n<button>Send it</button>\n</form>\n</html>\n")
+        ("registration/password_reset_done.html", "$START<title>Check your mail</title>\n<h1>Check your mail</h1>\n<p>If there's an account with that address, a link to pick a new password is on its way. If nothing comes, look in your spam, and check that you typed the address you signed up with.</p>\n</html>\n")
+        ("registration/password_reset_confirm.html", "$START<title>Pick a new password</title>\n<h1>Pick a new password</h1>\n{% if form %}<form method=\"post\">\n{{ csrf_input }}\n{{ form }}\n<button>Change it</button>\n</form>\n{% else %}<p>This link doesn't work any more. A link works once, and not for long. You can <a href=\"../../password_reset/\">ask for another</a>.</p>\n{% endif %}</html>\n")
+        ("registration/password_reset_complete.html", "$START<title>Password changed</title>\n<h1>Password changed</h1>\n<p>You can <a href=\"../../login/\">log in</a> with it now.</p>\n</html>\n")
+        ("registration/confirm_email.html", "$START<title>Confirm your email address</title>\n<h1>Confirm your email address</h1>\n{% if address %}<p>Is {{ address }} yours?</p>\n<form method=\"post\">\n{{ csrf_input }}\n<button>Yes, it's mine</button>\n</form>\n{% else %}<p>This link doesn't work any more. If you've used it already, you're done. If not, <a href=\"../../login/\">log in</a> to get another.</p>\n{% endif %}</html>\n")
+        ("registration/confirm_email_done.html", "$START<title>Thank you</title>\n<h1>Thank you</h1>\n<p>Your email address is confirmed. <a href=\"/\">Go to the front page</a></p>\n</html>\n")
     ]
 }

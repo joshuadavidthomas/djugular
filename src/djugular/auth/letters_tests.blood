@@ -1,0 +1,265 @@
+namespace djugular.auth
+
+const SITE: str = "https://camp.example.com"
+
+fn with_mail() -> djugular.Settings {
+    let s = grounds()
+    s.apps = [app(), djugular.mail.app()]
+    s.site_url = SITE
+    s
+}
+
+/// A form sent by somebody who hasn't been here before.
+fn stranger(path: str, data: Vec<(str, str)>) -> http.Response needs { djugular.Website, djugular.Configuration } {
+    let c = djugular.testing.client()
+    c.post(path, data)
+}
+
+/// The mail since the last time, sent.
+fn post() -> Vec<djugular.mail.Message> needs { hemorm.Db, templatelet.Templates, djugular.Configuration, djugular.mail.Mailer, djugular.mail.Outbox } fails { djugular.mail.Error, hemorm.Error } {
+    let before = djugular.mail.outbox().len()
+    djugular.testing.deliver_mail()?
+    djugular.mail.outbox()[before..djugular.mail.outbox().len()].to_vec()
+}
+/// The path of the link in a letter.
+fn link_in(m: djugular.mail.Message) -> str {
+    for line in m.body.split("\n") { if line.starts_with(SITE) { return line[SITE.len()..line.len()].clone() } }
+    "no link"
+}
+/// The link that somebody gets for an address, once they've asked on the page.
+fn forgotten(address: str) -> str needs { djugular.Website, hemorm.Db, templatelet.Templates, djugular.Configuration, djugular.mail.Mailer, djugular.mail.Outbox, djugular.mail.Watch } fails { djugular.mail.Error, hemorm.Error } {
+    djugular.mail.Watch.forward(djugular.mail.MINUTE * 13)
+    let r = stranger("/accounts/password_reset/", [("email", address.clone())])
+    assert to(r) == "/accounts/password_reset/done/"
+    let letters = post()?
+    if letters.is_empty() { "no letter" } else { link_in(letters[0]) }
+}
+/// Whether a link lets somebody pick a password.
+fn opens(link: str) -> bool needs { djugular.Website, djugular.Configuration } {
+    let c = djugular.testing.client()
+    let r = c.get(link)
+    r.status == 302 && said(c.get(to(r))).contains("name=\"new_password1\"")
+}
+fn named(username: str) -> User needs { hemorm.Db } fails { hemorm.Error } { User.objects().filter { u => u.username.eq(username) }.get()? }
+
+test "a forgotten password" {
+    provide { std.sys.Host } { provide { djugular.mail.Ahead, djugular.mail.Wound, sql.sqlite.Memory, hemorm.Sql, djugular.Config(with_mail()), templatelet.Memory([("home.html", HOME)]), djugular.NoShared, djugular.PrintReports, djugular.mail.Memory, on_the_grounds.Server } {
+        let (robin, _) = staff()?
+        let elsewhere = djugular.testing.client()
+        elsewhere.login(robin)?
+        let c = djugular.testing.client()
+        assert said(c.get("/accounts/login/")).contains("<a href=\"../password_reset/\">")
+        assert said(c.post("/accounts/password_reset/", [("email", "robin")])).contains("Enter a valid email address.")
+        let r = c.post("/accounts/password_reset/", [("email", " Robin@Example.COM ")])
+        assert to(r) == "/accounts/password_reset/done/" && said(c.get(to(r))).contains("If there's an account with that address")
+        // The link isn't in the database, not even while it waits.
+        assert djugular.mail.outbox().is_empty() && djugular.mail.Waiting.objects().get()?.data == ""
+        let letters = post()?
+        assert letters.len() == 1 && letters[0].to == ["robin@example.com"] && letters[0].subject == "Pick a new password" && letters[0].body.starts_with("Hello robin,\n")
+        for w in djugular.mail.Waiting.objects().all()? { assert w.data == "" && w.state == "sent" }
+
+        // Its token goes in the session, and the address and the page don't have it.
+        let link = link_in(letters[0])
+        let opened = c.get(link)
+        assert link.starts_with("/accounts/reset/${robin.id}.") && opened.status == 302 && to(opened) == "/accounts/reset/set-password/" && opened.header("Cache-Control") == .Some("no-store")
+        let form = c.get(to(opened))
+        assert form.header("Cache-Control") == .Some("no-store") && said(form).contains("name=\"new_password1\"") && !said(form).contains(link[16..link.len() - 1].clone())
+        // Somebody else can't use that address, and the link can't be posted to by itself.
+        let wanted: Vec<(str, str)> = [("new_password1", "lake house 9"), ("new_password2", "lake house 9")]
+        for path in [to(opened), link.clone()] { assert said(stranger(path, wanted.clone())).contains("This link doesn't work any more.") }
+        for (one, two, wrong) in [("lake house 9", "lake house 8", "The two password fields didn’t match."), ("robin", "robin", "too similar to the username"), ("", "", "This field is required.")] {
+            assert said(c.post(to(opened), [("new_password1", one.clone()), ("new_password2", two.clone())])).contains(wrong)
+        }
+        assert said(elsewhere.get("/")) == "Hello, robin"
+        let done = c.post(to(opened), wanted)
+        assert to(done) == "/accounts/reset/done/" && said(c.get(to(done))).contains("Password changed")
+
+        // It works once, logs them out everywhere, and doesn't log them in.
+        assert !opens(link) && said(c.get("/accounts/reset/set-password/")).contains("This link doesn't work any more.")
+        assert said(elsewhere.get("/")) == "Who's there?" && said(c.get("/")) == "Who's there?"
+        assert authenticate("robin", "correct horse")? is .None && authenticate("robin", "lake house 9")? is .Some(_)
+        assert named("robin")?.has_confirmed_email()
+    } }
+}
+
+test "what makes a link stop working" {
+    provide { std.sys.Host } { provide { djugular.mail.Ahead, djugular.mail.Wound, sql.sqlite.Memory, hemorm.Sql, djugular.Config(with_mail()), templatelet.Memory([("home.html", HOME)]), djugular.NoShared, djugular.PrintReports, djugular.mail.Memory, on_the_grounds.Server } {
+        let _ = staff()?
+        let link = forgotten("robin@example.com")?
+        assert opens(link) && opens(link)
+        // An hour.
+        djugular.mail.Watch.forward(59 * djugular.mail.MINUTE)
+        assert opens(link)
+        djugular.mail.Watch.forward(2 * djugular.mail.MINUTE)
+        assert !opens(link)
+        // Logging in.
+        link = forgotten("robin@example.com")?
+        assert opens(link) && stranger("/accounts/login/", [("username", "robin"), ("password", "correct horse")]).status == 302 && !opens(link)
+        // Another password, or another address.
+        link = forgotten("robin@example.com")?
+        let robin = named("robin")?
+        assert opens(link)
+        robin.set_password("lantern oil")?
+        robin.save()?
+        assert !opens(link)
+        link = forgotten("robin@example.com")?
+        assert opens(link)
+        robin.email = "robin@lake.example"
+        robin.save()?
+        assert !opens(link) && forgotten("robin@example.com")? == "no letter"
+        link = forgotten("robin@lake.example")?
+        assert opens(link)
+        robin.is_active = false
+        robin.save()?
+        assert !opens(link)
+    } }
+}
+
+test "who gets a link" {
+    provide { std.sys.Host } { provide { djugular.mail.Ahead, djugular.mail.Wound, sql.sqlite.Memory, hemorm.Sql, djugular.Config(with_mail()), templatelet.Memory([("email/password_reset.html", "<p>{{ user.username }} {{ link }}</p>")]), djugular.NoShared, djugular.PrintReports, djugular.mail.Memory, on_the_grounds.Server } {
+        djugular.testing.create_tables()?
+        for (name, address, password, active) in [("ash", "Family@Lake.example", "correct horse", true), ("lee", "family@lake.example", "correct horse", true), ("gone", "gone@lake.example", "correct horse", false), ("github", "github@lake.example", "", true)] {
+            let u = create_user(name, address, password)?
+            // As if it was put in some other way.
+            u.email = address.clone()
+            u.is_active = active
+            if password.is_empty() { u.password = "" }
+            u.save()?
+        }
+        for nobody in ["nobody@lake.example", "gone@lake.example", "github@lake.example"] { assert forgotten(nobody)? == "no letter" }
+        // Everybody with the address gets their own, sent to the address as it's written there.
+        djugular.mail.Watch.forward(61 * djugular.mail.MINUTE)
+        let _ = stranger("/accounts/password_reset/", [("email", "FAMILY@lake.example")])
+        let letters = post()?
+        assert letters.len() == 2 && letters[0].to == ["Family@Lake.example"] && letters[1].to == ["family@lake.example"]
+        assert letters[0].body.contains("Hello ash,") && letters[1].body.contains("Hello lee,") && link_in(letters[0]) != link_in(letters[1])
+        assert letters[0].html == .Some("<p>ash $SITE${link_in(letters[0])}</p>")
+        // The page says the same to everybody, however often they ask.
+        for _ in 0..4 { assert to(stranger("/accounts/password_reset/", [("email", "family@lake.example")])) == "/accounts/password_reset/done/" }
+        assert post()?.is_empty()
+    } }
+}
+
+test "confirming an address" {
+    provide { std.sys.Host } { provide { djugular.mail.Ahead, djugular.mail.Wound, sql.sqlite.Memory, hemorm.Sql, djugular.Config(with_mail()), templatelet.Memory([("home.html", HOME)]), djugular.NoShared, djugular.PrintReports, djugular.mail.Memory, on_the_grounds.Server } {
+        let (robin, casey) = staff()?
+        assert !robin.has_confirmed_email() && !casey.has_confirmed_email()
+        let none = try { send_confirmation(casey)?; "" } catch { djugular.Error.Broken { message } => message, _ => "other" }
+        assert none == "casey has no email address to confirm"
+        send_confirmation(robin)?
+        send_confirmation(robin)?
+        let letters = post()?
+        assert letters.len() == 1 && letters[0].to == ["robin@example.com"] && letters[0].subject == "Confirm your email address"
+        let link = link_in(letters[0])
+        let c = djugular.testing.client()
+        // Looking isn't enough, because mail programs look too.
+        let page = c.get(link)
+        assert link.starts_with("/accounts/confirm_email/") && page.header("Cache-Control") == .Some("no-store") && said(page).contains("Is robin@example.com yours?") && !named("robin")?.has_confirmed_email()
+        assert to(c.post(link, [])) == "/accounts/confirm_email/done/" && c.get("/accounts/confirm_email/done/").status == 200 && named("robin")?.has_confirmed_email()
+        assert said(c.get(link)).contains("This link doesn't work any more.") && c.post(link, []).status == 200
+
+        // Moving. The old address stays until the link is used.
+        change_email(named("robin")?, "Robin@LAKE.example")?
+        let two = post()?
+        assert two.len() == 2 && two[0].to == ["Robin@lake.example"] && two[1].to == ["robin@example.com"] && two[1].body.contains("to Robin@lake.example.") && link_in(two[1]) == "no link"
+        assert named("robin")?.email == "robin@example.com" && named("robin")?.has_confirmed_email()
+        djugular.mail.Watch.forward(71 * 60 * djugular.mail.MINUTE)
+        assert said(c.get(link_in(two[0]))).contains("Is Robin@lake.example yours?")
+        assert to(c.post(link_in(two[0]), [])) == "/accounts/confirm_email/done/"
+        let moved = named("robin")?
+        assert moved.email == "Robin@lake.example" && moved.has_confirmed_email()
+
+        // It stops after three days, and when they change their password because it wasn't them.
+        change_email(moved, "robin@swamp.example")?
+        let late = link_in(post()?[0])
+        djugular.mail.Watch.forward(73 * 60 * djugular.mail.MINUTE)
+        assert said(c.get(late)).contains("doesn't work any more")
+        change_email(moved, "robin@swamp.example")?
+        let theirs = link_in(post()?[0])
+        assert said(c.get(theirs)).contains("Is robin@swamp.example yours?")
+        moved.set_password("lantern oil")?
+        moved.save()?
+        assert said(c.get(theirs)).contains("doesn't work any more") && c.post(theirs, []).status == 200 && named("robin")?.email == "Robin@lake.example"
+        for bad in ["x", "a@b@c", "", "robin@example.com\nBcc: a@example.com"] { let r: Option<()> = try change_email(moved, bad); assert r is .None }
+    } }
+}
+
+test "nobody logs in before they've confirmed" {
+    let settings = with_mail()
+    settings.confirm_email = true
+    provide { std.sys.Host } { provide { djugular.mail.Ahead, djugular.mail.Wound, sql.sqlite.Memory, hemorm.Sql, djugular.Config(settings), templatelet.Memory([("home.html", HOME)]), djugular.NoShared, djugular.PrintReports, djugular.mail.Memory, on_the_grounds.Server } {
+        let (robin, _) = staff()?
+        let c = djugular.testing.client()
+        // They were logged in from before.
+        c.login(robin)?
+        assert said(c.get("/")) == "Who's there?"
+        let wrong = c.post("/accounts/login/", [("username", "robin"), ("password", "nope")])
+        assert said(wrong).contains("Please enter a correct username") && post()?.is_empty() && authenticate("robin", "correct horse")? is .None
+        let r = c.post("/accounts/login/", [("username", "robin"), ("password", "correct horse"), ("next", "/keys/")])
+        assert r.status == 200 && said(r).contains("Confirm your email address first.") && said(r).contains("value=\"/keys/\"") && said(c.get("/")) == "Who's there?"
+        assert to(c.post(link_in(post()?[0]), [])) == "/accounts/confirm_email/done/"
+        assert c.post("/accounts/login/", [("username", "robin"), ("password", "correct horse")]).status == 302 && said(c.get("/")) == "Hello, robin"
+        let other = djugular.testing.client()
+        assert said(other.post("/accounts/login/", [("username", "casey"), ("password", "battery staple")])).contains("Your account has no email address")
+        // Whoever set this can still get in to change it.
+        let boss = named("casey")?
+        boss.is_superuser = true
+        boss.save()?
+        assert other.post("/accounts/login/", [("username", "casey"), ("password", "battery staple")]).status == 302 && said(other.get("/")) == "Hello, casey"
+    } }
+}
+
+@derive(djugular.Serve)
+fn without_mail(mut req: http.Request) -> http.Response needs { djugular.Web } { provide { LoginsViews, Logins.App } { http.App.handle(mut req) } }
+
+test "a site without mail" {
+    let settings = grounds()
+    settings.urls = Logins.urls()
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(settings), templatelet.Memory([]), djugular.NoShared, djugular.PrintReports, without_mail.Server } {
+        let _ = staff()?
+        let c = djugular.testing.client()
+        assert !said(c.get("/login/")).contains("password_reset") && c.get("/password_reset/").status == 404
+        assert c.post("/login/", [("username", "robin"), ("password", "correct horse")]).status == 302 && c.get("/password_change/").status == 200
+        assert !(djugular.Website.mail(.None)?)
+    }
+}
+
+layer Overheard: djugular.Reports needs { djugular.mail.Mailer } { fn failed(report: djugular.Report) { let _: Option<()> = try djugular.mail.send(.{ to: ["x@example.com"], subject: report.path.clone(), body: report.error.clone() }) } }
+
+test "a link isn't in the reports" {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(with_mail()), templatelet.Memory([("registration/confirm_email.html", "{{ gone.x }}"), ("500.html", "{{ gone.x }}")]), djugular.NoShared, djugular.mail.Memory, Overheard, on_the_grounds.Server } {
+        let _ = staff()?
+        let c = djugular.testing.client()
+        assert c.get("/accounts/confirm_email/secret/").status == 500
+        assert djugular.mail.outbox().len() == 2
+        for m in djugular.mail.outbox() { assert m.subject == "/accounts/confirm_email/{token}/" && !m.body.contains("secret") }
+    }
+}
+
+test "any text at all can be a link" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(with_mail()) } {
+        let (robin, _) = staff()?
+        let at = djugular.Configuration.now().ns / 1_000_000_000
+        let (reset, confirming) = (reset_token(robin, at), confirm_token(robin, "robin@lake.example", at))
+        assert reset_user(reset)? is .Some(_) && confirm_user(confirming)? is .Some(_) && reset_user(confirming)? is .None && confirm_user(reset)? is .None
+        for _ in 0..60 {
+            let (a, b) = (mangled(mut t, reset), mangled(mut t, confirming))
+            if a != reset { assert reset_user(a)? is .None }
+            if b != confirming { assert confirm_user(b)? is .None }
+        }
+    }
+}
+
+/// Part of the test on PostgreSQL.
+fn forgotten_on_postgres(url: str) needs { djugular.Host } fails { djugular.Error, djugular.mail.Error, hemorm.Error } {
+    provide { hemorm.Postgres(url), djugular.Config(with_mail()), templatelet.Memory([("home.html", HOME)]), djugular.mail.Memory, on_the_grounds.Server } {
+        djugular.testing.run_migrations()?
+        let _ = create_user("robin", "robin@example.com", "correct horse")?
+        let c = djugular.testing.client()
+        let _ = c.post("/accounts/password_reset/", [("email", "ROBIN@example.com")])
+        let opened = to(c.get(link_in(post()?[0])))
+        assert to(c.post(opened, [("new_password1", "lake house 9"), ("new_password2", "lake house 9")])) == "/accounts/reset/done/"
+        assert authenticate("robin", "lake house 9")? is .Some(u) && u.has_confirmed_email()
+    }
+}

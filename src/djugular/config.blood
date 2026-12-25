@@ -23,10 +23,18 @@ pub service Configuration {
     fn new_secret() -> str
     /// A name the site answers to.
     fn a_host() -> str
+    /// The site's own address, without a `/` at the end. Links in mail start with it.
+    fn site_url() -> str
+    /// Notes where the site can be reached on this computer, for while `site_url` isn't in the settings.
+    fn served_at(address: str)
     fn login_url() -> str
     fn login_redirect_url() -> str
     /// In seconds.
     fn session_age() -> u64
+    /// How long a link to pick a new password works, in seconds.
+    fn password_reset_timeout() -> u64
+    /// Whether nobody can log in before they've confirmed their address.
+    fn confirm_email() -> bool
     fn now() -> std.time.Timestamp
     /// Something that only this site can work out from `text`. A different `purpose` gives a different answer.
     fn signed(purpose: str, text: str) -> str
@@ -47,6 +55,8 @@ pub service Configuration {
 }
 
 pub layer Config(move settings: Settings): Configuration needs { std.sys.Random, std.sys.Clock } {
+    let place: std.sync.Shared<std.sync.Mutex<str>> = new_address()
+    defer drop_address(move place)
     fn debug() -> bool { settings.debug }
     fn allows(host: str) -> bool { host_allowed(host, settings.allowed_hosts, settings.debug) }
     fn https() -> bool { settings.https }
@@ -60,9 +70,13 @@ pub layer Config(move settings: Settings): Configuration needs { std.sys.Random,
     fn csrf_trusts(origin: str) -> bool { origin_listed(origin, settings.csrf_trusted_origins) }
     fn new_secret() -> str { random_secret() }
     fn a_host() -> str { first_host(settings.allowed_hosts) }
+    fn site_url() -> str { site_address(settings.site_url, settings.debug, noted_address(place)) }
+    fn served_at(address: str) { note_address(place, address) }
     fn login_url() -> str { settings.login_url.clone() }
     fn login_redirect_url() -> str { settings.login_redirect_url.clone() }
     fn session_age() -> u64 { settings.session_cookie_age }
+    fn password_reset_timeout() -> u64 { settings.password_reset_timeout }
+    fn confirm_email() -> bool { settings.confirm_email }
     fn now() -> std.time.Timestamp { std.time.Timestamp { ns: std.time.wall_ns() } }
     fn signed(purpose: str, text: str) -> str { signature(settings.secret_key, purpose, text) }
     fn models() -> Vec<hemorm.ModelInfo> { all_models(settings.apps) }
@@ -96,9 +110,13 @@ pub layer Config.Default: Configuration {
     // Always the same, because only tests use this layer.
     fn new_secret() -> str { "abcdefghijklmnopqrstuvwxyz012345" }
     fn a_host() -> str { "localhost" }
+    fn site_url() -> str { "" }
+    fn served_at(_address: str) { () }
     fn login_url() -> str { "/accounts/login/" }
     fn login_redirect_url() -> str { "/" }
     fn session_age() -> u64 { 1209600 }
+    fn password_reset_timeout() -> u64 { 3600 }
+    fn confirm_email() -> bool { false }
     // Noon on 23 December 2026, as in `hemorm.Memory`.
     fn now() -> std.time.Timestamp { std.time.Timestamp { ns: 1798027200000000000 } }
     fn signed(purpose: str, text: str) -> str { signature("", purpose, text) }
@@ -170,6 +188,25 @@ priv fn origin_listed(origin: str, listed: [str]) -> bool {
 priv fn first_host(allowed: [str]) -> str {
     for a in allowed { if a != "*" { return a.strip_prefix(".") ?? a.clone() } }
     "localhost"
+}
+
+priv fn new_address() -> std.sync.Shared<std.sync.Mutex<str>> { std.sync.Shared.new_mutex("http://localhost:8000") }
+priv fn drop_address(move place: std.sync.Shared<std.sync.Mutex<str>>) { std.sync.Shared.release_mutex(move place) }
+priv fn noted_address(place: std.sync.Shared<std.sync.Mutex<str>>) -> str { std.sync.Shared.with_mutex(place) { mut p => p.clone() } }
+priv fn note_address(place: std.sync.Shared<std.sync.Mutex<str>>, address: str) { std.sync.Shared.with_mutex(place) { mut p => p = address.clone() } }
+
+/// With `debug` on, a site that doesn't say where it is is on this computer.
+priv fn site_address(set: str, debug: bool, here: str) -> str {
+    let url = set.trim()
+    if url.is_empty() { return if debug { here.clone() } else { "" } }
+    url.strip_suffix("/") ?? url
+}
+
+/// The name in an address, in small letters and without the port.
+fn host_of(url: str) -> str {
+    let at = url.find("://") ?? return ""
+    let rest = url[at + 3..url.len()].clone().split("/")[0].clone()
+    host_name(rest) ?? ""
 }
 
 priv fn signature(secret: str, purpose: str, text: str) -> str {

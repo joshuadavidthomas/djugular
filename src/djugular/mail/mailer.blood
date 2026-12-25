@@ -1,0 +1,122 @@
+namespace djugular.mail
+
+/// Sends messages. Write a layer for this to send them your own way.
+pub service Mailer {
+    /// The message has been checked by the time it gets here.
+    fn send(message: Message) -> () fails { Error }
+    /// There's nothing more to send for now.
+    fn done() { () }
+}
+
+/// Which way mail goes.
+pub enum Way {
+    /// To a mail server, such as `smtp://user:password@mail.example.com`.
+    Smtp(str)
+    /// To the terminal, while you work on your site.
+    Console
+}
+
+/// Who mail is from, such as `Camp Redwater <office@example.com>`.
+pub struct Sending { pub from: str }
+
+/// Sends mail. The program stops here if the address of the server can't be right.
+pub layer Sender(way: Way, move options: Sending): Mailer needs { djugular.Configuration, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { djugular.Error } {
+    let server: Option<Server> = prepared(way, options)?
+    let idle: std.sync.Shared<std.sync.Mutex<Idle>> = nothing_idle()
+    defer let_go(move idle)
+    fn send(message: Message) -> () fails { Error } { send_by(server, idle, options.from, message)? }
+    fn done() { hang_up(idle) }
+}
+
+/// Keeps messages instead of sending them, for a test. `outbox()` has them.
+pub layer Memory: Mailer, Outbox {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<Message>>> = nothing_kept()
+    defer drop_kept(move kept)
+    fn send(message: Message) -> () fails { Error } { keep_message(kept, message) }
+    fn messages() -> Vec<Message> { all_kept(kept) }
+}
+
+/// What `Memory` has kept.
+pub service Outbox { fn messages() -> Vec<Message> }
+
+/// The messages that a test would have sent.
+pub fn outbox() -> Vec<Message> needs { Outbox } { Outbox.messages() }
+
+/// Sends a message now, and comes back when the mail server has taken it.
+pub fn send(message: Message) needs { Mailer } fails { Error } {
+    if problem(message) is .Some(why) { fail Error.Invalid { message: why } }
+    defer Mailer.done()
+    Mailer.send(message)?
+}
+
+priv fn nothing_kept() -> std.sync.Shared<std.sync.Mutex<Vec<Message>>> { std.sync.Shared.new_mutex([]) }
+priv fn drop_kept(move kept: std.sync.Shared<std.sync.Mutex<Vec<Message>>>) { std.sync.Shared.release_mutex(move kept) }
+priv fn keep_message(kept: std.sync.Shared<std.sync.Mutex<Vec<Message>>>, m: Message) { std.sync.Shared.with_mutex(kept) { mut all => all.push(m.clone()) } }
+priv fn all_kept(kept: std.sync.Shared<std.sync.Mutex<Vec<Message>>>) -> Vec<Message> { std.sync.Shared.with_mutex(kept) { mut all => all.clone() } }
+
+priv fn prepared(way: Way, options: Sending) -> Option<Server> needs { djugular.Configuration } fails { djugular.Error } {
+    if read_address(options.from) is .None { fail djugular.Error.Broken { message: "`${options.from}`, who your mail is from, isn't an address. Write `office@example.com` or `Camp Redwater <office@example.com>`" } }
+    match way {
+        .Smtp(url) => .Some(read_server(url)?)
+        .Console => {
+            if !djugular.Configuration.debug() { fail djugular.Error.Broken { message: "mail goes to the terminal, with links in it that let people in, and `debug` is off. Give `djugular.mail.Sender` a mail server, such as `.Smtp(djugular.env(\"EMAIL_URL\")?)`" } }
+            .None
+        }
+    }
+}
+
+/// A connection that's open between two messages, so that many of them don't need one each.
+priv linear struct Idle { line: Option<Line> }
+priv fn nothing_idle() -> std.sync.Shared<std.sync.Mutex<Idle>> { std.sync.Shared.new_mutex(Idle { line: .None }) }
+priv fn swap_line(idle: std.sync.Shared<std.sync.Mutex<Idle>>, move line: Option<Line>) -> Option<Line> { std.sync.Shared.with_mutex(idle) { mut i => std.mem.replace<Option<Line>>(mut i.line, move line) } }
+priv fn close_line(move line: Option<Line>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { match move line { .Some(l) => l.quit(), .None => () } }
+priv fn hang_up(idle: std.sync.Shared<std.sync.Mutex<Idle>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { close_line(swap_line(idle, .None)) }
+priv fn let_go(move idle: std.sync.Shared<std.sync.Mutex<Idle>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    std.sync.Shared.release_mutex_with(move idle) { move i => { let Idle { line } = move i; close_line(move line) } }
+}
+
+priv fn send_by(server: Option<Server>, idle: std.sync.Shared<std.sync.Mutex<Idle>>, from: str, message: Message) needs { djugular.Configuration, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { Error } {
+    let m = message.clone()
+    if m.from_email is .None { m.from_email = .Some(from.clone()) }
+    let .Some(s) = server else { std.sys.Stdio.eprintln(on_screen(m)); return }
+    let to = everybody(m)
+    let sender = match read_address(m.from_email ?? "") { .Some(a) => a.email.clone(), .None => "" }
+    let text = as_text(m)
+    if swap_line(idle, .None) is .Some(old) {
+        match try hand_over(mut old, s, sender, to, text) {
+            // The server may have hung up since the last message. Then it hasn't got this one, so a new connection can take it.
+            .Err(.Unreachable { .. }) => old.quit()
+            done => { put_back(idle, move old); done?; return }
+        }
+    }
+    let line = connect(s, my_name())?
+    let done = try hand_over(mut line, s, sender, to, text)
+    put_back(idle, move line)
+    done?
+}
+
+priv fn put_back(idle: std.sync.Shared<std.sync.Mutex<Idle>>, move line: Line) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if line.broken { line.quit(); return }
+    // Two messages can go at once. One connection is enough to keep.
+    close_line(swap_line(idle, .Some(move line)))
+}
+
+/// What to call ourselves. A server only wants something that looks right.
+priv fn my_name() -> str needs { djugular.Configuration } {
+    let host = djugular.host_of(djugular.Configuration.site_url())
+    if host.contains(".") && host.is_ascii() && !host.starts_with("[") && !host.starts_with("127.") { host } else { "[127.0.0.1]" }
+}
+
+/// A message for people to read, with nothing in codes, so that a link in it can be used.
+priv fn on_screen(m: Message) -> str {
+    let out = "\n── Mail ──────────────────────────────────────────\n"
+    out.push("From: ${m.from_email ?? ""}\n")
+    for (name, list) in [("To", m.to.clone()), ("Cc", m.cc.clone()), ("Bcc", m.bcc.clone()), ("Reply-To", m.reply_to.clone())] { if !list.is_empty() { out.push("$name: ${std.text.join(list, ", ")}\n") } }
+    out.push("Subject: ${m.subject}\n")
+    for h in m.headers { out.push("${h.0}: ${h.1}\n") }
+    out.push("\n${m.body.trim()}\n")
+    if m.html is .Some(html) { out.push(if m.body.trim().is_empty() { "${html.trim()}\n" } else { "\n(There's an HTML version too.)\n" }) }
+    for a in m.attachments { out.push("\nAttached: ${a.name}, ${a.bytes.len()} bytes\n") }
+    out.push("──────────────────────────────────────────────────\n")
+    out
+}

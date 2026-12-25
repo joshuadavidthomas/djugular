@@ -1,7 +1,7 @@
 namespace djugular.auth
 
 @derive(djugular.Serve)
-fn on_the_grounds(mut req: http.Request) -> http.Response needs { djugular.Web } { provide { GroundsUrls, Grounds.App } { http.App.handle(mut req) } }
+fn on_the_grounds(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.mail.Mailer } { provide { GroundsUrls, Grounds.App } { http.App.handle(mut req) } }
 
 test "a hash that Django made, and ones of ours" {
     provide { djugular.Config.Default } {
@@ -71,7 +71,7 @@ pub service Grounds {
     fn camp(mut r: http.At<Camp.Routes>) -> http.Response
 }
 
-layer GroundsUrls: Grounds needs { djugular.Web } {
+layer GroundsUrls: Grounds needs { djugular.Web, djugular.mail.Mailer } {
     fn accounts(mut r: http.At<Accounts.Routes>) -> http.Response { provide { AccountsViews } { Accounts.handle(mut r) } }
     fn camp(mut r: http.At<Camp.Routes>) -> http.Response { provide { CampViews } { Camp.handle(mut r) } }
 }
@@ -90,7 +90,7 @@ fn staff() -> (User, User) needs { hemorm.Db, djugular.Configuration } fails { h
 }
 
 test "logging in and out" {
-    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME), ("plain.html", "x")]), djugular.NoShared, djugular.PrintReports, on_the_grounds.Server } {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME), ("plain.html", "x")]), djugular.NoShared, djugular.PrintReports, djugular.mail.Memory, on_the_grounds.Server } {
         let (robin, _) = staff()?
         assert robin.email == "robin@example.com" && !robin.password.contains("horse")
         let c = djugular.testing.client()
@@ -131,7 +131,7 @@ test "a link to the login page can't send people to another site" {
 }
 
 test "what a session is worth" {
-    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME), ("plain.html", "x")]), djugular.NoShared, djugular.PrintReports, on_the_grounds.Server } {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME), ("plain.html", "x")]), djugular.NoShared, djugular.PrintReports, djugular.mail.Memory, on_the_grounds.Server } {
         let (robin, casey) = staff()?
         // A page that doesn't ask has no session, no cookie and no `Vary`.
         let plain = djugular.whole_answer(.Get, "/plain/", "Host: localhost\r\nCookie: sessionid=abcdefghijklmnopqrstuvwxyz012345\r\n")
@@ -177,7 +177,7 @@ test "what a session is worth" {
 }
 
 test "changing a password logs everybody else out" {
-    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME)]), djugular.NoShared, djugular.PrintReports, on_the_grounds.Server } {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME)]), djugular.NoShared, djugular.PrintReports, djugular.mail.Memory, on_the_grounds.Server } {
         let (robin, _) = staff()?
         let here = djugular.testing.client()
         let there = djugular.testing.client()
@@ -198,7 +198,7 @@ test "changing a password logs everybody else out" {
 }
 
 test "permissions" {
-    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([]), djugular.NoShared, djugular.PrintReports, on_the_grounds.Server } {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([]), djugular.NoShared, djugular.PrintReports, djugular.mail.Memory, on_the_grounds.Server } {
         let (robin, casey) = staff()?
         assert Permission.objects().count()? == 16
         sync_permissions()?
@@ -236,12 +236,17 @@ test "a view, asked by somebody" {
 }
 
 /// Needs a PostgreSQL with nothing in it worth keeping, as hemorm's tests do.
-test "logins on PostgreSQL" {
+test "logins and mail on PostgreSQL" {
     provide { std.sys.Host } {
         let url = std.sys.Env.var("HEMORM_TEST_POSTGRES") ?? ""
         if url.is_empty() { return }
-        provide { hemorm.Postgres(url), djugular.Config(grounds()), templatelet.Memory([("home.html", HOME)]), djugular.NoShared, djugular.PrintReports, on_the_grounds.Server } {
-            for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? }
+        // One after the other, because they share the database.
+        emptied(url)?
+        djugular.mail.waiting_on_postgres(url)?
+        emptied(url)?
+        provide { djugular.NoShared, djugular.PrintReports, djugular.mail.NoErrorReports, djugular.bloodbank.NoBackups } { forgotten_on_postgres(url)? }
+        emptied(url)?
+        provide { hemorm.Postgres(url), djugular.Config(grounds()), templatelet.Memory([("home.html", HOME)]), djugular.NoShared, djugular.PrintReports, djugular.mail.Memory, on_the_grounds.Server } {
             djugular.testing.run_migrations()?
             let robin = create_user("robin", "", "correct horse")?
             let c = djugular.testing.client()
@@ -257,6 +262,9 @@ test "logins on PostgreSQL" {
             assert said(c.get("/")) == "Who's there?" && Session.objects().count()? == 0
         }
     }
+}
+fn emptied(url: str) needs { std.sys.Host } fails { hemorm.Error } {
+    provide { hemorm.Postgres(url) } { for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? } }
 }
 
 // ── What can go wrong ───────────────────────────────────────────────────────
@@ -325,7 +333,7 @@ test "any text at all can be in the password column" (seed: u64) {
 
 test "anything at all can be in a request" (seed: u64) {
     let t = std.tape.fresh(seed)
-    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME), ("plain.html", "x")]), djugular.NoShared, djugular.PrintReports, on_the_grounds.Server } {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(grounds()), templatelet.Memory([("home.html", HOME), ("plain.html", "x")]), djugular.NoShared, djugular.PrintReports, djugular.mail.Memory, on_the_grounds.Server } {
         let (robin, _) = staff()?
         let key = session_for(robin)?
         let secret = "0123456789abcdefghijABCDEFGHIJxy"

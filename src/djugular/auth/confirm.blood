@@ -1,0 +1,156 @@
+namespace djugular.auth
+
+// Links that are sent by mail: to pick a new password, and to confirm an address.
+//
+// A link proves that somebody can read mail to the address, so it's as good as a password. It's signed over everything
+// that should make it stop working, and nothing about it is kept.
+
+/// Three days, in seconds.
+const CONFIRM_AGE: i64 = 259200
+
+/// Whether they've shown that this address is theirs.
+pub fn User.has_confirmed_email(u: User) -> bool { !u.email.is_empty() && u.confirmed_email == u.email }
+
+/// Sends a link to somebody's address, to find out whether it's theirs. One a minute at most, and five an hour.
+pub fn send_confirmation(user: User) needs { hemorm.Db, djugular.Configuration, djugular.mail.Mailer } fails { djugular.Error, hemorm.Error } {
+    if user.email.is_empty() { fail djugular.Error.Broken { message: "${user.username} has no email address to confirm" } }
+    djugular.mail.leave_a_few("confirm", user.email, std.json.encode(Move { user: user.id, from: user.email.clone(), to: user.email.clone() }))?
+}
+
+/// Sends a link to a new address, and keeps the old one until they've used it. The old address is told.
+pub fn change_email(user: User, address: str) needs { hemorm.Db, djugular.Configuration, djugular.mail.Mailer } fails { djugular.Error, hemorm.Error } {
+    let new = tidy_email(address)
+    if !intake.is_email(new) || new.len() > 254 { fail djugular.Error.Broken { message: "`$address` isn't an email address" } }
+    if new == user.email { send_confirmation(user)?; return }
+    let move_ = std.json.encode(Move { user: user.id, from: user.email.clone(), to: new.clone() })
+    djugular.mail.leave_a_few("confirm", new, move_)?
+    if !user.email.is_empty() { djugular.mail.leave_a_few("changed", user.email, move_)? }
+}
+
+/// Notes that somebody forgot their password. It does the same for every address, so nobody can use it to find out who has
+/// an account. `runserver` looks.
+fn forgot(address: str) needs { hemorm.Db, djugular.Configuration, djugular.mail.Mailer } fails { hemorm.Error } { djugular.mail.leave_a_few("forgotten", address, "")? }
+
+/// Whose address goes from what to what.
+@derive(std.Json)
+struct Move { user: i64, from: str, to: str }
+
+// ── The letters ─────────────────────────────────────────────────────────────
+
+@derive(templatelet.Context)
+struct LinkLetter { user: templatelet.Value, link: str }
+@derive(templatelet.Context)
+struct ChangedLetter { user: templatelet.Value, address: str }
+
+/// Writes a letter that was waiting. Nothing if there's nobody to write to any more.
+fn letter(kind: str, address: str, data: str) -> Option<djugular.mail.Message> needs { hemorm.Db, templatelet.Templates, djugular.Configuration } fails { djugular.Error, hemorm.Error } {
+    match kind {
+        // Several people can have one address. Each gets a letter of their own.
+        "forgotten" => {
+            let people = User.objects().filter { u => u.email.iexact(address) }.all()?
+            for u in people { if can_reset(u) && std.text.lower(u.email) == address { djugular.mail.leave("reset", address, "${u.id}")? } }
+            .None
+        }
+        "reset" => {
+            let id: Option<i64> = try std.num.parse_i64(data)
+            let u = by_id(id ?? 0)? ?? return .None
+            // They may have moved since.
+            if !can_reset(u) || std.text.lower(u.email) != address { return .None }
+            let link = link_to("password_reset_confirm", reset_token(u, now()))?
+            written("email/password_reset", u.email, templatelet.Context.to_value(LinkLetter { user: user_value(.Some(u.clone())), link }))?
+        }
+        "confirm" | "changed" => {
+            let read: Option<Move> = try std.json.decode<Move>(data)
+            let m = read ?? return .None
+            let u = by_id(m.user)? ?? return .None
+            if kind == "changed" { return written("email/email_changed", m.from, templatelet.Context.to_value(ChangedLetter { user: user_value(.Some(u.clone())), address: m.to.clone() }))? }
+            if !u.is_active || u.email != m.from || u.confirmed_email == m.to { return .None }
+            let link = link_to("confirm_email", confirm_token(u, m.to, now()))?
+            written("email/confirm_email", m.to, templatelet.Context.to_value(LinkLetter { user: user_value(.Some(u.clone())), link }))?
+        }
+        _ => fail djugular.Error.Broken { message: "djugular doesn't know this letter: $kind" }
+    }
+}
+
+priv fn written(name: str, to: str, context: templatelet.Value) -> Option<djugular.mail.Message> needs { templatelet.Templates, djugular.Configuration } fails { djugular.Error } {
+    let m = djugular.mail.filled(name, context)?
+    m.to = [to.clone()]
+    .Some(m)
+}
+
+priv fn by_id(id: i64) -> Option<User> needs { hemorm.Db } fails { hemorm.Error } { User.objects().filter { u => u.id.eq(id) }.first()? }
+/// Not somebody who logs in some other way, or who isn't let in at all.
+priv fn can_reset(u: User) -> bool { u.is_active && !u.password.is_empty() && !u.password.starts_with("!") }
+
+/// The whole address of a view of `Accounts`, wherever that's mounted.
+priv fn link_to(view: str, token: str) -> str needs { djugular.Configuration } fails { djugular.Error } {
+    let site = djugular.Configuration.site_url()
+    if site.is_empty() { fail djugular.Error.Broken { message: djugular.mail.NO_SITE } }
+    for u in djugular.Configuration.urls() { if u.0 == "GET" && (u.2 == view || u.2.ends_with(":$view")) && u.1.contains("{token}") { return "$site${u.1.replace("{token}", token)}" } }
+    fail djugular.Error.Broken { message: "a link has nowhere to go, because the site has no view called $view. `djugular.auth.Accounts` has one" }
+}
+
+// ── What's in a link ────────────────────────────────────────────────────────
+
+priv fn now() -> i64 needs { djugular.Configuration } { djugular.Configuration.now().ns / 1_000_000_000 }
+
+/// Written so that no two lists are the same text.
+priv fn listed(parts: Vec<str>) -> str { std.json.encode(parts) }
+
+/// `4.1798027200.…`. It stops working when they log in, or change their password or address.
+fn reset_token(u: User, at: i64) -> str needs { djugular.Configuration } {
+    let last = if u.last_login is .Some(t) { "${t.ns / 1000}" } else { "" }
+    "${u.id}.$at.${djugular.Configuration.signed("password reset", listed(["${u.id}", "$at", u.password.clone(), last, u.email.clone()]))}"
+}
+/// Who a link is for, if it's good.
+fn reset_user(token: str) -> Option<User> needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let at = fresh(parts[1], djugular.Configuration.password_reset_timeout().to_i64()) ?? return .None
+    let id: Option<i64> = try std.num.parse_i64(parts[0])
+    let u = by_id(id ?? 0)? ?? return .None
+    if can_reset(u) && std.crypto.ct_eq(token, reset_token(u, at)) { .Some(u) } else { .None }
+}
+
+/// `4.1798027200.cm9i….…`. It stops working when it's been used, or when their password or address changes.
+fn confirm_token(u: User, address: str, at: i64) -> str needs { djugular.Configuration } {
+    "${u.id}.$at.${std.enc.base64_str(std.bytes.of_str(address), .UrlNoPad)}.${djugular.Configuration.signed("confirm email", listed(["${u.id}", "$at", u.password.clone(), u.email.clone(), u.confirmed_email.clone(), address.clone()]))}"
+}
+/// Who a link is for, and the address it confirms, if it's good.
+fn confirm_user(token: str) -> Option<(User, str)> needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let parts = token.split(".")
+    if parts.len() != 4 || parts[2].len() > 400 { return .None }
+    let at = fresh(parts[1], CONFIRM_AGE) ?? return .None
+    let bytes: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(parts[2]), .UrlNoPad) ?? return .None
+    let address: str = std.text.from_utf8(bytes) ?? return .None
+    let id: Option<i64> = try std.num.parse_i64(parts[0])
+    let u = by_id(id ?? 0)? ?? return .None
+    if u.is_active && std.crypto.ct_eq(token, confirm_token(u, address, at)) { .Some((u, address)) } else { .None }
+}
+
+/// When a link was made, if that isn't too long ago.
+priv fn fresh(made: str, seconds: i64) -> Option<i64> needs { djugular.Configuration } {
+    let read: Option<i64> = try std.num.parse_i64(made)
+    let at = read ?? return .None
+    let today = now()
+    // A small difference between two computers' clocks doesn't matter.
+    if at > today + 60 || at < 0 || today - at > seconds { .None } else { .Some(at) }
+}
+
+/// Their address is this one from now on, and it's theirs. Says whether it still could be done.
+fn confirm(u: User, address: str) -> bool needs { hemorm.Db } fails { hemorm.Error } {
+    let (id, old, was) = (u.id, u.email.clone(), u.confirmed_email.clone())
+    User.objects().filter { x => x.id.eq(id).and(x.email.eq(old)).and(x.confirmed_email.eq(was)) }.update { x => [x.email.set(address), x.confirmed_email.set(address)] }? == 1
+}
+
+/// Mail that a project sends without writing it.
+fn plain_mail() -> Vec<(str, str)> {
+    [
+        ("email/password_reset_subject.txt", "Pick a new password")
+        ("email/password_reset.txt", "Hello {{ user.username }},\n\nSomebody asked for a new password for your account. If that was you, pick one here:\n\n{{ link }}\n\nThe link works once, and not for long. If it wasn't you, you don't have to do anything.\n")
+        ("email/confirm_email_subject.txt", "Confirm your email address")
+        ("email/confirm_email.txt", "Hello {{ user.username }},\n\nIs this your email address? If it is, open this page and press the button:\n\n{{ link }}\n\nThe link works for three days. If you don't know what this is about, you don't have to do anything.\n")
+        ("email/email_changed_subject.txt", "Your email address is about to change")
+        ("email/email_changed.txt", "Hello {{ user.username }},\n\nSomebody wants to change the email address of your account to {{ address }}. If that was you, there's nothing to do here: open the link we sent to the new address.\n\nIf it wasn't you, change your password now. Then that link stops working.\n")
+    ]
+}

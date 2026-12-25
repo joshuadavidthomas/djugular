@@ -54,6 +54,11 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of v0.0.21,
 - **A worker can't use a service that isn't `shareable`,** and `sql.Db` isn't. It can borrow PostgreSQL's pool by name, with `sql.pg.Pooled(pool)`. *Tested.*
 - **An `@inline` function can't be called inside a `provide` whose layer takes an argument,** in the same function: `a layer state argument that is not a place cannot be expanded yet`. Put the body in a function of its own. *Tested.*
 - **`[..].contains` works on a `Vec` and not on a fixed array,** and `if x is .A | .B` needs a `match`. *Tested.*
+- **A closure in braces can't end the call in the header of an `if`, `while` or `for`.** The brace is read as the block. Put the closure inside the parentheses: `filter({ w => .. })`. *Tested.*
+- **A layer can use `..` for one service only.** One that offers two has to write out every function. *Tested.*
+- **A layer can only offer a `shareable` service if what it needs is `shareable` too.** *Tested.*
+- **`try` catches one kind of error.** A call that can fail with two needs `try { .. } catch { .. }`, or an `Option` to drop them both into. *Tested.*
+- **Its TLS can take over an open connection,** as SMTP needs, but it only speaks TLS 1.3. *Tested.*
 - **`blood run` leaves out a file named `tests.blood`,** as it does `*_tests.blood`, but `blood check` and `blood test` read it. Code in one passes every check and then won't build. *Tested.*
 - **No arithmetic operator overloading,** so expressions like Django's `F("votes") + 1` become method calls.
 

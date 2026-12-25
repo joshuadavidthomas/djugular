@@ -1,8 +1,5 @@
 # Email
 
-> [!WARNING]
-> Email isn't built yet. This page describes the plan.
-
 ```blood
 fn welcome(user: djugular.auth.User) needs { hemorm.Db, djugular.mail.Mailer } fails { djugular.Error, hemorm.Error } {
     djugular.mail.send_later(.{
@@ -80,7 +77,7 @@ blood run -- sendtestemail office@example.com
 | Field | |
 |---|---|
 | `to`, `cc`, `bcc` | Lists of addresses. Nobody sees who's in `bcc` |
-| `subject`, `body` | |
+| `subject`, `body` | A message needs a subject, and something in `body`, `html` or `attachments` |
 | `html` | The body again, as HTML. Keep `body` for people whose mail is plain text |
 | `from_email` | Who it's from, if not the one you gave `Sender` |
 | `reply_to` | Where an answer goes |
@@ -102,6 +99,8 @@ fn condolences(user: djugular.auth.User, form: Vec<u8>) needs { hemorm.Db, djugu
 ```
 
 A message with a line break anywhere but its body isn't sent, and neither is one with two addresses in one string. That's how strangers use a contact form to send mail of their own.
+
+The part of an address before the `@` has to be in plain letters. After it, `bücher.example` is fine.
 
 Everybody in `to` and `cc` sees the others. To write to all the parents, send each their own.
 
@@ -153,9 +152,9 @@ fn invite(address: str) -> str needs { djugular.mail.Mailer } fails { djugular.m
 }
 ```
 
-A server that says nothing for 10 seconds counts as `Unreachable`.
+A server that says nothing for 10 seconds counts as `Unreachable`. Once it has the whole message it gets a minute to answer.
 
-`send_later` fails at once, with a `djugular.Error`, only if something is wrong with the message. After that there's nobody to tell, so djugular tries again itself: after a minute, and then less and less often for a day. If the server refuses for good, it doesn't. Either way, when it gives up it says so in the terminal and in [your error reports](#hear-about-errors), and keeps the message. After an `Unsure` it tries again too, so once in a while somebody gets the same message twice.
+`send_later` fails at once, with a `djugular.Error`, only if something is wrong with the message. After that there's nobody to tell, so djugular tries again itself: after a minute, and then less and less often for a day. If the server refuses for good, it doesn't. Either way, when it gives up it says so in the terminal and in [your error reports](#hear-about-errors), and keeps the message, in the table `mail_waiting`. After an `Unsure` it tries again too, so once in a while somebody gets the same message twice.
 
 ## Hear about errors
 
@@ -183,6 +182,8 @@ A letter has the error, the page's address and the time. It leaves out what the 
 You get one letter an hour about the same view, and 20 an hour at most. If it kept failing, the next letter says how many times. With `debug` on, nothing is sent. The letters don't wait in your database, so you hear about it when that's what broke.
 
 A mistake that ends the program, such as dividing by zero, leaves nobody to write the letter. Whatever [starts your site again](project.md#deploy) can tell you about those.
+
+It also hears about messages that djugular gives up on. Those have no `method` or `path`.
 
 To send errors somewhere else, write a layer for `djugular.Reports`, and provide it in the same place:
 
@@ -220,4 +221,4 @@ pub layer CarrierPigeon(key: str, from: str): djugular.mail.Mailer needs { http.
 }
 ```
 
-`send_later`, templates and error reports all work with it. The message has been checked by the time it gets here. If the service would rather have the whole message as mail servers see it, `djugular.mail.as_bytes(m)` makes it.
+`send_later`, templates and error reports all work with it. The message has been checked by the time it gets here. If the service would rather have the whole message as mail servers see it, `djugular.mail.as_bytes(m)` makes it, and needs `djugular.Configuration`.

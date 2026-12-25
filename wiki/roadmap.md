@@ -13,7 +13,7 @@ What to build next. Update it in the same commit as the code.
 - [x] 5. Answer [several requests at once](parts/views.md#several-requests-at-once), 8 unless you say. Template filters became layers for it.
 - [x] Then [bloodbank](parts/bloodbank.md), backups, which Josh [added](sources/2026-12-23-josh-backups.md): what Litestream does, in Blood.
 - [x] 6. Make [fields keep their types](parts/hemorm.md#in-the-framework-today), and put `create` [on the model](parts/hemorm.md#what-goes-where). A required field can't be emptied, and a query can't create a row and ignore its filter.
-- [ ] 7. [Mail](parts/mail.md), then the admin.
+- [ ] 7. [Mail](parts/mail.md), which works, then the admin.
 
 ## The docs
 
@@ -111,7 +111,7 @@ Josh put them next ([source](sources/2026-12-23-josh-users-next.md)):
 - [x] `createsuperuser`, `changepassword` and `clearsessions`.
 - [x] `as_user` and `client.login`, for tests.
 - [x] [The example site](../src/camp) has logins.
-- [ ] Resetting a password and confirming an address, once there's mail.
+- [x] Resetting a password and confirming an address, with [mail](parts/mail.md).
 - [ ] Other sites' logins, and a second step.
 
 ## Later

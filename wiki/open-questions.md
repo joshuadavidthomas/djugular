@@ -57,6 +57,8 @@ Everything unanswered across the project, and every contradiction, by area, with
 
 ## Mail
 
+- **Messages that were given up on** stay in the table. Proposed: the admin can send or delete them. → [Mail](parts/mail.md#open)
+- **Letters outside ASCII before the `@`.** Proposed: wait until somebody asks. → [Mail](parts/mail.md#open)
 - **Bounces:** whether djugular hears about them. Proposed: leave it to a package. → [Mail](parts/mail.md#open)
 - **Pictures inside a message.** Proposed: wait until somebody asks. → [Mail](parts/mail.md#open)
 - **A page to change your address,** or only `change_email`. Proposed: leave it to the project. → [Mail](parts/mail.md#open)

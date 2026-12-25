@@ -1,0 +1,267 @@
+namespace djugular.mail
+
+// A mail server that does what a test tells it to.
+
+/// Made for these tests, and good until 2126. Nothing else trusts them.
+const TEST_ROOT: str = "-----BEGIN CERTIFICATE-----\nMIIBVjCB/KADAgECAgkAygvyZYpuOHAwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwS\nQ2FtcCBSZWR3YXRlciB0ZXN0MCAXDTI2MTIyNTIzMTQ0OVoYDzIxMjYxMjAxMjMx\nNDQ5WjAdMRswGQYDVQQDDBJDYW1wIFJlZHdhdGVyIHRlc3QwWTATBgcqhkjOPQIB\nBggqhkjOPQMBBwNCAAQVk7X3ufuICekbNoAbqogRADBGzakiLPY/0QvxNzRhCtvn\nytE2e/VH3zK+z+KVbbpknqOX/47cFolFecxQ3VuUoyMwITAPBgNVHRMBAf8EBTAD\nAQH/MA4GA1UdDwEB/wQEAwICBDAKBggqhkjOPQQDAgNJADBGAiEAyR7jtk/AodTy\ntPnevHklSAMX86H+vkILite3Nkmq9soCIQD86s8nO8IhqbAxqS9ODYK2J3Yiy8Gf\ns/IS3XOTv4uUXA==\n-----END CERTIFICATE-----\n"
+const TEST_CHAIN: str = "-----BEGIN CERTIFICATE-----\nMIIBgzCCASmgAwIBAgIJAITGlAzz+f88MAoGCCqGSM49BAMCMB0xGzAZBgNVBAMM\nEkNhbXAgUmVkd2F0ZXIgdGVzdDAgFw0yNjEyMjUyMzE0NDlaGA8yMTI2MTIwMTIz\nMTQ0OVowGzEZMBcGA1UEAwwQbWFpbC5leGFtcGxlLmNvbTBZMBMGByqGSM49AgEG\nCCqGSM49AwEHA0IABL3uA2kLdr5fecOaGM5BJ7OWKZB/yl/av4PKtJD+U4F0hzlm\n3bznySbNIJC3GAFe+eUquSidKQxIF3lOlLJebymjUjBQMBsGA1UdEQQUMBKCEG1h\naWwuZXhhbXBsZS5jb20wDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUF\nBwMBMAwGA1UdEwEB/wQCMAAwCgYIKoZIzj0EAwIDSAAwRQIgTmzdtoLm5y7C+K/O\nGkQQfBMLfTX6rOUeuOlCQI/pg9wCIQC8LbQ+pUEFxzEUTNwg8z188QTX/3BvdWZ1\nCGc6SVR0nQ==\n-----END CERTIFICATE-----\n"
+const TEST_KEY: str = "783aae6565a8a8b62df8628dc14a4470808c2342f7816e6fc6791d8add57e028"
+
+layer TestRoots: std.sys.TlsRoots { fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { .Pem { bytes: std.bytes.Bytes.from_vec(std.bytes.of_str(TEST_ROOT)) } } }
+
+/// The real thing, except for looking up names. `Memory` is only there because a function can't bring in a `Mailer` without
+/// having one.
+bundle TestHost = { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, TestRoots, std.tasks.PoolTasks, djugular.Config.Default, Memory }
+
+struct Script {
+    /// What it says it can do, once it's encrypted.
+    can: Vec<str> = ["SIZE 100000", "AUTH PLAIN LOGIN"]
+    upgrades: bool = true
+    from_the_start: bool = false
+    /// The answer to a line that starts with the first. "hang up" ends the connection, and "" says nothing.
+    answers: Vec<(str, str)> = []
+    /// Sent along with the answer to `STARTTLS`, as somebody on the way might.
+    sneaks: str = ""
+    /// How many messages a connection is good for.
+    messages: u64 = 100
+}
+struct Heard { lines: Vec<str> = [], connections: u64 = 0, in_data: bool = false, taken: u64 = 0 }
+
+/// What the server says to a line.
+fn answer_to(mut h: Heard, s: Script, line: str, encrypted: bool) -> str {
+    h.lines.push(line.clone())
+    if h.in_data {
+        if line != "." { return "" }
+        h.in_data = false
+        h.taken += 1
+        for a in s.answers { if a.0 == "." { return a.1.clone() } }
+        return "250 2.0.0 Taken"
+    }
+    for a in s.answers { if line.starts_with(a.0) { return a.1.clone() } }
+    if line.starts_with("EHLO ") {
+        let can: Vec<str> = if encrypted || !s.upgrades { s.can.clone() } else { ["STARTTLS"] }
+        let out = "250-mail.example.com"
+        for c in can { out.push("\r\n250-$c") }
+        return "$out\r\n250 HELP"
+    }
+    if line.starts_with("AUTH PLAIN") { return "235 2.7.0 Come in" }
+    if line == "AUTH LOGIN" { return "334 VXNlcm5hbWU6" }
+    if line == "DATA" { h.in_data = true; return "354 Go on" }
+    if line == "STARTTLS" { return "220 Ready${s.sneaks}" }
+    if line == "QUIT" { return "hang up" }
+    if h.taken >= s.messages { return "hang up" }
+    "250 OK"
+}
+
+fn test_tls() -> tls.TlsServer fails { tls.ServerConfigError } {
+    let raw: Vec<u8> = std.text.from_hex(TEST_KEY) ?? []
+    let key = tls.p256_pkcs8_pem(tls.array32(raw.view_of())) ?? []
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [tls.ServerIdentity.from_pem(std.bytes.of_str(TEST_CHAIN), key, ["mail.example.com"])?], fallback: .Some(0) })?
+}
+
+/// Serves one visitor. The first part has no encryption.
+fn serve_one(move fd: std.os.Fd, s: Script, mut h: Heard) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error, tls.ServerConfigError, std.io.TooLong } {
+    h.connections += 1
+    h.in_data = false
+    h.taken = 0
+    let _: Option<()> = try std.sys.Net.set_nonblocking(fd, false)
+    if s.upgrades {
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, std.bytes.of_str("220 mail.example.com ESMTP\r\n"))?
+        let ready = false
+        while !ready {
+            let line = ""
+            while !line.ends_with("\n") {
+                let one = std.bytes.Bytes.new()
+                if std.sys.Net.recv_upto(fd, mut one, 1)? == 0 { std.sys.Net.close_quiet(move fd); return }
+                line.push(std.text.from_utf8_lossy(one.view_of()))
+            }
+            let said = answer_to(mut h, s, line.trim(), false)
+            if said == "hang up" { std.sys.Net.close_quiet(move fd); return }
+            std.sys.Net.send(fd, std.bytes.of_str("$said\r\n"))?
+            ready = line.trim() == "STARTTLS" && said.starts_with("220")
+        }
+    }
+    let _: Option<()> = try std.sys.Net.set_nonblocking(fd, true)
+    let sock = if s.upgrades || s.from_the_start {
+        let server = test_tls() catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+        defer server.close()
+        http.Socket.handshake(tls.io.Handshake.server_manual(server, move fd, [7u8; 32]), soon(5 * SECOND))?
+    } else { http.Socket.from_fd(move fd)? }
+    defer sock.close()
+    if !s.upgrades { sock.write_all(std.bytes.of_str("220 mail.example.com ESMTP\r\n"), soon(5 * SECOND))? }
+    while sock.read_line(4000, soon(15 * SECOND))? is .Some(line) {
+        let said = answer_to(mut h, s, std.text.from_utf8_lossy(line), true)
+        if said == "hang up" { return }
+        if !said.is_empty() { sock.write_all(std.bytes.of_str("$said\r\n"), soon(5 * SECOND))? }
+    }
+}
+
+fn serve_all(listener: std.os.Fd, s: Script, stop: std.sync.Shared<std.sync.Latch>) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let h = Heard {}
+    loop {
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => { let _: Option<()> = try serve_one(move fd, s, mut h) }
+            .Err(_) => if (std.sync.Shared.with(stop) { l => l.wait_timeout(std.time.millis(2)) }) { break }
+        }
+    }
+    h
+}
+
+/// Sends messages to a server that follows `s`, one after the other, and gives back how each went.
+fn trial(s: Script, url: str, messages: Vec<Message>) -> (Vec<str>, Heard) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, djugular.Configuration, Mailer } fails { std.sys.IoError, djugular.Error } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let stop = std.sync.Shared.new(std.sync.Latch.new(1))
+    defer std.sync.Shared.release(move stop)
+    scope {
+        let server = fork { serve_all(listener, s, stop) }
+        let how = try send_them(url.replace("PORT", "$port"), messages)
+        std.sync.Shared.with(stop) { l => l.count_down() }
+        let heard = std.tasks.Task.join_ok(move server)
+        (how?, heard)
+    }
+}
+fn send_them(url: str, messages: Vec<Message>) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, djugular.Configuration, Mailer } fails { djugular.Error } {
+    provide { Sender(.Smtp(url.clone()), from: "Camp Redwater <office@example.com>") } {
+        let out = [match try Mailer.send(m) { .Ok(_) => "sent", .Err(e) => shown(e) } for m in messages]
+        Mailer.done()
+        out
+    }
+}
+fn shown(e: Error) -> str {
+    match e {
+        .Refused { temporary, .. } => "${if temporary { "for now" } else { "refused" }}: ${Error.message(e)}"
+        .Login { .. } => "login: ${Error.message(e)}"
+        .Unreachable { .. } => "unreachable: ${Error.message(e)}"
+        .Unsure { .. } => "unsure: ${Error.message(e)}"
+        .Invalid { .. } => "invalid: ${Error.message(e)}"
+    }
+}
+/// `mail.example.com` is this computer.
+fn with_names(s: Script, url: str, messages: Vec<Message>) -> (Vec<str>, Heard) needs { std.sys.Net, std.sys.Dns, std.sys.DnsTable, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, djugular.Configuration, Mailer } fails { std.sys.IoError, djugular.Error } {
+    std.sys.DnsTable.set("mail.example.com", ["127.0.0.1"])
+    std.sys.DnsTable.set("other.example.com", ["127.0.0.1"])
+    trial(s, url, messages)?
+}
+const ADDRESS: str = "smtp://robin%40example.com:s3cret%2F@mail.example.com:PORT"
+
+fn heard(h: Heard, start: str) -> str {
+    for l in h.lines { if l.starts_with(start) { return l.clone() } }
+    ""
+}
+
+test "sending, with the encryption switched on in time" {
+    provide { TestHost } {
+        let m = basic()
+        m.body = ".\n..two\nEnd"
+        m.bcc = ["sheriff@example.com", "robin@example.com"]
+        let (how, h) = with_names(Script {}, ADDRESS, [m])?
+        assert how == ["sent"]
+        assert h.lines[0] == "EHLO [127.0.0.1]" && h.lines[1] == "STARTTLS" && h.lines[2] == "EHLO [127.0.0.1]"
+        assert h.lines[3] == "AUTH PLAIN ${coded("\0robin@example.com\0s3cret/")}"
+        assert h.lines[4].starts_with("MAIL FROM:<office@example.com> SIZE=") && h.lines[5] == "RCPT TO:<robin@example.com>" && h.lines[6] == "RCPT TO:<sheriff@example.com>" && h.lines[7] == "DATA"
+        assert h.lines[h.lines.len() - 6..h.lines.len()].to_vec() == ["", "..", "...two", "End", ".", "QUIT"]
+        assert heard(h, "Bcc") == "" && heard(h, "From: ") == "From: \"Camp Redwater\" <office@example.com>"
+    }
+}
+
+test "sending, encrypted from the start, and several over one connection" {
+    provide { TestHost } {
+        let (how, h) = with_names(Script { upgrades: false, from_the_start: true, can: ["AUTH LOGIN"], answers: [(coded("robin"), "334 UGFzc3dvcmQ6"), (coded("pw"), "235 Come in")] }, "smtps://robin:pw@mail.example.com:PORT", [basic(), basic(), basic()])?
+        assert how == ["sent", "sent", "sent"] && h.connections == 1
+        assert h.lines[1..4].to_vec() == ["AUTH LOGIN", coded("robin"), coded("pw")]
+        // A server that hangs up between two messages gets a new connection, and nothing is sent twice.
+        let (how, h) = with_names(Script { messages: 1 }, ADDRESS, [basic(), basic(), basic()])?
+        assert how == ["sent", "sent", "sent"] && h.connections == 3
+        let ends: u64 = 0
+        for l in h.lines { if l == "." { ends += 1 } }
+        assert ends == 3
+    }
+}
+
+test "a password is never sent in the open" {
+    provide { TestHost } {
+        // It can't encrypt.
+        let (how, h) = with_names(Script { upgrades: false }, ADDRESS, [basic()])?
+        assert how[0] == "unreachable: mail.example.com can't encrypt, so nothing was sent. If it's on a network you trust, add `?encrypt=no` to its address"
+        assert heard(h, "AUTH") == "" && heard(h, "MAIL") == ""
+        // Somebody on the way adds to what it says, for us to read as if it came encrypted.
+        let (how, h) = with_names(Script { sneaks: "\r\n235 Come in" }, ADDRESS, [basic()])?
+        assert how[0].contains("before the encryption started") && heard(h, "AUTH") == ""
+        // It refuses to.
+        let (how, h) = with_names(Script { answers: [("STARTTLS", "454 Not now")] }, ADDRESS, [basic()])?
+        assert "${how[0]}" == "for now: the mail server said \"454 Not now\"" && heard(h, "AUTH") == ""
+        // Its certificate is somebody else's.
+        let (how, h) = with_names(Script {}, ADDRESS.replace("mail.", "other."), [basic()])?
+        assert how[0] == "unreachable: the certificate of other.example.com is for another name" && heard(h, "AUTH") == ""
+        // Unless you say so, or it's this computer.
+        assert with_names(Script { upgrades: false }, "${ADDRESS}?encrypt=no", [basic()])?.0 == ["sent"]
+        assert with_names(Script { upgrades: false }, "smtp://127.0.0.1:PORT", [basic()])?.0 == ["sent"]
+    }
+}
+
+test "a server that refuses" {
+    provide { TestHost } {
+        let m = basic()
+        m.to = ["robin@example.com", "gone@example.com", "full@example.com"]
+        let (how, h) = with_names(Script { answers: [("RCPT TO:<gone", "550 5.1.1 Nobody here"), ("RCPT TO:<full", "452 4.2.2 Full")] }, ADDRESS, [m, basic()])?
+        // Nobody gets the first, and the second goes over the same connection.
+        assert how == ["refused: gone@example.com, full@example.com: the mail server said \"550 5.1.1 Nobody here\"", "sent"] && h.connections == 1
+        assert heard(h, "RSET") == "RSET"
+        let m = basic()
+        m.to = ["full@example.com"]
+        assert with_names(Script { answers: [("RCPT", "452 4.2.2 Full")] }, ADDRESS, [m])?.0[0].starts_with("for now: full@example.com: ")
+        for (line, said, want) in [
+            ("MAIL", "530 5.7.0 Log in first", "refused: the mail server said \"530 5.7.0 Log in first\""), ("DATA", "554-No\r\n554 thanks", "refused: the mail server said \"554 No thanks\""), (".", "550 5.7.1 Spam", "refused: the mail server said \"550 5.7.1 Spam\"")
+            (".", "451 4.7.1 Greylisted", "for now: the mail server said \"451 4.7.1 Greylisted\""), ("AUTH", "535 5.7.8 No", "login: mail.example.com doesn't accept the user and password. It said \"535 5.7.8 No\""), ("AUTH", "454 4.7.0 Try later", "for now: the mail server said \"454 4.7.0 Try later\"")
+            ("MAIL", "hang up", "unreachable: mail.example.com hung up"), ("DATA", "hang up", "unreachable: mail.example.com hung up"), (".", "hang up", "unsure: mail.example.com hung up, after it got the whole message"), ("MAIL", "what", "unreachable: mail.example.com doesn't seem to be a mail server")
+        ] {
+            let (how, _) = with_names(Script { answers: [(line.clone(), said.clone())] }, ADDRESS, [basic()])?
+            assert "$line $said: ${how[0]}" == "$line $said: $want"
+        }
+        assert with_names(Script { can: ["AUTH XOAUTH2"] }, ADDRESS, [basic()])?.0[0].contains("It has XOAUTH2")
+        assert with_names(Script { can: [] }, ADDRESS, [basic()])?.0[0].contains("doesn't let anybody log in")
+    }
+}
+
+test "a server that says nothing" {
+    provide { TestHost } { assert with_names(Script { answers: [("MAIL", "")] }, ADDRESS, [basic()])?.0 == ["unreachable: mail.example.com doesn't answer"] }
+}
+
+test "nobody there" {
+    provide { TestHost } {
+        std.sys.DnsTable.set("mail.example.com", ["127.0.0.1"])
+        assert send_them("smtp://mail.example.com:1", [basic()])?[0].starts_with("unreachable: can't connect to mail.example.com on port 1: ")
+        assert send_them("smtp://nowhere.example.com", [basic()])?[0].starts_with("unreachable: nowhere.example.com can't be found: ")
+    }
+}
+
+fn address_read(url: str) -> str { match try read_server(url) { .Ok(s) => "${s.host} ${s.port} ${if s.how == .Never { "open" } else if s.how == .Upgrade { "upgrade" } else { "encrypted" }} ${s.user} ${s.password}", .Err(e) => if e is .Broken { message } { message.clone() } else { "?" } } }
+
+test "the address of a server" {
+    for (url, want) in [
+        ("smtp://mail.example.com", "mail.example.com 587 upgrade  "), ("smtps://mail.example.com/", "mail.example.com 465 encrypted  "), ("smtp://a:b@mail.example.com:2525", "mail.example.com 2525 upgrade a b")
+        ("smtp://a%40b.com:p%3Aq@x.example?encrypt=no", "x.example 587 open a@b.com p:q"), ("smtp://localhost:1025", "localhost 1025 open  "), ("smtp://[::1]:25", "::1 25 open  "), ("smtp://key@x.example", "x.example 587 upgrade key "), ("smtp://a:b/c?d@x.example", "x.example 587 upgrade a b/c?d")
+    ] { assert "$url: ${address_read(url)}" == "$url: $want" }
+    // The password isn't in what it says.
+    for url in ["", "mail.example.com", "http://a:hush@x.example", "smtp://a:hush%@x.example", "smtp://a:hush%FF@x.example", "smtp://a:hush@", "smtp://a:hush@x.example:port", "smtp://a:hush@x.example:99999", "smtp://a:hush@x.example?tls=1", "smtps://a:hush@x.example?encrypt=no", "smtp://a:hush@x.example/y", "smtp://a:hush@[::1"] {
+        let said = address_read(url)
+        assert "$url: ${said.starts_with("the address for `.Smtp` can't be used: ")} ${said.contains("hush")}" == "$url: true false"
+    }
+}
+
+test "mail in the terminal" {
+    provide { TestHost } {
+        let refused = match try console("office@example.com") { .Ok(_) => "", .Err(e) => if e is .Broken { message } { message.clone() } else { "?" } }
+        assert refused.contains("`debug` is off")
+    }
+    let m = basic()
+    m.subject = "Café"
+    m.body = "https://example.com/accounts/reset/abc=/"
+    m.html = .Some("<b>x</b>")
+    assert on_screen(m).contains("Subject: Café\n\nhttps://example.com/accounts/reset/abc=/\n\n(There's an HTML version too.)")
+}
+fn console(from: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, djugular.Configuration, Mailer } fails { djugular.Error } { provide { Sender(.Console, from: from.clone()) } { () } }

@@ -3,7 +3,7 @@ namespace djugular
 // An error leaves its view as an answer that says only what went wrong. `finish` and `Middleware` make it a page.
 priv const UNFINISHED: str = "text/x-djugular-error"
 
-priv fn unfinished(status: u16, detail: str) -> http.Response { http.Response.text(status, detail.clone()).with_content_type(UNFINISHED) }
+fn unfinished(status: u16, detail: str) -> http.Response { http.Response.text(status, detail.clone()).with_content_type(UNFINISHED) }
 
 /// The last step of every answer: errors become pages, or JSON, and what the visitor should keep is saved.
 priv fn finish(move r: http.Response, json: bool, route: Option<str>) -> http.Response needs { Request, hemorm.Db, templatelet.Templates, Configuration, Reports } {
@@ -17,11 +17,14 @@ priv fn finish(move r: http.Response, json: bool, route: Option<str>) -> http.Re
 priv fn finished(move r: http.Response, json: bool, route: Option<str>) -> http.Response needs { Request, hemorm.Db, templatelet.Templates, Configuration, Reports } {
     if r.content_type != UNFINISHED { return r }
     let detail = std.text.from_utf8_lossy(r.body.as_bytes().to_vec())
-    if r.status == 500 { Reports.failed(Report { method: http.method_name(Request.method()), path: Request.path(), route: route.clone(), error: detail.clone() }) }
-    let out = if json { problem(r.status, detail) } else { error_page(r.status, detail, http.method_name(Request.method()), Request.path()) }
+    if r.status == 500 { Reports.failed(Report { method: http.method_name(Request.method()), path: open_path(route), route: route.clone(), error: detail.clone() }) }
+    let out = if json { problem(r.status, detail) } else { error_page(r.status, detail, http.method_name(Request.method()), route) }
     out.headers = r.headers.clone()
     out
 }
+
+/// The path, for a log. One with a link in it that lets somebody in is written as it is in the code.
+priv fn open_path(route: Option<str>) -> str needs { Request } { match route { .Some(r) if r.contains("{token}") => r.clone(), _ => Request.path() } }
 
 @derive(std.Json)
 struct Problem { detail: str }
@@ -32,16 +35,16 @@ priv fn problem(status: u16, detail: str) -> http.Response needs { Configuration
 }
 
 /// The page for an error: what happened with `debug` on, and otherwise the project's own, such as `404.html`.
-priv fn error_page(status: u16, detail: str, method: str, path: str) -> http.Response needs { Request, hemorm.Db, templatelet.Templates, Configuration, Reports } {
-    let html = if Configuration.debug() { debug_page(status, detail, method, path) } else { own_page(status) }
+priv fn error_page(status: u16, detail: str, method: str, route: Option<str>) -> http.Response needs { Request, hemorm.Db, templatelet.Templates, Configuration, Reports } {
+    let html = if Configuration.debug() { debug_page(status, detail, method, Request.path()) } else { own_page(status, route) }
     http.Response.text(status, html).with_content_type(HTML)
 }
 
-priv fn own_page(status: u16) -> str needs { Request, hemorm.Db, templatelet.Templates, Configuration, Reports } {
+priv fn own_page(status: u16, route: Option<str>) -> str needs { Request, hemorm.Db, templatelet.Templates, Configuration, Reports } {
     let file = "$status.html"
     try { return page(file, .Map { entries: [] })? } catch {
         templatelet.Error.TemplateDoesNotExist { name } if name == file => ()
-        e => Reports.failed(Report { method: http.method_name(Request.method()), path: Request.path(), error: "$file didn't work either. ${templatelet.Error.message(e)}" })
+        e => Reports.failed(Report { method: http.method_name(Request.method()), path: open_path(route), error: "$file didn't work either. ${templatelet.Error.message(e)}" })
     }
     "<!doctype html>\n<html lang=\"en\">\n<title>${title(status)}</title>\n<h1>${title(status)}</h1>\n</html>\n"
 }

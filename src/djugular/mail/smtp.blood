@@ -1,0 +1,329 @@
+namespace djugular.mail
+
+// The way mail servers talk to each other, and to us: RFC 5321, with RFC 3207 for the encryption and RFC 4954 for
+// logging in.
+
+const SECOND: u64 = 1_000_000_000
+/// How long a server can say nothing.
+const PATIENCE: u64 = 10 * SECOND
+/// It can take longer once it has the message, because that's when it looks for spam. If we stop listening too early, we
+/// send it twice.
+const LONG_PATIENCE: u64 = 60 * SECOND
+
+@derive(Copy, Eq)
+priv enum Encryption { FromTheStart, Upgrade, Never }
+
+/// Where to send mail, and how.
+priv struct Server { host: str, port: u16, how: Encryption, user: str, password: str }
+
+/// Reads `smtp://user:password@mail.example.com:587`. What's wrong with it is said without quoting it, because of the
+/// password.
+priv fn read_server(url: str) -> Server fails { djugular.Error } {
+    let from_the_start = url.starts_with("smtps://")
+    if !from_the_start && !url.starts_with("smtp://") { fail odd("it should start with `smtp://` or `smtps://`") }
+    let rest = url[(if from_the_start { 8 } else { 7 })..url.len()].clone()
+    let (user, password) = ("", "")
+    let at: Option<u64> = try rest.rfind("@")
+    if at is .Some(end) {
+        let both = rest[0..end].clone()
+        let colon = both.find(":") ?? both.len()
+        user = from_codes(both[0..colon], "user")?
+        if colon < both.len() { password = from_codes(both[colon + 1..both.len()], "password")? }
+        rest = rest[end + 1..rest.len()].clone()
+    }
+    let question = rest.find("?") ?? rest.len()
+    let options = rest[question..rest.len()].clone()
+    let place = rest[0..question].clone()
+    if place.ends_with("/") { place = place[0..place.len() - 1].clone() }
+    if place.contains("/") || place.contains("#") { fail odd("there's something after the server's name. If your password has symbols in it, write them as codes, such as `%2F` for `/`") }
+    // An IPv6 address has colons of its own, so it's in brackets.
+    let after_name = if place.starts_with("[") { place.find("]") ?? fail odd("a bracket isn't closed") } else { 0 }
+    let mark: Option<u64> = try place.find_from(":", after_name)
+    let host = place[0..mark ?? place.len()].clone()
+    if host.starts_with("[") { host = host[1..host.len() - 1].clone() }
+    if host.is_empty() { fail odd("the name of the server is missing") }
+    let port: u16 = if mark is .Some(m) { std.num.parse_u16(place[m + 1..place.len()]) ?? fail odd("what's after the server's name isn't a port") } else if from_the_start { 465 } else { 587 }
+    let how: Encryption = if from_the_start { .FromTheStart } else if is_this_computer(host) { .Never } else { .Upgrade }
+    match options {
+        "" | "?" => ()
+        "?encrypt=no" => if from_the_start { fail odd("`smtps://` always encrypts, so it can't have `?encrypt=no`") } else { how = .Never }
+        _ => fail odd("the only thing that can go after a `?` is `encrypt=no`. If your password has a `?` in it, write it as `%3F`")
+    }
+    Server { host, port, how, user, password }
+}
+priv fn odd(why: str) -> djugular.Error { .Broken { message: "the address for `.Smtp` can't be used: $why" } }
+
+priv fn from_codes(text: str, what: str) -> str fails { djugular.Error } {
+    let bytes: Vec<u8> = std.enc.percent_decode_bytes(std.bytes.of_str(text)) ?? fail odd("the $what has a `%` in it. Write `%25` for that")
+    std.text.from_utf8(bytes) ?? fail odd("a code in the $what isn't text")
+}
+
+priv fn is_this_computer(host: str) -> bool { let h = std.text.lower(host); h == "localhost" || h == "::1" || h.starts_with("127.") }
+
+// ── Connecting ──────────────────────────────────────────────────────────────
+
+/// A server that's ready to take a message.
+linear struct Line { sock: http.Socket, can: Vec<str>, broken: bool }
+
+fn Line.quit(move l: Line) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Line { sock, broken, .. } = move l
+    if !broken { let _: Option<()> = try sock.write_all(std.bytes.of_str("QUIT\r\n"), soon(SECOND)) }
+    sock.close()
+}
+
+priv fn soon(wait: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + wait }
+
+/// Connects, encrypts and logs in. `me` is this site's name.
+priv fn connect(s: Server, me: str) -> Line needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let fd = dial(s)?
+    if s.how == .Upgrade { fd = ask_to_encrypt(move fd, s, me)? }
+    let sock = if s.how == .Never { http.Socket.from_fd(move fd) catch { e => fail lost(s, e.kind) } } else { encrypt(move fd, s)? }
+    errdefer sock.close()
+    // It has said hello before the upgrade, and won't do it twice.
+    if s.how != .Upgrade { let _ = expect(hear(mut sock, s, PATIENCE)?, 220)? }
+    let can = greet(mut sock, s, me)?
+    log_in(mut sock, s, can)?
+    Line { sock, can, broken: false }
+}
+
+priv fn dial(s: Server) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let number: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(s.host, s.port)
+    let found: Vec<str> = if number.is_some() { [s.host.clone()] } else { std.sys.Dns.resolve(s.host) catch { e => fail Error.Unreachable { message: "${s.host} can't be found: ${std.text.show(e)}" } } }
+    let until = soon(PATIENCE)
+    let why = "it has no address"
+    for i in 0..found.len() {
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        // Each address gets its share of the time, so one that never answers doesn't use it all.
+        let share = (until - now) / (found.len() - i)
+        let place: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip(found[i], s.port) ?? continue
+        let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(place, .Some(std.os.Timespec { sec: (share / SECOND).to_i64(), nsec: (share % SECOND).to_i64() }))
+        match move got { .Ok(fd) => return fd, .Err(e) => why = e.kind.message() }
+    }
+    fail Error.Unreachable { message: "can't connect to ${s.host} on port ${s.port}: $why" }
+}
+
+/// Before the encryption there's little to say: hello, and whether it can encrypt. Anything the server sends after that
+/// could be from somebody on the way, who wants it read as if it came encrypted. So the connection ends if there is any.
+priv fn ask_to_encrypt(move fd: std.os.Fd, s: Server, me: str) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let _ = std.sys.Net.set_nonblocking(fd, true) catch { e => { std.sys.Net.close_quiet(move fd); fail lost(s, e.kind) } }
+    let poll = std.sys.Poll.open() catch { e => { std.sys.Net.close_quiet(move fd); fail lost(s, e.kind) } }
+    defer { let _: Option<()> = try std.sys.Poll.close(mut poll) }
+    let _ = std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { e => { std.sys.Net.close_quiet(move fd); fail lost(s, e.kind) } }
+    let wire = tls.io.Wire.new(move fd)
+    errdefer wire.close()
+    let _ = expect(plain_hear(mut wire, mut poll, s)?, 220)?
+    let hello = expect(plain_ask(mut wire, mut poll, s, "EHLO $me")?, 250)?
+    if !offers(hello.lines, "STARTTLS") { fail Error.Unreachable { message: "${s.host} can't encrypt, so nothing was sent. If it's on a network you trust, add `?encrypt=no` to its address" } }
+    let _ = expect(plain_ask(mut wire, mut poll, s, "STARTTLS")?, 220)?
+    if wire.buffered_read() > 0 { fail Error.Unreachable { message: "${s.host} said something that it shouldn't have before the encryption started, so nothing was sent" } }
+    wire.into_fd()
+}
+
+priv fn encrypt(move fd: std.os.Fd, s: Server) -> http.Socket needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let _ = std.sys.Net.set_nonblocking(fd, true) catch { e => { std.sys.Net.close_quiet(move fd); fail lost(s, e.kind) } }
+    let seed: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut seed)
+    let some: Vec<u8> = std.sys.Random.bytes(32) ?? []
+    if some.len() != 32 { std.sys.Net.close_quiet(move fd); fail Error.Unreachable { message: "this computer has no random numbers to encrypt with" } }
+    for i in 0..32 { seed[i] = some[i] }
+    let name = tls.ServerName.parse(s.host) catch { _ => { std.sys.Net.close_quiet(move fd); fail Error.Unreachable { message: "${s.host} can't be the name on a certificate" } } }
+    let roots = tls.TrustStore.system() catch { _ => { std.sys.Net.close_quiet(move fd); fail Error.Unreachable { message: "this computer's list of trusted certificates can't be read" } } }
+    let hs = tls.io.Handshake.client_manual(tls.ClientConfig { server_name: name, roots }, move fd, seed, std.sys.Clock.wall())
+    http.Socket.handshake(move hs, soon(PATIENCE)) catch {
+        std.sys.IoError { kind, .. } => fail lost(s, kind)
+        e => fail Error.Unreachable { message: tls_trouble(s.host, e) }
+    }
+}
+
+priv fn tls_trouble(host: str, e: tls.Error) -> str {
+    match e {
+        .Cert { fault: .NameMismatch, .. } => "the certificate of $host is for another name"
+        .Cert { fault: .Expired, .. } => "the certificate of $host has run out"
+        .Cert { fault: .NotYetValid, .. } => "the certificate of $host isn't valid yet. Is this computer's clock right?"
+        .Cert { fault: .UnknownIssuer, .. } => "the certificate of $host isn't from anybody this computer trusts"
+        .Cert { .. } => "the certificate of $host can't be trusted"
+        // 70 is `protocol_version`, and 40 is what a server says when nothing we offer will do.
+        .Alert { code, .. } if code == 70 || code == 40 => "$host doesn't have TLS 1.3, the only version Blood has"
+        .Protocol { rule: .VersionDowngrade, .. } | .Protocol { rule: .UnsupportedExtension, .. } | .Protocol { rule: .MissingExtension, .. } => "$host doesn't have TLS 1.3, the only version Blood has"
+        .Io { fault } => "the connection to $host broke: ${fault.kind.message()}"
+        _ => "the encryption with $host didn't work: ${std.text.show(e)}"
+    }
+}
+
+// ── Talking ─────────────────────────────────────────────────────────────────
+
+/// What the server answers: a number, and some lines of text.
+priv struct Reply { code: u16, lines: Vec<str> }
+
+priv fn Reply.said(r: Reply) -> str {
+    // It ends up in a log.
+    let out = ""
+    for c in "${r.code} ${std.text.join(r.lines, " ")}".trim().chars() { if out.len() < 500 { out.push(if is_control(c) { " " } else { std.text.from_scalar(c) }) } }
+    out
+}
+
+priv fn lost(s: Server, kind: std.sys.IoKind) -> Error { .Unreachable { message: if kind is .TimedOut { "${s.host} doesn't answer" } else { "the connection to ${s.host} broke: ${kind.message()}" } } }
+priv fn hung_up(s: Server) -> Error { .Unreachable { message: "${s.host} hung up" } }
+
+/// Adds a line to a reply, and says whether it was the last. `250-` goes on, and `250 ` doesn't.
+priv fn add_line(mut r: Reply, bytes: [u8], s: Server) -> bool fails { Error } {
+    let line = std.text.from_utf8_lossy(bytes)
+    let code: Option<u16> = if bytes.len() >= 3 && line.is_ascii() || bytes.len() >= 4 { try std.num.parse_u16(std.text.from_utf8_lossy(bytes[0..3])) } else { .None }
+    let .Some(n) = code else { fail Error.Unreachable { message: "${s.host} doesn't seem to be a mail server" } }
+    r.code = n
+    if bytes.len() > 4 { r.lines.push(std.text.from_utf8_lossy(bytes[4..bytes.len()]).trim()) }
+    if r.lines.len() > 200 { fail Error.Unreachable { message: "${s.host} doesn't stop talking" } }
+    bytes.len() < 4 || bytes[3] != '-'
+}
+
+priv fn hear(mut sock: http.Socket, s: Server, wait: u64) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let r = Reply { code: 0, lines: [] }
+    loop {
+        let got: Option<Vec<u8>> = sock.read_line(4000, soon(wait)) catch {
+            std.sys.IoError { kind, .. } => fail lost(s, kind)
+            std.io.TooLong { .. } => fail Error.Unreachable { message: "${s.host} doesn't seem to be a mail server" }
+            e => fail Error.Unreachable { message: tls_trouble(s.host, e) }
+        }
+        let .Some(line) = got else { fail hung_up(s) }
+        if add_line(mut r, line, s)? { return r }
+    }
+}
+priv fn say(mut sock: http.Socket, s: Server, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    sock.write_all(bytes, soon(PATIENCE)) catch {
+        std.sys.IoError { kind, .. } => fail lost(s, kind)
+        e => fail Error.Unreachable { message: tls_trouble(s.host, e) }
+    }
+}
+priv fn ask(mut sock: http.Socket, s: Server, text: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    say(mut sock, s, std.bytes.of_str("$text\r\n"))?
+    hear(mut sock, s, PATIENCE)?
+}
+
+/// The same, before there's any encryption.
+priv fn plain_ask(mut wire: tls.io.Wire, mut poll: std.sys.Poller, s: Server, text: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    wire.queue_write(std.bytes.of_str("$text\r\n"))
+    let until = soon(PATIENCE)
+    loop {
+        match wire.flush() {
+            .Done => break
+            .Pending => wait_for(wire, mut poll, s, .Writable, until)?
+            .Failed { .. } => fail hung_up(s)
+        }
+    }
+    plain_hear(mut wire, mut poll, s)?
+}
+priv fn plain_hear(mut wire: tls.io.Wire, mut poll: std.sys.Poller, s: Server) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let r = Reply { code: 0, lines: [] }
+    let until = soon(PATIENCE)
+    loop {
+        let got = std.bytes.Bytes.new()
+        wire.take_read(mut got)
+        let all = got.view_of()
+        let at: u64 = 0
+        let start: u64 = 0
+        while at < all.len() {
+            if all[at] != '\n' { at += 1; continue }
+            let end = if at > start && all[at - 1] == '\r' { at - 1 } else { at }
+            let last = add_line(mut r, all[start..end], s)?
+            at += 1
+            start = at
+            if last { break }
+        }
+        let done = r.code != 0 && start > 0 && ends_reply(all[0..start])
+        wire.queue_read(all[start..all.len()])
+        if done { return r }
+        if all.len() - start > 4000 { fail Error.Unreachable { message: "${s.host} doesn't seem to be a mail server" } }
+        match wire.receive() {
+            .Moved { .. } => ()
+            .Blocked => wait_for(wire, mut poll, s, .Readable, until)?
+            _ => fail hung_up(s)
+        }
+    }
+}
+/// Whether the last of these lines is the end of a reply.
+priv fn ends_reply(lines: [u8]) -> bool {
+    let at = lines.len() - 1
+    while at > 0 && lines[at - 1] != '\n' { at -= 1 }
+    lines.len() - at < 4 || lines[at + 3] != '-'
+}
+priv fn wait_for(wire: tls.io.Wire, mut poll: std.sys.Poller, s: Server, what: std.sys.InterestFlag, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = []
+    let waited = try { std.sys.Poll.modify_fd(mut poll, wire.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(what))?; http.poll.wait_until(mut poll, mut events, .Some(until))? } catch { e => fail lost(s, e.kind) }
+    if waited != .Ready { fail lost(s, .TimedOut) }
+}
+
+/// Any answer but the one we want is a refusal. One that starts with a 4 might be different later.
+priv fn expect(r: Reply, code: u16) -> Reply fails { Error } {
+    if r.code == code { r.clone() } else { fail Error.Refused { addresses: [], message: "the mail server said \"${r.said()}\"", temporary: r.code >= 400 && r.code < 500 } }
+}
+
+priv fn offers(can: [str], what: str) -> bool {
+    for c in can { if std.text.upper(c).split(" ")[0] == what { return true } }
+    false
+}
+
+priv fn greet(mut sock: http.Socket, s: Server, me: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } { expect(ask(mut sock, s, "EHLO $me")?, 250)?.lines.clone() }
+
+priv fn log_in(mut sock: http.Socket, s: Server, can: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if s.user.is_empty() { return }
+    let ways: Vec<str> = []
+    // Some old servers write `AUTH=LOGIN` as well.
+    for c in can { let up = std.text.upper(c).replace("=", " "); if up.starts_with("AUTH ") { for w in up[5..up.len()].clone().split(" ") { ways.push(w.clone()) } } }
+    let r = if ways.contains("PLAIN") {
+        ask(mut sock, s, "AUTH PLAIN ${coded("\0${s.user}\0${s.password}")}")?
+    } else if ways.contains("LOGIN") {
+        let first = ask(mut sock, s, "AUTH LOGIN")?
+        let second = if first.code == 334 { ask(mut sock, s, coded(s.user))? } else { first }
+        if second.code == 334 { ask(mut sock, s, coded(s.password))? } else { second }
+    } else {
+        fail Error.Login { message: if ways.is_empty() { "${s.host} doesn't let anybody log in. If it doesn't need to, leave the user and password out of its address" } else { "${s.host} has no way to log in that djugular knows. It has ${std.text.join(ways, ", ")}" } }
+    }
+    if r.code == 235 { return }
+    if r.code >= 400 && r.code < 500 { fail Error.Refused { addresses: [], message: "the mail server said \"${r.said()}\"", temporary: true } }
+    fail Error.Login { message: "${s.host} doesn't accept the user and password. It said \"${r.said()}\"" }
+}
+priv fn coded(text: str) -> str { std.enc.base64_str(std.bytes.of_str(text), .Standard) }
+
+// ── Handing over a message ──────────────────────────────────────────────────
+
+/// Sends one message. If it fails, nobody has it, unless it's `Unsure`.
+priv fn hand_over(mut l: Line, s: Server, from: str, to: Vec<str>, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    try { converse(mut l, s, from, to, text)? } catch {
+        Error.Refused { addresses, message, temporary } => {
+            // It has refused this one, and may take the next.
+            let again: Option<Reply> = try ask(mut l.sock, s, "RSET")
+            l.broken = match again { .Some(r) => r.code != 250, .None => true }
+            fail Error.Refused { addresses, message, temporary }
+        }
+        e => { l.broken = true; fail e }
+    }
+}
+
+priv fn converse(mut l: Line, s: Server, from: str, to: Vec<str>, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    // A dot alone on a line ends the message, so every line that starts with one gets another.
+    let bytes = std.bytes.of_str(text.replace("\r\n.", "\r\n.."))
+    let size = if offers(l.can, "SIZE") { " SIZE=${bytes.len()}" } else { "" }
+    let _ = expect(ask(mut l.sock, s, "MAIL FROM:<$from>$size")?, 250)?
+    let refused: Vec<str> = []
+    let why = ""
+    let temporary = true
+    for one in to {
+        let r = ask(mut l.sock, s, "RCPT TO:<$one>")?
+        if r.code >= 250 && r.code <= 252 { continue }
+        if why.is_empty() || (temporary && r.code >= 500) { why = r.said() }
+        if r.code >= 500 { temporary = false }
+        refused.push(one.clone())
+    }
+    if !refused.is_empty() { fail Error.Refused { addresses: refused, message: "the mail server said \"$why\"", temporary } }
+    let _ = expect(ask(mut l.sock, s, "DATA")?, 354)?
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + 16384, bytes.len())
+        say(mut l.sock, s, bytes[at..end])?
+        at = end
+    }
+    // From here on, it may have the whole message.
+    let r = try { say(mut l.sock, s, std.bytes.of_str(".\r\n"))?; hear(mut l.sock, s, LONG_PATIENCE)? } catch { e => fail Error.Unsure { message: "${Error.message(e)}, after it got the whole message" } }
+    let _ = expect(r, 250)?
+}
