@@ -194,7 +194,7 @@ Nothing runs until you ask for a result:
 | How many | `count()?` |
 | Whether there are any | `exists()?` |
 
-**Conditions** are methods on a field, named after Django's lookups: `eq`, `gt`, `gte`, `lt`, `lte`, `in_list`, `contains`, `icontains`, `startswith`, and on an `Option` field `is_null` and `is_not_null`. Combine them with `and`, `or` and `not`. On an `Option<T>` field they take a plain `T`. `contains` and `startswith` care about capitals, on SQLite too.
+**Conditions** are methods on a field, named after Django's lookups: `eq`, `gt`, `gte`, `lt`, `lte`, `in_list`, `iexact`, `contains`, `icontains`, `startswith`, and on an `Option` field `is_null` and `is_not_null`. Combine them with `and`, `or` and `not`. On an `Option<T>` field they take a plain `T`. `contains` and `startswith` care about capitals, on SQLite too.
 
 A field knows its model, its type and whether it can be empty. These don't compile:
 
