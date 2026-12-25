@@ -10,7 +10,7 @@
 
 1. Add `djugular.auth.app()` to `apps` in your settings. It has the tables for users, groups, permissions and sessions.
 2. Run `blood run -- migrate`, then `blood run -- createsuperuser`.
-3. [Mount](views.md#mount-an-app) `djugular.auth.Accounts` at `/accounts`, for [the login pages](#login-pages).
+3. [Mount](views.md#mount-an-app) `djugular.auth.Accounts` at `/accounts`, for [the login pages](#login-pages). They send mail, so [set that up](email.md#set-it-up) too.
 
 ## Who is asking
 
@@ -52,6 +52,10 @@ Mount `djugular.auth.Accounts` at `/accounts`, as [the tutorial](tutorial.md#put
 | `registration/password_reset_done.html` | |
 | `registration/password_reset_confirm.html` | `form`, or no `form` if the link is no good |
 | `registration/password_reset_complete.html` | |
+| `registration/confirm_email.html` | `address`, or no `address` if the link is no good |
+| `registration/confirm_email_done.html` | |
+
+If your site has no mail, mount `djugular.auth.Logins` instead. It has only the pages to log in, log out and change a password, so a forgotten one is yours to fix, with `blood run -- changepassword robin`.
 
 To log out, send a form:
 
@@ -80,20 +84,25 @@ fn log_out() needs { djugular.Web } fails { hemorm.Error } {
 
 ## Forgotten passwords
 
-The login page links to `/accounts/password_reset/`, which asks for an address and sends a link to it. The pages come with `djugular.auth.Accounts`. They send mail, so a site that has them needs [a way to send it](email.md#say-how-to-send-it), or it doesn't compile. [The tutorial](tutorial.md#put-it-together) has all of it: `djugular.mail.Mailer` in the `needs` of `Urls` and `visitors`, and a `Sender` in `main`.
+The login page links to `/accounts/password_reset/`, which asks for an address and sends a link to it. The page comes with `djugular.auth.Accounts`, which needs [a way to send mail](email.md#set-it-up), or it doesn't compile. [The tutorial](tutorial.md#put-it-together) shows where that goes.
 
-- **A link works once,** for three days, or `password_reset_timeout`. It also stops working if the person logs in or changes their password.
-- **A stranger can't use it to find out who has an account.** The page says the same thing either way, and takes as long.
-- **If several people share an address,** each gets a link of their own.
-- **The link goes to the name the visitor used,** so list only your own in `allowed_hosts`.
+- **A link works once,** for an hour, or `password_reset_timeout`. Opening it doesn't use it up, but choosing a password does. It also stops working if the person logs in, or changes their password or address.
+- **A new password logs them out everywhere,** and they log in with it.
+- **A stranger can't use the page to find out who has an account.** It only makes a note of the address and says the same thing to everybody. `runserver` looks for the account afterwards.
+- **The link goes to the address on the account,** not the one that was typed. Capitals don't matter.
+- **If several people share an address,** each gets a link of their own, with their username in it.
+- **Some people don't get one:** those with `is_active` off, and those who log in with another site and have no password.
+- **An address gets one letter a minute, and five an hour,** so nobody can use the page to fill somebody's inbox.
 
-To write the mail yourself, add these templates. They get `user`, `host` and `link`:
+To write the mail yourself, add these templates. They get `user` and `link`:
 
 | Template | |
 |---|---|
-| `registration/password_reset_subject.txt` | One line |
-| `registration/password_reset_email.txt` | The text |
-| `registration/password_reset_email.html` | The same as HTML, if you want any |
+| `email/password_reset.txt` | The text |
+| `email/password_reset.html` | The same as HTML, if you want any |
+| `email/password_reset_subject.txt` | One line |
+
+Django keeps these in `registration/`, next to the pages. Here all mail is in `email/`.
 
 ## Log in with another site
 
@@ -125,11 +134,28 @@ fn sign_up(data: SignUpForm) -> http.Response needs { djugular.Web, djugular.mai
 }
 ```
 
-The link opens a page of `djugular.auth.Accounts` with a button to press, because some mail programs open every link before you do. It works for three days, and only for the address it was sent to. `user.has_confirmed_email()` says whether they pressed it. If somebody's address changes, they have to confirm the new one.
+The link opens a page of `djugular.auth.Accounts` with a button to press, because some mail programs open every link before you do. It works for three days. `user.has_confirmed_email()` says whether they pressed the button. Resetting a password with a link confirms the address too.
 
-Set `confirm_email: true`, and nobody can log in before they've confirmed. Somebody who tries gets a new link, if the password is right. `createsuperuser` counts the address you give it as confirmed.
+When somebody moves, call `change_email`:
 
-The page is `registration/confirm_email.html`, and the mail is `confirm_email_subject.txt` and `confirm_email.txt` in the same folder.
+```blood
+fn new_address(address: str) needs { djugular.Web, djugular.mail.Mailer } fails { djugular.Error, hemorm.Error } {
+    let user = djugular.auth.login_required()?
+    djugular.auth.change_email(user, address)?
+}
+```
+
+It sends a link to the new address, and keeps the old one until they press the button. A typo doesn't lock them out. The old address is told about it, in case it wasn't them. If you change `user.email` yourself, the new one isn't confirmed.
+
+To insist on it, set `confirm_email: true` in your settings. Then:
+
+- **`authenticate` gives nothing for somebody who hasn't confirmed,** as if they were inactive. If they had the right password, the login page sends them a new link and says so.
+- **It counts for people who have an account already.** They're logged out, and get a link when they log in again. Somebody without an address can't get one, so give them one first.
+- **Superusers can always log in,** so you can't lock yourself out.
+
+An address gets as many of these as it gets [password links](#forgotten-passwords): one a minute, and five an hour.
+
+The mails are `email/confirm_email` and `email/email_changed`, each with a `.txt`, an `.html` if you want one, and a `_subject.txt`. They get `user`, and the first one gets `link`. The second goes to the old address and gets `address`, the new one.
 
 ## Ask for a second step
 

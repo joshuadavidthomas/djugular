@@ -3,7 +3,7 @@
 > [!WARNING]
 > drip isn't built yet. This page describes the plan.
 
-drip is background tasks. A task is work to do after the response, such as sending mail, and drip gets through them a little at a time.
+drip is background tasks. A task is work to do after the response, such as making a report or asking another site for something, and drip gets through them a little at a time. For a single message there's [`send_later`](email.md), which needs none of this.
 
 List your tasks in an enum:
 
@@ -27,7 +27,7 @@ Then say what each one does:
 
 ```blood
 pub layer CampTasks: djugular.drip.Runner needs { hemorm.Db, djugular.mail.Mailer } {
-    fn run(task: str) -> () fails { djugular.Error, hemorm.Error } {
+    fn run(task: str) -> () fails { djugular.Error, djugular.mail.Error, hemorm.Error } {
         let next: Task = djugular.drip.read(task)?
         match next {
             .Welcome { user_id } => {

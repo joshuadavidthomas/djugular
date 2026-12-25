@@ -57,7 +57,7 @@ pub layer WaiverViews: Waiver needs { djugular.Web, djugular.mail.Mailer } {
         let form = WaiverForm.bind(djugular.Request.post())
         match form.clean() {
             .Some(data) => {
-                djugular.mail.send(.{
+                djugular.mail.send_later(.{
                     to: ["office@example.com"]
                     subject: "Waiver: ${data.name}"
                     body: data.last_words

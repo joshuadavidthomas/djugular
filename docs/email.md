@@ -4,8 +4,8 @@
 > Email isn't built yet. This page describes the plan.
 
 ```blood
-fn welcome(user: djugular.auth.User) needs { djugular.mail.Mailer } fails { djugular.Error } {
-    djugular.mail.send(.{
+fn welcome(user: djugular.auth.User) needs { hemorm.Db, djugular.mail.Mailer } fails { djugular.Error, hemorm.Error } {
+    djugular.mail.send_later(.{
         to: [user.email.clone()]
         subject: "Welcome to Camp Redwater"
         body: "Hello, ${user.username}. You have the last counselor's cabin. Please don't move anything."
@@ -13,11 +13,22 @@ fn welcome(user: djugular.auth.User) needs { djugular.mail.Mailer } fails { djug
 }
 ```
 
-`send` comes back once the mail server has taken the message. It can still bounce later, or land in spam.
+There are two ways to send a message:
 
-## Say how to send it
+| | |
+|---|---|
+| `send_later` | Saves it in your database, and `runserver` sends it a moment later. Use this in views |
+| `send` | Sends it now, and comes back when the mail server has taken it. Use this in a command or a [task](drip.md) |
 
-Provide `djugular.mail.Sender` in `main`, and tell it which way your mail goes:
+`send_later` doesn't keep the visitor waiting, and the message is deleted once it's sent. In a [transaction](hemorm.md#transactions), the message is saved with everything else, so if that fails, nothing is sent. `send` can't be taken back, and on SQLite nobody else can save anything until your transaction ends, so don't use it in one.
+
+A message that was taken can still bounce, or land in spam.
+
+## Set it up
+
+1. Add `djugular.mail.app()` to `apps` in your [settings](project.md#settings). It has the table where messages wait.
+2. Set `site_url` to your site's address, such as `https://camp.example.com`. Links in mail start with it. With `debug` on you can leave it out, and they go to your own computer.
+3. Provide `djugular.mail.Sender` in `main`, and tell it which way your mail goes and who it's from:
 
 ```blood
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
@@ -29,7 +40,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
-        djugular.mail.Sender(way)
+        djugular.mail.Sender(way, from: "Camp Redwater <office@example.com>")
         visitors.Server
     } {
         djugular.manage()?
@@ -40,7 +51,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 | Way | What happens |
 |---|---|
 | `.Smtp("smtp://user:password@mail.example.com")` | Your mail service sends it |
-| `.Console` | It's printed, while you work on your site |
+| `.Console` | It's printed, while you work on your site. With `debug` off the program stops, because mail can have links in it that let people in |
 
 In a test, provide [`djugular.mail.Memory`](testing.md#test-what-a-view-does-elsewhere) instead, and look at what would have been sent.
 
@@ -48,12 +59,12 @@ An address for `.Smtp` starts with one of these. Your mail service says which it
 
 | | Port, unless you say | Encryption |
 |---|---|---|
-| `smtp://` | 587 | Starts right after connecting. This is Django's `EMAIL_USE_TLS` |
-| `smtps://` | 465 | From the first byte. This is `EMAIL_USE_SSL` |
+| `smtp://` | 587 | It connects without, then switches it on before anything is said. This is Django's `EMAIL_USE_TLS` |
+| `smtps://` | 465 | On from the start. This is `EMAIL_USE_SSL` |
 
-- **Your password is never sent in the open.** If the server can't encrypt, `send` fails. The exception is a server on your own computer, such as [Mailpit](https://mailpit.axllent.org) at `smtp://localhost:1025`. For one somewhere else on a network you trust, add `?encrypt=no`.
+- **Your password is never sent in the open.** If the server can't encrypt, nothing is sent. The exception is a server on your own computer, such as [Mailpit](https://mailpit.axllent.org) at `smtp://localhost:1025`. For one somewhere else on a network you trust, add `?encrypt=no`.
 - **The server needs TLS 1.3,** the only version Blood has. Most mail services have it. If yours doesn't, the error says so.
-- **Write `%40` for an `@` in the user or password,** `%3A` for a `:` and `%2F` for a `/`.
+- **Write symbols in the user or password as codes:** `%40` for `@`, `%3A` for `:`, `%2F` for `/`, `%3F` for `?`, `%23` for `#` and `%25` for `%`.
 
 > [!CAUTION]
 > Nobody has audited Blood's TLS.
@@ -71,17 +82,17 @@ blood run -- sendtestemail office@example.com
 | `to`, `cc`, `bcc` | Lists of addresses. Nobody sees who's in `bcc` |
 | `subject`, `body` | |
 | `html` | The body again, as HTML. Keep `body` for people whose mail is plain text |
-| `from_email` | Who it's from, if that isn't `from_email` in your [settings](project.md#settings) |
+| `from_email` | Who it's from, if not the one you gave `Sender` |
 | `reply_to` | Where an answer goes |
-| `attachments` | Files to send along |
+| `attachments` | Files to send along. Each has a `name`, its `bytes`, and a `content_type` if the name doesn't say enough |
 | `headers` | Any others, such as `("List-Unsubscribe", "<https://example.com/stop/>")` |
 
 An address is `robin@example.com`, or `Robin <robin@example.com>`. When the name is one somebody typed, let `address` put them together, because names have commas and quotes in them:
 
 ```blood
-fn condolences(user: djugular.auth.User, form: Vec<u8>) needs { djugular.mail.Mailer } fails { djugular.Error } {
-    djugular.mail.send(.{
-        to: [djugular.mail.address("${user.first_name} ${user.last_name}", user.email)]
+fn condolences(user: djugular.auth.User, form: Vec<u8>) needs { hemorm.Db, djugular.mail.Mailer } fails { djugular.Error, hemorm.Error } {
+    djugular.mail.send_later(.{
+        to: [djugular.mail.address(user.full_name(), user.email)]
         reply_to: ["office@example.com"]
         subject: "About your son's canoe"
         body: "We found the canoe. The form is attached. Please sign both copies."
@@ -90,18 +101,20 @@ fn condolences(user: djugular.auth.User, form: Vec<u8>) needs { djugular.mail.Ma
 }
 ```
 
-A message with a line break in an address, a subject or a header isn't sent. That's how strangers use a contact form to send mail of their own.
+A message with a line break anywhere but its body isn't sent, and neither is one with two addresses in one string. That's how strangers use a contact form to send mail of their own.
+
+Everybody in `to` and `cc` sees the others. To write to all the parents, send each their own.
 
 ## Write it as a template
 
-Put the text in `templates/email/welcome.txt`, and the HTML, if you want any, next to it in `welcome.html`. `template` fills in `body` and `html`:
+Put the text in `templates/email/welcome.txt`. If you want HTML too, put it next to that in `welcome.html`. `template` fills in `body` and `html`:
 
 ```blood
 @derive(templatelet.Context)
 struct Welcome { user: djugular.auth.User, cabin: str }
 
-fn settle_in(user: djugular.auth.User) needs { djugular.mail.Mailer, templatelet.Templates } fails { djugular.Error } {
-    djugular.mail.send(.{
+fn settle_in(user: djugular.auth.User) needs { hemorm.Db, templatelet.Templates, djugular.Configuration, djugular.mail.Mailer } fails { djugular.Error, hemorm.Error } {
+    djugular.mail.send_later(.{
         to: [user.email.clone()]
         subject: "Your cabin"
         ..djugular.mail.template("email/welcome", Welcome { user: user.clone(), cabin: "Heron" })?
@@ -109,51 +122,102 @@ fn settle_in(user: djugular.auth.User) needs { djugular.mail.Mailer, templatelet
 }
 ```
 
-Values are escaped in the HTML and left alone in the text, so O'Brien stays O'Brien in both.
+- **Values are escaped in the HTML and left alone in the text,** so O'Brien stays O'Brien in both.
+- **The subject can be a file too.** Call it `welcome_subject.txt` and leave out `subject`.
+- **`url` and `static` give whole addresses,** such as `https://camp.example.com/incidents/4/`.
+- **What your pages always get isn't there,** such as `user` and `messages`. A message has no visitor.
 
 ## When it can't be sent
 
-`send` fails with a `djugular.Error`. If the mail server won't take one of the addresses, that's `MailRefused`:
+`send` fails with a `djugular.mail.Error`:
+
+| Error | |
+|---|---|
+| `Invalid { message }` | Something is wrong with the message, such as nobody in `to` |
+| `Refused { addresses, message, temporary }` | The mail server won't take these addresses. If there are none, it won't take the message. `temporary` says whether it might later |
+| `Login { message }` | The user or password is wrong |
+| `Unreachable { message }` | The server isn't there, doesn't answer, or can't encrypt |
+| `Unsure { message }` | The connection broke after the whole message was handed over, so it may have been sent |
+
+**If the server refuses one address, nobody gets the message.** Django sends it to the others and doesn't tell you. This way you can fix the address and send it again, and nobody gets it twice.
 
 ```blood
-fn invite(address: str) -> str needs { djugular.mail.Mailer } fails { djugular.Error } {
+fn invite(address: str) -> str needs { djugular.mail.Mailer } fails { djugular.mail.Error } {
     try {
         djugular.mail.send(.{ to: [address.clone()], subject: "Come back to camp", body: "The new counselors are lovely." })?
         "Sent."
     } catch {
-        djugular.Error.MailRefused { address, .. } => "The mail server won't write to $address."
+        djugular.mail.Error.Refused { temporary, .. } => if temporary { "Try $address again later." } else { "Nobody lives at $address any more." }
         e => fail e
     }
 }
 ```
 
-Then nobody gets the message, the other addresses included. Django sends it to the rest and doesn't tell you.
+A server that says nothing for 10 seconds counts as `Unreachable`.
 
-Anything else, such as a wrong password or a server that isn't there, is a `Broken` that says what happened. `send` gives up after 10 seconds.
-
-## Don't keep people waiting
-
-Sending can take a second or more, and the visitor waits for it. In a view, [queue a task](drip.md) that sends it.
+`send_later` fails at once, with a `djugular.Error`, only if something is wrong with the message. After that there's nobody to tell, so djugular tries again itself: after a minute, and then less and less often for a day. If the server refuses for good, it doesn't. Either way, when it gives up it says so in the terminal and in [your error reports](#hear-about-errors), and keeps the message. After an `Unsure` it tries again too, so once in a while somebody gets the same message twice.
 
 ## Hear about errors
 
-`ErrorReports` writes to you when a page fails. This is Django's `ADMINS`. Provide it after the site:
+When a page fails with a 500, `runserver` prints why. `ErrorReports` also writes to you. This is Django's `ADMINS`. Provide it before the site:
 
 ```blood
+let settings = settings()
+let way: djugular.mail.Way = if settings.debug { .Console } else { .Smtp(djugular.env("EMAIL_URL")?) }
 provide {
-    djugular.Config(settings())
+    djugular.Config(settings)
     djugular.Workers
     sql.sqlite.Open("camp.db", readers: 4)
     hemorm.Sql
     templatelet.Dir("templates")
-    djugular.mail.Sender(.Smtp(djugular.env("EMAIL_URL")?))
+    djugular.mail.Sender(way, from: "Camp Redwater <office@example.com>")
+    djugular.mail.ErrorReports(["robin@example.com"])
     visitors.Server
-    djugular.mail.ErrorReports(["office@example.com"])
 } {
     djugular.manage()?
 }
 ```
 
-A report has the error, the page's address and the time. It doesn't have what the visitor typed, their cookies, or anything after the `?`. You get one letter an hour for the same error on the same page, and the next one says how many there were. With `debug` on, nothing is sent.
+A letter has the error, the page's address and the time. It leaves out what the visitor typed, their cookies, and anything after the `?`. The error can still quote something: a database that refuses a row may say what was in it.
 
-It's for pages that fail with a 500. A mistake that ends the program, such as dividing by zero, leaves nobody to write the letter. Whatever [starts your site again](project.md#deploy) can tell you about those.
+You get one letter an hour about the same view, and 20 an hour at most. If it kept failing, the next letter says how many times. With `debug` on, nothing is sent. The letters don't wait in your database, so you hear about it when that's what broke.
+
+A mistake that ends the program, such as dividing by zero, leaves nobody to write the letter. Whatever [starts your site again](project.md#deploy) can tell you about those.
+
+To send errors somewhere else, write a layer for `djugular.Reports`, and provide it in the same place:
+
+```blood
+pub layer Flagpole: djugular.Reports needs { djugular.Reports, std.sys.Fs } {
+    fn failed(report: djugular.Report) {
+        // Still print it.
+        djugular.Reports.failed(report)
+        let _: Option<()> = try std.sys.Fs.write("flagpole.txt", std.bytes.of_str("${report.method} ${report.path}: ${report.error}"))
+    }
+}
+```
+
+`failed` runs while the visitor waits for the error page, so keep it short.
+
+## Send it another way
+
+Some mail services would rather you used their API than SMTP. Write a layer for `djugular.mail.Mailer`, and provide it in place of `Sender`:
+
+```blood
+@derive(std.Json)
+struct Letter { from: str, to: Vec<str>, subject: str, text: str }
+
+pub layer CarrierPigeon(key: str, from: str): djugular.mail.Mailer needs { http.Client } {
+    fn send(m: djugular.mail.Message) -> () fails { djugular.mail.Error } {
+        let letter = Letter { from: m.from_email.clone() ?? from.clone(), to: m.to.clone(), subject: m.subject.clone(), text: m.body.clone() }
+        let request = http.ClientRequest.post("https://api.pigeon.example/send").with_json(letter)
+        let answer = try { http.Client.execute(request.with_bearer(key)?)? } catch {
+            _ => fail djugular.mail.Error.Unreachable { message: "the pigeons didn't answer" }
+        }
+        if answer.status >= 400 {
+            fail djugular.mail.Error.Refused { addresses: [], message: "the pigeons said ${answer.status}", temporary: answer.status >= 500 }
+        }
+    }
+}
+```
+
+`send_later`, templates and error reports all work with it. The message has been checked by the time it gets here. If the service would rather have the whole message as mail servers see it, `djugular.mail.as_bytes(m)` makes it.

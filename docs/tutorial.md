@@ -321,7 +321,7 @@ Then the settings, and `main`:
 ```blood
 pub fn settings(secret_key: str) -> djugular.Settings {
     djugular.Settings {
-        apps: [djugular.auth.app(), djugular.morgue.app(), app()]
+        apps: [djugular.auth.app(), djugular.mail.app(), djugular.morgue.app(), app()]
         urls: Site.urls()
         secret_key: secret_key.clone()
         debug: true
@@ -336,7 +336,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
-        djugular.mail.Sender(.Console)
+        djugular.mail.Sender(.Console, from: "Camp Redwater <office@example.com>")
         visitors.Server
     } {
         djugular.manage()?

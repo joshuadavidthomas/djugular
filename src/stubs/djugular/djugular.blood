@@ -26,7 +26,8 @@ namespace djugular.auth
 pub struct Provider { pub name: str, pub url: str, pub id: str, pub secret: str }
 pub fn openid(name: str, url: str, id: str, secret: str) -> Provider { Provider { name: name.clone(), url: url.clone(), id: id.clone(), secret: secret.clone() } }
 pub fn github(id: str, secret: str) -> Provider { openid("github", "https://github.com", id, secret) }
-pub fn send_confirmation(user: User) needs { djugular.Web, djugular.mail.Mailer } fails { djugular.Error, hemorm.Error } { djugular.mail.send(.{ to: [user.email.clone()] })? }
+pub fn send_confirmation(user: User) needs { hemorm.Db, djugular.mail.Mailer } fails { djugular.Error, hemorm.Error } { djugular.mail.send_later(.{ to: [user.email.clone()] })? }
+pub fn change_email(_user: User, address: str) needs { hemorm.Db, djugular.mail.Mailer } fails { djugular.Error, hemorm.Error } { djugular.mail.send_later(.{ to: [address.clone()] })? }
 pub fn User.has_confirmed_email(user: User) -> bool { !user.email.is_empty() }
 pub fn second_step_required() -> User needs { djugular.Web } fails { djugular.Error, hemorm.Error } { login_required()? }
 
@@ -50,26 +51,34 @@ pub service Admin { @http.get(path: "/") fn index() -> http.Response }
 pub layer AdminViews: Admin needs { djugular.Web } { fn index() -> http.Response { http.Response.ok("admin") } }
 
 namespace djugular.mail
-pub struct Attachment { pub name: str, pub bytes: Vec<u8> }
+pub fn app() -> djugular.App { djugular.App { name: "mail", installed: true } }
+pub struct Attachment { pub name: str, pub bytes: Vec<u8>, pub content_type: Option<str> = .None }
 pub struct Message {
     pub to: Vec<str> = [], pub cc: Vec<str> = [], pub bcc: Vec<str> = [], pub subject: str = "", pub body: str = "", pub html: Option<str> = .None
     pub from_email: Option<str> = .None, pub reply_to: Vec<str> = [], pub attachments: Vec<Attachment> = [], pub headers: Vec<(str, str)> = []
 }
+pub enum Error { Invalid { message: str }, Refused { addresses: Vec<str>, message: str, temporary: bool }, Login { message: str }, Unreachable { message: str }, Unsure { message: str } }
+impl djugular.Failure for Error { fn answer(_e: Self) -> http.Response { http.Response.text(500, "mail") } }
 pub enum Way { Smtp(str), Console }
-pub service Mailer { fn send(message: Message) -> () fails { djugular.Error } }
-pub fn send(message: Message) needs { Mailer } fails { djugular.Error } { Mailer.send(message)? }
+pub service Mailer { fn send(message: Message) -> () fails { Error } }
+pub fn send(message: Message) needs { Mailer } fails { Error } { Mailer.send(message)? }
+pub fn send_later(_message: Message) needs { hemorm.Db, Mailer } fails { djugular.Error, hemorm.Error } { let _ = hemorm.execute("", [])? }
+pub fn as_bytes(m: Message) -> Vec<u8> { std.bytes.of_str(m.body) }
 pub fn address(name: str, email: str) -> str { "$name <$email>" }
-pub fn template<T: templatelet.Context>(name: str, context: T) -> Message needs { templatelet.Templates } fails { djugular.Error } {
+pub fn template<T: templatelet.Context>(name: str, context: T) -> Message needs { templatelet.Templates, djugular.Configuration } fails { djugular.Error } {
+    let _ = djugular.Configuration.debug()
     let body = try { templatelet.render("$name.txt", context)? } catch { e => fail djugular.Error.Broken { message: templatelet.Error.message(e) } }
     Message { body }
 }
-pub layer Sender(way: Way): Mailer needs { std.sys.Net, std.sys.Stdio, djugular.Configuration } { fn send(_m: Message) -> () fails { djugular.Error } { let _ = match way { .Smtp(url) => url.len(), .Console => 0 } } }
-pub layer Memory: Mailer { fn send(_m: Message) -> () fails { djugular.Error } { () } }
-pub fn outbox() -> Vec<Message> needs { Mailer } { [] }
-pub layer ErrorReports(to: Vec<str>): djugular.Website needs { djugular.Website, Mailer } {
-    fn handle(mut req: http.Request) -> http.Response { let _ = to.len(); djugular.Website.handle(mut req) }
-    ..
-}
+pub struct Sending { pub from: str }
+pub layer Sender(way: Way, move options: Sending): Mailer needs { std.sys.Net, std.sys.Stdio, djugular.Configuration } { fn send(_m: Message) -> () fails { Error } { let _ = match way { .Smtp(url) => url.len(), .Console => options.from.len() } } }
+pub service Outbox { fn messages() -> Vec<Message> }
+pub layer Memory: Mailer, Outbox { fn send(_m: Message) -> () fails { Error } { () } fn messages() -> Vec<Message> { [] } }
+pub fn outbox() -> Vec<Message> needs { Outbox } { Outbox.messages() }
+pub layer ErrorReports(to: Vec<str>): djugular.Reports needs { djugular.Reports, Mailer, std.sys.Clock } { fn failed(report: djugular.Report) { let _ = to.len(); djugular.Reports.failed(report) } }
+
+namespace djugular.testing
+pub fn deliver_mail() needs { hemorm.Db, templatelet.Templates, djugular.Configuration, djugular.mail.Mailer } fails { djugular.mail.Error, hemorm.Error } { djugular.mail.send(.{})? }
 
 namespace djugular.cache
 pub service Cache { fn read(key: str) -> Option<str> fails { djugular.Error }; fn write(key: str, value: str, seconds: u64) -> () fails { djugular.Error } }
@@ -89,8 +98,8 @@ pub fn get_or_set<T: std.Json>(key: str, seconds: u64, make: || -> T fails E) ->
 
 namespace djugular.drip
 pub service Queue { fn push(task: str) -> () fails { djugular.Error } }
-pub service Runner default NoTasks { fn run(task: str) -> () fails { djugular.Error, hemorm.Error } }
-pub layer NoTasks: Runner { fn run(_task: str) -> () fails { djugular.Error, hemorm.Error } { () } }
+pub service Runner default NoTasks { fn run(task: str) -> () fails { djugular.Error, djugular.mail.Error, hemorm.Error } }
+pub layer NoTasks: Runner { fn run(_task: str) -> () fails { djugular.Error, djugular.mail.Error, hemorm.Error } { () } }
 pub layer Database: Queue needs { hemorm.Db } { fn push(_t: str) -> () fails { djugular.Error } { () } }
 pub layer Immediate: Queue needs { Runner } { fn push(t: str) -> () fails { djugular.Error } { try { Runner.run(t)? } catch { _ => fail djugular.Error.Broken { message: "task" } } } }
 pub fn enqueue<T: std.Json>(task: T) needs { Queue } fails { djugular.Error } { Queue.push(std.json.encode(task))? }

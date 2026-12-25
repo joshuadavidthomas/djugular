@@ -81,8 +81,9 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `csrf_exempt`, `csrf_trusted_origins` | `[]` | Paths that don't need a [CSRF token](middleware.md#csrf), and other sites that may post to yours |
 | `time_zone`, `language`, `languages`, `locale_dirs` | `UTC`, `en`, `["en"]`, `["locale"]` | See [translation](i18n.md) |
 | `internal_ips` | `["127.0.0.1", "::1"]` | Who sees [the debug toolbar](vitals.md) when `debug` is on |
-| `from_email` | `webmaster@localhost` | Who [mail](email.md) comes from |
-| `password_reset_timeout` | `259200` | How long a link to [reset a password](auth.md#forgotten-passwords) works. Three days, in seconds |
+| `site_url` | | Your site's address, such as `https://camp.example.com`. Links in [mail](email.md#set-it-up) start with it. If your site sends mail, `runserver` stops when it's empty, unless `debug` is on |
+| `password_reset_timeout` | `3600` | How long a link to [reset a password](auth.md#forgotten-passwords) works. An hour, in seconds |
+| `confirm_email` | `false` | Nobody can log in before they've [confirmed their address](auth.md#confirm-an-email-address) |
 
 What Django puts in settings as a class name, you provide:
 
@@ -90,7 +91,7 @@ What Django puts in settings as a class name, you provide:
 |---|---|
 | `DATABASES` | [`hemorm.Postgres(..)`, `hemorm.Sql` on a SQLite file, `hemorm.Memory`](hemorm.md#connect-to-a-database) |
 | `TEMPLATES` | `templatelet.Dir(..)`, `templatelet.Engine(..)`, `templatelet.Memory(..)` |
-| `EMAIL_BACKEND` | [`djugular.mail.Sender(..)`, `djugular.mail.Memory`](email.md#say-how-to-send-it) |
+| `EMAIL_BACKEND`, `DEFAULT_FROM_EMAIL` | [`djugular.mail.Sender(..)`, `djugular.mail.Memory`](email.md#set-it-up) |
 | `ADMINS` | [`djugular.mail.ErrorReports(..)`](email.md#hear-about-errors) |
 | `CACHES` | `djugular.cache.Memory`, `.Database`, `.Redis(..)` |
 | `TASKS` | `djugular.drip.Database`, `.Immediate` |
@@ -210,5 +211,7 @@ blood build camp.main -o camp-site
 The program is one file, but it reads `templates/` and `migrate` needs the database. If that's a SQLite file, read [SQLite in production](sqlite.md) first, and turn on its [backups](bloodbank.md). Put a server such as Caddy or nginx in front to handle HTTPS, and set `https: true` in your [settings](#settings). Blood's own TLS hasn't been audited.
 
 Unlike Django's, `runserver` is the real server. There's no Gunicorn to add. Run it under something that starts it again if it stops, such as systemd or your container's restart policy. In Python a mistake like dividing by zero ends one request. In Blood it ends the program, and every request it was answering.
+
+Keep what the program prints. When a page fails with a 500, that's where it says why. It can also [write to you](email.md#hear-about-errors).
 
 When you stop it, with Control-C or as systemd and containers do, it takes no new requests and finishes the ones it has.

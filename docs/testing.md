@@ -42,6 +42,7 @@ test "strangers are sent to log in" {
         djugular.Config(settings())
         hemorm.Memory
         templatelet.Dir("templates")
+        djugular.mail.Memory
         visitors.Server
     } {
         djugular.testing.create_tables()?
@@ -89,3 +90,27 @@ test "new counselors get a welcome" {
 ```
 
 A function that sends mail says so in its `needs`. A test that forgets to provide a mailer doesn't compile, so no test sends real mail by accident.
+
+What a view sends with `send_later` waits in the database, and in a test there's no `runserver` to send it. Do its rounds yourself:
+
+```blood
+test "somebody forgot their password" {
+    provide {
+        djugular.Host
+        djugular.Config(settings())
+        hemorm.Memory
+        templatelet.Dir("templates")
+        djugular.mail.Memory
+        visitors.Server
+    } {
+        djugular.testing.create_tables()?
+        let _ = djugular.auth.create_user("robin", "robin@example.com", "correct horse")?
+        let client = djugular.testing.client()
+        let _ = client.post("/accounts/password_reset/", [("email", "robin@example.com")])
+        assert djugular.mail.outbox().is_empty()
+
+        djugular.testing.deliver_mail()?
+        assert djugular.mail.outbox()[0].to == ["robin@example.com"]
+    }
+}
+```
