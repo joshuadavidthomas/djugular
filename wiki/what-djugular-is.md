@@ -17,6 +17,8 @@ Josh agreed to these when an agent proposed them together ([Josh, 2026-12-23](ra
 - **Test it against saved results from real Django.** See [Testing against Django](testing-against-django.md).
 - **Start with templatelet.** See the [roadmap](roadmap.md).
 
+Josh later said how those fit together: "to port django faithfully, while utilizing blood fully and not being beholden to Python quirks (or the legacy backwards compat that django follows), with a good api that makes sense to use" ([Josh, 2026-12-25](raw/2026-12-25-josh-create.md#josh)).
+
 Templates are the exception to keeping Django's design: they're [Jinja](parts/templatelet.md#direction) ([Josh, 2026-12-23](raw/2026-12-23-josh-jinja.md#josh)).
 
 Josh then put the docs before all of it: "write down the docs/ first", "get the API right then we can just work backwards from there" ([Josh, 2026-12-23](raw/2026-12-23-josh-docs-first.md#josh)).
