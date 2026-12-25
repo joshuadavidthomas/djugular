@@ -55,6 +55,13 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **What a migration file is:** Blood, SQL or data. Built as Blood. → [bloodline](parts/bloodline.md#open)
 - **Listing the models:** by hand, or by a tool. Built by hand. → [bloodline](parts/bloodline.md#open)
 
+## Mail
+
+- **Bounces:** whether djugular hears about them. Proposed: leave it to a package. → [Mail](parts/mail.md#open)
+- **Pictures inside a message.** Proposed: wait until somebody asks. → [Mail](parts/mail.md#open)
+- **A page to change your address,** or only `change_email`. Proposed: leave it to the project. → [Mail](parts/mail.md#open)
+- **Guessing who has an account by signing up.** → [Mail](parts/mail.md#open)
+
 ## The other parts
 
 - **Two sites in one program:** nothing notices if the settings and `visitors` disagree about which one it is. → [Views](parts/views.md#open)
