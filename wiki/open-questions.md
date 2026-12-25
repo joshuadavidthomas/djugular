@@ -44,10 +44,9 @@ Everything unanswered across the project, and every contradiction, by area, with
 
 ## bloodbank
 
-- **Whether to build bloodbank** from [its docs](../docs/bloodbank.md) as they are. → [bloodbank](parts/bloodbank.md#open)
 - **A full copy at every start,** or a way to tell that nothing changed. → [bloodbank](parts/bloodbank.md#open)
-- **When the backup's storage is gone for long,** how big the log may get. → [bloodbank](parts/bloodbank.md#open)
-- **Two computers copying to one place,** and how to notice. → [bloodbank](parts/bloodbank.md#open)
+- **Amazon's own S3 and Cloudflare R2,** which nobody has tried it with. → [bloodbank](parts/bloodbank.md#open)
+- **Which time zone `restore --at` should read,** once there's a `time_zone` setting. → [bloodbank](parts/bloodbank.md#open)
 
 ## bloodline
 

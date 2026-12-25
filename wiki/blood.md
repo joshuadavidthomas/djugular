@@ -11,6 +11,8 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of v0.0.21,
 - **A trap stops the whole program,** with exit code 101, and nothing can catch it: a number too big for its type, or text cut in the middle of a letter. In a server, that's every visitor. Random tests are good at finding them. *Tested.*
 - **Its SQLite can't open every SQLite file.** It refuses one with an index on an expression, and Neon adds R-Tree tables, UTF-16 and `auto_vacuum`. A computed default works since 0.0.21. *Tested,* the first and last on 0.0.21.
 - **Its SQLite handles the write-ahead log differently.** A connection that has run `BEGIN`, or waits its turn to write, holds a place in the log, so a checkpoint that restarts it fails as busy. Starting the log again empties the file first. [*Tested*](sources/2026-12-24-backup-copying-test.md) on 0.0.21.
+- **Its SQLite looks through the whole file before the next write,** if another connection has started the log again. That's about 90 ms for 1 GB. Doing it on the connection that writes avoids it. [*Tested*](sources/2026-12-24-bloodbank-tests.md) on 0.0.21.
+- **On Linux, a signal can end the program even if it listens for it.** Only threads that start after `std.sys.Signals.open` leave signals alone. A Mac doesn't show it. [*Tested*](sources/2026-12-24-bloodbank-tests.md) on 0.0.21.
 - Its cryptography and TLS are unaudited. Blood's own advice for a production server is to handle TLS in front of it with something like Caddy or nginx. Django's signing, sessions and password hashing would rest on the same cryptography. It does have Argon2 for passwords, marked as not for production.
 
 ## What it gives djugular
