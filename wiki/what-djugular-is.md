@@ -45,7 +45,7 @@ djugular is MIT. Anything copied or adapted from Django, such as a template save
 
 ## Parts
 
-Josh named the first three ([Josh, 2026-12-23](raw/2026-12-23-josh-porting-django.md#josh)). Josh said what bloodline is, and agreed to a proposal that calls templatelet the template language, which was Django's then and [is Jinja now](sources/2026-12-23-josh-jinja.md). hemorm's meaning is read from its name. An agent proposed intake, as in the form you fill in at a hospital, and [Josh agreed](sources/2026-12-23-josh-dark-and-intake.md). The last four came from [Josh asking for more names](sources/2026-12-23-josh-more-names.md).
+Josh named the first three ([Josh, 2026-12-23](raw/2026-12-23-josh-porting-django.md#josh)). Josh said what bloodline is, and agreed to a proposal that calls templatelet the template language, which was Django's then and [is Jinja now](sources/2026-12-23-josh-jinja.md). hemorm's meaning is read from its name. An agent proposed intake, as in the form you fill in at a hospital, and [Josh agreed](sources/2026-12-23-josh-dark-and-intake.md). morgue, drip, vitals and specimens came from [Josh asking for more names](sources/2026-12-23-josh-more-names.md), and bloodbank from [an agent's proposal](sources/2026-12-24-josh-bloodbank.md).
 
 | Part | Django counterpart |
 |---|---|
@@ -55,6 +55,7 @@ Josh named the first three ([Josh, 2026-12-23](raw/2026-12-23-josh-porting-djang
 | [intake](parts/intake.md) | Forms (`django.forms`) |
 | [morgue](parts/morgue.md) | The admin (`django.contrib.admin`) |
 | [drip](../docs/drip.md) | Background tasks (`django.tasks`) |
+| [bloodbank](parts/bloodbank.md) | None: backups for SQLite |
 | [vitals](parts/vitals.md) | None: a debug toolbar |
 | [specimens](parts/specimens.md) | None: made-up rows for tests |
 

@@ -1,10 +1,11 @@
 # Parts
 
-The parts of djugular, and the piece of Django each one ports. Inertia, vitals and specimens aren't in Django.
+The parts of djugular, and the piece of Django each one ports. Inertia, bloodbank, vitals and specimens aren't in Django.
 
 - [templatelet](templatelet.md): the template engine, and the first part to build.
 - [hemorm](hemorm.md): the ORM.
 - [bloodline](bloodline.md): migrations.
+- [bloodbank](bloodbank.md): backups, in Litestream's format.
 - [Views](views.md): URLs, the request, middleware and sessions.
 - [intake](intake.md): forms, on their own and for a model.
 - [Inertia](inertia.md): React, Vue and Svelte pages, and Vite.

@@ -8,7 +8,7 @@ Josh asked whether djugular could do Litestream's job itself, and agreed to a ve
 ## What came out of it
 
 - **A place on the roadmap.** [Roadmap](../roadmap.md#now-the-reviews-seven-steps)
-- **What a first version does,** and how to know it works. [hemorm](../parts/hemorm.md#backups)
+- **What a first version does,** and how to know it works. [bloodbank](../parts/bloodbank.md)
 
 ## What Josh decided
 

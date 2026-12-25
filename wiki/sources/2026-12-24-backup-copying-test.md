@@ -7,7 +7,7 @@ Whether a Blood program can do Litestream's job beside Blood's SQLite. It can.
 
 ## What came out of it
 
-- **Copying is safe beside Blood's SQLite,** with eight tasks at work, `sqlite3` interfering, and the program killed 14 times. The real Litestream restored every point that was tried. [hemorm](../parts/hemorm.md#backups)
-- **Writes have to stop while the log starts again,** for up to 36 ms in the test. hemorm can see to that. [hemorm](../parts/hemorm.md#backups)
+- **Copying is safe beside Blood's SQLite,** with eight tasks at work, `sqlite3` interfering, and the program killed 14 times. The real Litestream restored every point that was tried. [bloodbank](../parts/bloodbank.md)
+- **Writes have to stop while the log starts again,** for up to 36 ms in the test. hemorm can see to that. [bloodbank](../parts/bloodbank.md)
 - **Where Blood's log differs from SQLite's:** waiting to write and `BEGIN` both hold a place in it, and starting it again empties the file. [Blood](../blood.md#before-relying-on-it)
 - **Not tested:** a power cut, S3, a big database, and restoring in Blood.

@@ -35,16 +35,19 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **`m2m_changed`:** how a layer could tell which rows a many-to-many change was about. → [hemorm](parts/hemorm.md#open)
 - **A forgotten rule:** an app mounted without its row layer shows everything. → [hemorm](parts/hemorm.md#open)
 - **What row layers cost** on a busy page. → [hemorm](parts/hemorm.md#open)
-- **What backups are called,** and whether Josh agrees with [their docs](../docs/backups.md). → [hemorm](parts/hemorm.md#open)
-- **A full copy at every start,** or a way to tell that nothing changed. → [hemorm](parts/hemorm.md#open)
-- **When the backup's storage is gone for long,** how big the log may get. → [hemorm](parts/hemorm.md#open)
-- **Two computers copying to one place,** and how to notice. → [hemorm](parts/hemorm.md#open)
 - **Asking Blood to make its SQLite pool public,** as its PostgreSQL one is. → [hemorm](parts/hemorm.md#open)
 - **The compiler bug around blocks:** whether to report it to Blood. → [hemorm](parts/hemorm.md#open)
 - **Lookup style:** typed columns, or closer to `title__contains`. Proposed: typed columns with Django's names. → [hemorm](parts/hemorm.md#open)
 - **Lazy relations:** an error, or a query. Proposed: a query you ask for. → [hemorm](parts/hemorm.md#open)
 - **Where the shared value type lives:** in templatelet, or a package of its own. → [hemorm](parts/hemorm.md#open)
 - **Dates and decimals:** field types the docs don't have. → [hemorm](parts/hemorm.md#open)
+
+## bloodbank
+
+- **Whether to build bloodbank** from [its docs](../docs/bloodbank.md) as they are. → [bloodbank](parts/bloodbank.md#open)
+- **A full copy at every start,** or a way to tell that nothing changed. → [bloodbank](parts/bloodbank.md#open)
+- **When the backup's storage is gone for long,** how big the log may get. → [bloodbank](parts/bloodbank.md#open)
+- **Two computers copying to one place,** and how to notice. → [bloodbank](parts/bloodbank.md#open)
 
 ## bloodline
 
