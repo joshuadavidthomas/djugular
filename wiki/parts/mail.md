@@ -57,7 +57,6 @@ On 2026-12-25:
 
 ## Open
 
-- **Messages that were given up on** stay in the table, and there's no command to send them again or delete them. Proposed: the admin can do both.
 - **Letters outside ASCII before the `@`** need `SMTPUTF8`, which isn't there. Proposed: wait until somebody asks.
 - **Bounces:** should djugular hear about them? Each mail service has its own way. Proposed: leave it to [a package](../packages.md).
 - **Pictures inside a message** need a `Content-ID` on an attachment. Proposed: wait until somebody asks.

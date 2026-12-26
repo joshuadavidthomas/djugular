@@ -4,7 +4,7 @@ The admin: Django's `contrib.admin`.
 
 ## In the framework today
 
-Being built from [docs/morgue.md](../../docs/morgue.md), in four stages.
+Built in `src/djugular/morgue/`, wired into [the example site](../../src/camp/main.blood), with its stub deleted so [docs/morgue.md](../../docs/morgue.md) type-checks against the real package. Tested on SQLite and PostgreSQL.
 
 ## Direction
 
