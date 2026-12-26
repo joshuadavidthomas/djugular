@@ -111,9 +111,18 @@ test "trying again, and giving up" {
         assert went == .GaveUp && rounds >= 6 && rounds < 15 && subjects() == "one"
         assert Troubles.reported().len() == 1 && Troubles.reported()[0].contains("djugular won't try again") && Troubles.reported()[0].contains("the lake is frozen")
         let kept = Waiting.objects().get()?
-        assert kept.state == "gave up" && unsaved(kept.data) is .Some(m) && m.subject == "two"
+        assert kept.state == "gave up" && kept.address == "robin@example.com" && unsaved(kept.data) is .Some(m) && m.subject == "two"
         Troubles.plan([])
         assert send_next()? == .Nothing
+
+        // Retrying a >24h failed message resets tries while keeping created_at, so it gets a fresh retry window.
+        Watch.forward(48 * 60 * MINUTE)
+        let _ = Waiting.objects().filter { w => w.id.eq(kept.id).and(w.state.eq("gave up")) }.update { w => [w.state.set("waiting"), w.tries.set(0), w.next_try.set(.None), w.problem.set("")] }?
+        Troubles.plan([away.clone()])
+        assert send_next()? == .Later
+        Watch.forward(2 * MINUTE)
+        Troubles.plan([])
+        assert send_next()? == .Sent && subjects() == "one,two" && Waiting.objects().count()? == 0
 
         // A refusal for now is tried again, and one for good isn't.
         for (temporary, want) in [(true, Went.Later), (false, Went.GaveUp)] {

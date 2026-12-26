@@ -31,7 +31,16 @@ pub fn app() -> djugular.App {
 /// Views that call this need a `Mailer`, though it's `runserver` that uses it. Without one, nothing would ever be sent.
 pub fn send_later(message: Message) needs { hemorm.Db, Mailer } fails { djugular.Error, hemorm.Error } {
     if problem(message) is .Some(why) { fail djugular.Error.Broken { message: "A message can't be sent. $why" } }
-    leave("message", "", std.json.encode(saved(message)))?
+    leave("message", to_summary(message.to), std.json.encode(saved(message)))?
+}
+
+/// Short recipient summary stored on `Waiting.address` so staff can see who a failed message was for.
+priv fn to_summary(addresses: [str]) -> str {
+    let joined = std.text.join([a.clone() for a in addresses], ", ")
+    if joined.len() <= 254 { return joined }
+    let end: u64 = 251
+    while end > 0 && !joined.is_char_boundary(end) { end -= 1 }
+    "${joined[0..end]}..."
 }
 
 /// Leaves something for the next round.
@@ -83,7 +92,9 @@ priv fn unsaved(text: str) -> Option<Message> {
 // ── The rounds ──────────────────────────────────────────────────────────────
 
 const MINUTE: i64 = 60_000_000_000
-const DAY: i64 = 1440 * MINUTE
+/// Give up after this many failed tries (~1 day of backoff). Using a try count rather than `created_at` lets an admin
+/// retry a failed message with a fresh retry window while keeping its original `Date` and `Message-ID`.
+const MAX_TRIES: i32 = 10
 /// How long one program has a message to itself. Two can use one database, such as while a new version takes over.
 const HOLD: i64 = 10 * MINUTE
 
@@ -110,7 +121,7 @@ fn send_next() -> Went needs { hemorm.Db, templatelet.Templates, djugular.Config
             let whose = if w.kind == "message" { "Message $id" } else { "A letter to ${w.address}" }
             let after = djugular.Configuration.now().ns
             let wait = pause_after(tries + 1)
-            if for_good || after + wait - w.created_at.ns > DAY {
+            if for_good || tries + 1 >= MAX_TRIES {
                 let _ = Waiting.objects().filter { x => x.id.eq(id) }.update { x => [x.state.set("gave up"), x.problem.set(message)] }?
                 djugular.Reports.failed(djugular.Report { method: "", path: "", error: "$whose wasn't sent, and djugular won't try again: $message" })
                 return .GaveUp
