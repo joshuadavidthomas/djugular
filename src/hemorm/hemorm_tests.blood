@@ -888,6 +888,57 @@ test "a template knows a key's id, without a query" {
     }
 }
 
+test "dynamic queries, writes, date buckets, metadata, and layers" {
+    provide { std.sys.Clock.Fixed, Memory } {
+        let (robin, _) = camp()?
+        // Metadata keeps secret, auto_now, auto_now_add, and hooks.
+        let km = Keeper.model()
+        let pin_f = dynamic_field(km, "pin") ?? fail Error.DoesNotExist
+        let name_f = dynamic_field(km, "name") ?? fail Error.DoesNotExist
+        assert pin_f.options.secret && !name_f.options.secret
+        assert Rumor.model().hooks && !Weapon.model().hooks
+        let rm = Rumor.model()
+        let ca_f = dynamic_field(rm, "created_at") ?? fail Error.DoesNotExist
+        let ua_f = dynamic_field(rm, "updated_at") ?? fail Error.DoesNotExist
+        assert ca_f.options.auto_now_add && ua_f.options.auto_now
+
+        // Dynamic insert, update_one, select, count, date_buckets, update_many, delete.
+        let im = Incident.model()
+        let fields = dynamic_stored_fields(im)
+        let vals = [dynamic_default_val(f) for f in fields]
+        for i in 0..fields.len() {
+            if fields[i].name == "title" { vals[i] = .Text { value: "Lantern missing" } }
+            if fields[i].name == "reporter" { vals[i] = .Int { value: robin.id } }
+            if fields[i].name == "explained_at" { vals[i] = .Time { value: std.time.Timestamp { ns: TEST_TIME } } }
+        }
+        let inserted = dynamic_insert(im, vals)?
+        let id = Column.from_val<i64>(inserted[0])?
+        assert id > 0 && dynamic_row_label(im, inserted) == "Incident $id"
+        assert dynamic_row_label(km, [.Int { value: 9 }, .Text { value: "Alex" }, .Text { value: "secret" }]) == "Alex"
+        assert dynamic_count(im, [cond_icontains("title", "lantern")])? == 1
+        assert dynamic_date_buckets(im, "explained_at", .Year)? == ["1980", "2026"]
+        assert dynamic_date_buckets(im, "explained_at", .Month)? == ["1980-06", "2026-12"]
+        assert dynamic_date_buckets(im, "explained_at", .Day)? == ["1980-06-13", "2026-12-23"]
+
+        let updated = dynamic_update_one(im, id, [("screams", .Int { value: 7 })])?
+        assert updated.is_some()
+        let change = dynamic_change_of(Incident.fields().screams.add(2))
+        assert change.table == im.table && dynamic_update_many(im, [cond_eq("id", .Int { value: id })], [change])? == 1
+        let loaded = Incident.objects().filter { i => i.id.eq(id) }.get()?
+        assert loaded.screams == 9
+
+        // ManyToMany dynamic helpers.
+        let rope = Weapon.create(Weapon { name: "rope" })?
+        let link = (dynamic_field(im, "weapons") ?? fail Error.DoesNotExist).link
+        dynamic_m2m_add(link, id, [rope.id])?
+        assert dynamic_m2m_all_ids(link, id)? == [rope.id] && dynamic_m2m_visible_ids(link, Weapon.model().table, id)? == [rope.id]
+        dynamic_m2m_remove(link, id, [rope.id])?
+        assert dynamic_m2m_all_ids(link, id)?.is_empty()
+
+        assert dynamic_delete(im, [cond_eq("id", .Int { value: id })])? == 1
+    }
+}
+
 /// `text` with a few characters taken out, repeated, or swapped for others.
 fn mangled(mut t: std.Tape, text: str) -> str {
     let odd = ["é", "☠", "日", "\u{0}", " ", "+", "-", ":", ".", "T", "Z", "9", "%", "="]

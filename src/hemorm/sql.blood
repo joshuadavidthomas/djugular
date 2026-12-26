@@ -45,7 +45,11 @@ priv fn write(q: Query, dialect: Dialect, now: std.time.Timestamp) -> Statement 
 }
 
 /// Whether an update is of one saved row, which wants to know what the database made of it.
-priv fn one_row(q: Query) -> bool { q.orders.is_empty() && q.limit is .None && q.wheres.len() == 1 && q.wheres[0] is .Compare { column: "id", how: "=", .. } }
+priv fn one_row(q: Query) -> bool {
+    if !q.orders.is_empty() || q.limit.is_some() { return false }
+    for w in q.wheres { if w is .Compare { column: "id", how: "=", .. } { return true } }
+    false
+}
 
 priv fn Writer.select(mut w: Writer, q: Query) {
     // What's counted or worked out is what `limit` and `distinct` leave.
@@ -112,6 +116,25 @@ priv fn Writer.select(mut w: Writer, q: Query) {
             w.where(q)
             w.order(q)
             w.bounds(q)
+        }
+        .DateBuckets { column, level } => {
+            let bucket = q.clone()
+            bucket.wheres.push(.IsNull { column: column.clone(), yes: false })
+            w.put("SELECT DISTINCT ")
+            if w.dialect == .Postgres {
+                let fmt = match level { .Year => "YYYY", .Month => "YYYY-MM", .Day => "YYYY-MM-DD" }
+                w.put("TO_CHAR(")
+                w.column(q.table, column)
+                w.put(" AT TIME ZONE 'UTC', '$fmt')")
+            } else {
+                let len = match level { .Year => "4", .Month => "7", .Day => "10" }
+                w.put("SUBSTR(")
+                w.column(q.table, column)
+                w.put(", 1, $len)")
+            }
+            w.put(" AS \"bucket\" FROM ")
+            w.source(bucket)
+            w.put(" ORDER BY \"bucket\" ASC")
         }
     }
 }
