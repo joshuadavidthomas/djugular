@@ -1,8 +1,5 @@
 # The admin
 
-> [!WARNING]
-> morgue isn't built yet. This page describes the plan.
-
 morgue is the admin: a site for the people who run yours. It's staff only, every row has a drawer, and you go there to pull one out and look at it. It reads your models and gives staff pages to find, add, change and delete rows.
 
 Only the package is called morgue. Its options have the names they have in Django, and the site itself still says "admin".

@@ -1,0 +1,209 @@
+namespace djugular.morgue
+
+/// How the admin shows one model.
+pub struct ModelAdmin {
+    pub model: hemorm.ModelInfo
+    pub list_display: Vec<str> = []
+    pub list_display_links: Vec<str> = []
+    pub list_filter: Vec<str> = []
+    pub search_fields: Vec<str> = []
+    pub ordering: Vec<str> = []
+    pub list_editable: Vec<str> = []
+    pub list_per_page: u64 = 100
+    pub date_hierarchy: Option<str> = .None
+    pub fields: Vec<str> = []
+    pub fieldsets: Vec<(str, Vec<str>)> = []
+    pub readonly_fields: Vec<str> = []
+    pub autocomplete_fields: Vec<str> = []
+    pub prepopulated_fields: Vec<(str, str)> = []
+    pub added_by: Option<str> = .None
+    pub columns: Vec<Column> = []
+    pub inlines: Vec<Inline> = []
+    pub actions: Vec<Action> = []
+    pub links: Vec<(str, str)> = []
+    pub can_add: bool = true
+    pub can_change: bool = true
+    pub can_delete: bool = true
+    pub skip_hooks: bool = false
+}
+
+/// A computed column backed by a `templatelet.Filter`.
+pub struct Column {
+    pub name: str
+    pub filter: str
+    pub label: str = ""
+}
+
+/// Related child rows edited on their parent's change page.
+pub struct Inline {
+    pub model: hemorm.ModelInfo
+    pub key: str
+    pub fields: Vec<str> = []
+    pub readonly_fields: Vec<str> = []
+    pub extra: u64 = 3
+    pub max_num: u64 = 0
+    pub stacked: bool = false
+}
+
+/// A bulk update offered on a model's list page.
+pub struct Action {
+    priv name: str
+    priv table: str
+    priv changes: Vec<hemorm.DynamicChange>
+    priv filter: Option<hemorm.DynamicCond> = .None
+    priv filter_table: str = ""
+}
+
+/// Builds a typed admin action from one or more `hemorm.Set<M>` assignments.
+pub fn action<M: hemorm.Model>(name: str, changes: [hemorm.Set<M>]) -> Action {
+    Action {
+        name: name.clone()
+        table: hemorm.Model.table<M>()
+        changes: [hemorm.dynamic_change_of(c) for c in changes]
+    }
+}
+
+/// Narrows an action so it only updates ticked rows that also match `q`.
+pub fn Action.only<M: hemorm.Model>(move a: Action, q: hemorm.Q<M>) -> Action {
+    let (table, cond) = hemorm.dynamic_cond_of(q)
+    a.filter = .Some(cond)
+    a.filter_table = table
+    a
+}
+
+/// One action recorded by the admin: 1 = Added, 2 = Changed, 3 = Deleted.
+@derive(hemorm.Model)
+@hemorm.Model(table: "admin_logentry", ordering: "-action_time")
+pub struct LogEntry {
+    pub id: i64 = 0
+    @hemorm.Model(auto_now_add: true) pub action_time: std.time.Timestamp = std.time.Timestamp { ns: 0 }
+    @hemorm.Model(on_delete: .Cascade) pub user: hemorm.ForeignKey<djugular.auth.User>
+    @hemorm.Model(max_length: 100) pub app: str
+    @hemorm.Model(max_length: 100) pub model: str
+    @hemorm.Model(max_length: 64) pub object_id: str
+    @hemorm.Model(max_length: 200) pub object_repr: str
+    pub action_flag: i32
+    @hemorm.Model(blank: true) pub change_message: str = ""
+}
+
+pub const FLAG_ADD: i32 = 1
+pub const FLAG_CHANGE: i32 = 2
+pub const FLAG_DELETE: i32 = 3
+
+/// List this in your settings' `apps`, after `djugular.auth.app()`.
+pub fn app() -> djugular.App {
+    djugular.App {
+        name: "admin"
+        models: [LogEntry.model()]
+        migrations: djugular.morgue.migrations.all()
+        installed: true
+    }
+}
+
+/// A resolved model registration with its canonical owning app and URL slug.
+struct Entry {
+    app: str
+    slug: str
+    admin: ModelAdmin
+}
+
+/// Canonical model URL slug, matching Django (`std.text.lower(model.name)`).
+fn model_slug(m: hemorm.ModelInfo) -> str { std.text.lower(m.name) }
+
+/// Plural label shown in headings and navigation.
+fn model_plural(m: hemorm.ModelInfo) -> str {
+    if !m.plural.is_empty() { return m.plural.clone() }
+    let words = intake.choice_words(m.name)
+    if words.ends_with("s") { words } else { "${words}s" }
+}
+
+/// Singular human label for a model.
+fn model_singular(m: hemorm.ModelInfo) -> str { intake.choice_words(m.name) }
+
+/// Finds the owning `(app_name, ModelInfo)` for `table` in `Configuration.app_models()`.
+fn find_owner(app_models: [(str, Vec<hemorm.ModelInfo>)], table: str) -> Option<(str, hemorm.ModelInfo)> {
+    for pair in app_models {
+        for m in pair.1 { if m.table == table { return .Some((pair.0.clone(), m.clone())) } }
+    }
+    .None
+}
+
+/// Resolves all registered `ModelAdmin`s. When a later app registers the same `model.table`,
+/// it replaces the earlier registration while keeping the model's owning app name.
+fn registry() -> Vec<Entry> needs { djugular.Configuration } {
+    let app_models = djugular.Configuration.app_models()
+    let out: Vec<Entry> = []
+    for pair in djugular.Configuration.admins() {
+        for ma in pair.1 {
+            let owner = match find_owner(app_models, ma.model.table) {
+                .Some(o) => o.0
+                .None => pair.0.clone()
+            }
+            let entry = Entry { app: owner, slug: model_slug(ma.model), admin: ma.clone() }
+            let replaced = false
+            for i in 0..out.len() {
+                if out[i].admin.model.table == ma.model.table {
+                    out[i] = entry.clone()
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced { out.push(entry) }
+        }
+    }
+    out
+}
+
+/// Looks up one registered model by URL `(app, model)` slug.
+fn find_entry(app_name: str, slug: str) -> Option<Entry> needs { djugular.Configuration } {
+    for e in registry() { if e.app == app_name && e.slug == slug { return .Some(e.clone()) } }
+    .None
+}
+
+/// Looks up one registered model by database table name.
+fn find_entry_by_table(entries: [Entry], table: str) -> Option<Entry> {
+    for e in entries { if e.admin.model.table == table { return .Some(e.clone()) } }
+    .None
+}
+
+/// Finds a custom `Column` by name.
+fn find_column(ma: ModelAdmin, name: str) -> Option<Column> {
+    for c in ma.columns { if c.name == name { return .Some(c.clone()) } }
+    .None
+}
+
+/// Whether `table` is `auth_user` or `auth_group`, which carry built-in privilege guards.
+fn is_user_table(table: str) -> bool { table == djugular.auth.User.model().table }
+fn is_group_table(table: str) -> bool { table == djugular.auth.Group.model().table }
+
+/// Fields on `User` that only a superuser may grant or change.
+fn is_privileged_user_field(name: str) -> bool {
+    name == "is_superuser" || name == "is_staff" || name == "groups" || name == "permissions"
+}
+
+/// Records an entry in `admin_logentry` (truncating `object_repr` cleanly to 200 bytes).
+fn log_action(user_id: i64, app_name: str, slug: str, object_id: i64, repr: str, flag: i32, message: str) needs { hemorm.Db } fails { hemorm.Error } {
+    let clean = repr.clone()
+    if clean.len() > 200 {
+        let end: u64 = 197
+        while end > 0 && !clean.is_char_boundary(end) { end -= 1 }
+        clean = "${clean[0..end]}..."
+    }
+    let _ = LogEntry.create(LogEntry {
+        user: hemorm.key(user_id)
+        app: app_name.clone()
+        model: slug.clone()
+        object_id: "$object_id"
+        object_repr: clean
+        action_flag: flag
+        change_message: message.clone()
+    })?
+}
+
+/// Safe truncation of text to at most `max_len` bytes on a UTF-8 boundary.
+fn clip(text: str, max_len: u64) -> str {
+    if text.len() <= max_len { return text.clone() }
+    let end = if max_len > 3 { max_len - 3 } else { max_len }
+    while end > 0 && !text.is_char_boundary(end) { end -= 1 }
+    if max_len > 3 { "${text[0..end]}..." } else { text[0..end].clone() }
+}

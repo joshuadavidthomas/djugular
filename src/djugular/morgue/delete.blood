@@ -1,0 +1,293 @@
+namespace djugular.morgue
+
+// Transitive delete collector & confirmation views.
+// Checks all installed models for Cascade, Protect, Restrict, and SetNull references, detects cycles,
+// verifies delete permissions on cascaded models, and refuses deletion if any hidden related row
+// (visible under `everything: true` but hidden by a `hemorm.Db` layer) would be cascaded or protects it.
+
+struct DeletePlan {
+    summary: Vec<str>
+    blocked: Vec<str>
+    /// All target rows to delete, with their labels for history logging.
+    targets: Vec<(i64, str)>
+}
+
+@derive(templatelet.Context)
+struct DeleteOneCtx {
+    admin_root: str
+    title: str
+    app_url: str
+    app_label: str
+    list_url: str
+    model_plural: str
+    model_singular: str
+    object_url: str
+    object_repr: str
+    summary: Vec<str>
+    blocked_reasons: Vec<str>
+}
+
+@derive(templatelet.Context)
+struct DeleteSelectedCtx {
+    admin_root: str
+    title: str
+    app_url: str
+    app_label: str
+    list_url: str
+    model_plural: str
+    selected_ids: Vec<i64>
+    summary: Vec<str>
+    blocked_reasons: Vec<str>
+}
+
+/// Inspects the transitive dependency graph starting from `(root_app, root_model, target_ids)`.
+fn collect_delete(u: djugular.auth.User, root_entry: Entry, ids: [i64]) -> DeletePlan needs { djugular.Web } fails { hemorm.Error } {
+    let m = root_entry.admin.model
+    let app_models = djugular.Configuration.app_models()
+    let entries = registry()
+    let summary: Vec<str> = []
+    let blocked: Vec<str> = []
+    let targets: Vec<(i64, str)> = []
+
+    // Load visible root rows.
+    let root_rows = if ids.is_empty() { [] } else {
+        hemorm.dynamic_select(m, .{ wheres: [hemorm.cond_in("id", [.Int { value: id } for id in ids])] })?
+    }
+    let root_ids: Vec<i64> = []
+    for r in root_rows {
+        let id = hemorm.Column.from_val<i64>(r[0])?
+        let repr = hemorm.dynamic_row_label(m, r)
+        if is_user_table(m.table) && !u.is_superuser && is_row_superuser(m, r)? {
+            blocked.push("Only a superuser can delete superuser account \"$repr\".")
+        }
+        targets.push((id, repr.clone()))
+        root_ids.push(id)
+        summary.push("${model_singular(m)}: $repr")
+    }
+    if root_ids.is_empty() { return DeletePlan { summary, blocked, targets } }
+
+    // BFS over `(table, ids)` for transitive Cascade / Protect / Restrict checks.
+    // Track visited `(table, id)` pairs to avoid infinite loops on self-referential or cyclic FKs.
+    let visited: Vec<str> = ["${m.table}:$id" for id in root_ids]
+    let queue: Vec<(str, Vec<i64>)> = [(m.table.clone(), root_ids)]
+    let missing_perms: Vec<str> = []
+    let hidden_blocked = false
+
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let (cur_table, cur_ids) = queue[qi].clone()
+        qi += 1
+        if cur_ids.is_empty() { continue }
+        let cur_vals: Vec<hemorm.Val> = [.Int { value: id } for id in cur_ids]
+
+        for pair in app_models {
+            let child_app = pair.0
+            for cm in pair.1 {
+                for f in cm.fields {
+                    if f.kind != .ForeignKey || f.to != cur_table { continue }
+                    match f.options.on_delete {
+                        .Protect | .Restrict => {
+                            let vis_rows = hemorm.dynamic_select(cm, .{ wheres: [hemorm.cond_in(f.column, cur_vals.clone())], limit: .Some(5) })?
+                            let all_count = hemorm.dynamic_physical_count_in(cm.table, f.column, cur_ids)?
+                            if !vis_rows.is_empty() {
+                                let names = [hemorm.dynamic_row_label(cm, r) for r in vis_rows]
+                                blocked.push("Protected by ${model_plural(cm)}: ${std.text.join(names, ", ")}${if all_count > vis_rows.len() { " (and more)" } else { "" }}.")
+                            } else if all_count > 0 {
+                                hidden_blocked = true
+                            }
+                        }
+                        .Cascade => {
+                            // Compare physical DB count vs rows visible through active layers so ON DELETE CASCADE never silently deletes hidden rows.
+                            let vis_rows = hemorm.dynamic_select(cm, .{ wheres: [hemorm.cond_in(f.column, cur_vals.clone())] })?
+                            let all_count = hemorm.dynamic_physical_count_in(cm.table, f.column, cur_ids)?
+                            if all_count > vis_rows.len() {
+                                hidden_blocked = true
+                            }
+                            if vis_rows.is_empty() { continue }
+                            // Skip permission check on admin's own LogEntry or internal Session?
+                            // LogEntry cascades on User deletion; require delete permission on all user-facing models.
+                            let cslug = model_slug(cm)
+                            if cm.table != LogEntry.model().table && cm.table != djugular.auth.Session.model().table {
+                                let allowed = djugular.auth.user_has_perm(u, "$child_app.delete_$cslug")?
+                                if !allowed {
+                                    let p = "$child_app.$cslug"
+                                    if !missing_perms.contains(p) {
+                                        missing_perms.push(p)
+                                        blocked.push("You don't have permission to delete related ${model_plural(cm)}.")
+                                    }
+                                }
+                                if is_group_table(cm.table) && !u.is_superuser {
+                                    blocked.push("Only a superuser can delete related Groups.")
+                                }
+                                if find_entry_by_table(entries, cm.table) is .Some(ce) && !ce.admin.can_delete {
+                                    blocked.push("Deleting related ${model_plural(cm)} is disabled.")
+                                }
+                            }
+                            let next_ids: Vec<i64> = []
+                            for r in vis_rows {
+                                let cid = hemorm.Column.from_val<i64>(r[0])?
+                                let key = "${cm.table}:$cid"
+                                if visited.contains(key) { continue }
+                                visited.push(key)
+                                next_ids.push(cid)
+                                if is_user_table(cm.table) && !u.is_superuser && is_row_superuser(cm, r)? {
+                                    blocked.push("Only a superuser can delete related superuser accounts.")
+                                }
+                                if cm.table != LogEntry.model().table && cm.table != djugular.auth.Session.model().table {
+                                    summary.push("${model_singular(cm)}: ${hemorm.dynamic_row_label(cm, r)}")
+                                }
+                            }
+                            if !next_ids.is_empty() { queue.push((cm.table.clone(), next_ids)) }
+                        }
+                        .SetNull | .DoNothing => ()
+                    }
+                }
+            }
+        }
+    }
+
+    if hidden_blocked {
+        blocked.push("This deletion would affect related rows you don't have access to, so it was refused.")
+    }
+    DeletePlan { summary, blocked, targets }
+}
+
+fn is_row_superuser(m: hemorm.ModelInfo, row: [hemorm.Val]) -> bool fails { hemorm.Error } {
+    let fields = hemorm.dynamic_stored_fields(m)
+    for i in 0..fields.len() {
+        if i < row.len() && fields[i].name == "is_superuser" {
+            return hemorm.Column.from_val<bool>(row[i])?
+        }
+    }
+    false
+}
+
+priv fn delete_one_get(app_name: str, slug: str, id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let u = require_staff()?
+    let e = find_entry(app_name, slug) ?? fail djugular.Error.NotFound
+    if !can_delete_entry(u, e)? { fail djugular.Error.PermissionDenied }
+    let plan = collect_delete(u, e, [id])?
+    if plan.targets.is_empty() { fail djugular.Error.NotFound }
+    let repr = plan.targets[0].1.clone()
+    let root = admin_root()
+    let list_url = "$root/${e.app}/${e.slug}/"
+    djugular.render_first(model_templates(e.app, e.slug, "delete_confirmation.html"), DeleteOneCtx {
+        admin_root: root
+        title: "Delete $repr"
+        app_url: "$root/${e.app}/"
+        app_label: intake.label_words(e.app)
+        list_url: list_url.clone()
+        model_plural: model_plural(e.admin.model)
+        model_singular: model_singular(e.admin.model)
+        object_url: "${list_url}$id/change/"
+        object_repr: repr
+        summary: plan.summary
+        blocked_reasons: plan.blocked
+    })?
+}
+
+priv fn delete_one_post(app_name: str, slug: str, id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let u = require_staff()?
+    let e = find_entry(app_name, slug) ?? fail djugular.Error.NotFound
+    if !can_delete_entry(u, e)? { fail djugular.Error.PermissionDenied }
+    let root = admin_root()
+    let list_url = "$root/${e.app}/${e.slug}/"
+    let blocked: Vec<str> = []
+    let summary: Vec<str> = []
+    let repr = ""
+    let missing = false
+    let deleted = false
+    hemorm.atomic(|| {
+        let plan = collect_delete(u, e, [id])?
+        if plan.targets.is_empty() { missing = true; return }
+        repr = plan.targets[0].1.clone()
+        if !plan.blocked.is_empty() {
+            blocked = plan.blocked
+            summary = plan.summary
+            return
+        }
+        let n = hemorm.dynamic_delete(e.admin.model, [hemorm.cond_eq("id", .Int { value: id })])?
+        if n == 0 { missing = true; return }
+        log_action(u.id, e.app, e.slug, id, repr, FLAG_DELETE, "Deleted.")?
+        deleted = true
+    })?
+    if missing { fail djugular.Error.NotFound }
+    if !deleted {
+        return djugular.render_first(model_templates(e.app, e.slug, "delete_confirmation.html"), DeleteOneCtx {
+            admin_root: root
+            title: "Delete $repr"
+            app_url: "$root/${e.app}/"
+            app_label: intake.label_words(e.app)
+            list_url: list_url.clone()
+            model_plural: model_plural(e.admin.model)
+            model_singular: model_singular(e.admin.model)
+            object_url: "${list_url}$id/change/"
+            object_repr: repr
+            summary
+            blocked_reasons: blocked
+        })?
+    }
+    djugular.messages.success("Deleted ${model_singular(e.admin.model)} \"$repr\".")?
+    djugular.redirect(list_url)
+}
+
+/// Renders or executes the built-in `Delete selected` action from the changelist POST.
+fn handle_delete_selected(u: djugular.auth.User, e: Entry, ids: [i64], confirmed: bool) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    if !can_delete_entry(u, e)? { fail djugular.Error.PermissionDenied }
+    let root = admin_root()
+    let list_url = "$root/${e.app}/${e.slug}/"
+    if ids.is_empty() {
+        djugular.messages.warning("Items must be selected in order to perform actions on them.")?
+        return djugular.redirect(list_url)
+    }
+    if !confirmed {
+        let plan = collect_delete(u, e, ids)?
+        let kept_ids = [t.0 for t in plan.targets]
+        if kept_ids.is_empty() {
+            djugular.messages.warning("No matching items were found to delete.")?
+            return djugular.redirect(list_url)
+        }
+        return djugular.render_first(model_templates(e.app, e.slug, "delete_selected_confirmation.html"), DeleteSelectedCtx {
+            admin_root: root
+            title: "Are you sure?"
+            app_url: "$root/${e.app}/"
+            app_label: intake.label_words(e.app)
+            list_url
+            model_plural: model_plural(e.admin.model)
+            selected_ids: kept_ids
+            summary: plan.summary
+            blocked_reasons: plan.blocked
+        })?
+    }
+    let blocked: Vec<str> = []
+    let summary: Vec<str> = []
+    let kept_ids: Vec<i64> = []
+    let deleted: u64 = 0
+    hemorm.atomic(|| {
+        let plan = collect_delete(u, e, ids)?
+        kept_ids = [t.0 for t in plan.targets]
+        if !plan.blocked.is_empty() {
+            blocked = plan.blocked
+            summary = plan.summary
+            return
+        }
+        if kept_ids.is_empty() { return }
+        deleted = hemorm.dynamic_delete(e.admin.model, [hemorm.cond_in("id", [.Int { value: id } for id in kept_ids])])?
+        for t in plan.targets { log_action(u.id, e.app, e.slug, t.0, t.1, FLAG_DELETE, "Deleted.")? }
+    })?
+    if !blocked.is_empty() {
+        return djugular.render_first(model_templates(e.app, e.slug, "delete_selected_confirmation.html"), DeleteSelectedCtx {
+            admin_root: root
+            title: "Are you sure?"
+            app_url: "$root/${e.app}/"
+            app_label: intake.label_words(e.app)
+            list_url
+            model_plural: model_plural(e.admin.model)
+            selected_ids: kept_ids
+            summary
+            blocked_reasons: blocked
+        })?
+    }
+    djugular.messages.success("Successfully deleted $deleted ${if deleted == 1 { model_singular(e.admin.model) } else { model_plural(e.admin.model) }}.")?
+    djugular.redirect(list_url)
+}

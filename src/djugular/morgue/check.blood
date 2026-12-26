@@ -1,0 +1,364 @@
+namespace djugular.morgue
+
+/// Validates every registered `ModelAdmin` at startup. Called by `runserver`, and callable in tests.
+pub fn check() needs { djugular.Configuration, templatelet.Templates } fails { djugular.Error } {
+    let app_models = djugular.Configuration.app_models()
+    let raw_admins = djugular.Configuration.admins()
+    let has_admin_routes = admin_mount_prefix().is_some()
+    let has_log_table = find_owner(app_models, LogEntry.model().table).is_some()
+    let problems: Vec<str> = []
+
+    if has_admin_routes && !has_log_table {
+        problems.push("`djugular.morgue.Admin` is mounted, but `djugular.morgue.app()` isn't in your settings' `apps`.")
+    }
+    if has_admin_routes && find_owner(app_models, djugular.auth.User.model().table) is .None {
+        problems.push("`djugular.morgue.Admin` is mounted, but `djugular.auth.app()` isn't in your settings' `apps`.")
+    }
+
+    // Reject duplicate registrations inside the same app.
+    for pair in raw_admins {
+        let seen: Vec<str> = []
+        for ma in pair.1 {
+            if seen.contains(ma.model.table) {
+                problems.push("App `${pair.0}` registers `${ma.model.name}` in `admin` more than once.")
+            } else {
+                seen.push(ma.model.table.clone())
+            }
+        }
+    }
+
+    let entries = registry()
+    let user_table = djugular.auth.User.model().table
+    for e in entries {
+        let ma = e.admin
+        let m = ma.model
+        let tag = "${e.app}.${m.name}"
+
+        if find_owner(app_models, m.table) is .None {
+            problems.push("$tag: model isn't listed in any app's `models`.")
+            continue
+        }
+
+        // Reject `hooks: true` on writable ModelAdmins without explicit opt-in.
+        if m.hooks && (ma.can_add || ma.can_change) && !ma.skip_hooks {
+            problems.push("$tag: model has `hooks: true`, and `before_save` doesn't run from the admin. Set `skip_hooks: true` (or `can_add: false, can_change: false`) to acknowledge this.")
+        }
+
+        // Reject secret or relation fields as display.
+        if !m.display.is_empty() {
+            if hemorm.dynamic_field(m, m.display) is .Some(df) {
+                if df.options.secret { problems.push("$tag: `display` can't name secret field `${df.name}`.") }
+                if df.kind == .ForeignKey || df.kind == .ManyToMany { problems.push("$tag: `display` can't name relation `${df.name}`.") }
+            }
+        }
+
+        // Custom columns: filter must exist and name must not clash with a model field.
+        let col_names: Vec<str> = []
+        for c in ma.columns {
+            if c.name.is_empty() { problems.push("$tag: a custom column needs a `name`."); continue }
+            if col_names.contains(c.name) { problems.push("$tag: duplicate custom column `${c.name}`.") }
+            col_names.push(c.name.clone())
+            if hemorm.dynamic_field(m, c.name).is_some() {
+                problems.push("$tag: custom column `${c.name}` has the same name as a model field.")
+            }
+            if !templatelet.Templates.has(.Filter, c.filter) {
+                problems.push("$tag: custom column `${c.name}` names filter `${c.filter}`, which isn't provided on `templatelet.Templates`.")
+            }
+        }
+
+        // list_display
+        let display_resolved: Vec<str> = []
+        for item in ma.list_display {
+            if find_column(ma, item).is_some() {
+                display_resolved.push(item.clone())
+                continue
+            }
+            match hemorm.dynamic_field(m, item) {
+                .Some(f) => {
+                    if f.options.secret { problems.push("$tag: `list_display` can't include secret field `${f.name}`.") }
+                    if f.kind == .ManyToMany { problems.push("$tag: `list_display` can't include ManyToMany field `${f.name}`.") }
+                    display_resolved.push(f.name.clone())
+                }
+                .None => problems.push("$tag: `list_display` names `$item`, which isn't a field or custom column.")
+            }
+        }
+
+        // list_display_links
+        let links_resolved: Vec<str> = []
+        if ma.list_display_links.is_empty() {
+            if !display_resolved.is_empty() { links_resolved.push(display_resolved[0].clone()) }
+        } else {
+            for item in ma.list_display_links {
+                let canon = canonical_name(m, ma, item)
+                if !display_resolved.contains(canon) {
+                    problems.push("$tag: `list_display_links` names `$item`, which isn't in `list_display`.")
+                } else {
+                    links_resolved.push(canon)
+                }
+            }
+        }
+
+        // list_filter
+        for item in ma.list_filter {
+            match hemorm.dynamic_field(m, item) {
+                .Some(f) => { if f.options.secret { problems.push("$tag: `list_filter` can't include secret field `${f.name}`.") } }
+                .None => problems.push("$tag: `list_filter` names `$item`, which isn't a field.")
+            }
+        }
+
+        // search_fields (only Str / Choice, including fk__field)
+        for item in ma.search_fields {
+            if item.contains("__") {
+                let parts = item.split("__")
+                if parts.len() != 2 {
+                    problems.push("$tag: `search_fields` lookup `$item` only supports one foreign key hop (`fk__field`).")
+                } else {
+                    match hemorm.dynamic_field(m, parts[0]) {
+                        .Some(fk) if fk.kind == .ForeignKey => {
+                            match find_owner(app_models, fk.to) {
+                                .Some(target) => match hemorm.dynamic_field(target.1, parts[1]) {
+                                    .Some(tf) => {
+                                        if tf.options.secret { problems.push("$tag: `search_fields` can't search secret field `$item`.") }
+                                        if tf.kind != .Str && tf.kind != .Choice { problems.push("$tag: `search_fields` `$item` must be a text or choice field.") }
+                                    }
+                                    .None => problems.push("$tag: `search_fields` names `$item`, and `${target.1.name}` has no field `${parts[1]}`.")
+                                }
+                                .None => problems.push("$tag: `search_fields` `$item` points at unknown table `${fk.to}`.")
+                            }
+                        }
+                        _ => problems.push("$tag: `search_fields` `$item` starts with `${parts[0]}`, which isn't a ForeignKey.")
+                    }
+                }
+            } else {
+                match hemorm.dynamic_field(m, item) {
+                    .Some(f) => {
+                        if f.options.secret { problems.push("$tag: `search_fields` can't include secret field `${f.name}`.") }
+                        if f.kind != .Str && f.kind != .Choice { problems.push("$tag: `search_fields` `${f.name}` must be a text or choice field.") }
+                    }
+                    .None => problems.push("$tag: `search_fields` names `$item`, which isn't a field.")
+                }
+            }
+        }
+
+        // ordering
+        for item in ma.ordering {
+            let bare = item.strip_prefix("-") ?? item.clone()
+            match hemorm.dynamic_field(m, bare) {
+                .Some(f) => {
+                    if f.options.secret { problems.push("$tag: `ordering` can't use secret field `${f.name}`.") }
+                    if f.kind == .ManyToMany { problems.push("$tag: `ordering` can't use ManyToMany field `${f.name}`.") }
+                }
+                .None => problems.push("$tag: `ordering` names `$item`, which isn't a field.")
+            }
+        }
+
+        // date_hierarchy
+        if ma.date_hierarchy is .Some(dh) {
+            match hemorm.dynamic_field(m, dh) {
+                .Some(f) => {
+                    if f.options.secret { problems.push("$tag: `date_hierarchy` can't use secret field `${f.name}`.") }
+                    if f.kind != .Timestamp { problems.push("$tag: `date_hierarchy` `${f.name}` must be a Timestamp field.") }
+                }
+                .None => problems.push("$tag: `date_hierarchy` names `$dh`, which isn't a field.")
+            }
+        }
+
+        // added_by
+        let added_by_name = ""
+        if ma.added_by is .Some(ab) {
+            match hemorm.dynamic_field(m, ab) {
+                .Some(f) => {
+                    if f.kind != .ForeignKey || f.to != user_table {
+                        problems.push("$tag: `added_by` `${f.name}` must be a `ForeignKey<djugular.auth.User>`.")
+                    }
+                    added_by_name = f.name.clone()
+                }
+                .None => problems.push("$tag: `added_by` names `$ab`, which isn't a field.")
+            }
+        }
+
+        // readonly_fields
+        let readonly_resolved: Vec<str> = []
+        for item in ma.readonly_fields {
+            if find_column(ma, item).is_some() {
+                readonly_resolved.push(item.clone())
+                continue
+            }
+            match hemorm.dynamic_field(m, item) {
+                .Some(f) => {
+                    if f.options.secret { problems.push("$tag: `readonly_fields` can't include secret field `${f.name}`.") }
+                    readonly_resolved.push(f.name.clone())
+                }
+                .None => problems.push("$tag: `readonly_fields` names `$item`, which isn't a field or custom column.")
+            }
+        }
+
+        // fields & fieldsets
+        if !ma.fields.is_empty() && !ma.fieldsets.is_empty() {
+            problems.push("$tag: set either `fields` or `fieldsets`, not both.")
+        }
+        let form_fields: Vec<str> = []
+        let explicit_fields = !ma.fields.is_empty() || !ma.fieldsets.is_empty()
+        if !ma.fields.is_empty() {
+            for item in ma.fields { check_form_item(tag, m, ma, item, mut form_fields, mut problems) }
+        } else if !ma.fieldsets.is_empty() {
+            for fs in ma.fieldsets {
+                for item in fs.1 { check_form_item(tag, m, ma, item, mut form_fields, mut problems) }
+            }
+        } else {
+            for f in m.fields {
+                if f.name == "id" || f.options.secret { continue }
+                if f.options.editable || readonly_resolved.contains(f.name) { form_fields.push(f.name.clone()) }
+            }
+        }
+
+        // Check required fields on Add forms when fields/fieldsets are explicit.
+        if ma.can_add && explicit_fields {
+            for f in m.fields {
+                if !is_required_on_add(m, f, added_by_name) { continue }
+                if !form_fields.contains(f.name) {
+                    problems.push("$tag: `fields`/`fieldsets` omits required field `${f.name}`, so adding a row would fail.")
+                } else if readonly_resolved.contains(f.name) {
+                    problems.push("$tag: required field `${f.name}` is in `readonly_fields`, so adding a row would fail.")
+                }
+            }
+        }
+
+        // list_editable
+        if !ma.list_editable.is_empty() && !ma.can_change {
+            problems.push("$tag: `list_editable` can't be used when `can_change` is `false`.")
+        }
+        for item in ma.list_editable {
+            match hemorm.dynamic_field(m, item) {
+                .Some(f) => {
+                    if !display_resolved.contains(f.name) { problems.push("$tag: `list_editable` `${f.name}` must also be in `list_display`.") }
+                    if links_resolved.contains(f.name) { problems.push("$tag: `list_editable` `${f.name}` can't also be in `list_display_links`.") }
+                    if f.name == "id" || f.options.secret || !f.options.editable || f.kind == .ManyToMany || readonly_resolved.contains(f.name) || f.name == added_by_name {
+                        problems.push("$tag: `list_editable` `${f.name}` isn't editable.")
+                    }
+                }
+                .None => problems.push("$tag: `list_editable` names `$item`, which isn't a field.")
+            }
+        }
+
+        // autocomplete_fields
+        for item in ma.autocomplete_fields {
+            match hemorm.dynamic_field(m, item) {
+                .Some(f) => {
+                    if f.kind != .ForeignKey && f.kind != .ManyToMany {
+                        problems.push("$tag: `autocomplete_fields` `${f.name}` must be a ForeignKey or ManyToMany.")
+                    } else {
+                        match find_entry_by_table(entries, f.to) {
+                            .Some(target) => if target.admin.search_fields.is_empty() {
+                                problems.push("$tag: `autocomplete_fields` `${f.name}` points at `${target.admin.model.name}`, which has no `search_fields`.")
+                            }
+                            .None => problems.push("$tag: `autocomplete_fields` `${f.name}` points at table `${f.to}`, which isn't registered in the admin.")
+                        }
+                    }
+                }
+                .None => problems.push("$tag: `autocomplete_fields` names `$item`, which isn't a field.")
+            }
+        }
+
+        // prepopulated_fields
+        for pair in ma.prepopulated_fields {
+            match hemorm.dynamic_field(m, pair.0) {
+                .Some(dst) => {
+                    if dst.kind != .Str || !dst.options.editable || dst.options.secret || readonly_resolved.contains(dst.name) {
+                        problems.push("$tag: `prepopulated_fields` target `${dst.name}` must be an editable text field.")
+                    }
+                }
+                .None => problems.push("$tag: `prepopulated_fields` target `${pair.0}` isn't a field.")
+            }
+            match hemorm.dynamic_field(m, pair.1) {
+                .Some(src) => {
+                    if src.options.secret { problems.push("$tag: `prepopulated_fields` source `${src.name}` can't be a secret field.") }
+                }
+                .None => problems.push("$tag: `prepopulated_fields` source `${pair.1}` isn't a field.")
+            }
+        }
+
+        // actions
+        for a in ma.actions {
+            if a.table != m.table {
+                problems.push("$tag: action `${a.name}` is for table `${a.table}`, not `${m.table}`.")
+            }
+            if !a.filter_table.is_empty() && a.filter_table != m.table {
+                problems.push("$tag: action `${a.name}` has `.only(..)` for table `${a.filter_table}`, not `${m.table}`.")
+            }
+            for ch in a.changes {
+                match hemorm.dynamic_field(m, ch.column) {
+                    .Some(f) => {
+                        if f.name == "id" || f.options.secret {
+                            problems.push("$tag: action `${a.name}` can't write `${f.name}`.")
+                        }
+                    }
+                    .None => problems.push("$tag: action `${a.name}` writes unknown column `${ch.column}`.")
+                }
+            }
+        }
+
+        // inlines
+        for inl in ma.inlines {
+            let im = inl.model
+            if find_owner(app_models, im.table) is .None {
+                problems.push("$tag: inline `${im.name}` isn't listed in any app's `models`.")
+                continue
+            }
+            if im.hooks && !ma.skip_hooks {
+                problems.push("$tag: inline `${im.name}` has `hooks: true`. Set `skip_hooks: true` on `$tag` to acknowledge that `before_save` doesn't run from the admin.")
+            }
+            match hemorm.dynamic_field(im, inl.key) {
+                .Some(kf) => {
+                    if kf.kind != .ForeignKey || kf.to != m.table {
+                        problems.push("$tag: inline `${im.name}` key `${kf.name}` must be a ForeignKey to `${m.name}`.")
+                    }
+                }
+                .None => problems.push("$tag: inline `${im.name}` key `${inl.key}` isn't a field on `${im.name}`.")
+            }
+            for item in inl.fields {
+                match hemorm.dynamic_field(im, item) {
+                    .Some(f) => if f.options.secret { problems.push("$tag: inline `${im.name}` can't include secret field `${f.name}`.") }
+                    .None => problems.push("$tag: inline `${im.name}` names unknown field `$item`.")
+                }
+            }
+            for item in inl.readonly_fields {
+                match hemorm.dynamic_field(im, item) {
+                    .Some(f) => if f.options.secret { problems.push("$tag: inline `${im.name}` `readonly_fields` can't include secret field `${f.name}`.") }
+                    .None => problems.push("$tag: inline `${im.name}` `readonly_fields` names unknown field `$item`.")
+                }
+            }
+        }
+    }
+
+    if !problems.is_empty() {
+        fail djugular.Error.Broken { message: "Admin configuration has ${problems.len()} problem${if problems.len() == 1 { "" } else { "s" }}:\n- ${std.text.join(problems, "\n- ")}" }
+    }
+}
+
+priv fn canonical_name(m: hemorm.ModelInfo, ma: ModelAdmin, item: str) -> str {
+    if find_column(ma, item).is_some() { return item.clone() }
+    match hemorm.dynamic_field(m, item) { .Some(f) => f.name.clone(), .None => item.clone() }
+}
+
+priv fn check_form_item(tag: str, m: hemorm.ModelInfo, ma: ModelAdmin, item: str, mut out: Vec<str>, mut problems: Vec<str>) {
+    if find_column(ma, item).is_some() {
+        out.push(item.clone())
+        return
+    }
+    match hemorm.dynamic_field(m, item) {
+        .Some(f) => {
+            if f.options.secret { problems.push("$tag: form can't include secret field `${f.name}`.") }
+            if f.name == "id" { problems.push("$tag: `id` can't be in `fields` or `fieldsets`.") }
+            out.push(f.name.clone())
+        }
+        .None => problems.push("$tag: `fields`/`fieldsets` names `$item`, which isn't a field or custom column.")
+    }
+}
+
+priv fn is_required_on_add(m: hemorm.ModelInfo, f: hemorm.FieldInfo, added_by_name: str) -> bool {
+    if f.name == "id" || f.name == added_by_name || f.kind == .ManyToMany || f.kind == .Bool { return false }
+    if f.optional || f.options.blank || f.options.auto_now || f.options.auto_now_add || f.default.is_some() { return false }
+    if is_user_table(m.table) && f.name == "password" { return false }
+    true
+}

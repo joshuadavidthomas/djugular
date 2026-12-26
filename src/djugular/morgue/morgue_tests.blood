@@ -1,0 +1,643 @@
+namespace djugular.morgue
+
+// End-to-end tests for morgue (the admin) covering startup checks, auth/mount prefix,
+// lists/search/filters/date_hierarchy/custom columns, forms/inlines/list_editable/autocomplete,
+// typed actions, built-in User/Group/Waiting admins & privilege guards, row-level rules,
+// cascade/protect deletion, template overrides, and PostgreSQL.
+
+@derive(Eq, Show, hemorm.Choices)
+enum Finding { Unexplained, Explained }
+
+@derive(hemorm.Model)
+@hemorm.Model(display: "name", ordering: "name")
+struct Tool {
+    id: i64 = 0
+    @hemorm.Model(max_length: 100, unique: true) name: str
+    @hemorm.Model(secret: true) serial: str = "S-00"
+}
+
+@derive(hemorm.Model)
+@hemorm.Model(display: "title", ordering: "-id")
+struct CaseFile {
+    id: i64 = 0
+    @hemorm.Model(max_length: 200) title: str
+    @hemorm.Model(kind: .Slug, blank: true) slug: str = ""
+    notes: str = ""
+    status: Finding = .Unexplained
+    screams: i64 = 0
+    explained_at: Option<std.time.Timestamp> = .None
+    @hemorm.Model(on_delete: .Cascade) reporter: hemorm.ForeignKey<djugular.auth.User>
+    tools: hemorm.ManyToMany<Tool> = hemorm.many()
+}
+
+@derive(hemorm.Model)
+@hemorm.Model(display: "name")
+struct Clue {
+    id: i64 = 0
+    @hemorm.Model(max_length: 100) name: str
+    statement: str = ""
+    @hemorm.Model(on_delete: .Cascade) case_file: hemorm.ForeignKey<CaseFile>
+}
+
+@derive(hemorm.Model)
+@hemorm.Model(display: "tag")
+struct Seal {
+    id: i64 = 0
+    @hemorm.Model(max_length: 50) tag: str
+    @hemorm.Model(on_delete: .Protect) case_file: hemorm.ForeignKey<CaseFile>
+}
+
+@derive(hemorm.Model)
+@hemorm.Model(hooks: true)
+struct Hooked { id: i64 = 0, name: str }
+impl hemorm.Hooks for Hooked { fn before_save(mut row: Self) fails { hemorm.Error } { row.name = row.name.trim() } }
+
+@derive(templatelet.Filter)
+fn note_words(row: templatelet.Value, _args: templatelet.Args) -> templatelet.Value {
+    // Also proves secret fields aren't exposed in `row`.
+    if !(row.get("serial") is .Undefined { .. }) { return templatelet.text("LEAK") }
+    let t = row.get("notes").to_text().trim()
+    .Int { value: if t.is_empty() { 0 } else { t.split(" ").len().to_i64() } }
+}
+
+fn case_admin() -> ModelAdmin {
+    let c = CaseFile.fields()
+    let k = Clue.fields()
+    ModelAdmin {
+        model: CaseFile.model()
+        list_display: [c.title.name(), c.reporter.name(), c.status.name(), c.screams.name(), "words"]
+        list_filter: [c.status.name(), c.reporter.name(), c.explained_at.name(), c.tools.name()]
+        search_fields: [c.title.name(), c.notes.name(), "reporter__username"]
+        list_editable: [c.screams.name()]
+        list_per_page: 2
+        date_hierarchy: .Some(c.explained_at.name())
+        readonly_fields: ["words"]
+        autocomplete_fields: [c.reporter.name(), c.tools.name()]
+        prepopulated_fields: [(c.slug.name(), c.title.name())]
+        added_by: .Some(c.reporter.name())
+        columns: [.{ name: "words", filter: "note_words", label: "Word count" }]
+        inlines: [.{ model: Clue.model(), key: k.case_file.name(), fields: [k.name.name(), k.statement.name()], extra: 1, max_num: 3 }]
+        actions: [action("Blame raccoons", [c.status.set(.Explained)]).only(c.status.eq(.Unexplained))]
+        links: [("Camp notice", "/notice/"), ("Print case", "/cases/{id}/print/")]
+    }
+}
+
+fn test_app() -> djugular.App {
+    let t = Tool.fields()
+    let k = Clue.fields()
+    djugular.App {
+        name: "morguetest"
+        models: [Tool.model(), CaseFile.model(), Clue.model(), Seal.model()]
+        admin: [
+            .{ model: Tool.model(), list_display: [t.name.name()], search_fields: [t.name.name()] }
+            case_admin()
+            .{ model: Clue.model(), list_display: [k.name.name(), k.case_file.name()] }
+            .{ model: Seal.model() }
+        ]
+    }
+}
+
+// Mount at a non-default path `/office` with a non-default mount method name `staff_desk`.
+@derive(djugular.Views)
+service OfficeSite {
+    @http.mount(path: "/office")
+    fn staff_desk(mut r: http.At<Admin.Routes>) -> http.Response
+}
+
+layer OfficeUrls: OfficeSite needs { djugular.Web } {
+    fn staff_desk(mut r: http.At<Admin.Routes>) -> http.Response {
+        provide { AdminViews } { Admin.handle(mut r) }
+    }
+}
+
+@derive(djugular.Serve)
+fn office_visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    provide { OfficeUrls, OfficeSite.App } { http.App.handle(mut req) }
+}
+
+// Scoped site with a row-level hemorm.Db layer (OwnCases + OwnTools).
+layer OwnCases(): hemorm.Db needs { hemorm.Db, djugular.Request, djugular.Configuration } {
+    fn run(query: hemorm.Query) -> hemorm.Answer fails { hemorm.Error } {
+        if query.is_for(djugular.auth.Session.model()) || query.is_for(djugular.auth.User.model()) { return hemorm.Db.run(query)? }
+        let user = djugular.auth.user()? ?? fail hemorm.Error.Refused { message: "Log in first." }
+        if user.is_superuser { return hemorm.Db.run(query)? }
+        for rep in query.written(CaseFile.fields().reporter)? {
+            if rep != user.key() { fail hemorm.Error.Refused { message: "Not yours." } }
+        }
+        let q = query.clone()
+        q.only(CaseFile.fields().reporter.eq(user.key()))
+        q.only(Tool.fields().name.eq("hidden-axe").not())
+        q.only(Clue.fields().name.eq("secret-clue").not())
+        hemorm.Db.run(q)?
+    }
+}
+
+layer ScopedUrls: OfficeSite needs { djugular.Web } {
+    fn staff_desk(mut r: http.At<Admin.Routes>) -> http.Response {
+        provide { OwnCases(), AdminViews } { Admin.handle(mut r) }
+    }
+}
+
+@derive(djugular.Serve)
+fn scoped_visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    provide { ScopedUrls, OfficeSite.App } { http.App.handle(mut req) }
+}
+
+fn office_settings(extra_apps: Vec<djugular.App> = []) -> djugular.Settings {
+    let apps: Vec<djugular.App> = [djugular.auth.app(), djugular.mail.app(), app(), test_app()]
+    for a in extra_apps { apps.push(a.clone()) }
+    djugular.Settings { apps, urls: OfficeSite.urls(), secret_key: "secret-key-for-morgue-tests", allowed_hosts: ["localhost"], debug: false }
+}
+
+fn body_of(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes().to_vec()) }
+
+fn make_staff(username: str, password: str, su: bool) -> djugular.auth.User needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let u = djugular.auth.create_user(username, "$username@example.com", password)?
+    u.is_staff = true
+    u.is_superuser = su
+    u.save()?
+    u
+}
+
+fn grant(mut u: djugular.auth.User, app_name: str, codename: str) needs { hemorm.Db } fails { hemorm.Error } {
+    let p = djugular.auth.Permission.objects().filter { x => x.app.eq(app_name).and(x.codename.eq(codename)) }.get()?
+    u.permissions.add(p)?
+}
+
+fn check_fails(move settings: djugular.Settings, needle: str) needs { djugular.Host } {
+    provide { djugular.Config(move settings), templatelet.Memory([]), note_words.Filter } {
+        let err = try { check()?; "" } catch { djugular.Error.Broken { message } => message, _ => "other" }
+        assert err.contains(needle)
+    }
+}
+
+// ── 1. Startup checks ───────────────────────────────────────────────────────
+
+test "morgue.check validates ModelAdmin configs" {
+    provide { djugular.Host } {
+        // Valid configuration passes.
+        provide { djugular.Config(office_settings()), templatelet.Memory([]), note_words.Filter } { check()? }
+
+        // Missing djugular.morgue.app() fails.
+        check_fails(djugular.Settings { apps: [djugular.auth.app(), test_app()], urls: OfficeSite.urls(), secret_key: "k" }, "djugular.morgue.app()")
+
+        // Missing filter fails.
+        provide { djugular.Config(office_settings()), templatelet.Memory([]) } {
+            let err = try { check()?; "" } catch { djugular.Error.Broken { message } => message, _ => "" }
+            assert err.contains("note_words")
+        }
+
+        // Secret field in list_display fails.
+        let bad_secret = djugular.App { name: "bad", models: [Tool.model()], admin: [.{ model: Tool.model(), list_display: ["serial"] }] }
+        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_secret], urls: OfficeSite.urls(), secret_key: "k" }, "secret field")
+
+        // Non-text search_fields fails.
+        let bad_search = djugular.App { name: "bad", models: [Tool.model(), CaseFile.model()], admin: [.{ model: CaseFile.model(), search_fields: ["screams"] }] }
+        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_search], urls: OfficeSite.urls(), secret_key: "k" }, "text or choice")
+
+        // autocomplete_fields targeting a model without search_fields fails.
+        let bad_auto = djugular.App {
+            name: "bad"
+            models: [Tool.model(), CaseFile.model()]
+            admin: [.{ model: Tool.model() }, .{ model: CaseFile.model(), autocomplete_fields: ["tools"] }]
+        }
+        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_auto], urls: OfficeSite.urls(), secret_key: "k" }, "no `search_fields`")
+
+        // hooks: true without skip_hooks fails; passes with skip_hooks: true.
+        let bad_hook = djugular.App { name: "bad", models: [Hooked.model()], admin: [.{ model: Hooked.model() }] }
+        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_hook], urls: OfficeSite.urls(), secret_key: "k" }, "skip_hooks: true")
+        let ok_hook = djugular.App { name: "ok", models: [Hooked.model()], admin: [.{ model: Hooked.model(), skip_hooks: true }] }
+        provide { djugular.Config(djugular.Settings { apps: [djugular.auth.app(), app(), ok_hook], urls: OfficeSite.urls(), secret_key: "k" }), templatelet.Memory([]) } { check()? }
+
+        // Wrong-model Action fails.
+        let bad_act = djugular.App {
+            name: "bad"
+            models: [Tool.model(), CaseFile.model()]
+            admin: [.{ model: Tool.model(), actions: [action("Wrong", [CaseFile.fields().screams.set(0)])] }]
+        }
+        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_act], urls: OfficeSite.urls(), secret_key: "k" }, "is for table")
+
+        // Omitting required field on Add form fails.
+        let bad_req = djugular.App { name: "bad", models: [Tool.model(), CaseFile.model()], admin: [.{ model: CaseFile.model(), fields: ["notes"] }] }
+        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_req], urls: OfficeSite.urls(), secret_key: "k" }, "omits required field")
+    }
+}
+
+// ── 2. Auth, mount prefix, assets, lists, search, filters, dates, custom cols ─
+
+test "morgue login, assets, list, search, filter, date hierarchy, custom column, and template override" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(office_settings())
+            hemorm.Memory
+            templatelet.Memory([
+                ("admin/base_site.html", "{% extends \"admin/base.html\" %}{% block branding %}Camp Redwater Desk{% endblock %}")
+            ])
+            note_words.Filter
+            office_visitors.Server
+        } {
+            djugular.testing.create_tables()?
+            let admin = make_staff("director", "hunter-camp-99", true)?
+            let camper = djugular.auth.create_user("camper", "c@example.com", "hunter-camp-99")?
+            let paddle = Tool.create(Tool { name: "paddle", serial: "TOP-SECRET-99" })?
+            let c1 = CaseFile.create(CaseFile {
+                title: "Blood in the boathouse"
+                notes: "found near canoes"
+                status: .Unexplained
+                screams: 4
+                explained_at: .Some(std.time.Timestamp { ns: 1798027200000000000 })
+                reporter: admin.key()
+            })?
+            c1.tools.add(paddle)?
+            let _ = CaseFile.create(CaseFile {
+                title: "Empty cabin"
+                notes: "all quiet here now"
+                status: .Explained
+                screams: 1
+                explained_at: .Some(std.time.Timestamp { ns: 329702400000000000 })
+                reporter: camper.key()
+            })?
+            let _ = CaseFile.create(CaseFile {
+                title: "Missing lantern"
+                notes: "by the dock"
+                status: .Unexplained
+                screams: 2
+                reporter: admin.key()
+            })?
+
+            let client = djugular.testing.client()
+            // Built-in CSS & JS work even with debug: false.
+            let css = client.get("/office/static/admin.css")
+            assert css.status == 200 && body_of(css).contains("--brand")
+            let js = client.get("/office/static/admin.js")
+            assert js.status == 200 && body_of(js).contains("slugify")
+
+            // Unauthenticated redirects to mount-aware `/office/login/?next=...`.
+            let redir = client.get("/office/morguetest/casefile/")
+            assert redir.status == 302 && (redir.header("Location") ?? "").starts_with("/office/login/?next=")
+
+            // Non-staff refused at admin login.
+            let bad = client.post("/office/login/", [("username", "camper"), ("password", "hunter-camp-99"), ("next", "//evil.example")])
+            assert bad.status == 200 && body_of(bad).contains("staff account")
+
+            // Staff login ignores external `next` and goes to `/office/`.
+            let ok = client.post("/office/login/", [("username", "director"), ("password", "hunter-camp-99"), ("next", "//evil.example")])
+            assert ok.status == 302 && ok.header("Location") == .Some("/office/")
+
+            // Index uses overridden base_site.html branding and lists models.
+            let idx = client.get("/office/")
+            assert idx.status == 200 && body_of(idx).contains("Camp Redwater Desk") && body_of(idx).contains("Case Files")
+
+            // Changelist pagination (per_page = 2 -> 2 pages), custom column, links, no secret leak.
+            let p1 = client.get("/office/morguetest/casefile/")
+            let b1 = body_of(p1)
+            assert p1.status == 200 && b1.contains("Page 1 of 2") && b1.contains("Camp notice") && !b1.contains("Print case") && !b1.contains("LEAK") && !b1.contains("TOP-SECRET-99")
+            let p2 = client.get("/office/morguetest/casefile/?page=2")
+            assert p2.status == 200 && body_of(p2).contains("Blood in the boathouse") && body_of(p2).contains("3") // 3 words in "found near canoes"
+
+            // Search across model fields AND `reporter__username`.
+            let s1 = client.get("/office/morguetest/casefile/?q=canoes+director")
+            assert s1.status == 200 && body_of(s1).contains("Blood in the boathouse") && !body_of(s1).contains("Empty cabin")
+            let s2 = client.get("/office/morguetest/casefile/?q=camper")
+            assert s2.status == 200 && body_of(s2).contains("Empty cabin") && !body_of(s2).contains("Blood in the boathouse")
+
+            // Sidebar filter (Choice + ManyToMany).
+            let f1 = client.get("/office/morguetest/casefile/?f_status=Explained")
+            assert body_of(f1).contains("Empty cabin") && !body_of(f1).contains("Missing lantern")
+            let f2 = client.get("/office/morguetest/casefile/?f_tools=${paddle.id}")
+            assert body_of(f2).contains("Blood in the boathouse") && !body_of(f2).contains("Empty cabin")
+
+            // Date hierarchy (year -> month -> day).
+            let dy = client.get("/office/morguetest/casefile/?dh_year=2026")
+            assert body_of(dy).contains("2026-12") && body_of(dy).contains("Blood in the boathouse") && !body_of(dy).contains("Empty cabin")
+            let dd = client.get("/office/morguetest/casefile/?dh_year=2026&dh_month=12&dh_day=23")
+            assert body_of(dd).contains("Blood in the boathouse")
+
+            // Autocomplete endpoint returns JSON matching Tool.
+            let ac = client.get("/office/autocomplete/?app=morguetest&model=tool&q=pad")
+            assert ac.status == 200 && body_of(ac).contains("paddle")
+
+            // POST logout works.
+            let lo = client.post("/office/logout/", [])
+            assert lo.status == 200 && body_of(lo).contains("You have been logged out")
+            assert client.get("/office/").status == 302
+        }
+    }
+}
+
+// ── 3. Forms, added_by, inlines, list_editable, actions, history, mail retry ─
+
+test "morgue add, edit, inlines, list_editable, actions, history, and Waiting retry" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(office_settings())
+            hemorm.Memory
+            templatelet.Memory([])
+            note_words.Filter
+            office_visitors.Server
+        } {
+            djugular.testing.create_tables()?
+            let admin = make_staff("director", "hunter-camp-99", true)?
+            let rope = Tool.create(Tool { name: "rope" })?
+            let client = djugular.testing.client()
+            client.login(admin)?
+
+            // Add CaseFile with added_by, M2M tool, and an inline Clue.
+            let add_r = client.post("/office/morguetest/casefile/add/", [
+                ("title", "Noises at pier")
+                ("slug", "noises-at-pier")
+                ("notes", "splashing after midnight")
+                ("status", "Unexplained")
+                ("screams", "5")
+                ("tools", "${rope.id}")
+                ("inl_0-TOTAL_FORMS", "1")
+                ("inl_0-0-id", "0")
+                ("inl_0-0-name", "Wet footprints")
+                ("inl_0-0-statement", "Led to lake")
+                ("_continue", "1")
+            ])
+            assert add_r.status == 302
+            let created = CaseFile.objects().filter { c => c.title.eq("Noises at pier") }.get()?
+            assert created.reporter.id == admin.id && created.screams == 5
+            assert [t.name.clone() for t in created.tools.all()?] == ["rope"]
+            let clues = Clue.objects().filter { k => k.case_file.eq(created.key()) }.all()?
+            assert clues.len() == 1 && clues[0].name == "Wet footprints"
+
+            // Change page has per-row link with `{id}` filled in and custom readonly column.
+            let chg = client.get("/office/morguetest/casefile/${created.id}/change/")
+            assert chg.status == 200 && body_of(chg).contains("/cases/${created.id}/print/") && body_of(chg).contains("Word count")
+
+            // Edit inline + add second inline, then delete first inline.
+            let upd = client.post("/office/morguetest/casefile/${created.id}/change/", [
+                ("title", "Noises at pier")
+                ("slug", "noises-at-pier")
+                ("notes", "splashing after midnight")
+                ("status", "Unexplained")
+                ("screams", "6")
+                ("tools", "${rope.id}")
+                ("inl_0-TOTAL_FORMS", "2")
+                ("inl_0-0-id", "${clues[0].id}")
+                ("inl_0-0-name", "Wet footprints")
+                ("inl_0-0-statement", "Updated")
+                ("inl_0-0-DELETE", "on")
+                ("inl_0-1-id", "0")
+                ("inl_0-1-name", "Broken oar")
+                ("inl_0-1-statement", "Under dock")
+                ("_save", "1")
+            ])
+            assert upd.status == 302
+            let clues2 = Clue.objects().filter { k => k.case_file.eq(created.key()) }.all()?
+            assert clues2.len() == 1 && clues2[0].name == "Broken oar"
+
+            // Action with `.only(status == Unexplained)` updates unexplained row and logs history.
+            let act_r = client.post("/office/morguetest/casefile/", [
+                ("action", "act_0")
+                ("_selected_action", "${created.id}")
+                ("_run_action", "1")
+            ])
+            assert act_r.status == 302
+            assert CaseFile.objects().filter { c => c.id.eq(created.id) }.get()?.status == .Explained
+
+            // list_editable saves screams change.
+            let le = client.post("/office/morguetest/casefile/", [
+                ("form-TOTAL_FORMS", "1")
+                ("form-0-id", "${created.id}")
+                ("form-0-screams", "12")
+                ("_save_list", "1")
+            ])
+            assert le.status == 302
+            assert CaseFile.objects().filter { c => c.id.eq(created.id) }.get()?.screams == 12
+
+            // History page records Add + Change + Action + list_editable.
+            let hist = client.get("/office/morguetest/casefile/${created.id}/history/")
+            assert hist.status == 200 && body_of(hist).contains("Added.") && body_of(hist).contains("Blame raccoons")
+
+            // Built-in mail.Waiting admin: can_add/can_change false, "Try sending again" ONLY requeues `gave up`.
+            let w_fail = djugular.mail.Waiting.create(djugular.mail.Waiting { kind: "message", address: "a@example.com", data: "{}", state: "gave up", tries: 10, problem: "down" })?
+            let w_sent = djugular.mail.Waiting.create(djugular.mail.Waiting { kind: "forgotten", address: "b@example.com", data: "", state: "sent", tries: 1 })?
+            assert client.get("/office/mail/waiting/add/").status == 403
+            let retry = client.post("/office/mail/waiting/", [
+                ("action", "act_0")
+                ("_selected_action", "${w_fail.id}")
+                ("_selected_action", "${w_sent.id}")
+                ("_run_action", "1")
+            ])
+            assert retry.status == 302
+            let w_fail2 = djugular.mail.Waiting.objects().filter { w => w.id.eq(w_fail.id) }.get()?
+            let w_sent2 = djugular.mail.Waiting.objects().filter { w => w.id.eq(w_sent.id) }.get()?
+            assert w_fail2.state == "waiting" && w_fail2.tries == 0 && w_fail2.problem == ""
+            assert w_sent2.state == "sent"
+        }
+    }
+}
+
+// ── 4. User/Group admin & superuser privilege invariant ─────────────────────
+
+test "User and Group admin enforce superuser privilege invariant" {
+    provide { djugular.Host } {
+        // Override User's ModelAdmin to prove guards survive registration overrides!
+        let custom_user_app = djugular.App {
+            name: "override"
+            admin: [.{ model: djugular.auth.User.model(), list_display: ["username", "is_superuser", "is_staff"], search_fields: ["username"] }]
+        }
+        provide {
+            djugular.Config(office_settings([custom_user_app]))
+            hemorm.Memory
+            templatelet.Memory([])
+            note_words.Filter
+            office_visitors.Server
+        } {
+            djugular.testing.create_tables()?
+            let su = make_staff("boss", "boss-secret-99", true)?
+            let clerk = make_staff("clerk", "clerk-secret-99", false)?
+            for perm in ["view_user", "add_user", "change_user", "delete_user", "view_group", "change_group", "add_group", "delete_group"] {
+                grant(mut clerk, "auth", perm)?
+            }
+            let grp = djugular.auth.Group.create(djugular.auth.Group { name: "Rangers" })?
+
+            // Superuser can add a user with password, change another user's password, and change own password without self-logout.
+            let su_client = djugular.testing.client()
+            su_client.login(su)?
+            let add_u = su_client.post("/office/auth/user/add/", [
+                ("username", "robin")
+                ("email", "Robin@EXAMPLE.COM")
+                ("is_active", "on")
+                ("password1", "strong-pine-99")
+                ("password2", "strong-pine-99")
+                ("_save", "1")
+            ])
+            assert add_u.status == 302
+            let robin = djugular.auth.User.objects().filter { u => u.username.eq("robin") }.get()?
+            assert robin.email == "Robin@example.com" && robin.check_password("strong-pine-99")
+
+            // Superuser changes own password via user password page -> stays logged in!
+            let own_pw = su_client.post("/office/auth/user/${su.id}/password/", [("new_password1", "new-boss-pine-88"), ("new_password2", "new-boss-pine-88")])
+            assert own_pw.status == 302
+            assert su_client.get("/office/").status == 200
+
+            // Non-superuser clerk tests:
+            let c_client = djugular.testing.client()
+            c_client.login(clerk)?
+
+            // 1. Cannot edit, delete, or change password of superuser.
+            assert c_client.post("/office/auth/user/${su.id}/change/", [("username", "boss"), ("first_name", "pwned")]).status == 403
+            assert c_client.post("/office/auth/user/${su.id}/password/", [("new_password1", "other-pine-99"), ("new_password2", "other-pine-99")]).status == 403
+            let del_su = c_client.post("/office/auth/user/${su.id}/delete/", [("post", "yes")])
+            assert del_su.status == 200 && body_of(del_su).contains("Only a superuser")
+            assert djugular.auth.User.objects().filter { u => u.id.eq(su.id) }.exists()?
+
+            // 2. Cannot escalate own or another user's privileges via POST tampering (even with overridden User ModelAdmin!).
+            let esc_r = c_client.post("/office/auth/user/${robin.id}/change/", [
+                ("username", "robin")
+                ("first_name", "Robin")
+                ("is_active", "on")
+                ("is_superuser", "on")
+                ("is_staff", "on")
+                ("groups", "${grp.id}")
+                ("_save", "1")
+            ])
+            assert esc_r.status == 302
+            let robin2 = djugular.auth.User.objects().filter { u => u.id.eq(robin.id) }.get()?
+            assert robin2.first_name == "Robin" && !robin2.is_superuser && !robin2.is_staff && robin2.groups.all()?.is_empty()
+
+            // 3. Cannot add/edit/delete Group, only view read-only.
+            assert c_client.get("/office/auth/group/${grp.id}/change/").status == 200
+            assert c_client.get("/office/auth/group/add/").status == 403
+            assert c_client.post("/office/auth/group/${grp.id}/change/", [("name", "Hacked")]).status == 403
+            assert c_client.post("/office/auth/group/${grp.id}/delete/", [("post", "yes")]).status == 403
+        }
+    }
+}
+
+// ── 5. Row-level rules, M2M hidden-link preservation, and cascade/protect ───
+
+test "row rules scope admin, preserve hidden M2M links, and block hidden or protected deletes" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(office_settings())
+            hemorm.Memory
+            templatelet.Memory([])
+            note_words.Filter
+            scoped_visitors.Server
+        } {
+            djugular.testing.create_tables()?
+            let su = make_staff("director", "director-pw-99", true)?
+            let robin = make_staff("robin", "robin-pw-99", false)?
+            for perm in ["view_casefile", "add_casefile", "change_casefile", "delete_casefile", "view_tool", "view_clue", "delete_clue"] {
+                grant(mut robin, "morguetest", perm)?
+            }
+
+            let visible_tool = Tool.create(Tool { name: "oar" })?
+            let hidden_tool = Tool.create(Tool { name: "hidden-axe" })?
+            let robin_case = CaseFile.create(CaseFile { title: "Robin sighting", reporter: robin.key() })?
+            robin_case.tools.add(visible_tool)?
+            robin_case.tools.add(hidden_tool)?
+            let boss_case = CaseFile.create(CaseFile { title: "Boss secret", reporter: su.key() })?
+            let hidden_clue = Clue.create(Clue { name: "secret-clue", case_file: robin_case.key() })?
+
+            // Login works through OwnCases!
+            let client = djugular.testing.client()
+            let log = client.post("/office/login/", [("username", "robin"), ("password", "robin-pw-99")])
+            assert log.status == 302
+
+            // Robin sees own case, cannot see boss's case (404).
+            let list = client.get("/office/morguetest/casefile/")
+            assert body_of(list).contains("Robin sighting") && !body_of(list).contains("Boss secret")
+            assert client.get("/office/morguetest/casefile/${boss_case.id}/change/").status == 404
+
+            // Editing Robin's case without submitting `hidden_tool` PRESERVES `hidden_tool` link, and submitting forged hidden_tool ID is rejected.
+            let forged = client.post("/office/morguetest/casefile/${robin_case.id}/change/", [
+                ("title", "Robin sighting")
+                ("status", "Unexplained")
+                ("screams", "0")
+                ("tools", "${hidden_tool.id}")
+                ("_save", "1")
+            ])
+            assert forged.status == 200 && body_of(forged).contains("not available")
+
+            let ok_edit = client.post("/office/morguetest/casefile/${robin_case.id}/change/", [
+                ("title", "Robin updated")
+                ("notes", "saw lights by dock")
+                ("status", "Unexplained")
+                ("screams", "1")
+                ("_save", "1")
+            ])
+            assert ok_edit.status == 302
+            // `oar` was unchecked (removed), while `hidden-axe` was preserved!
+            assert [t.name.clone() for t in robin_case.tools.all()?] == ["hidden-axe"]
+
+            // Deleting Robin's case is REFUSED because `secret-clue` is hidden by OwnCases!
+            let del_hidden = client.post("/office/morguetest/casefile/${robin_case.id}/delete/", [("post", "yes")])
+            assert del_hidden.status == 200 && body_of(del_hidden).contains("would affect related rows") && !body_of(del_hidden).contains("secret-clue")
+            assert CaseFile.objects().filter { c => c.id.eq(robin_case.id) }.exists()?
+
+            // Remove hidden clue, add a Seal (`on_delete: .Protect`) -> deletion blocked by Protect.
+            hidden_clue.delete()?
+            let seal = Seal.create(Seal { tag: "LOCK-1", case_file: robin_case.key() })?
+            let del_prot = client.post("/office/morguetest/casefile/${robin_case.id}/delete/", [("post", "yes")])
+            assert del_prot.status == 200 && body_of(del_prot).contains("Protected by") && body_of(del_prot).contains("LOCK-1")
+
+            // Remove Seal -> deletion succeeds and logs history!
+            seal.delete()?
+            let del_ok = client.post("/office/morguetest/casefile/${robin_case.id}/delete/", [("post", "yes")])
+            assert del_ok.status == 302 && !CaseFile.objects().filter { c => c.id.eq(robin_case.id) }.exists()?
+        }
+    }
+}
+
+// ── 6. PostgreSQL end-to-end test (runs when TEST_DATABASE_URL is set) ──────
+
+test "morgue works on PostgreSQL" {
+    provide { djugular.Host } {
+        let .Some(url) = std.sys.Env.var("TEST_DATABASE_URL") else { return }
+        provide { hemorm.Postgres(url) } {
+            let _ = hemorm.execute("DROP SCHEMA public CASCADE", [])?
+            let _ = hemorm.execute("CREATE SCHEMA public", [])?
+        }
+        provide {
+            djugular.Config(office_settings())
+            hemorm.Postgres(url)
+            templatelet.Memory([])
+            note_words.Filter
+            office_visitors.Server
+        } {
+            // Migrations for auth, mail, and admin all apply cleanly on PostgreSQL, plus test tables.
+            djugular.testing.run_migrations()?
+            hemorm.create_tables([Tool.model(), CaseFile.model(), Clue.model(), Seal.model()])?
+            djugular.auth.sync_permissions()?
+            let su = make_staff("pgdirector", "pg-hunter-99", true)?
+            let rope = Tool.create(Tool { name: "pg-rope" })?
+            let client = djugular.testing.client()
+            client.login(su)?
+
+            // Add CaseFile + inline Clue + M2M tool + timestamp for date_hierarchy.
+            let add_r = client.post("/office/morguetest/casefile/add/", [
+                ("title", "PG boathouse")
+                ("notes", "three short words")
+                ("status", "Unexplained")
+                ("screams", "2")
+                ("explained_at", "2026-12-23T12:00")
+                ("tools", "${rope.id}")
+                ("inl_0-TOTAL_FORMS", "1")
+                ("inl_0-0-id", "0")
+                ("inl_0-0-name", "PG clue")
+                ("inl_0-0-statement", "Found by dock")
+                ("_save", "1")
+            ])
+            assert add_r.status == 302
+            let created = CaseFile.objects().filter { c => c.title.eq("PG boathouse") }.get()?
+            assert created.reporter.id == su.id
+
+            // List, search, date_hierarchy (PostgreSQL TO_CHAR AT TIME ZONE 'UTC'), action, and delete all work.
+            let dh = client.get("/office/morguetest/casefile/?dh_year=2026&dh_month=12&dh_day=23")
+            assert dh.status == 200 && body_of(dh).contains("PG boathouse")
+            let s = client.get("/office/morguetest/casefile/?q=pgdirector")
+            assert s.status == 200 && body_of(s).contains("PG boathouse")
+            let act = client.post("/office/morguetest/casefile/", [("action", "act_0"), ("_selected_action", "${created.id}"), ("_run_action", "1")])
+            assert act.status == 302 && CaseFile.objects().filter { c => c.id.eq(created.id) }.get()?.status == .Explained
+            let del = client.post("/office/morguetest/casefile/${created.id}/delete/", [("post", "yes")])
+            assert del.status == 302 && !CaseFile.objects().filter { c => c.id.eq(created.id) }.exists()?
+            assert LogEntry.objects().count()? >= 3
+        }
+    }
+}

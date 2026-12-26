@@ -1,7 +1,7 @@
 # Models and queries
 
 > [!WARNING]
-> hemorm works, on SQLite and PostgreSQL. [The admin](morgue.md) isn't built.
+> hemorm works, on SQLite and PostgreSQL.
 
 hemorm is the ORM. A struct is a table, a query is built a step at a time, and the compiler checks both.
 

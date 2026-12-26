@@ -1,0 +1,996 @@
+namespace djugular.morgue
+
+// Add & Change views: fieldsets, readonly_fields, added_by, prepopulated_fields,
+// autocomplete_fields, searchable ManyToMany checklists with hidden-link preservation,
+// inline formsets, User password handling & superuser privilege guards, and history logging.
+
+@derive(templatelet.Context)
+struct FormFieldItem {
+    label: str
+    label_tag: templatelet.Safe
+    html: templatelet.Safe
+    help_text: str
+    errors: Vec<str>
+    is_readonly: bool
+    is_checkbox: bool
+}
+
+@derive(templatelet.Context)
+struct FieldsetItem { title: str, fields: Vec<FormFieldItem> }
+
+@derive(templatelet.Context)
+struct InlineRowItem {
+    id: i64
+    prefix: str
+    fields: Vec<FormFieldItem>
+    errors: Vec<str>
+    can_delete: bool
+    delete_checked: bool
+}
+
+@derive(templatelet.Context)
+struct InlineItem {
+    title: str
+    prefix: str
+    stacked: bool
+    headers: Vec<str>
+    can_delete: bool
+    rows: Vec<InlineRowItem>
+    errors: Vec<str>
+}
+
+@derive(templatelet.Context)
+struct ChangeFormCtx {
+    admin_root: str
+    title: str
+    app_url: str
+    app_label: str
+    list_url: str
+    model_plural: str
+    crumb_title: str
+    page_heading: str
+    row_links: Vec<LinkItem>
+    history_url: str
+    non_field_errors: Vec<str>
+    fieldsets: Vec<FieldsetItem>
+    inlines: Vec<InlineItem>
+    can_save: bool
+    can_add_another: bool
+    delete_url: str
+}
+
+@derive(templatelet.Context)
+struct UserPasswordCtx {
+    admin_root: str
+    title: str
+    app_url: str
+    list_url: str
+    object_url: str
+    target_username: str
+    form: intake.Bound<djugular.auth.NewPasswordForm>
+}
+
+fn form_get(app_name: str, slug: str, id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    render_form(app_name, slug, id, [], [], [], [])?
+}
+
+/// Resolves the fieldsets to render on a model's Add/Change form.
+priv fn resolved_fieldsets(m: hemorm.ModelInfo, ma: ModelAdmin, readonly_names: [str], added_by: str, is_add: bool, is_su: bool) -> Vec<(str, Vec<str>)> {
+    let raw: Vec<(str, Vec<str>)> = if !ma.fieldsets.is_empty() {
+        [(fs.0.clone(), [resolve_col_name(m, ma, x) for x in fs.1]) for fs in ma.fieldsets]
+    } else if !ma.fields.is_empty() {
+        [("", [resolve_col_name(m, ma, x) for x in ma.fields])]
+    } else {
+        let names: Vec<str> = []
+        for f in m.fields {
+            if f.name == "id" || f.options.secret { continue }
+            if f.options.editable || has_str(readonly_names, f.name) { names.push(f.name.clone()) }
+        }
+        for c in ma.columns { if has_str(readonly_names, c.name) { names.push(c.name.clone()) } }
+        [("", names)]
+    }
+    let out: Vec<(str, Vec<str>)> = []
+    for fs in raw {
+        let kept: Vec<str> = []
+        for name in fs.1 {
+            if is_add && name == added_by { continue }
+            if is_add && is_user_table(m.table) && !is_su && is_privileged_user_field(name) { continue }
+            kept.push(name.clone())
+        }
+        if !kept.is_empty() { out.push((fs.0.clone(), kept)) }
+    }
+    out
+}
+
+/// Renders an Add (`id == 0`) or Change (`id > 0`) form.
+priv fn render_form(
+    app_name: str
+    slug: str
+    id: i64
+    post: Vec<(str, str)>
+    non_field_errors: Vec<str>
+    field_errors: Vec<(str, Vec<str>)>
+    inline_errors: Vec<(str, Vec<str>)>
+) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let u = require_staff()?
+    let e = find_entry(app_name, slug) ?? fail djugular.Error.NotFound
+    let is_add = id == 0
+    if is_add {
+        if !can_add_entry(u, e)? { fail djugular.Error.PermissionDenied }
+    } else if !can_view(u, e.app, e.slug)? {
+        fail djugular.Error.PermissionDenied
+    }
+
+    let ma = e.admin
+    let m = ma.model
+    let root = admin_root()
+    let app_models = djugular.Configuration.app_models()
+    let entries = registry()
+    let stored_fields = hemorm.dynamic_stored_fields(m)
+    let added_by = match ma.added_by { .Some(ab) => resolve_col_name(m, ma, ab), .None => "" }
+    let readonly_names = [resolve_col_name(m, ma, x) for x in ma.readonly_fields]
+    let autocomplete_names = [resolve_col_name(m, ma, x) for x in ma.autocomplete_fields]
+    let prepop_pairs = [(resolve_col_name(m, ma, p.0), resolve_col_name(m, ma, p.1)) for p in ma.prepopulated_fields]
+
+    // Load existing row (with joined FKs if any custom columns are in readonly_fields).
+    let existing: Vec<hemorm.Val> = []
+    let fk_joins: Vec<(str, hemorm.ModelInfo, u64, u64)> = []
+    let repr = ""
+    let is_target_su = false
+    if !is_add {
+        let joins: Vec<hemorm.DynamicJoin> = []
+        let joff = stored_fields.len()
+        if !ma.columns.is_empty() {
+            for f in stored_fields {
+                if f.kind == .ForeignKey {
+                    if find_owner(app_models, f.to) is .Some(t) {
+                        let tcols = hemorm.dynamic_stored_columns(t.1)
+                        joins.push(hemorm.DynamicJoin { column: f.column.clone(), table: t.1.table.clone(), columns: tcols.clone() })
+                        fk_joins.push((f.name.clone(), t.1.clone(), joff, joff + tcols.len()))
+                        joff += tcols.len()
+                    }
+                }
+            }
+        }
+        let rows = hemorm.dynamic_select(m, .{ wheres: [hemorm.cond_eq("id", .Int { value: id })], joins, limit: .Some(1) })?
+        if rows.is_empty() { fail djugular.Error.NotFound }
+        existing = rows[0].clone()
+        repr = hemorm.dynamic_row_label(m, existing)
+        is_target_su = is_user_table(m.table) && is_row_superuser(m, existing)?
+    }
+
+    let can_save = if is_add { true } else { can_change_entry(u, e)? && !(is_user_table(m.table) && !u.is_superuser && is_target_su) }
+    let is_bound = !post.is_empty()
+    let row_val: Option<templatelet.Value> = .None
+    if !is_add && !ma.columns.is_empty() { row_val = .Some(row_to_template_value(m, existing, fk_joins)?) }
+
+    let fs_specs = resolved_fieldsets(m, ma, readonly_names, added_by, is_add, u.is_superuser)
+    let fieldsets: Vec<FieldsetItem> = []
+    for fs in fs_specs {
+        let items: Vec<FormFieldItem> = []
+        for name in fs.1 {
+            if find_column(ma, name) is .Some(cc) {
+                let lbl = if cc.label.is_empty() { intake.label_words(cc.name) } else { cc.label.clone() }
+                let html = match row_val { .Some(rv) => eval_column_html(cc, rv), .None => templatelet.Safe { html: "-" } }
+                items.push(FormFieldItem { label: lbl, label_tag: templatelet.Safe { html: "" }, html, help_text: "", errors: [], is_readonly: true, is_checkbox: false })
+                continue
+            }
+            let .Some(f) = hemorm.dynamic_field(m, name) else { continue }
+            if f.options.secret { continue }
+            let ro = !can_save || !f.options.editable || readonly_names.contains(f.name) || (!is_add && f.name == added_by) || (is_user_table(m.table) && !u.is_superuser && is_privileged_user_field(f.name))
+            let ferrs = lookup_errs(field_errors, f.name)
+            let prepop_src = if is_add { find_prepop_src(prepop_pairs, f.name) } else { "" }
+            items.push(render_one_field(u, m, f, id, existing, stored_fields, post, is_bound, ro, autocomplete_names.contains(f.name), prepop_src, "", ferrs, app_models, entries, root)?)
+        }
+        fieldsets.push(FieldsetItem { title: fs.0.clone(), fields: items })
+    }
+
+    // Built-in User password section (always present on auth_user, even if ModelAdmin is overridden).
+    if is_user_table(m.table) {
+        if is_add {
+            let p1_errs = lookup_errs(field_errors, "password1")
+            let p2_errs = lookup_errs(field_errors, "password2")
+            let p1 = intake.dynamic_field("password1", .Str, true, intake.Options { label: "Password", widget: .Password })
+            let p2 = intake.dynamic_field("password2", .Str, true, intake.Options { label: "Password confirmation", widget: .Password, help_text: "Enter the same password as before, for verification." })
+            fieldsets.push(FieldsetItem {
+                title: "Password"
+                fields: [
+                    FormFieldItem { label: "Password", label_tag: templatelet.Safe { html: p1.render_label() }, html: templatelet.Safe { html: p1.render_input("", !p1_errs.is_empty()) }, help_text: "", errors: p1_errs, is_readonly: false, is_checkbox: false }
+                    FormFieldItem { label: "Password confirmation", label_tag: templatelet.Safe { html: p2.render_label() }, html: templatelet.Safe { html: p2.render_input("", !p2_errs.is_empty()) }, help_text: p2.help_text(), errors: p2_errs, is_readonly: false, is_checkbox: false }
+                ]
+            })
+        } else {
+            let pw_html = if can_save {
+                "Raw passwords are not stored. <a href=\"$root/${e.app}/${e.slug}/$id/password/\">Change password</a>"
+            } else {
+                "Raw passwords are not stored."
+            }
+            fieldsets.push(FieldsetItem {
+                title: "Password"
+                fields: [
+                    FormFieldItem { label: "Password", label_tag: templatelet.Safe { html: "" }, html: templatelet.Safe { html: pw_html }, help_text: "", errors: [], is_readonly: true, is_checkbox: false }
+                ]
+            })
+        }
+    }
+
+    // Inlines
+    let inlines: Vec<InlineItem> = []
+    for ii in 0..ma.inlines.len() {
+        let inl = ma.inlines[ii]
+        if build_inline_item(u, inl, ii, id, post, is_bound, field_errors, inline_errors, app_models, entries, root)? is .Some(item) {
+            inlines.push(item)
+        }
+    }
+
+    let list_url = "$root/${e.app}/${e.slug}/"
+    let row_links: Vec<LinkItem> = if is_add { [] } else {
+        [LinkItem { label: l.0.clone(), url: l.1.replace("{id}", "$id") } for l in ma.links if l.1.contains("{id}")]
+    }
+    let delete_url = if !is_add && can_delete_entry(u, e)? && !(is_user_table(m.table) && !u.is_superuser && is_target_su) {
+        "${list_url}$id/delete/"
+    } else { "" }
+
+    djugular.render_first(model_templates(e.app, e.slug, "change_form.html"), ChangeFormCtx {
+        admin_root: root
+        title: if is_add { "Add ${model_singular(m)}" } else { "Change ${model_singular(m)}: $repr" }
+        app_url: "$root/${e.app}/"
+        app_label: intake.label_words(e.app)
+        list_url: list_url.clone()
+        model_plural: model_plural(m)
+        crumb_title: if is_add { "Add ${model_singular(m)}" } else { repr.clone() }
+        page_heading: if is_add { "Add ${model_singular(m)}" } else if can_save { "Change ${model_singular(m)}: $repr" } else { "View ${model_singular(m)}: $repr" }
+        row_links
+        history_url: if is_add { "" } else { "${list_url}$id/history/" }
+        non_field_errors: non_field_errors.clone()
+        fieldsets
+        inlines
+        can_save
+        can_add_another: can_add_entry(u, e)?
+        delete_url
+    })?
+}
+
+/// Renders one form field (plain, FK select, FK/M2M autocomplete, M2M searchable checklist, or read-only).
+priv fn render_one_field(
+    _u: djugular.auth.User
+    m: hemorm.ModelInfo
+    f: hemorm.FieldInfo
+    row_id: i64
+    existing: [hemorm.Val]
+    stored_fields: [hemorm.FieldInfo]
+    post: [(str, str)]
+    is_bound: bool
+    readonly: bool
+    is_autocomplete: bool
+    prepop_src: str
+    prefix: str
+    errors: Vec<str>
+    app_models: [(str, Vec<hemorm.ModelInfo>)]
+    entries: [Entry]
+    root: str
+) -> FormFieldItem needs { hemorm.Db } fails { hemorm.Error } {
+    let lbl = if f.options.label.is_empty() { intake.label_words(f.name) } else { f.options.label.clone() }
+    let full_name = "$prefix${f.name}"
+
+    if f.kind == .ManyToMany {
+        let selected_ids: Vec<i64> = if is_bound {
+            parse_id_list(post_all(post, full_name))
+        } else if row_id > 0 {
+            hemorm.dynamic_m2m_visible_ids(f.link, f.to, row_id)?
+        } else { [] }
+
+        if readonly {
+            let names: Vec<str> = []
+            if !selected_ids.is_empty() {
+                if find_owner(app_models, f.to) is .Some(target) {
+                    for r in hemorm.dynamic_select(target.1, .{ wheres: [hemorm.cond_in("id", [.Int { value: sid } for sid in selected_ids])] })? {
+                        names.push(hemorm.dynamic_row_label(target.1, r))
+                    }
+                }
+            }
+            let text = if names.is_empty() { "-" } else { std.text.join(names, ", ") }
+            return FormFieldItem { label: lbl, label_tag: templatelet.Safe { html: "" }, html: templatelet.Safe { html: esc(text) }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: true, is_checkbox: false }
+        }
+
+        if is_autocomplete {
+            if find_entry_by_table(entries, f.to) is .Some(te) {
+                let html = render_autocomplete(full_name, "$root/autocomplete/?app=${enc_param(te.app)}&model=${enc_param(te.slug)}", true, te.admin.model, selected_ids)?
+                return FormFieldItem { label: lbl, label_tag: templatelet.Safe { html: "<label for=\"id_${esc(full_name)}_ac\">${esc(lbl)}:</label>" }, html: templatelet.Safe { html: html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: false, is_checkbox: false }
+            }
+        }
+
+        // Default searchable checklist for ManyToMany
+        let choices = match find_owner(app_models, f.to) { .Some(t) => fk_choices_for(t.1)?, .None => [] }
+        let html = render_m2m_checklist(full_name, choices, selected_ids)
+        return FormFieldItem { label: lbl, label_tag: templatelet.Safe { html: "<label>${esc(lbl)}:</label>" }, html: templatelet.Safe { html: html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: false, is_checkbox: false }
+    }
+
+    let col_idx = stored_index(stored_fields, f.name)
+    let cur_val: hemorm.Val = if row_id > 0 && col_idx < existing.len() {
+        hemorm.dynamic_decode_val(f, existing[col_idx])?
+    } else {
+        hemorm.dynamic_default_val(f)
+    }
+
+    if readonly {
+        let text = if f.kind == .ForeignKey {
+            match cur_val {
+                .Int { value: tid } if tid > 0 => match find_owner(app_models, f.to) {
+                    .Some(target) => {
+                        let found = hemorm.dynamic_select(target.1, .{ wheres: [hemorm.cond_eq("id", .Int { value: tid })], limit: .Some(1) })?
+                        if found.is_empty() { "#$tid" } else { hemorm.dynamic_row_label(target.1, found[0]) }
+                    }
+                    .None => "#$tid"
+                }
+                _ => "-"
+            }
+        } else {
+            format_cell_text(f, cur_val)
+        }
+        return FormFieldItem { label: lbl, label_tag: templatelet.Safe { html: "" }, html: templatelet.Safe { html: esc(text) }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: true, is_checkbox: false }
+    }
+
+    if f.kind == .ForeignKey && is_autocomplete {
+        if find_entry_by_table(entries, f.to) is .Some(te) {
+            let sel: Vec<i64> = if is_bound {
+                parse_id_list(post_all(post, full_name))
+            } else if cur_val is .Int { value: tid } && tid > 0 { [tid] } else { [] }
+            let html = render_autocomplete(full_name, "$root/autocomplete/?app=${enc_param(te.app)}&model=${enc_param(te.slug)}", false, te.admin.model, sel)?
+            return FormFieldItem { label: lbl, label_tag: templatelet.Safe { html: "<label for=\"id_${esc(full_name)}_ac\">${esc(lbl)}:</label>" }, html: templatelet.Safe { html: html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: false, is_checkbox: false }
+        }
+    }
+
+    let fk_choices = if f.kind == .ForeignKey {
+        match find_owner(app_models, f.to) { .Some(t) => fk_choices_for(t.1)?, .None => [] }
+    } else { [] }
+    let has_start = row_id > 0 || f.default.is_some()
+    let start = if row_id > 0 || f.default.is_some() { intake.format_val(cur_val, f.kind) } else { "" }
+    let df = intake.field_from_model(f, start, has_start, fk_choices)
+    let val = if is_bound { post_last(post, full_name) ?? "" } else { df.start_value() }
+    let input_html = df.render_input(val, !errors.is_empty(), prefix)
+    if !prepop_src.is_empty() && input_html.starts_with("<input ") {
+        input_html = "<input data-prepopulate-from=\"${esc(prepop_src)}\" ${input_html[7..input_html.len()]}"
+    }
+    FormFieldItem {
+        label: lbl
+        label_tag: templatelet.Safe { html: df.render_label(prefix) }
+        html: templatelet.Safe { html: input_html }
+        help_text: f.options.help_text.clone()
+        errors: errors.clone()
+        is_readonly: false
+        is_checkbox: f.kind == .Bool
+    }
+}
+
+priv fn render_m2m_checklist(full_name: str, choices: [(str, str)], selected: [i64]) -> str {
+    let out = "<div class=\"m2m-box\"><input type=\"text\" class=\"m2m-filter\" placeholder=\"Filter...\" aria-label=\"Filter options\"><div class=\"m2m-list\">"
+    for c in choices {
+        let cid: i64 = parse_i64_opt(c.0) ?? 0
+        let chk = if has_i64(selected, cid) { " checked" } else { "" }
+        out.push("<label><input type=\"checkbox\" name=\"${esc(full_name)}\" value=\"${esc(c.0)}\"$chk> ${esc(c.1)}</label>")
+    }
+    if choices.is_empty() { out.push("<span class=\"muted\">None available.</span>") }
+    out.push("</div></div>")
+    out
+}
+
+priv fn render_autocomplete(full_name: str, url: str, multi: bool, target: hemorm.ModelInfo, selected: [i64]) -> str needs { hemorm.Db } fails { hemorm.Error } {
+    let tags = ""
+    let hiddens = ""
+    if !selected.is_empty() {
+        for r in hemorm.dynamic_select(target, .{ wheres: [hemorm.cond_in("id", [.Int { value: sid } for sid in selected])] })? {
+            let sid = hemorm.Column.from_val<i64>(r[0])?
+            let txt = hemorm.dynamic_row_label(target, r)
+            tags.push("<span class=\"ac-tag\" data-id=\"$sid\">${esc(txt)} <button type=\"button\" data-remove-id=\"$sid\">&times;</button></span>")
+            hiddens.push("<input type=\"hidden\" name=\"${esc(full_name)}\" value=\"$sid\">")
+        }
+    }
+    let mstr = if multi { "true" } else { "false" }
+    "<div class=\"ac-wrap\" data-ac-url=\"${esc(url)}\" data-ac-name=\"${esc(full_name)}\" data-ac-multi=\"$mstr\"><div class=\"ac-tags\">$tags</div><div class=\"ac-hidden\">$hiddens</div><input type=\"text\" class=\"ac-search\" id=\"id_${esc(full_name)}_ac\" placeholder=\"Search...\" autocomplete=\"off\"><div class=\"ac-results\"></div></div>"
+}
+
+// ── Inline formset rendering ────────────────────────────────────────────────
+
+priv fn inline_fields_of(im: hemorm.ModelInfo, inl: Inline, key_name: str, ro_names: [str]) -> Vec<str> {
+    if !inl.fields.is_empty() {
+        return [match hemorm.dynamic_field(im, x) { .Some(f) => f.name.clone(), .None => x.clone() } for x in inl.fields if x != key_name && x != "${key_name}_id"]
+    }
+    let out: Vec<str> = []
+    for f in im.fields {
+        if f.name == "id" || f.name == key_name || f.options.secret || f.kind == .ManyToMany { continue }
+        if f.options.editable || has_str(ro_names, f.name) { out.push(f.name.clone()) }
+    }
+    out
+}
+
+priv fn build_inline_item(
+    u: djugular.auth.User
+    inl: Inline
+    index: u64
+    parent_id: i64
+    post: [(str, str)]
+    is_bound: bool
+    field_errors: [(str, Vec<str>)]
+    inline_errors: [(str, Vec<str>)]
+    app_models: [(str, Vec<hemorm.ModelInfo>)]
+    entries: [Entry]
+    root: str
+) -> Option<InlineItem> needs { djugular.Web } fails { hemorm.Error } {
+    let im = inl.model
+    let .Some(owner) = find_owner(app_models, im.table) else { return .None }
+    let capp = owner.0
+    let cslug = model_slug(im)
+    let p_view = can_view(u, capp, cslug)?
+    let p_add = djugular.auth.user_has_perm(u, "$capp.add_$cslug")? && (!is_group_table(im.table) || u.is_superuser)
+    let p_chg = djugular.auth.user_has_perm(u, "$capp.change_$cslug")? && (!is_group_table(im.table) || u.is_superuser)
+    let p_del = djugular.auth.user_has_perm(u, "$capp.delete_$cslug")? && (!is_group_table(im.table) || u.is_superuser)
+    if !p_view && !p_add && !p_chg && !p_del { return .None }
+
+    let .Some(kf) = hemorm.dynamic_field(im, inl.key) else { return .None }
+    let ro_names = [match hemorm.dynamic_field(im, x) { .Some(f) => f.name.clone(), .None => x.clone() } for x in inl.readonly_fields]
+    let fnames = inline_fields_of(im, inl, kf.name, ro_names)
+    let stored = hemorm.dynamic_stored_fields(im)
+    let prefix = "inl_$index"
+
+    let existing_rows = if parent_id > 0 {
+        hemorm.dynamic_select(im, .{ wheres: [hemorm.cond_eq(kf.column, .Int { value: parent_id })], orders: default_sorts(im, []) })?
+    } else { [] }
+
+    let extra = if p_add { inl.extra } else { 0 }
+    if inl.max_num > 0 {
+        let room = if inl.max_num > existing_rows.len() { inl.max_num - existing_rows.len() } else { 0 }
+        if extra > room { extra = room }
+    }
+    let total = existing_rows.len() + extra
+    if is_bound {
+        let posted_n: u64 = parse_u64_opt(post_last(post, "$prefix-TOTAL_FORMS") ?? "") ?? total
+        if posted_n > total && p_add { total = if inl.max_num > 0 && posted_n > inl.max_num { inl.max_num } else { posted_n } }
+    }
+
+    let headers: Vec<str> = []
+    for name in fnames {
+        if hemorm.dynamic_field(im, name) is .Some(f) {
+            headers.push(if f.options.label.is_empty() { intake.label_words(f.name) } else { f.options.label.clone() })
+        }
+    }
+
+    let rows: Vec<InlineRowItem> = []
+    for ri in 0..total {
+        let rprefix = "$prefix-$ri-"
+        let has_existing = ri < existing_rows.len()
+        let erow: Vec<hemorm.Val> = if has_existing { existing_rows[ri].clone() } else { [] }
+        let rid: i64 = if has_existing { hemorm.Column.from_val<i64>(erow[0])? } else { 0 }
+        let row_ro = if has_existing { !p_chg } else { !p_add }
+        let fitems: Vec<FormFieldItem> = []
+        for name in fnames {
+            let .Some(f) = hemorm.dynamic_field(im, name) else { continue }
+            let ro = row_ro || !f.options.editable || ro_names.contains(f.name)
+            let ferrs = lookup_errs(field_errors, "$rprefix${f.name}")
+            fitems.push(render_one_field(u, im, f, rid, erow, stored, post, is_bound, ro, false, "", rprefix, ferrs, app_models, entries, root)?)
+        }
+        rows.push(InlineRowItem {
+            id: rid
+            prefix: rprefix.clone()
+            fields: fitems
+            errors: lookup_errs(inline_errors, rprefix)
+            can_delete: has_existing && p_del
+            delete_checked: is_bound && has_post_key(post, "${rprefix}DELETE")
+        })
+    }
+
+    .Some(InlineItem {
+        title: model_plural(im)
+        prefix: prefix.clone()
+        stacked: inl.stacked
+        headers
+        can_delete: p_del
+        rows
+        errors: lookup_errs(inline_errors, prefix)
+    })
+}
+
+// ── Add / Change POST handling ──────────────────────────────────────────────
+
+fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let u = require_staff()?
+    let e = find_entry(app_name, slug) ?? fail djugular.Error.NotFound
+    let is_add = id == 0
+    if is_add {
+        if !can_add_entry(u, e)? { fail djugular.Error.PermissionDenied }
+    } else if !can_change_entry(u, e)? {
+        fail djugular.Error.PermissionDenied
+    }
+
+    let ma = e.admin
+    let m = ma.model
+    let post = djugular.Request.post()
+    let app_models = djugular.Configuration.app_models()
+    let stored_fields = hemorm.dynamic_stored_fields(m)
+    let added_by = match ma.added_by { .Some(ab) => resolve_col_name(m, ma, ab), .None => "" }
+    let readonly_names = [resolve_col_name(m, ma, x) for x in ma.readonly_fields]
+    let autocomplete_names = [resolve_col_name(m, ma, x) for x in ma.autocomplete_fields]
+
+    // Load existing row if editing.
+    let existing: Vec<hemorm.Val> = []
+    if !is_add {
+        let rows = hemorm.dynamic_select(m, .{ wheres: [hemorm.cond_eq("id", .Int { value: id })], limit: .Some(1) })?
+        if rows.is_empty() { fail djugular.Error.NotFound }
+        existing = rows[0].clone()
+        if is_user_table(m.table) && !u.is_superuser && is_row_superuser(m, existing)? {
+            fail djugular.Error.PermissionDenied
+        }
+    }
+
+    // Build proposed full stored_vals vector (in ModelInfo stored order).
+    let full_vals: Vec<hemorm.Val> = []
+    for si in 0..stored_fields.len() {
+        if !is_add && si < existing.len() {
+            full_vals.push(hemorm.dynamic_decode_val(stored_fields[si], existing[si])?)
+        } else {
+            full_vals.push(hemorm.dynamic_default_val(stored_fields[si]))
+        }
+    }
+
+    let non_field_errors: Vec<str> = []
+    let field_errors: Vec<(str, Vec<str>)> = []
+    let inline_errors: Vec<(str, Vec<str>)> = []
+    let changes: Vec<(str, hemorm.Val)> = []
+    let changed_names: Vec<str> = []
+    let m2m_updates: Vec<(hemorm.FieldInfo, Vec<i64>)> = []
+
+    let fs_specs = resolved_fieldsets(m, ma, readonly_names, added_by, is_add, u.is_superuser)
+    let editable_form_fields: Vec<str> = []
+    for fs in fs_specs { for n in fs.1 { if !editable_form_fields.contains(n) { editable_form_fields.push(n.clone()) } } }
+
+    for name in editable_form_fields {
+        let .Some(f) = hemorm.dynamic_field(m, name) else { continue }
+        if f.options.secret || !f.options.editable || readonly_names.contains(f.name) || f.name == added_by { continue }
+        if is_user_table(m.table) && !u.is_superuser && is_privileged_user_field(f.name) { continue }
+
+        if f.kind == .ManyToMany {
+            let ids = parse_id_list(post_all(post, f.name))
+            let bad = false
+            for tid in ids {
+                if !fk_target_visible(app_models, f.to, tid)? { bad = true; break }
+            }
+            if bad {
+                field_errors.push((f.name.clone(), ["Select valid choices. One of the submitted choices is not available."]))
+            } else {
+                m2m_updates.push((f.clone(), ids))
+            }
+            continue
+        }
+
+        let fk_choices: Vec<(str, str)> = if f.kind == .ForeignKey && !autocomplete_names.contains(f.name) {
+            match find_owner(app_models, f.to) { .Some(t) => fk_choices_for(t.1)?, .None => [] }
+        } else { [] }
+        let df = if f.kind == .ForeignKey && autocomplete_names.contains(f.name) {
+            intake.dynamic_field(f.name, .I64, !f.optional && !f.options.blank, intake.Options { label: f.options.label.clone() })
+        } else {
+            intake.field_from_model(f, "", false, fk_choices)
+        }
+        let raw = post_last(post, f.name) ?? ""
+        let (cleaned, wrong) = df.validate(raw)
+        if !wrong.is_empty() {
+            field_errors.push((f.name.clone(), wrong))
+            continue
+        }
+        if is_user_table(m.table) && f.name == "username" && !djugular.auth.is_username(cleaned) {
+            field_errors.push(("username", ["Enter a valid username. This value may contain only letters, numbers, and @/./+/-/_ characters."]))
+            continue
+        }
+        let final_text = if is_user_table(m.table) && f.name == "email" { djugular.auth.tidy_email(cleaned) } else { cleaned }
+        let .Some(val) = hemorm.dynamic_from_text(f, final_text) else {
+            field_errors.push((f.name.clone(), ["Invalid value."]))
+            continue
+        }
+        if f.kind == .ForeignKey && val is .Int { value: tid } {
+            if !fk_target_visible(app_models, f.to, tid)? {
+                field_errors.push((f.name.clone(), ["Select a valid choice. That choice is not one of the available choices."]))
+                continue
+            }
+        }
+        let si = stored_index(stored_fields, f.name)
+        if si < full_vals.len() {
+            if is_add || full_vals[si] != val {
+                full_vals[si] = val.clone()
+                changes.push((f.column.clone(), val))
+                changed_names.push(f.name.clone())
+            }
+        }
+    }
+
+    // Apply `added_by` on Add.
+    if is_add && !added_by.is_empty() {
+        let si = stored_index(stored_fields, added_by)
+        if si < full_vals.len() { full_vals[si] = .Int { value: u.id } }
+    }
+
+    // User password validation & hashing on Add.
+    if is_add && is_user_table(m.table) {
+        let p1 = post_last(post, "password1") ?? ""
+        let p2 = post_last(post, "password2") ?? ""
+        if p1.is_empty() { field_errors.push(("password1", ["This field is required."])) }
+        if p2.is_empty() { field_errors.push(("password2", ["This field is required."])) }
+        if !p1.is_empty() && !p2.is_empty() {
+            if p1 != p2 {
+                field_errors.push(("password2", ["The two password fields didn’t match."]))
+            } else {
+                let probe = user_from_vals(stored_fields, full_vals)
+                let probs = djugular.auth.password_problems(p1, probe)
+                if !probs.is_empty() {
+                    field_errors.push(("password2", probs))
+                } else {
+                    probe.set_password(p1)?
+                    let pi = stored_index(stored_fields, "password")
+                    if pi < full_vals.len() { full_vals[pi] = .Text { value: probe.password } }
+                }
+            }
+        }
+    }
+
+    // Complete-row uniqueness check (includes added_by & retained fields).
+    if field_errors.is_empty() {
+        let uerrs = intake.errors_new()
+        intake.check_model_unique(m, id, full_vals, mut uerrs)?
+        for err in uerrs.list() {
+            if err.0.is_empty() { non_field_errors.push(err.1.clone()) } else { field_errors.push((err.0.clone(), [err.1.clone()])) }
+        }
+    }
+
+    // Validate inlines before touching the database.
+    let inline_plans: Vec<InlineSavePlan> = []
+    for ii in 0..ma.inlines.len() {
+        let plan = validate_inline_post(u, ma.inlines[ii], ii, id, post, app_models, mut field_errors, mut inline_errors)?
+        if plan is .Some(p) { inline_plans.push(p) }
+    }
+
+    if !non_field_errors.is_empty() || !field_errors.is_empty() || !inline_errors.is_empty() {
+        return render_form(e.app, e.slug, id, post, non_field_errors, field_errors, inline_errors)?
+    }
+
+    // Atomic save: parent + M2M (preserving hidden links) + inlines + history!
+    let saved_id = id
+    let saved_repr = ""
+    let missing_on_save = false
+    let res: Result<(), hemorm.Error> = try hemorm.atomic(|| {
+        if is_add {
+            let inserted = hemorm.dynamic_insert(m, full_vals.clone())?
+            saved_id = hemorm.Column.from_val<i64>(inserted[0])?
+            saved_repr = hemorm.dynamic_row_label(m, inserted)
+        } else {
+            if !changes.is_empty() {
+                match hemorm.dynamic_update_one(m, id, changes.clone())? {
+                    .Some(updated) => { saved_repr = hemorm.dynamic_row_label(m, updated) }
+                    .None => { missing_on_save = true; return }
+                }
+            } else {
+                // Still verify row visibility inside the transaction before M2M/inline writes.
+                let check_rows = hemorm.dynamic_select(m, .{ wheres: [hemorm.cond_eq("id", .Int { value: id })], limit: .Some(1) })?
+                if check_rows.is_empty() { missing_on_save = true; return }
+                saved_repr = hemorm.dynamic_row_label(m, check_rows[0])
+            }
+        }
+
+        // ManyToMany updates: preserve links to hidden rows!
+        for mu in m2m_updates {
+            let f = mu.0
+            let wanted = mu.1
+            let visible_before = hemorm.dynamic_m2m_visible_ids(f.link, f.to, saved_id)?
+            let to_add = [wid for wid in wanted if !visible_before.contains(wid)]
+            let to_remove = [vid for vid in visible_before if !wanted.contains(vid)]
+            if !to_add.is_empty() || !to_remove.is_empty() {
+                hemorm.dynamic_m2m_remove(f.link, saved_id, to_remove)?
+                hemorm.dynamic_m2m_add(f.link, saved_id, to_add)?
+                if !changed_names.contains(f.name) { changed_names.push(f.name.clone()) }
+            }
+        }
+
+        // Inline writes (parent-scoped!).
+        for ip in inline_plans {
+            apply_inline_plan(ip, saved_id, mut changed_names)?
+        }
+
+        if is_add {
+            log_action(u.id, e.app, e.slug, saved_id, saved_repr, FLAG_ADD, "Added.")?
+        } else if !changed_names.is_empty() {
+            log_action(u.id, e.app, e.slug, saved_id, saved_repr, FLAG_CHANGE, "Changed ${std.text.join(changed_names, ", ")}.")?
+        }
+    })
+    match res {
+        .Ok(_) => ()
+        .Err(.IntegrityError { message }) => {
+            return render_form(e.app, e.slug, id, post, ["Could not save: $message"], [], [])?
+        }
+        .Err(err) => fail err
+    }
+    if missing_on_save { fail djugular.Error.NotFound }
+
+    let verb = if is_add { "added" } else { "changed" }
+    djugular.messages.success("The ${model_singular(m)} \"$saved_repr\" was $verb successfully.")?
+    let list_url = "${admin_root()}/${e.app}/${e.slug}/"
+    if has_post_key(post, "_addanother") && can_add_entry(u, e)? {
+        djugular.redirect("${list_url}add/")
+    } else if has_post_key(post, "_continue") {
+        djugular.redirect("${list_url}$saved_id/change/")
+    } else {
+        djugular.redirect(list_url)
+    }
+}
+
+// ── Inline validation & saving ──────────────────────────────────────────────
+
+struct InlineInsert { vals: Vec<hemorm.Val> }
+struct InlineUpdate { id: i64, changes: Vec<(str, hemorm.Val)> }
+struct InlineSavePlan {
+    model: hemorm.ModelInfo
+    key_col: str
+    inserts: Vec<InlineInsert>
+    updates: Vec<InlineUpdate>
+    deletes: Vec<i64>
+}
+
+priv fn validate_inline_post(
+    u: djugular.auth.User
+    inl: Inline
+    index: u64
+    parent_id: i64
+    post: [(str, str)]
+    app_models: [(str, Vec<hemorm.ModelInfo>)]
+    mut field_errors: Vec<(str, Vec<str>)>
+    mut inline_errors: Vec<(str, Vec<str>)>
+) -> Option<InlineSavePlan> needs { djugular.Web } fails { hemorm.Error } {
+    let im = inl.model
+    let .Some(owner) = find_owner(app_models, im.table) else { return .None }
+    let capp = owner.0
+    let cslug = model_slug(im)
+    let p_add = djugular.auth.user_has_perm(u, "$capp.add_$cslug")? && (!is_group_table(im.table) || u.is_superuser)
+    let p_chg = djugular.auth.user_has_perm(u, "$capp.change_$cslug")? && (!is_group_table(im.table) || u.is_superuser)
+    let p_del = djugular.auth.user_has_perm(u, "$capp.delete_$cslug")? && (!is_group_table(im.table) || u.is_superuser)
+    if !p_add && !p_chg && !p_del { return .None }
+
+    let .Some(kf) = hemorm.dynamic_field(im, inl.key) else { return .None }
+    let ro_names = [match hemorm.dynamic_field(im, x) { .Some(f) => f.name.clone(), .None => x.clone() } for x in inl.readonly_fields]
+    let fnames = inline_fields_of(im, inl, kf.name, ro_names)
+    let stored = hemorm.dynamic_stored_fields(im)
+    let prefix = "inl_$index"
+    let total: u64 = parse_u64_opt(post_last(post, "$prefix-TOTAL_FORMS") ?? "0") ?? 0
+
+    let inserts: Vec<InlineInsert> = []
+    let updates: Vec<InlineUpdate> = []
+    let deletes: Vec<i64> = []
+    let kept_count: u64 = 0
+
+    for ri in 0..total {
+        let rprefix = "$prefix-$ri-"
+        let rid: i64 = parse_i64_opt(post_last(post, "${rprefix}id") ?? "0") ?? 0
+        let want_del = has_post_key(post, "${rprefix}DELETE")
+
+        if rid > 0 {
+            // Verify this inline row actually belongs to `parent_id` and is visible through `hemorm.Db`!
+            if parent_id == 0 {
+                inline_errors.push((rprefix, ["Cannot edit an existing row before the parent is saved."]))
+                continue
+            }
+            let found = hemorm.dynamic_select(im, .{ wheres: [hemorm.cond_eq("id", .Int { value: rid }), hemorm.cond_eq(kf.column, .Int { value: parent_id })], limit: .Some(1) })?
+            if found.is_empty() {
+                inline_errors.push((rprefix, ["This related row does not belong to this object."]))
+                continue
+            }
+            if want_del {
+                if p_del { deletes.push(rid) }
+                continue
+            }
+            kept_count += 1
+            if !p_chg { continue }
+            let existing = found[0].clone()
+            let full_vals = [hemorm.dynamic_decode_val(stored[si], existing[si])? for si in 0..stored.len()]
+            let changes: Vec<(str, hemorm.Val)> = []
+            let row_ok = true
+            for name in fnames {
+                let .Some(f) = hemorm.dynamic_field(im, name) else { continue }
+                if f.options.secret || !f.options.editable || ro_names.contains(f.name) { continue }
+                let fk_choices = if f.kind == .ForeignKey { match find_owner(app_models, f.to) { .Some(t) => fk_choices_for(t.1)?, .None => [] } } else { [] }
+                let df = intake.field_from_model(f, "", false, fk_choices)
+                let raw = post_last(post, "$rprefix${f.name}") ?? ""
+                let (cleaned, wrong) = df.validate(raw)
+                if !wrong.is_empty() { field_errors.push(("$rprefix${f.name}", wrong)); row_ok = false; continue }
+                let .Some(val) = hemorm.dynamic_from_text(f, cleaned) else { field_errors.push(("$rprefix${f.name}", ["Invalid value."])); row_ok = false; continue }
+                if f.kind == .ForeignKey && val is .Int { value: tid } && !fk_target_visible(app_models, f.to, tid)? {
+                    field_errors.push(("$rprefix${f.name}", ["Select a valid choice."])); row_ok = false; continue
+                }
+                let si = stored_index(stored, f.name)
+                if si < full_vals.len() && full_vals[si] != val {
+                    full_vals[si] = val.clone()
+                    changes.push((f.column.clone(), val))
+                }
+            }
+            if row_ok && !changes.is_empty() {
+                let uerrs = intake.errors_new()
+                intake.check_model_unique(im, rid, full_vals, mut uerrs)?
+                for err in uerrs.list() {
+                    if err.0.is_empty() { inline_errors.push((rprefix.clone(), [err.1.clone()])) } else { field_errors.push(("$rprefix${err.0}", [err.1.clone()])) }
+                    row_ok = false
+                }
+                if row_ok { updates.push(InlineUpdate { id: rid, changes }) }
+            }
+        } else {
+            // Blank new row? Skip if every editable field was left empty.
+            let any_typed = false
+            for name in fnames {
+                if hemorm.dynamic_field(im, name) is .Some(f) && !f.options.secret && f.options.editable && !ro_names.contains(f.name) {
+                    let raw = (post_last(post, "$rprefix${f.name}") ?? "").trim()
+                    if !raw.is_empty() { any_typed = true }
+                }
+            }
+            if !any_typed || want_del { continue }
+            if !p_add {
+                inline_errors.push((rprefix, ["You don't have permission to add ${model_plural(im)}."]))
+                continue
+            }
+            kept_count += 1
+            let full_vals = [hemorm.dynamic_default_val(f) for f in stored]
+            let ki = stored_index(stored, kf.name)
+            if ki < full_vals.len() { full_vals[ki] = .Int { value: parent_id } }
+            let row_ok = true
+            for name in fnames {
+                let .Some(f) = hemorm.dynamic_field(im, name) else { continue }
+                if f.options.secret || !f.options.editable || ro_names.contains(f.name) { continue }
+                let fk_choices = if f.kind == .ForeignKey { match find_owner(app_models, f.to) { .Some(t) => fk_choices_for(t.1)?, .None => [] } } else { [] }
+                let df = intake.field_from_model(f, "", false, fk_choices)
+                let raw = post_last(post, "$rprefix${f.name}") ?? ""
+                let (cleaned, wrong) = df.validate(raw)
+                if !wrong.is_empty() { field_errors.push(("$rprefix${f.name}", wrong)); row_ok = false; continue }
+                let .Some(val) = hemorm.dynamic_from_text(f, cleaned) else { field_errors.push(("$rprefix${f.name}", ["Invalid value."])); row_ok = false; continue }
+                if f.kind == .ForeignKey && val is .Int { value: tid } && !fk_target_visible(app_models, f.to, tid)? {
+                    field_errors.push(("$rprefix${f.name}", ["Select a valid choice."])); row_ok = false; continue
+                }
+                let si = stored_index(stored, f.name)
+                if si < full_vals.len() { full_vals[si] = val }
+            }
+            if row_ok {
+                if parent_id > 0 {
+                    let uerrs = intake.errors_new()
+                    intake.check_model_unique(im, 0, full_vals, mut uerrs)?
+                    for err in uerrs.list() {
+                        if err.0.is_empty() { inline_errors.push((rprefix.clone(), [err.1.clone()])) } else { field_errors.push(("$rprefix${err.0}", [err.1.clone()])) }
+                        row_ok = false
+                    }
+                }
+                if row_ok { inserts.push(InlineInsert { vals: full_vals }) }
+            }
+        }
+    }
+
+    if inl.max_num > 0 && kept_count > inl.max_num {
+        inline_errors.push((prefix, ["Please submit at most ${inl.max_num} ${model_plural(im)}."]))
+    }
+
+    .Some(InlineSavePlan { model: im.clone(), key_col: kf.column, inserts, updates, deletes })
+}
+
+priv fn apply_inline_plan(plan: InlineSavePlan, parent_id: i64, mut changed_names: Vec<str>) needs { hemorm.Db } fails { hemorm.Error } {
+    let stored = hemorm.dynamic_stored_fields(plan.model)
+    let ki: u64 = stored.len()
+    for i in 0..stored.len() { if stored[i].column == plan.key_col { ki = i } }
+    let touched = false
+    for did in plan.deletes {
+        let n = hemorm.dynamic_delete(plan.model, [hemorm.cond_eq("id", .Int { value: did }), hemorm.cond_eq(plan.key_col, .Int { value: parent_id })])?
+        if n > 0 { touched = true }
+    }
+    for upd in plan.updates {
+        if hemorm.dynamic_update_one(plan.model, upd.id, upd.changes, [hemorm.cond_eq(plan.key_col, .Int { value: parent_id })])?.is_some() {
+            touched = true
+        }
+    }
+    for ins in plan.inserts {
+        let vals = ins.vals.clone()
+        if ki < vals.len() { vals[ki] = .Int { value: parent_id } }
+        let _ = hemorm.dynamic_insert(plan.model, vals)?
+        touched = true
+    }
+    if touched {
+        let lbl = model_plural(plan.model)
+        if !changed_names.contains(lbl) { changed_names.push(lbl) }
+    }
+}
+
+// ── User password change view (`/admin/auth/user/{id}/password/`) ───────────
+
+priv fn user_password_get(app_name: str, slug: str, id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let u = require_staff()?
+    let e = find_entry(app_name, slug) ?? fail djugular.Error.NotFound
+    if !is_user_table(e.admin.model.table) { fail djugular.Error.NotFound }
+    if !can_change_entry(u, e)? { fail djugular.Error.PermissionDenied }
+    let target = djugular.auth.User.objects().filter { x => x.id.eq(id) }.first()? ?? fail djugular.Error.NotFound
+    if target.is_superuser && !u.is_superuser { fail djugular.Error.PermissionDenied }
+    let root = admin_root()
+    let list_url = "$root/${e.app}/${e.slug}/"
+    djugular.render("admin/auth/user/change_password.html", UserPasswordCtx {
+        admin_root: root
+        title: "Change password: ${target.username}"
+        app_url: "$root/${e.app}/"
+        list_url: list_url.clone()
+        object_url: "${list_url}$id/change/"
+        target_username: target.username
+        form: djugular.auth.NewPasswordForm.blank()
+    })?
+}
+
+priv fn user_password_submit(app_name: str, slug: str, id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let u = require_staff()?
+    let e = find_entry(app_name, slug) ?? fail djugular.Error.NotFound
+    if !is_user_table(e.admin.model.table) { fail djugular.Error.NotFound }
+    if !can_change_entry(u, e)? { fail djugular.Error.PermissionDenied }
+    let target = djugular.auth.User.objects().filter { x => x.id.eq(id) }.first()? ?? fail djugular.Error.NotFound
+    if target.is_superuser && !u.is_superuser { fail djugular.Error.PermissionDenied }
+
+    let form = djugular.auth.NewPasswordForm.bind(djugular.Request.post())
+    if form.clean() is .Some(data) {
+        if data.new_password1 != data.new_password2 {
+            form.add_error("new_password2", "The two password fields didn’t match.")
+        } else {
+            for p in djugular.auth.password_problems(data.new_password1, target) { form.add_error("new_password2", p) }
+        }
+        if form.errors().is_empty() {
+            target.set_password(data.new_password1)?
+            target.save()?
+            log_action(u.id, e.app, e.slug, target.id, target.username, FLAG_CHANGE, "Changed password.")?
+            // Renew session only when changing your own password, so you stay logged in.
+            if target.id == u.id { djugular.auth.login(target)? }
+            djugular.messages.success("Password changed successfully for \"${target.username}\".")?
+            return djugular.redirect("${admin_root()}/${e.app}/${e.slug}/$id/change/")
+        }
+    }
+    let root = admin_root()
+    let list_url = "$root/${e.app}/${e.slug}/"
+    djugular.render("admin/auth/user/change_password.html", UserPasswordCtx {
+        admin_root: root
+        title: "Change password: ${target.username}"
+        app_url: "$root/${e.app}/"
+        list_url: list_url.clone()
+        object_url: "${list_url}$id/change/"
+        target_username: target.username
+        form
+    })?
+}
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+priv fn user_from_vals(stored: [hemorm.FieldInfo], vals: [hemorm.Val]) -> djugular.auth.User {
+    let u = djugular.auth.User { username: "" }
+    for i in 0..stored.len() {
+        if i >= vals.len() { break }
+        if vals[i] is .Text { value } {
+            match stored[i].name {
+                "username" => u.username = value.clone()
+                "first_name" => u.first_name = value.clone()
+                "last_name" => u.last_name = value.clone()
+                "email" => u.email = value.clone()
+                _ => ()
+            }
+        }
+    }
+    u
+}
+
+priv fn parse_id_list(raw: [str]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for s in raw {
+        let p: Option<i64> = try std.num.parse_i64(s.trim())
+        if p is .Some(n) && n > 0 && !out.contains(n) { out.push(n) }
+    }
+    out
+}
+
+priv fn lookup_errs(all: [(str, Vec<str>)], key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in all { if p.0 == key { for msg in p.1 { out.push(msg.clone()) } } }
+    out
+}
+
+priv fn find_prepop_src(pairs: [(str, str)], dst: str) -> str {
+    for p in pairs { if p.0 == dst { return p.1.clone() } }
+    ""
+}
