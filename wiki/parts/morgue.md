@@ -4,32 +4,41 @@ The admin: Django's `contrib.admin`.
 
 ## In the framework today
 
-Nothing is built yet. [docs/morgue.md](../../docs/morgue.md) has the reworked plan, ready for Josh to read before any code is written.
+Being built from [docs/morgue.md](../../docs/morgue.md), in four stages.
 
 ## Direction
 
-Josh [agreed to the name](../sources/2026-12-23-josh-more-names.md#what-josh-decided). The site is still at `/admin/`, and `ModelAdmin` and its options keep Django's names.
+Josh [agreed to the name](../sources/2026-12-23-josh-more-names.md#what-josh-decided) and [approved the reviewed plan](../sources/2026-12-26-josh-morgue.md#what-josh-decided):
 
-It was originally planned for after the first version, and is now the last of [the seven steps](../roadmap.md#now-the-reviews-seven-steps). Its docs are reworked before writing any code.
+- The site is at `/admin/` (or any mount path), and `ModelAdmin` and its options keep Django's names.
+- Own clean Jinja templates, CSS and vanilla JS under Django's admin template names, served by `AdminViews` so it works with `debug` on or off before `collectstatic` exists.
+- Superuser-only privilege management (`is_superuser`, `is_staff`, `groups`, `user.permissions`, `Group.permissions`, and editing/deleting/acting on superuser accounts), enforced as an invariant even if a project replaces `User`'s or `Group`'s `ModelAdmin`.
+- `morgue.check()` refuses writable registration of a `hooks: true` model unless `skip_hooks: true` is set.
 
 ## What Blood changes
 
-Proposed in [docs/morgue.md](../../docs/morgue.md):
+- **`ModelAdmin` is data, not a class.** Blood can't keep functions that use the database in a struct, and `Config(settings)` has to stay shareable across workers (so `ModelInfo` and `ModelAdmin` can't hold function pointers either). There is no `save_model`, `get_queryset` or `has_add_permission` to override. [A rule around `hemorm.Db`](hemorm.md#what-replaces-inheritance) handles row visibility and write checks (letting `Session` and `User` through so `/admin/login/` still works); `added_by` records the creator on add and stays read-only on change; `can_add`/`can_change`/`can_delete` handle read-only or append-only models; `action` takes typed `hemorm.Set<M>` updates with optional `.only(q)`; custom columns name a `templatelet.Filter`; and `links` jump to ordinary views (with `{id}` for per-row links).
+- **`before_save` doesn't run from the admin.** Because `morgue` works from `ModelInfo` rather than the struct type, `hemorm.Hooks.before_save` runs only on typed `Model.create`, `Model.bulk_create` and `Model.save`, not on `update` or from the admin. `intake` field validation, `unique`, `unique_together`, database constraints and all `hemorm.Db` layers still run.
 
-- **`ModelAdmin` is data, not a class.** Blood can't keep functions that use the database in a struct, and `Config(settings)` has to stay shareable across workers (so `ModelInfo` and `ModelAdmin` can't hold function pointers either). There is no `save_model`, `get_queryset` or `has_add_permission` to override. [A rule around `hemorm.Db`](hemorm.md#what-replaces-inheritance) handles row visibility and write checks (letting `Session` and `User` through so `/admin/login/` still works); `added_by` records the creator on add and stays read-only on change; `can_add`/`can_change`/`can_delete` handle read-only or append-only models; `action` takes typed `hemorm.Set<M>` updates; custom columns name a `templatelet.Filter`; and `links` jump to ordinary views (with `{id}` for per-row links).
-- **`before_save` doesn't run from the admin.** Because `morgue` works from `ModelInfo` rather than the struct type, `hemorm.Hooks.before_save` runs only on typed `Model.create` and `Model.save`, not on `update` or from the admin. `intake` field validation, `unique`, `unique_together`, database constraints and all `hemorm.Db` layers still run.
-- **Startup checks.** `runserver` checks every `ModelAdmin` before starting — bad field names, `secret` or `ManyToMany` fields where they can't go, both `fields` and `fieldsets`, `autocomplete_fields` targeting a model without `search_fields`, wrong-model actions, non-`Timestamp` `date_hierarchy`, and non-`User` `added_by`.
-- **Built-in registrations.** `djugular.auth.app()` registers `User` (with password creation/change pages and a guard stopping non-superusers from editing superusers or granting `is_superuser`) and `Group`. `djugular.mail.app()` registers `Waiting` read-only with "Try sending again" and "Delete selected", answering [mail's open question](mail.md#open). A later `ModelAdmin` for the same model replaces an earlier one.
-- **Own login and assets.** `Admin` has `/admin/login/`, `/admin/logout/` and `/admin/password_change/` and needs only `djugular.Web` (no mailer). It serves its own Jinja templates (under Django's admin template names via `templatelet.Fallback`) and its own stylesheet and script, so it works with `debug` on or off before `collectstatic` exists, with no jQuery or Django template tags.
+## What the reviews changed
+
+Astra and Gemini Neon reviewed [docs/morgue.md](../../docs/morgue.md) against the real codebase ([source](../sources/2026-12-26-josh-morgue.md)):
+
+- **Delete cascades vs row rules:** checking the transitive `Cascade`/`Protect`/`Restrict` graph with `everything: true` and refusing deletion (without revealing details) if any hidden related row would be cascaded or protects the parent.
+- **Superuser privilege invariant:** covering `is_staff`, `groups`, `user.permissions`, `Group.permissions`, delete, add, actions, `list_editable` and `ModelAdmin` overrides, plus renewing the session when changing your own password.
+- **`mail.Waiting` retry:** populating `Waiting.address` in `send_later`, switching `later.blood` from a 24h `created_at` cutoff to a retry-count cutoff (preserving `Date`/`Message-ID`), and scoping `"Try sending again"` via `Action.only(w.state.eq("gave up"))`.
+- **Relation integrity:** validating submitted `ForeignKey`/`ManyToMany` IDs through scoped `hemorm.Db` queries, preserving hidden `ManyToMany` links on save, and scoping inline updates/deletes to `WHERE id = ? AND <key> = <parent.id>`.
+- **Startup checks (`morgue.check()`):** also checking missing `Column.filter`, unregistered models, omitted required fields on Add forms, `Admin` mounted without `djugular.morgue.app()`, non-text `search_fields` (which break `UPPER()` on PostgreSQL), `secret` in `display` or `Action`, and `hooks: true` without `skip_hooks: true`.
+- **Fixes:** `djugular.auth.app()` listed before `djugular.morgue.app()` for PostgreSQL `create_tables()`, `Weapon` given `search_fields` in the opening example, `hemorm.md` contradiction removed, and `Query.written` matching `q.columns`.
 
 ## What it asks of the other parts
 
-- **hemorm** needs `FieldOptions` to record `secret`, `auto_now` and `auto_now_add`; a dynamic query API on `ModelInfo` that sends real `hemorm.Query` values through `hemorm.Db.run` (so `OwnSightings`, `Buried` and `Alarm` apply to every admin read, search, filter, autocomplete, inline, action and delete); and a helper to read `hemorm.Set<M>` for `morgue.action`. `morgue` matches fields by either field name or column name, because `Field.name()` returns `reporter_id` for a foreign key.
-- **djugular** needs `App.admin` and `Configuration.admins()` in `src/djugular/project.blood` and `config.blood`, plus `templatelet.Fallback` wired for `admin/` templates in `response.blood`.
-- **intake** already has field validation and Django's error wording; `morgue` builds dynamic forms from `ModelInfo` reusing `intake`'s checks and widgets (plus a searchable checklist/autocomplete for `ManyToMany`).
+- **hemorm:** `secret`, `auto_now`, `auto_now_add` on `FieldOptions` and `hooks` on `ModelInfo` (rejecting `secret` in `display`), `Query.written` matching `q.columns`, a scoped dynamic query/write/M2M/date-bucket API on `ModelInfo` routing through `hemorm.Db.run`, and helpers reading `Set<M>`/`Q<M>` for `Action`.
+- **intake:** a public dynamic field/form/prefix API reusing `Field.checked`, `Field.input` (defaulting unlimited `Str` to `<textarea>`), and `check_unique`.
+- **mail:** `Waiting.address` populated in `send_later`, retry-count cap in `later.blood`, and `Waiting` registered in `mail.app().admin`.
+- **djugular:** `App.admin`, `Configuration.admins()`, `render_first` + `admin/` fallback templates, per-request cached user permissions on `Visit`, and mount-prefix discovery.
 
 ## Open
 
 - **Is an admin without functions enough?** Limiting rows by who is asking was the big gap, and [a rule](../../docs/morgue.md#limit-who-sees-which-rows) fills it. A rule that narrows only updates and deletes would let people see a row and not change it, but the admin wouldn't know to hide the Save button.
-- **Django's templates and CSS:** proposed in [docs/morgue.md](../../docs/morgue.md) to write our own clean Jinja templates, CSS and vanilla JS under Django's template names, rather than porting Django's templates and jQuery.
 - **Overriding `admin/change_form.html` globally while extending the built-in one:** works today for `admin/base_site.html` extending `admin/base.html` and for per-model overrides (`admin/camp/incident/change_form.html` extending `admin/change_form.html`), while self-extending the same filename still waits on [templatelet](templatelet.md#open).

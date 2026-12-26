@@ -78,7 +78,6 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **Formsets:** only for the admin, or for everyone. → [intake](parts/intake.md#open)
 - **Many-to-many fields in a form:** the docs have no widget for one. → [intake](parts/intake.md#open)
 - **An admin without functions:** whether it's enough, now that a rule can limit rows by who is asking. → [morgue](parts/morgue.md#open)
-- **The admin's templates and CSS:** proposed: our own Jinja templates, CSS and vanilla JS under Django's names, rather than porting Django's. → [morgue](parts/morgue.md#open)
 - **Global admin template self-extension:** `admin/base_site.html` and per-model overrides extend built-ins today; self-extending the same filename waits on templatelet. → [morgue](parts/morgue.md#open)
 - **How vitals hears about a query,** and whether Blood can say which line ran it. → [vitals](parts/vitals.md#open)
 - **Counting queries in a test.** → [vitals](parts/vitals.md#open)
