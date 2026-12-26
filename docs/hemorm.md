@@ -145,7 +145,7 @@ let (weapon, created) = Weapon.objects()
 
 ### Before a row is saved
 
-With `hooks: true`, hemorm calls your `before_save` each time it saves a row, whether that's from `create`, `save` or the admin. It can tidy the row, or refuse it:
+With `hooks: true`, hemorm calls your `before_save` each time it saves a row with `create`, `bulk_create` or `save`. It can tidy the row, or refuse it:
 
 ```blood
 @derive(hemorm.Model)

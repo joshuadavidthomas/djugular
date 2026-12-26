@@ -11,7 +11,7 @@ Only the package is called morgue. Its options have the names they have in Djang
 
 [The tutorial](tutorial.md#put-it-together) shows this in place:
 
-1. Add `djugular.morgue.app()` and `djugular.auth.app()` to `apps` in your settings. `morgue` has the table that keeps [history](#history).
+1. Add `djugular.auth.app()` and `djugular.morgue.app()` (in that order) to `apps` in your settings. `morgue` has the table that keeps [history](#history).
 2. Mount `djugular.morgue.Admin` at `/admin` (or another path) with `djugular.morgue.AdminViews`.
 3. Run `blood run -- migrate` and `blood run -- createsuperuser`.
 
@@ -23,10 +23,12 @@ Only active users with `is_staff` can log in. Each sees only the apps and models
 
 Two built-in apps register models of their own:
 
-- **`djugular.auth.app()`** registers `User` and `Group`, so staff can manage accounts and hand out permissions. Adding a user asks for a password twice, checked with `password_problems` and stored hashed. Editing a user never shows the password hash; it links to a separate "Change password" page that logs out their other sessions. A staff user who isn't a superuser can't edit a superuser, change a superuser's password, or make anyone a superuser.
-- **`djugular.mail.app()`** registers waiting mail (`Waiting`) read-only, with a **Try sending again** action and **Delete selected**, so staff can see why a letter gave up and retry or remove it.
+- **`djugular.auth.app()`** registers `User` (searchable by `username` and `email`) and `Group` (searchable by `name`), so staff can manage accounts and hand out permissions.
+  - Adding a user asks for a password twice, checked with `password_problems` and stored hashed. Editing a user never shows the password hash; it links to a separate "Change password" page that logs out their other sessions (and keeps yours active if you change your own).
+  - **Superuser-only privilege management:** only superusers can grant or change `is_superuser`, `is_staff`, `groups`, `user.permissions` or `Group.permissions`, or edit, delete, run actions on, or change the password of a superuser account. These guards and password handling stay enforced even if you replace `User`'s or `Group`'s `ModelAdmin`.
+- **`djugular.mail.app()`** registers waiting mail (`Waiting`) with `can_add: false` and `can_change: false`, a **Try sending again** action (scoped to rows whose state is `"gave up"`) and **Delete selected**, so staff can see who a failed message was for, why it gave up, and retry or remove it.
 
-To replace a built-in model's admin with your own, put a `ModelAdmin` for it in an app listed after that one in `settings.apps`. The later one wins.
+To replace a built-in model's admin with your own, put a `ModelAdmin` for it in an app listed after that one in `settings.apps`. The later one wins, while the model keeps its original app's URL and permissions.
 
 ## Add a model
 
@@ -38,14 +40,14 @@ pub fn app() -> djugular.App {
         name: "camp"
         models: [Weapon.model(), Incident.model(), Witness.model()]
         admin: [
-            .{ model: Weapon.model() }
+            .{ model: Weapon.model(), search_fields: [Weapon.fields().name.name()] }
             incident_admin()
         ]
     }
 }
 ```
 
-`Weapon` gets working list, add, change, delete and history pages with no more than that. `Incident` has more to answer for:
+A model with just `.{ model: Weapon.model() }` gets working list, add, change, delete and history pages; adding `search_fields` lets other models use `autocomplete_fields` for it. `Incident` has more to answer for:
 
 ```blood
 pub fn incident_admin() -> djugular.morgue.ModelAdmin {
@@ -60,7 +62,7 @@ pub fn incident_admin() -> djugular.morgue.ModelAdmin {
         autocomplete_fields: [i.reporter.name(), i.weapons.name()]
         columns: [.{ name: "words", filter: "word_count" }]
         actions: [
-            djugular.morgue.action("Blame raccoons", [i.status.set(.Explained)])
+            djugular.morgue.action("Blame raccoons", [i.status.set(.Explained)]).only(i.status.eq(.Unexplained))
             djugular.morgue.action("Forget the screams", [i.screams.set(0)])
         ]
     }
@@ -69,7 +71,19 @@ pub fn incident_admin() -> djugular.morgue.ModelAdmin {
 
 `i.title.name()` is checked when you compile, so a typo doesn't build. Both field names (`"reporter"`) and column names (`i.reporter.name()`, which is `"reporter_id"`) work.
 
-`runserver` checks every `ModelAdmin` before it starts and refuses to run if one names a field that doesn't exist, puts a `secret` or `ManyToMany` field where it can't go, or points an action at the wrong model.
+`runserver` runs `djugular.morgue.check()?` before starting (you can call it in tests too). It refuses to start if:
+
+- `Admin` is mounted without `djugular.morgue.app()` in `settings.apps`
+- a `ModelAdmin` or `Inline` names a model not listed in any app's `models`, or a field that doesn't exist
+- a `secret` field appears in any admin option, `display` or `Action`
+- `ManyToMany` appears in `list_display` or `list_editable`, or `fields` and `fieldsets` are both set
+- `can_add` is `true` and `fields`/`fieldsets` omits a required field with no default
+- `search_fields` names a non-text field (only `str` and `Choices` fields can be searched)
+- `autocomplete_fields` points at a model not registered with `search_fields`
+- `date_hierarchy` names a non-`Timestamp` field, or `added_by` doesn't point at `djugular.auth.User`
+- `Column.filter` isn't provided on `templatelet.Templates`, or `Column.name` clashes with a field
+- an `Action` belongs to a different model or writes `id` or a `secret` field
+- a writable `ModelAdmin` (`can_add` or `can_change`) registers a model with `hooks: true` without setting `skip_hooks: true`
 
 ## The list
 
@@ -77,10 +91,10 @@ pub fn incident_admin() -> djugular.morgue.ModelAdmin {
 |---|---|
 | `list_display` | The columns. Without it there's one, the model's `display` field (or its name and id). `ManyToMany` fields can't go here |
 | `list_display_links` | Which columns link to the change page. The first column in `list_display` unless you say |
-| `list_filter` | Filters down the side: booleans, choices, foreign keys, many-to-many fields, timestamps (by date range), and short text fields |
-| `search_fields` | What the search box looks in. Splits what you type into words; every word has to match at least one field, ignoring capitals. Follow a foreign key with `__`, such as `"reporter__username"` |
+| `list_filter` | Filters down the side: booleans, choices, foreign keys, many-to-many fields, timestamps (by UTC date range), and short text fields |
+| `search_fields` | What the search box looks in (`str` and `Choices` fields). Splits what you type into words; every word has to match at least one field, ignoring capitals. Follow a foreign key with `__`, such as `"reporter__username"` |
 | `list_editable` | Columns you can change right on the list page. Each must be in `list_display`, not in `list_display_links`, and editable |
-| `ordering` | The default sort, such as `["-explained_at", "title"]`, if not the model's own. Staff can also click column headers to sort |
+| `ordering` | The default sort, such as `["-explained_at", "title"]`, if not the model's own. Staff can also click field column headers to sort |
 | `list_per_page` | How many rows per page, `100` unless you say |
 | `date_hierarchy` | Drill down by UTC year, month and day above the list. Needs a `Timestamp` field |
 
@@ -100,15 +114,19 @@ fn word_count(row: templatelet.Value, _args: templatelet.Args) -> templatelet.Va
 
 Give `Column` a `label` if you want a heading other than the name: `.{ name: "words", filter: "word_count", label: "Word count" }`.
 
-Provide `word_count.Filter` in `main`, after your templates. `row` has every non-secret field on the row, plus any foreign key loaded by `list_display`. Return `.Safe { value }` if the cell is HTML; anything else is escaped. A custom column can also be listed in `readonly_fields` to show it on the change page.
+Provide `word_count.Filter` in `main`, after your templates. `row` has every non-secret field on the row, plus any foreign key loaded by `list_display` (with `secret` fields stripped there too). Return `.Safe { value }` if the cell is trusted HTML; anything else is escaped. A custom column can also be listed in `readonly_fields` to show it on the change page.
 
-A filter can `needs { hemorm.Db }` if it catches its own `hemorm.Error`, though that runs a query per row and uses `main`'s database rather than a [per-mount rule](#limit-who-sees-which-rows).
+Prefer pure filters over `row`. A filter can `needs { hemorm.Db }` if it catches its own `hemorm.Error`, though that runs a query per row and uses `main`'s database rather than a [per-mount rule](#limit-who-sees-which-rows).
 
 ### Actions
 
-An action changes the rows that are ticked. You describe the change as you would for [`update`](hemorm.md#change-many-rows), and Blood checks the field names and types at compile time. Running one requires `change` permission on the model, updates the ticked rows through `hemorm.Db`, and records each row in [history](#history).
+An action changes the rows that are ticked. You describe the change as you would for [`update`](hemorm.md#change-many-rows), and Blood checks the field names and types at compile time. Call `.only(condition)` on an action to narrow which ticked rows it touches (for example, `i.status.eq(.Unexplained)`). Running an action requires `change` permission on the model, updates matching ticked rows through `hemorm.Db`, and records each changed row in [history](#history) in the same transaction.
 
-**Delete selected** is always available to staff with `delete` permission. It asks for confirmation first, lists every related row that would be removed along with them (`on_delete: .Cascade`), and refuses if any related row protects them (`on_delete: .Protect` or `.Restrict`) or if the staff member lacks `delete` permission on a cascaded model.
+**Delete selected** is always available to staff with `delete` permission (unless `can_delete` is `false`). It asks for confirmation first, lists every related row that would be removed along with them (`on_delete: .Cascade`), and refuses if:
+
+- any related row protects them (`on_delete: .Protect` or `.Restrict`)
+- the staff member lacks `delete` permission on a cascaded model
+- a related row hidden by a [row rule](#limit-who-sees-which-rows) would be cascaded or protects them, so database cascades never silently remove rows the staff member can't see
 
 For something that isn't a change to the rows, such as sending mail or printing a report, write a [view](views.md) and link to it:
 
@@ -124,11 +142,11 @@ pub fn witness_admin() -> djugular.morgue.ModelAdmin {
 }
 ```
 
-A link without `{id}` appears on the model's list page. A link with `{id}` appears on each row's change page, with the row's id filled in.
+A link without `{id}` appears on the model's list page. A link with `{id}` appears on each row's change page, with the row's id filled in. Linked views handle their own authorization.
 
 ## The form
 
-Every field with `editable` on (and not `secret`) is in the form, with the label, help text, widget and validation its model asks for. Saving checks `intake`'s rules, `unique` and `unique_together`, and shows errors next to each field. Forms have **Save**, **Save and add another**, and **Save and continue editing**.
+Every field with `editable` on (except `id` and `secret` fields) is in the form, with the label, help text, widget and validation its model asks for. Saving checks `intake`'s rules, `unique` and `unique_together`, and shows errors next to each field. Forms have **Save**, **Save and add another**, and **Save and continue editing**.
 
 | Option | What it does |
 |---|---|
@@ -138,7 +156,8 @@ Every field with `editable` on (and not `secret`) is in the form, with the label
 | `autocomplete_fields` | Search for related rows instead of a long menu, for `ForeignKey` and `ManyToMany` fields. The target model must be registered in the admin with `search_fields`, and the staff member needs `view` permission on it |
 | `prepopulated_fields` | Fill one field from another as you type on the Add page, such as a slug from a title, stopping if you edit it yourself. Leaves existing values alone when editing |
 | `added_by` | A `ForeignKey<djugular.auth.User>` filled in with whoever adds the row, left out of the Add form, and shown read-only on the Change form |
-| `can_add`, `can_change`, `can_delete` | Turn off adding, editing or deleting for a model, even for superusers. All three are `true` by default |
+| `can_add`, `can_change`, `can_delete` | Turn off adding, form/`list_editable` editing, or deleting for a model, even for superusers. All three are `true` by default. `can_change: false` still allows explicitly registered `actions` for staff with `change` permission |
+| `skip_hooks` | Set to `true` to register a writable model that has `hooks: true`, acknowledging that `before_save` doesn't run from the admin |
 
 Fields marked `secret: true` in `@hemorm.Model` are never shown in lists, forms, `readonly_fields`, search, filters or history.
 
@@ -166,7 +185,7 @@ pub fn incident_with_witnesses() -> djugular.morgue.ModelAdmin {
 | `max_num` | At most this many rows (`0` for no limit) |
 | `stacked` | `false` by default (a table); `true` gives each row its own block |
 
-The parent row, its `ManyToMany` selections and all inline rows save together in one `hemorm.atomic` transaction. Staff only see inlines for models they have permission to view or change, and only get Delete checkboxes on inlines they have permission to delete.
+The parent row, its `ManyToMany` selections and all inline rows save together in one `hemorm.atomic` transaction. Staff only see inlines for models they have `view`, `add`, `change` or `delete` permission on: without `add` permission there are no blank `extra` rows, without `change` permission existing rows are read-only, and without `delete` permission there are no Delete checkboxes.
 
 ### Read-only models
 
@@ -184,7 +203,7 @@ pub fn weapon_log_admin() -> djugular.morgue.ModelAdmin {
 
 ## History
 
-The admin records who added, changed or deleted what (and which fields changed, never the values of `secret` fields) in `admin_logentry`. Each row's **History** page shows its log, and the admin index shows your recent actions.
+The admin records who added, changed or deleted what (and which field names changed, never submitted values or `secret` fields) in `admin_logentry`. Each row's **History** page shows its log, and the admin index shows your recent actions.
 
 ## Limit who sees which rows
 
@@ -204,9 +223,9 @@ pub layer OfficeUrls: Office needs { djugular.Web } {
 }
 ```
 
-Every admin query — lists, counts, search, sidebar filters, autocomplete, change pages, inlines, actions and deletes — goes through `hemorm.Db`. A row a rule hides is a 404, even if somebody knows its address.
+Every admin query — lists, counts, search, sidebar filters, autocomplete, change pages, inlines, actions and deletes — goes through `hemorm.Db`. Submitted `ForeignKey` and `ManyToMany` targets are checked against `hemorm.Db` before saving, existing `ManyToMany` links to rows a rule hides are preserved, and inline edits are scoped to the parent row. A row a rule hides is a 404, even if somebody knows its address.
 
-Make sure your rule lets `djugular.auth.Session` and `djugular.auth.User` queries through when nobody is logged in, so `/admin/login/` still works, as [`OwnSightings`](hemorm.md#show-people-only-whats-theirs) does.
+Make sure your rule lets `djugular.auth.Session` and `djugular.auth.User` through so `/admin/login/` still works, as [`OwnSightings`](hemorm.md#show-people-only-whats-theirs) does, and add a rule for any child model (such as `Witness`) that should also be scoped.
 
 ## Change how it looks
 
@@ -225,13 +244,16 @@ Its templates are [Jinja](templatelet.md), under Django's admin names:
 | `admin/delete_selected_confirmation.html` | Confirm deleting selected rows |
 | `admin/object_history.html` | A row's history |
 | `admin/login.html` | The admin login page |
+| `admin/logged_out.html` | Shown after logging out |
+| `admin/password_change_form.html`, `admin/password_change_done.html` | Staff changing their own password |
+| `admin/auth/user/change_password.html` | Changing another user's password |
 
 For one app or one model, put a template at `admin/<app>/<template>` or `admin/<app>/<model>/<template>`, such as `admin/camp/incident/change_form.html` extending `admin/change_form.html`.
 
 ## Differences from Django
 
 - **Options are data.** There are no methods to override, such as `save_model`, `get_queryset` or `has_add_permission`, because Blood can't keep functions that use the database in a struct. A [rule around `hemorm.Db`](#limit-who-sees-which-rows), `added_by`, `can_add`/`can_change`/`can_delete`, `action`, template filters and `links` cover what people override them for.
-- **`before_save` doesn't run from the admin.** Because morgue works from `ModelInfo` rather than the struct type, [`hemorm.Hooks.before_save`](hemorm.md#before-a-row-is-saved) runs only on `Model.create` and `Model.save`, not on `update` or from the admin. Field validation, `unique`, `unique_together`, database constraints and `hemorm.Db` layers all run. If a rule has to hold in the admin too, put it in a `hemorm.Db` layer.
+- **`before_save` doesn't run from the admin.** Because morgue works from `ModelInfo` rather than the struct type, [`hemorm.Hooks.before_save`](hemorm.md#before-a-row-is-saved) runs only on `Model.create`, `Model.bulk_create` and `Model.save`, not on `update` or from the admin. `morgue.check()` refuses writable registration of a `hooks: true` model unless you set `skip_hooks: true`. Field validation, `unique`, `unique_together`, database constraints and `hemorm.Db` layers all run. If a rule has to hold in the admin too, put it in a `hemorm.Db` layer.
 - **No `raw_id_fields` or `filter_horizontal`.** Use `autocomplete_fields` for large relations; `ManyToMany` fields get a searchable checklist by default.
 - **No `GenericTabularInline`.** djugular has no `contenttypes`.
 - **It isn't for your visitors.** That's Django's advice too, but here you'll meet the limit sooner. When an option isn't enough, write a view.
