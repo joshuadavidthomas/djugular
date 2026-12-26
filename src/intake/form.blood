@@ -64,6 +64,7 @@ pub fn field<V: hemorm.Column>(name: str, move options: Options, defaulted: bool
 pub fn take<V: hemorm.FromText>(texts: Vec<str>, at: u64) -> Option<V> { hemorm.FromText.from_text<V>(texts[at]) }
 
 /// `StillMissing` is "Still Missing".
+pub fn choice_words(name: str) -> str { words(name) }
 priv fn words(name: str) -> str {
     let out = ""
     for c in name.chars() {
@@ -74,6 +75,7 @@ priv fn words(name: str) -> str {
 }
 
 /// `next_of_kin` is "Next of kin".
+pub fn label_words(name: str) -> str { label_from(name) }
 priv fn label_from(name: str) -> str {
     if name.is_empty() { return "" }
     let spaced = name.replace("_", " ")
@@ -81,6 +83,7 @@ priv fn label_from(name: str) -> str {
 }
 
 /// A value as an input shows it.
+pub fn format_val(v: hemorm.Val, kind: hemorm.FieldType) -> str { shown(v, kind) }
 priv fn shown(v: hemorm.Val, kind: hemorm.FieldType) -> str {
     match v {
         .Null | .Now { .. } => ""
@@ -284,3 +287,67 @@ fn Field.checked(f: Field, typed: str) -> (str, Vec<str>) {
 
 /// The longest it can be, or 0. An email address has a limit of its own.
 fn Field.most(f: Field) -> u64 { if f.options.max_length == 0 && f.options.kind == .Email { 320 } else { f.options.max_length } }
+
+// ── Dynamic fields (for the admin) ──────────────────────────────────────────
+
+pub fn dynamic_field(name: str, kind: hemorm.FieldType, required: bool, move options: Options, start: str = "", has_start: bool = false, choices: Vec<(str, str)> = []) -> Field {
+    Field { name: name.clone(), options, kind, required, start: start.clone(), has_start, choices: choices.clone() }
+}
+
+/// Builds a form field from a model's `FieldInfo`, defaulting unlimited plain text to a textarea.
+pub fn field_from_model(f: hemorm.FieldInfo, start: str = "", has_start: bool = false, choices: Vec<(str, str)> = []) -> Field {
+    let widget = if f.kind == .Str && f.options.max_length == 0 && f.options.kind == .Plain { Widget.Textarea } else { Widget.Auto }
+    let list = if !choices.is_empty() { choices.clone() } else { [(c.clone(), words(c)) for c in f.choices] }
+    let required = f.kind != .Bool && !f.optional && !f.options.blank
+    Field {
+        name: f.name.clone()
+        options: Options {
+            label: f.options.label.clone()
+            help_text: f.options.help_text.clone()
+            kind: f.options.kind
+            widget
+            max_length: f.options.max_length
+        }
+        kind: f.kind
+        required
+        start: start.clone()
+        has_start
+        choices: list
+    }
+}
+
+pub fn Field.validate(f: Field, typed: str) -> (str, Vec<str>) { f.checked(typed) }
+pub fn Field.display_label(f: Field) -> str { f.label() }
+pub fn Field.help_text(f: Field) -> str { f.options.help_text.clone() }
+pub fn Field.is_required(f: Field) -> bool { f.required }
+pub fn Field.field_kind(f: Field) -> hemorm.FieldType { f.kind }
+pub fn Field.start_value(f: Field) -> str { f.start.clone() }
+pub fn Errors.list(e: Errors) -> Vec<(str, str)> { e.items.clone() }
+
+/// Checks `unique` and `unique_together` on a complete dynamic row (one value per stored field of `m`).
+pub fn check_model_unique(m: hemorm.ModelInfo, row: i64, stored_vals: [hemorm.Val], mut errors: Errors) needs { hemorm.Db } fails { hemorm.Error } {
+    let fields = hemorm.dynamic_stored_fields(m)
+    let title = label_from(std.text.lower(words(m.name)))
+    for i in 0..fields.len() {
+        if i >= stored_vals.len() { break }
+        if fields[i].options.unique && is_taken(m, row, [fields[i].column.clone()], [stored_vals[i].clone()])? {
+            let lbl = if fields[i].options.label.is_empty() { label_from(fields[i].name) } else { fields[i].options.label.clone() }
+            errors.add(fields[i].name, "$title with this $lbl already exists.")
+        }
+    }
+    if m.unique_together.is_empty() { return }
+    let set: Vec<hemorm.Val> = []
+    let labels: Vec<str> = []
+    for c in m.unique_together {
+        for i in 0..fields.len() {
+            if i < stored_vals.len() && fields[i].column == c {
+                set.push(stored_vals[i].clone())
+                let lbl = if fields[i].options.label.is_empty() { label_from(fields[i].name) } else { fields[i].options.label.clone() }
+                labels.push(lbl)
+            }
+        }
+    }
+    if set.len() == m.unique_together.len() && is_taken(m, row, m.unique_together, set)? {
+        errors.add("", "$title with this ${and_list(labels)} already exists.")
+    }
+}
