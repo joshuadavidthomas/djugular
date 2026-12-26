@@ -161,7 +161,7 @@ impl hemorm.Hooks for Cabin {
 }
 ```
 
-A new row's `id` is still 0. If `before_save` refuses one row of a `bulk_create`, none are saved. It doesn't run for [`update`](#change-many-rows), which never loads the rows.
+A new row's `id` is still 0. If `before_save` refuses one row of a `bulk_create`, none are saved. It doesn't run for [`update`](#change-many-rows) or from [the admin](morgue.md#differences-from-django), which work without loading the struct. If a rule has to hold there too, put it in [a layer](#rules-for-every-query).
 
 To tell somebody what they typed wrong, use [a form](intake.md). This is for what has to be true however the row got here.
 
@@ -398,6 +398,7 @@ A layer can ask who's logged in, if you provide it for each visitor instead of i
 ```blood
 pub layer OwnSightings(): hemorm.Db needs { hemorm.Db, djugular.Request, djugular.Configuration } {
     fn run(query: hemorm.Query) -> hemorm.Answer fails { hemorm.Error } {
+        if query.is_for(djugular.auth.Session.model()) || query.is_for(djugular.auth.User.model()) { return hemorm.Db.run(query)? }
         let user = djugular.auth.user()? ?? fail hemorm.Error.Refused { message: "Log in first." }
         if user.is_superuser { return hemorm.Db.run(query)? }
 
@@ -411,7 +412,7 @@ pub layer OwnSightings(): hemorm.Db needs { hemorm.Db, djugular.Request, djugula
 }
 ```
 
-`only` decides which rows a query can reach, and `written` says what it's about to put in them. A rule about who owns a row needs both: with `only` by itself, people could still add a sighting for somebody else, or give one of theirs away. `written` gives you each value that an insert or an update puts in a field. For an `Option` field, that's `.None` when it's left empty. For a query that doesn't touch the field, it gives you nothing. It fails for an [`add`](#change-many-rows), because only the database knows what that comes to.
+`only` decides which rows a query can reach, and `written` says what it's about to put in them. A rule about who owns a row needs both: with `only` by itself, people could still add a sighting for somebody else, or give one of theirs away. Letting `Session` and `User` through keeps the app's own login page working before anybody has logged in. `written` gives you each value that an insert or an update puts in a field. For an `Option` field, that's `.None` when it's left empty. For a query that doesn't touch the field, it gives you nothing. It fails for an [`add`](#change-many-rows), because only the database knows what that comes to.
 
 Put it where you [mount the app](views.md#mount-an-app), [as here](morgue.md#limit-who-sees-which-rows), so that it covers only that app. Around the whole site nobody could log in, because the login page has to look for a user first. Around the admin, it's what `get_queryset` does in Django. `Refused` is a 403.
 
