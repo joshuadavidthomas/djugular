@@ -53,30 +53,32 @@ pub fn dynamic_field(model: ModelInfo, name: str) -> Option<FieldInfo> {
     .None
 }
 
+/// Options for [[dynamic_select]].
+pub struct DynamicOptions {
+    pub wheres: Vec<DynamicCond> = []
+    pub orders: Vec<DynamicSort> = []
+    pub joins: Vec<DynamicJoin> = []
+    pub limit: Option<u64> = .None
+    pub offset: u64 = 0
+    pub distinct: bool = false
+    pub everything: bool = false
+    pub lock: bool = false
+}
+
 /// Runs a dynamic `SELECT` through `hemorm.Db`. Rows contain the model's stored columns, followed by each join's columns.
-pub fn dynamic_select(
-    model: ModelInfo
-    wheres: Vec<DynamicCond> = []
-    orders: Vec<DynamicSort> = []
-    joins: Vec<DynamicJoin> = []
-    limit: Option<u64> = .None
-    offset: u64 = 0
-    distinct: bool = false
-    everything: bool = false
-    lock: bool = false
-) -> Vec<Vec<Val>> needs { Db } fails { Error } {
+pub fn dynamic_select(model: ModelInfo, opt: DynamicOptions = DynamicOptions {}) -> Vec<Vec<Val>> needs { Db } fails { Error } {
     let q = Query {
         kind: .Select
-        everything
+        everything: opt.everything
         table: model.table.clone()
         columns: dynamic_stored_columns(model)
-        wheres: [w.of.clone() for w in wheres]
-        orders: [Sort { column: o.column.clone(), descending: o.descending } for o in orders]
-        joins: [Join { field: 0, column: j.column.clone(), table: j.table.clone(), columns: j.columns.clone() } for j in joins]
-        limit
-        offset
-        distinct
-        lock
+        wheres: [w.of.clone() for w in opt.wheres]
+        orders: [Sort { column: o.column.clone(), descending: o.descending } for o in opt.orders]
+        joins: [Join { field: 0, column: j.column.clone(), table: j.table.clone(), columns: j.columns.clone() } for j in opt.joins]
+        limit: opt.limit
+        offset: opt.offset
+        distinct: opt.distinct
+        lock: opt.lock
     }
     Db.run(q)?.rows
 }
@@ -93,6 +95,23 @@ pub fn dynamic_count(model: ModelInfo, wheres: Vec<DynamicCond> = [], distinct: 
         distinct
     }
     Column.from_val<i64>(only_value(Db.run(q)?))?.to_u64()
+}
+
+/// Counts physical rows in `table` where `column IN ids`, bypassing row-hiding layers so delete pre-flight can detect
+/// hidden rows that database `ON DELETE CASCADE` / `RESTRICT` would still affect. Returns only a count, never row data.
+pub fn dynamic_physical_count_in(table: str, column: str, ids: [i64]) -> u64 needs { Db } fails { Error } {
+    if ids.is_empty() { return 0 }
+    let pg = dialect()? == .Postgres
+    let marks: Vec<str> = []
+    let params: Vec<Val> = []
+    for i in 0..ids.len() {
+        marks.push(if pg { "$$${i + 1}" } else { "?" })
+        params.push(.Int { value: ids[i] })
+    }
+    let sql = "SELECT COUNT(*) FROM ${quoted(table)} WHERE ${quoted(column)} IN (${std.text.join(marks, ", ")})"
+    let rows = raw_rows(sql, params)?
+    if rows.is_empty() || rows[0].is_empty() { return 0 }
+    Column.from_val<i64>(rows[0][0])?.to_u64()
 }
 
 /// Whether any matching row exists through `hemorm.Db`.
