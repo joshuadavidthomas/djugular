@@ -188,7 +188,7 @@ blood run -- runserver
 npx vite
 ```
 
-With `debug` on, `vite_asset` loads your scripts from Vite, so a change shows up as soon as you save. For your real site, run `npx vite build` before [`collectstatic`](project.md#static-files). See [Vite](project.md#build-scripts-and-styles-with-vite) for the rest.
+With `debug` on, `vite_asset` loads your scripts from Vite, so a change shows up as soon as you save. For your real site, run `npx vite build` before starting the site (or before [`collectstatic`](project.md#static-files) if you export static files). See [Vite](project.md#build-scripts-and-styles-with-vite) for the rest.
 
 ## TypeScript
 

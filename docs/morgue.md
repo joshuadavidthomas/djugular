@@ -226,7 +226,7 @@ Make sure your rule lets `djugular.auth.Session` and `djugular.auth.User` throug
 
 ## Change how it looks
 
-The admin serves its own stylesheet and script, so it works out of the box with `debug` on or off.
+The admin's stylesheet and script are built in, so it works out of the box with `debug` on or off without running `collectstatic`. To override them, put your own `admin/admin.css` or `admin/admin.js` in `static/`. With `debug` off, they're hashed and compressed alongside your own [static files](project.md#static-files) (and exported by `collectstatic`).
 
 Its templates are [Jinja](templatelet.md), under Django's admin names:
 

@@ -68,7 +68,7 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `apps` | | Every app, as in `INSTALLED_APPS` |
 | `urls` | | The project's URLs, as in `ROOT_URLCONF`, such as `Site.urls()` |
 | `secret_key` | | Signs sessions and tokens. Keep it out of your code. Changing it logs everybody out. `runserver` stops if it's empty |
-| `debug` | `false` | Show [the autopsy](views.md#stop-early) when a view fails, read templates again on every request, and serve static files |
+| `debug` | `false` | Show [the autopsy](views.md#stop-early) when a view fails, read templates again on every request, and serve static files straight from `static_dirs` without hashing them |
 | `allowed_hosts` | `[]` | The names your site answers to. `.example.com` is every name that ends in it, and `*` is any name. With `debug` on and none listed, it answers to your own computer |
 | `workers` | `8` | How many requests can be answered [at the same moment](#answer-several-visitors-at-once) |
 | `https` | `false` | Set this once people reach your site over HTTPS. Cookies are then never sent without it, and [forms](middleware.md#csrf) have to come from the `https://` version |
@@ -124,7 +124,7 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 | `makemigrations`, `migrate`, `showmigrations`, `sqlmigrate` | See [migrations](bloodline.md) |
 | `createsuperuser`, `changepassword` | See [users](auth.md) |
 | `check`, `check --deploy` | Looks for mistakes, and for settings that aren't safe in public |
-| `collectstatic` | See [static files](#static-files) |
+| `collectstatic` | Export hashed and compressed static files to `static_root` for nginx, Caddy or a bucket. See [static files](#static-files) |
 | `backups`, `restore` | See [backups](bloodbank.md) |
 | `dumpdata`, `loaddata`, `flush` | Save rows as JSON, load them, or delete them all |
 | `runworker` | Runs [background tasks](drip.md), and queues the ones on a schedule |
@@ -151,17 +151,37 @@ There's no `shell`, because Blood has no prompt to type code into. Write a comma
 
 ## Static files
 
-Put CSS, scripts and images in `static/`, and link to them with `static`:
+Put CSS, scripts and images in `static/` (or any folder in `static_dirs`; the first folder wins if two have the same file), and link to them with `static`:
 
 ```html
 <link rel="stylesheet" href="{{ static("camp/style.css") }}">
 ```
 
-With `debug` on, djugular serves them from where they are. For your real site, `collectstatic` copies them all to `static_root`, the admin's included, and djugular serves them from there. You don't need another web server for them.
+You don't need another web server for static files, and you don't need to run `collectstatic` to deploy:
 
-`collectstatic` also puts a hash of the file in its name, such as `style.55e7cbb9ba48.css`, and makes a compressed copy. `static` knows the new name. Because a file with that name never changes, browsers are told to keep it for good.
+- **With `debug` on,** djugular serves files straight from `static_dirs` (plus the admin's built-in `admin/admin.css` and `admin/admin.js`, unless you override them in `static_dirs`) with `Cache-Control: no-cache`, so edits show up on reload. Calling `static("...")` for a file that isn't there stops with an error page so you catch typos while you're working.
+- **With `debug` off,** djugular indexes `static_dirs` and the admin's built-in files when the site starts:
+  - It puts a 12-character SHA-256 hash of each file in its name, such as `style.55e7cbb9ba48.css`, and rewrites relative `url(...)` and `@import "..."` paths inside CSS files to match. If CSS files reference each other in a cycle, `runserver` stops at startup and says which files are involved.
+  - It pre-compresses text assets (CSS, JS, SVG, JSON and similar formats, when smaller) into gzip and zstd in memory, and reads larger or already-compressed files (images, fonts, video; up to 64 MB per file) from disk on demand.
+  - `static("camp/style.css")` returns the hashed address. If a template names a file that isn't in the index, the page still renders with the unhashed address and logs the missing path to stderr so one typo can't take down a live page.
+  - Only indexed files are served — both their hashed paths (`Cache-Control: public, max-age=31536000, immutable`) and their logical paths (`Cache-Control: public, max-age=60`). Hidden files (names starting with `.`), symlinks, anything outside the index, and unknown hashes all return 404.
+  - Responses negotiate `Accept-Encoding` (`zstd`, `gzip`, `identity`, with `q` values and `Vary: Accept-Encoding`), answer `If-None-Match` (`304 Not Modified`) with per-encoding `ETag`s, and handle `HEAD`.
 
-To use a CDN, set `static_url` to its address and have it fetch from your site.
+### Use a CDN
+
+Set `static_url` to your CDN's address with a path prefix, such as `https://cdn.example.com/static/`, and point the CDN's origin at your site. `static(...)` writes full CDN URLs, and djugular serves the matching path (`/static/...`) for origin pulls. A bare host with no path prefix (such as `https://cdn.example.com/`) isn't served locally so it can't hijack `/`.
+
+### Export with `collectstatic`
+
+If you want nginx, Caddy, or a bucket (S3, R2) to serve your static files directly instead of djugular, `collectstatic` writes the exact same hashed files, logical copies, `.gz` and `.zst` copies, and a `staticfiles.json` manifest into `static_root`:
+
+```sh
+./camp-site collectstatic            # export hashed and compressed files into static_root
+./camp-site collectstatic --clear    # empty static_root first
+./camp-site collectstatic --dry-run  # show what would be written without writing
+```
+
+`static_root` must be its own folder: it can't be `/`, the current folder, or overlap any folder in `static_dirs` (same folder, inside one, or containing one). `--clear` refuses to empty an existing non-empty folder unless it already contains a `staticfiles.json` written by `collectstatic`. `runserver` doesn't read `static_root`.
 
 ## Build scripts and styles with Vite
 
@@ -180,7 +200,7 @@ Plain files in `static/` need no building. For TypeScript, React or Tailwind, us
 
 With `debug` on, they point at `vite_server`, Vite's own server, which you start with `npx vite`. Otherwise they point at what `npx vite build` put in `vite_build`, and djugular reads the names from Vite's `manifest.json` when it starts. There's no `vite_hmr_client`, because `vite_asset` includes it.
 
-Build before you run `collectstatic`. Vite has already put a hash in each name, so `collectstatic` leaves those names alone.
+Build before starting the site (or before `collectstatic`, if you export static files). Vite has already put a hash in each name, so djugular leaves those names alone once Vite support is built.
 
 If you have [a policy](middleware.md#content-security-policy) with `'nonce'`, these use it.
 
@@ -204,11 +224,12 @@ One view can do several things at once too, with [`all`](views.md#do-two-things-
 ```sh
 blood build camp.main -o camp-site
 ./camp-site migrate
-./camp-site collectstatic   # after `npx vite build`, if you use Vite
 ./camp-site runserver 8000
 ```
 
-The program is one file, but it reads `templates/` and `migrate` needs the database. If that's a SQLite file, read [SQLite in production](sqlite.md) first, and turn on its [backups](bloodbank.md). Put a server such as Caddy or nginx in front to handle HTTPS, and set `https: true` in your [settings](#settings). Blood's own TLS hasn't been audited.
+Run `npx vite build` first if you use Vite, and `./camp-site collectstatic` only if you want nginx, Caddy or a bucket to serve static files instead of djugular.
+
+The program is one file, but it reads `templates/` and `static/`, and `migrate` needs the database. If that's a SQLite file, read [SQLite in production](sqlite.md) first, and turn on its [backups](bloodbank.md). Put a server such as Caddy or nginx in front to handle HTTPS, and set `https: true` in your [settings](#settings). Blood's own TLS hasn't been audited.
 
 Unlike Django's, `runserver` is the real server. There's no Gunicorn to add. Run it under something that starts it again if it stops, such as systemd or your container's restart policy. In Python a mistake like dividing by zero ends one request. In Blood it ends the program, and every request it was answering.
 
