@@ -31,7 +31,7 @@ Josh picked Inertia + hybrid managed Vite next, after [a blind A/B test](sources
 
 - [x] Design and document schema-unified Inertia + hybrid managed Vite (`djugular.vite.Assets`, single `/__vite/` dev proxy, `vite_head`, `validate<T>()`, `blood run -- build`, unified `frontend/djugular.ts` with typed `routes.*`).
 - [x] **Pass 1:** `djugular.vite.Assets` (`manifest.json`, `Fake`, `vite_head`/`vite_asset`/`vite_asset_url`/`vite_react_refresh`, no double-hashing in `static.blood`), `@derive(djugular.inertia.Page)`, full Inertia protocol (`Prop`, `Scroll`, `Shared`, `validate`/`check`/`set_errors`, `Request.inertia()`, `error_component`, `encrypt_history` + logout clear, `djugular.testing.inertia`), and unified `frontend/djugular.ts` (`export type` page props, `SharedProps`, Wayfinder `routes.*`, `--check`).
-- [ ] **Pass 2:** Managed Vite process supervision (`std.sys.spawn_io`), `.djugular/vite.json` + scaffolded `djugular()` plugin, `/__vite/*` HTTP (`http.PipeLane.Live`) & HMR WebSocket (`http.Outcome.Upgrade` / `http.Duplex`) proxy in `server.blood`, dev/prod SSR with CSR fallback, and `blood run -- build`.
+- [x] **Pass 2:** Managed Vite process supervision (`std.sys.spawn_io`), `.djugular/vite.json` + scaffolded `djugular()` plugin, `/__vite/*` HTTP (`http.PipeLane.Live`) & HMR WebSocket (`http.Outcome.Upgrade` / `http.Duplex`) proxy in `server.blood`, dev/prod SSR with CSR fallback, and `blood run -- build`.
 
 ## The docs
 

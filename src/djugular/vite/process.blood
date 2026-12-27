@@ -1,0 +1,419 @@
+namespace djugular.vite
+
+// Pass 2: Managed Vite / SSR process supervision (`std.sys.spawn_io`), single-command `build`,
+// loopback HTTP SSR client with graceful CSR fallback, and bidirectional `/__vite/*` HMR WebSocket tunnel.
+
+/// Resolves the Vite runner command `(program, args_prefix)` from `opts.command` or lockfiles in `opts.root`.
+pub fn resolve_vite_command(opts: Options) -> (str, Vec<str>) needs { std.sys.Fs } {
+    if !opts.command.is_empty() {
+        let rest: Vec<str> = if opts.command.len() > 1 { opts.command[1..opts.command.len()].to_vec() } else { [] }
+        return (opts.command[0].clone(), rest)
+    }
+    if (std.sys.Fs.exists(join_fs(opts.root, "bun.lock")) ?? false) || (std.sys.Fs.exists(join_fs(opts.root, "bun.lockb")) ?? false) {
+        return ("bunx", ["--bun", "vite"])
+    }
+    if std.sys.Fs.exists(join_fs(opts.root, "pnpm-lock.yaml")) ?? false {
+        return ("pnpm", ["exec", "vite"])
+    }
+    ("npx", ["vite"])
+}
+
+/// Spawns managed Vite in `opts.root` bound strictly to `127.0.0.1:dev_port` in its own process group.
+/// Consume the returned `IoChild` with `child.abort()` on shutdown so Ctrl-C kills the whole Vite tree.
+pub fn spawn_managed_vite(opts: Options) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs } fails { djugular.Error } {
+    let (prog, prefix) = resolve_vite_command(opts)
+    let cmd = std.sys.command(prog)
+    for a in prefix { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, "--host")
+    std.sys.arg(mut cmd, "127.0.0.1")
+    std.sys.arg(mut cmd, "--port")
+    std.sys.arg(mut cmd, "${opts.dev_port}")
+    std.sys.arg(mut cmd, "--strictPort")
+    if !opts.root.is_empty() && opts.root != "." {
+        std.sys.in_dir(mut cmd, opts.root)
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Inherit
+        stderr: .Inherit
+        own_group: true
+        reset_sigpipe: false
+    }
+    try { std.sys.spawn_io(cmd, spawn_opts)? } catch { e => fail djugular.Error.Broken { message: "couldn't start managed Vite (`$prog`): ${e.kind.message()}" } }
+}
+
+/// Spawns the production Node/Bun SSR bundle when `opts.ssr` is `.Managed` and `!debug`.
+pub fn spawn_managed_ssr(opts: Options) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Fs } fails { djugular.Error } {
+    let .Managed { port, .. } = opts.ssr else { return .None }
+    let entry = if std.sys.Fs.exists(join_fs(opts.root, "ssr/ssr.js")) ?? false {
+        "ssr/ssr.js"
+    } else if std.sys.Fs.exists(join_fs(opts.root, "ssr/app.js")) ?? false {
+        "ssr/app.js"
+    } else {
+        return .None
+    }
+    let runtime_prog = if (std.sys.Fs.exists(join_fs(opts.root, "bun.lock")) ?? false) || (std.sys.Fs.exists(join_fs(opts.root, "bun.lockb")) ?? false) {
+        "bun"
+    } else {
+        "node"
+    }
+    let cmd = std.sys.command("env")
+    std.sys.arg(mut cmd, "HOST=127.0.0.1")
+    std.sys.arg(mut cmd, "PORT=$port")
+    std.sys.arg(mut cmd, runtime_prog)
+    std.sys.arg(mut cmd, entry)
+    if !opts.root.is_empty() && opts.root != "." {
+        std.sys.in_dir(mut cmd, opts.root)
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Inherit
+        stderr: .Inherit
+        own_group: true
+        reset_sigpipe: false
+    }
+    let child = try { std.sys.spawn_io(cmd, spawn_opts)? } catch { e => fail djugular.Error.Broken { message: "couldn't start managed SSR (`$runtime_prog $entry`): ${e.kind.message()}" } }
+    .Some(move child)
+}
+
+/// CLI handler for `blood run -- build [--collectstatic]`:
+/// 1. Regenerates `frontend/djugular.ts`
+/// 2. Writes `.djugular/vite.json` and scaffolds `frontend/djugular-vite.mjs`
+/// 3. Runs `vite build` (and `vite build --ssr` when SSR is `.Managed`)
+/// 4. Runs `collectstatic` when `--collectstatic` is passed (or `static_root` is ready)
+pub fn build_command(args: [str]) needs { djugular.Configuration, Runtime, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { djugular.Error } {
+    let force_collect = false
+    let skip_vite = false
+    for a in args {
+        if a == "--collectstatic" { force_collect = true }
+        else if a == "--no-vite" { skip_vite = true }
+    }
+
+    let opts = Runtime.options()
+    let ts_path = join_fs(opts.root, "frontend/djugular.ts")
+    djugular.api.typescript_command([ts_path])?
+
+    if Runtime.enabled() {
+        Runtime.prepare_bridge()?
+        if !skip_vite {
+            run_vite_build(opts, false)?
+            if opts.ssr is .Managed { .. } {
+                run_vite_build(opts, true)?
+            }
+        }
+    }
+
+    let root = djugular.Configuration.static_root()
+    let root_exists = std.sys.Fs.exists(root) ?? false
+    let has_manifest = std.sys.Fs.exists(join_fs(root, "staticfiles.json")) ?? false
+    if force_collect || !root_exists || has_manifest {
+        djugular.collectstatic_command([])?
+    }
+}
+
+priv fn run_vite_build(opts: Options, ssr: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { djugular.Error } {
+    let (prog, prefix) = resolve_vite_command(opts)
+    let cmd = std.sys.command(prog)
+    for a in prefix { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, "build")
+    if ssr { std.sys.arg(mut cmd, "--ssr") }
+    if !opts.root.is_empty() && opts.root != "." {
+        std.sys.in_dir(mut cmd, opts.root)
+    }
+    let result = try { std.sys.Process.run_status(cmd)? } catch { e => fail djugular.Error.Broken { message: "couldn't run Vite build (`$prog`): ${e.kind.message()}" } }
+    let label = if ssr { "vite build --ssr" } else { "vite build" }
+    match result.status {
+        .Code { code: 0 } => std.sys.Stdio.eprintln("Built frontend ($label).")
+        _ => {
+            let err_out = std.text.from_utf8_lossy(result.stderr)
+            fail djugular.Error.Broken { message: "$label failed: $err_out" }
+        }
+    }
+}
+
+// ── Live HTTP SSR Client (with graceful CSR fallback) ───────────────────────
+
+/// Posts `page_json` to an Inertia SSR server (`http://127.0.0.1:<port>[/path]`),
+/// parses `{"head": [...], "body": "..."}`, and falls back cleanly to `.None` (CSR) on any error.
+pub fn post_ssr_http(url: str, page_json: str) -> Option<(str, str)> needs { std.sys.Net, std.sys.Stdio } {
+    let .Some((host, port, path)) = parse_http_url(url) else {
+        std.sys.Stdio.eprintln("Inertia SSR warning: invalid SSR URL \"$url\"; falling back to CSR.")
+        return .None
+    }
+    let ip = if host == "127.0.0.1" || host == "localhost" {
+        http.LOOPBACK
+    } else {
+        std.sys.Stdio.eprintln("Inertia SSR warning: refusing non-loopback SSR host \"$host\"; falling back to CSR.")
+        return .None
+    }
+    let fd_opt: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))
+    let .Some(fd) = move fd_opt else {
+        std.sys.Stdio.eprintln("Inertia SSR warning: couldn't connect to $url; falling back to CSR.")
+        return .None
+    }
+    let body_bytes = std.bytes.of_str(page_json)
+    let req = "POST $path HTTP/1.1\r\nHost: $host:$port\r\nContent-Type: application/json\r\nContent-Length: ${body_bytes.len()}\r\nConnection: close\r\n\r\n$page_json"
+    let sent: Option<()> = try std.sys.Net.send(fd, std.bytes.of_str(req))
+    if sent is .None {
+        std.sys.Net.close_quiet(move fd)
+        std.sys.Stdio.eprintln("Inertia SSR warning: failed writing to $url; falling back to CSR.")
+        return .None
+    }
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Net.recv(fd, mut buf) ?? 0) > 0 {}
+    std.sys.Net.close_quiet(move fd)
+    let raw = std.text.from_utf8_lossy(buf.view_of().to_vec())
+    let sep: Option<u64> = try raw.find("\r\n\r\n")
+    let .Some(at) = sep else {
+        std.sys.Stdio.eprintln("Inertia SSR warning: empty response from $url; falling back to CSR.")
+        return .None
+    }
+    let head = raw[0..at]
+    if !head.contains(" 200 ") {
+        std.sys.Stdio.eprintln("Inertia SSR warning: non-200 status from $url; falling back to CSR.")
+        return .None
+    }
+    let body_raw = raw[at + 4..raw.len()]
+    let body_text = if std.text.lower(head).contains("transfer-encoding: chunked") {
+        decode_chunked_body(body_raw)
+    } else {
+        body_raw.clone()
+    }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(body_text)
+    let .Some(val) = parsed else {
+        std.sys.Stdio.eprintln("Inertia SSR warning: invalid JSON from $url; falling back to CSR.")
+        return .None
+    }
+    let head_html = match val.get_view("head") {
+        .Some(.List { items }) => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                if items[i] is .Str { value } { parts.push(value.clone()) }
+            }
+            std.text.join(parts, "\n")
+        }
+        .Some(.Str { value }) => value.clone()
+        _ => ""
+    }
+    let body_html = match val.get_view("body") {
+        .Some(.Str { value }) => value.clone()
+        _ => ""
+    }
+    if body_html.is_empty() {
+        return .None
+    }
+    .Some((head_html, body_html))
+}
+
+pub fn parse_http_url(url: str) -> Option<(str, u16, str)> {
+    let trimmed = url.trim()
+    let after = if trimmed.starts_with("http://") { trimmed[7..trimmed.len()].clone() } else { return .None }
+    let slash: Option<u64> = try after.find("/")
+    let (hostport, path) = match slash {
+        .Some(s) => (after[0..s].clone(), after[s..after.len()].clone())
+        .None => (after.clone(), "/".clone())
+    }
+    let colon: Option<u64> = try hostport.find(":")
+    let (host, port) = match colon {
+        .Some(c) => {
+            let p_opt: Option<u16> = try std.num.parse_u16(hostport[c + 1..hostport.len()])
+            (hostport[0..c].clone(), p_opt?)
+        }
+        .None => (hostport.clone(), 80u16)
+    }
+    .Some((host, port, if path.is_empty() { "/" } else { path }))
+}
+
+priv fn decode_chunked_body(raw: str) -> str {
+    let out = ""
+    let rest = raw.clone()
+    loop {
+        let crlf: Option<u64> = try rest.find("\r\n")
+        let .Some(at) = crlf else { break }
+        let line = rest[0..at].clone()
+        let hex_line = line.split(";")[0].trim()
+        let size = parse_hex_u64(hex_line) ?? break
+        if size == 0 { break }
+        let start = at + 2
+        if start + size > rest.len() { break }
+        out.push(rest[start..start + size])
+        let next_start = start + size + 2
+        if next_start >= rest.len() { break }
+        rest = rest[next_start..rest.len()].clone()
+    }
+    out
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let val: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+            else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u64() }
+            else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u64() }
+            else { return .None }
+        val = val * 16 + d
+    }
+    .Some(val)
+}
+
+// ── Bidirectional HMR WebSocket Tunnel for `/__vite/*` ──────────────────────
+
+/// Linear owner of an accepted client `http.Duplex` paired with its upstream Vite TCP socket.
+pub linear struct ProxyTunnel {
+    pub client: http.Duplex
+    pub upstream: std.os.Fd
+    pub trailing: Vec<u8>
+}
+
+pub fn ProxyTunnel.new(move client: http.Duplex, move upstream: std.os.Fd, trailing: Vec<u8>) -> ProxyTunnel {
+    ProxyTunnel { client, upstream, trailing: trailing.clone() }
+}
+
+pub fn ProxyTunnel.close(move t: ProxyTunnel) needs { std.sys.Net } {
+    let ProxyTunnel { client, upstream, .. } = move t
+    http.Duplex.close(move client)
+    std.sys.Net.close_quiet(move upstream)
+}
+
+/// Performs the upstream HTTP/1.1 WebSocket upgrade handshake against loopback Vite (`127.0.0.1:port`),
+/// returning the `101` response head, connected upstream `Fd`, and any trailing bytes already received.
+pub fn proxy_ws_handshake(port: u16, req: http.Request) -> Option<(http.ResponseHead, std.os.Fd, Vec<u8>)> needs { std.sys.Net } {
+    let fd_opt: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))
+    let .Some(fd) = move fd_opt else { return .None }
+
+    let path = std.text.from_utf8_lossy(req.path().to_vec())
+    let query = std.text.from_utf8_lossy(req.query().to_vec())
+    let target = if query.is_empty() { path } else { "$path?$query" }
+
+    let at = req.head.headers.off.to_u64()
+    let hdr_block = std.text.from_utf8_lossy(req.rx.view_of()[at..at + req.head.headers.len.to_u64()].to_vec())
+    let out = "GET $target HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n"
+    for line in hdr_block.split("\r\n") {
+        let colon: Option<u64> = try line.find(":")
+        let .Some(c) = colon else { continue }
+        let name = line[0..c].trim()
+        let low = std.text.lower(name)
+        if low == "host" { continue }
+        out.push("$name: ${line[c + 1..line.len()].trim()}\r\n")
+    }
+    out.push("\r\n")
+
+    let sent: Option<()> = try std.sys.Net.send(fd, std.bytes.of_str(out))
+    if sent is .None {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+
+    let rx = std.bytes.Bytes.new()
+    let sep_idx: Option<u64> = .None
+    for _ in 0..200 {
+        let n = std.sys.Net.recv(fd, mut rx) ?? 0
+        let txt = std.text.from_utf8_lossy(rx.view_of().to_vec())
+        let found: Option<u64> = try txt.find("\r\n\r\n")
+        if found is .Some(idx) {
+            sep_idx = .Some(idx)
+            break
+        }
+        if n == 0 { break }
+    }
+    let .Some(end_idx) = sep_idx else {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let head_txt = std.text.from_utf8_lossy(rx.view_range(0, end_idx).to_vec())
+    if !head_txt.contains(" 101 ") {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let headers = http.ClientHeaders.new()
+    let lines = head_txt.split("\r\n")
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon: Option<u64> = try line.find(":")
+        let .Some(c) = colon else { continue }
+        let k = line[0..c].trim()
+        let v = line[c + 1..line.len()].trim()
+        let _: Option<()> = try headers.append(k, v)
+    }
+    let trailing = if end_idx + 4 < rx.len() { rx.view_range(end_idx + 4, rx.len()).to_vec() } else { [] }
+    .Some((http.ResponseHead { status: 101u16, headers }, move fd, trailing))
+}
+
+/// Pumps bytes bidirectionally between an upgraded client `http.Duplex` and the upstream Vite WebSocket `Fd`
+/// until either side closes or the server shuts down.
+pub fn pump_ws_tunnel(move tunnel: ProxyTunnel) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, djugular.api.Broker } {
+    let ProxyTunnel { client, upstream, trailing } = move tunnel
+    let d = move client
+    if !trailing.is_empty() {
+        let (d2, ok) = duplex_write_all(move d, trailing)
+        d = move d2
+        if !ok {
+            http.Duplex.close(move d)
+            std.sys.Net.close_quiet(move upstream)
+            return
+        }
+    }
+    let c_buf = std.bytes.Bytes.new()
+    let u_buf = std.bytes.Bytes.new()
+    // Put upstream fd into non-blocking mode via a tiny recv poll loop; or interleave non-blocking reads.
+    let _: Option<()> = try std.sys.Net.set_nonblocking(upstream, true)
+    let open = true
+    while open && !djugular.api.Broker.is_closing() {
+        let moved = false
+        // Client -> Upstream
+        c_buf.clear()
+        let (d2, cflow) = http.Duplex.read(move d, mut c_buf, 65536u64)
+        d = move d2
+        match cflow {
+            .Moved { n } if n > 0 => {
+                moved = true
+                let ok: Option<()> = try std.sys.Net.send(upstream, c_buf.view_of())
+                if ok is .None { open = false }
+            }
+            .Ended | .Failed { .. } => open = false
+            _ => ()
+        }
+        if !open { break }
+        // Upstream -> Client
+        u_buf.clear()
+        let u_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv(upstream, mut u_buf)
+        match u_res {
+            .Ok(0) => open = false
+            .Ok(_) => {
+                moved = true
+                let (d3, ok) = duplex_write_all(move d, u_buf.view_of())
+                d = move d3
+                if !ok { open = false }
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { open = false }
+            }
+        }
+        if open && !moved {
+            let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+        }
+    }
+    http.Duplex.close(move d)
+    std.sys.Net.close_quiet(move upstream)
+}
+
+priv fn duplex_write_all(move duplex: http.Duplex, data: [u8]) -> (http.Duplex, bool) needs { std.sys.Net } {
+    let d = move duplex
+    let off: u64 = 0
+    let spins: u64 = 0
+    while off < data.len() {
+        let (d2, flow) = http.Duplex.write(move d, data[off..data.len()])
+        d = move d2
+        match flow {
+            .Moved { n } => { off += n; spins = 0 }
+            .Blocked => {
+                spins += 1
+                if spins > 10000 { return (move d, false) }
+            }
+            .Ended | .Failed { .. } => return (move d, false)
+        }
+    }
+    (move d, true)
+}

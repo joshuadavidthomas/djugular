@@ -76,6 +76,9 @@ pub service Runtime default NoVite {
     fn react_refresh_html(nonce: str) -> str
     /// Active SSR endpoint URL if SSR is enabled.
     fn ssr_url() -> Option<str>
+    /// Renders an Inertia page JSON payload via the active SSR endpoint, returning `(head_html, body_html)`
+    /// or `.None` when SSR is off or unreachable (falling back gracefully to client-side rendering).
+    fn render_ssr(page_json: str) -> Option<(str, str)>
     /// Writes `.djugular/vite.json` and scaffolds `frontend/djugular-vite.mjs` if missing.
     fn prepare_bridge() fails { djugular.Error }
 }
@@ -91,6 +94,7 @@ pub layer NoVite: Runtime {
     fn asset_url(entry: str) -> str fails { djugular.Error } { entry.clone() }
     fn react_refresh_html(_nonce: str) -> str { "" }
     fn ssr_url() -> Option<str> { .None }
+    fn render_ssr(_page_json: str) -> Option<(str, str)> { .None }
     fn prepare_bridge() fails { djugular.Error } { () }
 }
 
@@ -111,6 +115,7 @@ pub layer Fake: Runtime {
     fn asset_url(entry: str) -> str fails { djugular.Error } { "/static/build/$entry" }
     fn react_refresh_html(_nonce: str) -> str { "" }
     fn ssr_url() -> Option<str> { .None }
+    fn render_ssr(_page_json: str) -> Option<(str, str)> { .None }
     fn prepare_bridge() fails { djugular.Error } { () }
 }
 
@@ -130,7 +135,7 @@ priv fn drop_cache(move c: std.sync.Shared<std.sync.Mutex<ManifestCache>>) {
 }
 
 /// Live Vite runtime wired in `main` via `provide { djugular.vite.Assets(...) }`.
-pub layer Assets(move opts: Options): Runtime needs { djugular.Configuration, std.sys.Fs } {
+pub layer Assets(move opts: Options): Runtime needs { djugular.Configuration, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     let cache: std.sync.Shared<std.sync.Mutex<ManifestCache>> = new_cache()
     defer drop_cache(move cache)
     fn enabled() -> bool { true }
@@ -184,25 +189,33 @@ pub layer Assets(move opts: Options): Runtime needs { djugular.Configuration, st
         react_preamble(dev_base(opts), nonce)
     }
     fn ssr_url() -> Option<str> {
-        match opts.ssr {
-            .Off => .None
-            .External { url } => .Some(trim_trailing_slash(url))
-            .Managed { port, .. } => {
-                if use_dev_server(opts) {
-                    match opts.mode {
-                        .Managed => .Some("http://127.0.0.1:${opts.dev_port}/__inertia_ssr")
-                        .External { url } => .Some("${trim_trailing_slash(url)}/__inertia_ssr")
-                        .BuildOnly => .Some("http://127.0.0.1:$port")
-                    }
-                } else {
-                    .Some("http://127.0.0.1:$port")
-                }
-            }
-        }
+        active_ssr_url(opts)
+    }
+    fn render_ssr(page_json: str) -> Option<(str, str)> {
+        let .Some(url) = active_ssr_url(opts) else { return .None }
+        post_ssr_http(url, page_json)
     }
     fn prepare_bridge() fails { djugular.Error } {
         write_bridge(opts, djugular.Configuration.static_url(), djugular.Configuration.debug())?
         ensure_vite_plugin(opts)?
+    }
+}
+
+priv fn active_ssr_url(opts: Options) -> Option<str> needs { djugular.Configuration } {
+    match opts.ssr {
+        .Off => .None
+        .External { url } => .Some(trim_trailing_slash(url))
+        .Managed { port, .. } => {
+            if use_dev_server(opts) {
+                match opts.mode {
+                    .Managed => .Some("http://127.0.0.1:${opts.dev_port}/__inertia_ssr")
+                    .External { url } => .Some("${trim_trailing_slash(url)}/__inertia_ssr")
+                    .BuildOnly => .Some("http://127.0.0.1:$port/render")
+                }
+            } else {
+                .Some("http://127.0.0.1:$port/render")
+            }
+        }
     }
 }
 

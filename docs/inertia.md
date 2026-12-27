@@ -1,8 +1,5 @@
 # React, Vue and Svelte pages
 
-> [!WARNING]
-> Inertia and Vite support is being built in two passes. This page describes the full design.
-
 [Inertia](https://laravel.com/inertia/docs) lets a view answer with a React, Vue or Svelte component instead of a template. You keep djugular's URLs, views, schemas, forms and logins. You don't write an API, or a second set of routes in JavaScript.
 
 At Camp Redwater the office wanted something that moves. Counselors keep turning up without that quality.
@@ -459,28 +456,29 @@ Provide `djugular.vite.Fake` so tests never depend on Node or a built `manifest.
 
 ```blood
 test "witnesses are looked for later" {
-    provide {
-        djugular.Host
-        djugular.Config(settings())
-        hemorm.Memory
-        templatelet.Dir("templates")
-        djugular.vite.Fake
-        djugular.inertia.Config(layout: "app.html")
-    } {
-        djugular.testing.create_tables()?
-        let incident = djugular.specimens.create(Incident.specimen(1))?
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(settings())
+            hemorm.Memory
+            templatelet.Dir("templates")
+            djugular.vite.Fake
+            djugular.inertia.Config(layout: "app.html")
+        } {
+            djugular.testing.create_tables()?
+            let incident = djugular.specimens.create(Incident.specimen(1))?
 
-        provide { djugular.Request.Of(djugular.testing.get("/incidents/1/")) } {
-            let page = djugular.testing.inertia(file(incident)?)?
-            assert page.component == "Incidents/File"
-            assert page.text("incident.title") == "title 1"
-            assert page.prop("witnesses") is .None
-        }
+            provide { djugular.Request.Of(djugular.testing.get("/incidents/1/")) } {
+                let page = djugular.testing.inertia(file(incident)?)?
+                assert page.component == "Incidents/File"
+                assert page.text("incident.title") == "title 1"
+                assert page.prop("witnesses") is .None
+            }
 
-        // What the browser asks for next.
-        provide { djugular.Request.Of(djugular.testing.get("/incidents/1/").only(IncidentFile.page(), ["witnesses"])) } {
-            let page = djugular.testing.inertia(file(incident)?)?
-            assert page.prop("witnesses") is .Some(_)
+            // What the browser asks for next.
+            provide { djugular.Request.Of(djugular.testing.get("/incidents/1/").only(IncidentFile.page(), ["witnesses"])) } {
+                let page = djugular.testing.inertia(file(incident)?)?
+                assert page.prop("witnesses") is .Some(_)
+            }
         }
     }
 }

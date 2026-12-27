@@ -1,0 +1,316 @@
+namespace djugular.vite
+
+// Pass 2 integration tests:
+// - `.djugular/vite.json` bridge + scaffolded `frontend/djugular-vite.mjs` plugin
+// - `resolve_vite_command` auto-detection (`bun.lock`, `pnpm-lock.yaml`, `npx`, custom)
+// - `typescript --check` CI freshness verification
+// - Live TCP `/__vite/*` HTTP reverse proxy (`http.PipeLane.Live` + `Outcome.Pipe`)
+// - Live TCP `/__vite/*` HMR WebSocket tunnel (`http.Outcome.Upgrade` + `http.Duplex`)
+// - Live TCP Inertia SSR (`post_ssr_http` + `djugular.inertia.render`) and graceful CSR fallback
+
+@derive(djugular.Views)
+service ViteTestApp {
+    @http.get(path: "/ok/")
+    fn ok() -> http.Response fails { djugular.Error }
+}
+
+layer ViteTestAppViews: ViteTestApp needs { djugular.Web } {
+    fn ok() -> http.Response fails { djugular.Error } { http.Response.ok("app-ok") }
+}
+
+@derive(djugular.Serve)
+fn vite_test_visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    provide { ViteTestAppViews, ViteTestApp.App } { http.App.handle(mut req) }
+}
+
+@derive(intake.Schema)
+struct SsrOut { pub title: str }
+
+@derive(djugular.inertia.Page)
+@djugular.inertia.Page(component: "Ssr/Demo")
+struct SsrPage { pub item: SsrOut }
+
+fn vite_test_settings() -> djugular.Settings {
+    djugular.Settings {
+        apps: [djugular.App { name: "demo", pages: [SsrPage.page()] }]
+        urls: ViteTestApp.urls()
+        secret_key: "vite-pass2-secret"
+        debug: true
+        allowed_hosts: ["localhost", "127.0.0.1"]
+    }
+}
+
+test "Vite bridge writes .djugular/vite.json, scaffolds plugin, detects package runner, and verifies typescript --check" {
+    let tmp = "/tmp/djugular_vite_pass2_bridge"
+    provide { std.sys.Host } {
+        let _: Option<()> = try std.sys.Fs.remove_tree(tmp)
+        std.sys.Fs.make_dir_all(tmp)?
+
+        // Default runner is npx.
+        let r_npm = resolve_vite_command(Options { root: tmp.clone() })
+        assert r_npm.0 == "npx" && r_npm.1 == ["vite"]
+
+        // pnpm-lock.yaml -> pnpm exec vite.
+        std.sys.write_text("$tmp/pnpm-lock.yaml", "")?
+        let r_pnpm = resolve_vite_command(Options { root: tmp.clone() })
+        assert r_pnpm.0 == "pnpm" && r_pnpm.1 == ["exec", "vite"]
+
+        // bun.lock -> bunx --bun vite.
+        std.sys.write_text("$tmp/bun.lock", "")?
+        let r_bun = resolve_vite_command(Options { root: tmp.clone() })
+        assert r_bun.0 == "bunx" && r_bun.1 == ["--bun", "vite"]
+
+        // Explicit command overrides auto-detection.
+        let r_custom = resolve_vite_command(Options { root: tmp.clone(), command: ["deno", "run", "vite"] })
+        assert r_custom.0 == "deno" && r_custom.1 == ["run", "vite"]
+
+        provide { djugular.Host } {
+            provide { djugular.Config(vite_test_settings()), Assets(Options { root: tmp.clone(), mode: .Managed, dev_port: 5179u16 }) } {
+                Runtime.prepare_bridge()?
+                let bridge = std.text.from_utf8_lossy(std.sys.Fs.read("$tmp/.djugular/vite.json")?)
+                assert bridge.contains("\"managed\": true")
+                assert bridge.contains("\"devBase\": \"/__vite/\"")
+                assert bridge.contains("\"devPort\": 5179")
+                let plugin = std.text.from_utf8_lossy(std.sys.Fs.read("$tmp/frontend/djugular-vite.mjs")?)
+                assert plugin.contains("export function djugular")
+
+                // typescript_command writes and --check verifies freshness.
+                let ts_out = "$tmp/frontend/djugular.ts"
+                djugular.api.typescript_command([ts_out.clone()])?
+                djugular.api.typescript_command(["--check", ts_out.clone()])?
+                // Mutate file -> --check must fail.
+                std.sys.write_text(ts_out.clone(), "// stale\n")?
+                let stale_failed = try { djugular.api.typescript_command(["--check", ts_out.clone()])?; false } catch { _ => true }
+                assert stale_failed
+            }
+        }
+        let _: Option<()> = try std.sys.Fs.remove_tree(tmp)
+    }
+}
+
+// ── Live TCP Mock Vite Server (HTTP + HMR WebSocket) ────────────────────────
+
+priv fn run_mock_vite_once(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    // Handle 2 connections: (1) HTTP GET /__vite/@vite/client, (2) HMR WebSocket Upgrade /__vite/.
+    for _ in 0..2 {
+        let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+        let .Some(fd) = move accepted else { break }
+        let buf = std.bytes.Bytes.new()
+        for _ in 0..100 {
+            let n = std.sys.Net.recv(fd, mut buf) ?? 0
+            let txt = std.text.from_utf8_lossy(buf.view_of().to_vec())
+            if txt.contains("\r\n\r\n") || n == 0 { break }
+            let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+        }
+        let req_txt = std.text.from_utf8_lossy(buf.view_of().to_vec())
+        if std.text.lower(req_txt).contains("upgrade: websocket") {
+            let key = find_hdr_in_text(req_txt, "sec-websocket-key")
+            let accept = http.websocket_accept_key(key)
+            let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\nSec-WebSocket-Protocol: vite-hmr\r\n\r\n"
+            let _: Option<()> = try std.sys.Net.send(fd, std.bytes.of_str(resp))
+            let hello = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str("{\"type\":\"connected\"}"), .None)
+            let _: Option<()> = try std.sys.Net.send(fd, hello.view_of())
+
+            // Read one masked frame from the client and echo it back unmasked.
+            let ws_buf = std.bytes.Bytes.new()
+            for _ in 0..100 {
+                let _ = std.sys.Net.recv(fd, mut ws_buf) ?? 0
+                if http.ws_decode_frame(ws_buf.view_of(), 65536u64) is .Frame { frame, .. } {
+                    let echo = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, frame.payload, .None)
+                    let _: Option<()> = try std.sys.Net.send(fd, echo.view_of())
+                    break
+                }
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+            }
+        } else {
+            let body = "export const hmr = \"live\";"
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+            let _: Option<()> = try std.sys.Net.send(fd, std.bytes.of_str(resp))
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn find_hdr_in_text(raw: str, name_low: str) -> str {
+    for line in raw.split("\r\n") {
+        let colon: Option<u64> = try line.find(":")
+        let .Some(c) = colon else { continue }
+        if std.text.lower(line[0..c].trim()) == name_low { return line[c + 1..line.len()].trim() }
+    }
+    ""
+}
+
+priv fn read_until(fd: std.os.Fd, needle: str, max_iters: u64) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..max_iters {
+        let n = std.sys.Net.recv(fd, mut buf) ?? 0
+        let txt = std.text.from_utf8_lossy(buf.view_of().to_vec())
+        if txt.contains(needle) { return txt }
+        if n == 0 {
+            let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of().to_vec())
+}
+
+priv fn read_ws_frame(fd: std.os.Fd, mut buf: std.bytes.Bytes, max_iters: u64) -> Option<http.WsFrame> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    for _ in 0..max_iters {
+        match http.ws_decode_frame(buf.view_of(), 65536u64) {
+            .Frame { frame, consumed } => {
+                if consumed >= buf.len() { buf.clear() } else {
+                    let rest = buf.view_range(consumed, buf.len()).to_vec()
+                    buf.clear()
+                    buf.push_bytes(rest)
+                }
+                return .Some(frame)
+            }
+            .TooLarge { .. } | .Malformed => return .None
+            .Incomplete => ()
+        }
+        let n = std.sys.Net.recv(fd, mut buf) ?? 0
+        if n == 0 {
+            let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+        }
+    }
+    .None
+}
+
+test "live TCP /__vite/ HTTP reverse proxy (Outcome.Pipe) and HMR WebSocket tunnel (Outcome.Upgrade)" {
+    provide { djugular.Host, djugular.Workers, hemorm.Memory, djugular.Config(vite_test_settings()), templatelet.Memory([]), vite_test_visitors.Server } {
+        // Bind mock Vite upstream socket on an ephemeral loopback port.
+        let mock_fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move mock_fd)
+        let vite_port = std.sys.Net.local_port(mock_fd)?
+
+        let signals = std.sys.Signals.open([.Usr2])?
+        defer { let _: Option<()> = try signals.close() }
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 0 })?
+        defer handle.release()
+        let djug_port = handle.port()
+
+        let (http_proxied, ws_tunneled, app_ok) = scope {
+            let vite_task = fork { run_mock_vite_once(mock_fd) }
+            let client_task = fork {
+                let h_ok = false
+                let w_ok = false
+                let a_ok = false
+
+                // 1. HTTP GET /__vite/@vite/client spliced through http.PipeLane.Live!
+                let c1: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), djug_port), .None)
+                if move c1 is .Some(fd1) {
+                    let _: Option<()> = try std.sys.Net.send(fd1, std.bytes.of_str("GET /__vite/@vite/client HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+                    let resp = read_until(fd1, "hmr", 100)
+                    h_ok = resp.contains("200 OK") && resp.contains("application/javascript") && resp.contains("export const hmr = \"live\";")
+                    std.sys.Net.close_quiet(move fd1)
+                }
+
+                // 2. HMR WebSocket Upgrade GET /__vite/ tunneled through Outcome.Upgrade + ProxyTunnel!
+                let c2: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), djug_port), .None)
+                if move c2 is .Some(fd2) {
+                    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+                    let req = "GET /__vite/ HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Protocol: vite-hmr\r\n\r\n"
+                    let _: Option<()> = try std.sys.Net.send(fd2, std.bytes.of_str(req))
+                    let ws_buf = std.bytes.Bytes.new()
+                    let upgraded = false
+                    for _ in 0..100 {
+                        let _ = std.sys.Net.recv(fd2, mut ws_buf) ?? 0
+                        let s = std.text.from_utf8_lossy(ws_buf.view_of().to_vec())
+                        let sep: Option<u64> = try s.find("\r\n\r\n")
+                        if sep is .Some(idx) {
+                            let head = s[0..idx]
+                            upgraded = head.contains("101 Switching Protocols") && head.contains("vite-hmr")
+                            let rest = ws_buf.view_range(idx + 4, ws_buf.len()).to_vec()
+                            ws_buf.clear()
+                            ws_buf.push_bytes(rest)
+                            break
+                        }
+                        let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                    }
+                    if upgraded {
+                        let got_connected = match read_ws_frame(fd2, mut ws_buf, 100) {
+                            .Some(f) => std.text.from_utf8_lossy(f.payload).contains("connected")
+                            .None => false
+                        }
+                        let mask: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+                        let msg = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str("ping-hmr"), .Some(mask))
+                        let _: Option<()> = try std.sys.Net.send(fd2, msg.view_of())
+                        let got_echo = match read_ws_frame(fd2, mut ws_buf, 100) {
+                            .Some(f) => std.text.from_utf8_lossy(f.payload) == "ping-hmr"
+                            .None => false
+                        }
+                        w_ok = got_connected && got_echo
+                    }
+                    std.sys.Net.close_quiet(move fd2)
+                }
+
+                // 3. Ordinary app view /ok/ still answers normally!
+                let c3: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), djug_port), .None)
+                if move c3 is .Some(fd3) {
+                    let _: Option<()> = try std.sys.Net.send(fd3, std.bytes.of_str("GET /ok/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+                    let resp = read_until(fd3, "app-ok", 100)
+                    a_ok = resp.contains("200 OK") && resp.contains("app-ok")
+                    std.sys.Net.close_quiet(move fd3)
+                }
+
+                handle.shutdown()
+                (h_ok, w_ok, a_ok)
+            }
+            let _: Option<()> = provide { djugular.Serving } { try djugular.serve_on(move server, signals, 2, 16, .Some("http://127.0.0.1:$vite_port")) }
+            let res = std.tasks.Task.join_ok(move client_task)
+            std.tasks.Task.join_ok(move vite_task)
+            res
+        }
+
+        assert http_proxied
+        assert ws_tunneled
+        assert app_ok
+    }
+}
+
+test "live TCP Inertia SSR renders head and body and falls back cleanly to CSR when SSR is unreachable" {
+    provide { djugular.Host, djugular.Workers } {
+        let layout = "<!doctype html><html><head>{{ inertia_head() }}</head><body>{{ inertia_body() }}</body></html>"
+
+        let (ssr_port, html_ssr) = {
+            let ssr_fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move ssr_fd)
+            let port = std.sys.Net.local_port(ssr_fd)?
+            let out = provide { hemorm.Memory, djugular.Config(vite_test_settings()), templatelet.Memory([("app.html", layout.clone())]), Assets(Options { mode: .BuildOnly, ssr: .External { url: "http://127.0.0.1:$port/render" } }), djugular.inertia.Config(layout: "app.html"), djugular.Request.Of(djugular.testing.get("/")) } {
+                scope {
+                    let ssr_task = fork {
+                        let accepted: Option<std.os.Fd> = try std.sys.Net.accept(ssr_fd)
+                        if move accepted is .Some(fd) {
+                            let buf = std.bytes.Bytes.new()
+                            for _ in 0..50 {
+                                let n = std.sys.Net.recv(fd, mut buf) ?? 0
+                                let s = std.text.from_utf8_lossy(buf.view_of().to_vec())
+                                if s.contains("Ssr/Demo") || n == 0 { break }
+                                let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+                            }
+                            let body = "{\"head\":[\"<title>SSR Trail</title>\"],\"body\":\"<div id=\\\"app\\\"><h1>Rendered on server</h1></div>\"}"
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+                            let _: Option<()> = try std.sys.Net.send(fd, std.bytes.of_str(resp))
+                            std.sys.Net.close_quiet(move fd)
+                        }
+                    }
+                    let r = try { djugular.inertia.render(SsrPage { item: SsrOut { title: "Hi" } })? } catch { _ => http.Response.status(500) }
+                    let html = if r.body is .Text(t) { t.clone() } else { "" }
+                    std.tasks.Task.join_ok(move ssr_task)
+                    html
+                }
+            }
+            (port, out)
+        }
+
+        assert html_ssr.contains("<title>SSR Trail</title>")
+        assert html_ssr.contains("<h1>Rendered on server</h1>")
+
+        // When SSR server is closed/unreachable, gracefully falls back to CSR `data-page` div!
+        let html_csr = provide { hemorm.Memory, djugular.Config(vite_test_settings()), templatelet.Memory([("app.html", layout.clone())]), Assets(Options { mode: .BuildOnly, ssr: .External { url: "http://127.0.0.1:$ssr_port/render" } }), djugular.inertia.Config(layout: "app.html"), djugular.Request.Of(djugular.testing.get("/")) } {
+            let r = try { djugular.inertia.render(SsrPage { item: SsrOut { title: "Fallback" } })? } catch { _ => http.Response.status(500) }
+            if r.body is .Text(t) { t.clone() } else { "" }
+        }
+        assert html_csr.contains("data-page=\"")
+        assert html_csr.contains("Fallback")
+    }
+}
