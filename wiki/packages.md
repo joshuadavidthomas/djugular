@@ -30,8 +30,8 @@ Things most sites need, that djugular has no answer for. Josh [agreed to these](
 
 | What | Packages | Why | What it takes |
 |---|---|---|---|
-| **[JSON APIs](../docs/api.md)** | djangorestframework, django-ninja, drf-spectacular, django-filter | The favorite package in both surveys. 73% build APIs with REST framework and 17% with Ninja | Medium. Blood's `http` [has the typed endpoints](raw/2026-12-23-blood-for-packages.md) and a client. djugular adds the checking, tokens, pages, and a description of [what goes in and out](raw/2026-12-23-serialization-probe.md#blood-0019) |
-| **[Serialization and checking](../docs/api.md#check-what-comes-in)** | pydantic, and REST framework's serializers | JSON APIs stand on it, and webhooks and other services' answers need it too | Medium. [More below](#serialization-and-checking) |
+| **[APIs](../docs/api.md)** | djangorestframework, django-ninja, django-bolt, drf-spectacular, django-filter | The favorite package in both surveys. 73% build APIs with REST framework and 17% with Ninja | Medium to large. Format-agnostic codecs (JSON, MsgPack, CBOR, NDJSON), tokens, pagination, OpenAPI 3.1 + Scalar, TypeScript client, SSE and WebSockets. See [APIs](parts/api.md) |
+| **[Serialization and checking](../docs/api.md#formats)** | msgspec, pydantic, and REST framework's serializers | APIs stand on it, and webhooks and other services' answers need it too | Medium. [More below](#serialization-and-checking) |
 | **[Feature flags](../docs/flags.md)** | django-waffle | Plain has them. An enum fits: delete a flag, and the code that still asks about it stops compiling | Small. A table, a page in the admin, and a hash to pick a share of visitors |
 | **[CORS](../docs/middleware.md#let-other-sites-in)** | django-cors-headers | First, at 52%, when people were asked what belongs in Django | Small. A few settings, and Blood's `http` does the rest |
 | **[Serving static files](../docs/project.md#static-files)** | whitenoise | 28% wanted it in Django, and 31% use it in production | Small to medium: hashed names, compressed copies and long caching |
@@ -51,7 +51,7 @@ Blood does the first half: `@derive(std.Json)` turns a struct into JSON and back
 - **Every error at once, each with its place.** Blood stops at the first, and calls it `number` where `bed.number` was wrong. An API has to tell people everything that's wrong with what they sent.
 - **A schema,** so the OpenAPI document can say what a body looks like.
 
-intake's docs already had the first two for forms: `max_length`, `kind: .Email`, and errors by field. So [the draft](../docs/api.md#check-what-comes-in) puts the checking in intake: `intake.Form` for what a person types, `intake.Data` for JSON, and the same rules under both. An agent first proposed a part of its own, so that reading JSON wouldn't bring in forms and their HTML. Two derives do that too, without another name to learn, and taking things in and checking them is what an intake desk does.
+intake's docs already had the first two for forms: `max_length`, `kind: .Email`, and errors by field. Following [the blind A/B test](sources/2026-12-27-josh-apis.md), [the API design](parts/api.md) puts format-agnostic schemas and checking in intake under `@derive(intake.Schema)` (alongside `intake.Form`), supporting JSON, MessagePack, CBOR, NDJSON and query structs, with `msgspec`-style wire controls (`rename`, `rename_all`, `tag`, `forbid_unknown: true` on inputs) and opt-in `impl intake.Check` for pure cross-field rules.
 
 On the way out, a struct lists the fields to show, as a form's struct lists the ones to fill in. A new field on a model is then never published by accident.
 
@@ -103,8 +103,7 @@ Every package named under "First" is BSD, MIT or [in the public domain](raw/2026
 
 ## Open
 
-- **In what order,** and which the first version has. Proposed: `.env` files, static files and CORS in the first, because a site is awkward without them. Then checking and JSON APIs, then flags, schedules and htmx.
-- **Where the checking lives.** Proposed: [in intake](#serialization-and-checking).
+- **In what order,** and which the first version has. Proposed: `.env` files, static files and CORS in the first, because a site is awkward without them. Then checking and APIs, then flags, schedules and htmx.
 - **In the box, or beside it:** part of djugular, or packages of their own that djugular's makers keep up, as Plain does. Proposed: all of it in the box, except the CMS and payments, which not every site wants.
 - **Are flags for djugular or for Blood?** Josh said they "feel like a blood thing". Blood could drop the code for a flag that's off when it compiles. Turning one on for 10% of visitors needs users, a database and an admin, so the draft puts that in djugular.
 - **Names.** None of these is adopted: `corpus` for the CMS, a body of writing made of parts, and `tourniquet` for flags, which stop something quickly. [The test](what-djugular-is.md#open) is whether a name describes the job. The docs say "feature flags" and `djugular.flags` until then. Nothing yet for JSON APIs.

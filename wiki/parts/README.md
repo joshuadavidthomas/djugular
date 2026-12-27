@@ -8,7 +8,8 @@ The parts of djugular, and the piece of Django each one ports. Inertia, bloodban
 - [bloodbank](bloodbank.md): backups, in Litestream's format.
 - [Views](views.md): URLs, the request, middleware and sessions.
 - [Mail](mail.md): email, forgotten passwords and confirming an address.
-- [intake](intake.md): forms, on their own and for a model.
+- [intake](intake.md): forms and format-agnostic schemas (`intake.Schema`).
+- [APIs](api.md): format-agnostic REST, OpenAPI 3.1, SSE, WebSockets, and generated TypeScript clients.
 - [Inertia](inertia.md): React, Vue and Svelte pages, and Vite.
 - [morgue](morgue.md): the admin, what it needs, and what it can't do in Blood.
 - [vitals](vitals.md): a debug toolbar.

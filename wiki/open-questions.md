@@ -17,10 +17,15 @@ Everything unanswered across the project, and every contradiction, by area, with
 ## Packages
 
 - **The order of [the packages](packages.md#first),** and which the first version has. Proposed: `.env` files, static files and CORS in the first. → [Packages](packages.md#open)
-- **Where checking lives.** Proposed: in intake, for forms and JSON both. → [Packages](packages.md#open)
 - **In the box, or beside it.** Proposed: in the box, except the CMS and payments. → [Packages](packages.md#open)
 - **Whether feature flags are djugular's job or Blood's.** Proposed: djugular's. → [Packages](packages.md#open)
-- **Names:** `corpus` for the CMS and `tourniquet` for flags are proposals, and JSON APIs have none. → [Packages](packages.md#open)
+- **Names:** `corpus` for the CMS and `tourniquet` for flags are proposals, and APIs have none. → [Packages](packages.md#open)
+
+## APIs
+
+- **Pre-decode route auth attributes:** whether `derive_views` can strip `@djugular.api.auth` / `@djugular.api.public` before calling `http.derive_api(s)`, or whether mount-level auth in `Urls` / `visitors` is the right boundary. → [APIs](parts/api.md#open)
+- **`Accept` negotiation in `derive_views`:** passing `req` via AST rewrite vs reading `djugular.Request` when encoding responses. → [APIs](parts/api.md#open)
+- **`i64` in generated TypeScript:** `number` by default with opt-in `@intake.Schema(ts_type: .String)` vs `string` / `bigint` everywhere. → [APIs](parts/api.md#open)
 
 ## templatelet
 

@@ -15,6 +15,16 @@ What to build next. Update it in the same commit as the code.
 - [x] 6. Make [fields keep their types](parts/hemorm.md#in-the-framework-today), and put `create` [on the model](parts/hemorm.md#what-goes-where). A required field can't be emptied, and a query can't create a row and ignore its filter.
 - [x] 7. [Mail](parts/mail.md) and [the admin](parts/morgue.md).
 
+## Next: APIs
+
+Josh picked format-agnostic APIs, streaming, WebSockets, and TypeScript client generation next, after [a blind A/B test](sources/2026-12-27-josh-apis.md). Design in [APIs](parts/api.md) and [docs/api.md](../docs/api.md).
+
+- [x] Design and document format-agnostic `intake.Schema`, REST content negotiation, RFC 9457 errors, CORS/rate limiting, SSE/NDJSON/WebSockets, OpenAPI 3.1 + Scalar, and `blood run -- typescript`.
+- [ ] **Pass 1:** `intake.Schema` (JSON, MessagePack, CBOR, NDJSON codecs, single-pass multi-error validation, `impl intake.Check`, `SchemaGraph` IR).
+- [ ] **Pass 1:** `derive_views` schema registry + `Content-Type`/`Accept` negotiation, RFC 9457 Problem Details, Bearer tokens + CSRF exemption, cursor & offset pagination, `djugular.Cors`, and `djugular.RateLimit`.
+- [ ] **Pass 1:** `/openapi.json` (OpenAPI 3.1), `/docs/` (Scalar UI in debug), and `blood run -- typescript` (types + typed fetch client).
+- [ ] **Pass 2:** Upgrade `server.blood` to wire Blood's `http.SseHub` (`Topic<T>` SSE with `Last-Event-ID` & keepalives) and `http.PipeLane` (NDJSON `StreamWriter<T>` and `@derive(djugular.Socket)` WebSockets with pre-upgrade auth/`Origin` checks), plus SSE/WS codegen in `blood run -- typescript`.
+
 ## The docs
 
 Josh wants the API right in the README and docs before any code ([source](sources/2026-12-23-josh-docs-first.md)).
@@ -99,7 +109,7 @@ Josh put it next ([source](sources/2026-12-23-josh-intake-next.md)):
 - [x] CSRF, and a test client that can send forms.
 - [x] Compare it with [Django's own results](testing-against-django.md#in-the-framework-today).
 - [x] [The example site](../src/camp) has a form.
-- [ ] The same checks for [JSON](../docs/api.md#check-what-comes-in).
+- [ ] Format-agnostic [`intake.Schema`](../docs/api.md#formats) (tracked under [Next: APIs](#next-apis)).
 
 ## Then: users and sessions
 
