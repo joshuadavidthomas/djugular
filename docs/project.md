@@ -160,20 +160,22 @@ Put CSS, scripts and images in `static/` (or any folder in `static_dirs`; the fi
 You don't need another web server for static files, and you don't need to run `collectstatic` to deploy:
 
 - **With `debug` on,** djugular serves files straight from `static_dirs` (plus the admin's built-in `admin/admin.css` and `admin/admin.js`, unless you override them in `static_dirs`) with `Cache-Control: no-cache`, so edits show up on reload. Calling `static("...")` for a file that isn't there stops with an error page so you catch typos while you're working.
-- **With `debug` off,** djugular indexes `static_dirs` and the admin's built-in files when the site starts:
-  - It puts a 12-character SHA-256 hash of each file in its name, such as `style.55e7cbb9ba48.css`, and rewrites relative `url(...)` and `@import "..."` paths inside CSS files to match. If CSS files reference each other in a cycle, `runserver` stops at startup and says which files are involved.
-  - It pre-compresses text assets (CSS, JS, SVG, JSON and similar formats, when smaller) into gzip and zstd in memory, and reads larger or already-compressed files (images, fonts, video; up to 64 MB per file) from disk on demand.
-  - `static("camp/style.css")` returns the hashed address. If a template names a file that isn't in the index, the page still renders with the unhashed address and logs the missing path to stderr so one typo can't take down a live page.
-  - Only indexed files are served — both their hashed paths (`Cache-Control: public, max-age=31536000, immutable`) and their logical paths (`Cache-Control: public, max-age=60`). Hidden files (names starting with `.`), symlinks, anything outside the index, and unknown hashes all return 404.
-  - Responses negotiate `Accept-Encoding` (`zstd`, `gzip`, `identity`, with `q` values and `Vary: Accept-Encoding`), answer `If-None-Match` (`304 Not Modified`) with per-encoding `ETag`s, and handle `HEAD`.
+- **With `debug` off,** djugular indexes `static_dirs` and the admin's built-in files when `runserver` starts (or on first use in tests and mail), treating `static_dirs` as read-only while the server runs:
+  - It puts a 12-character SHA-256 hash of each file's final bytes in its name, such as `style.55e7cbb9ba48.css`, and rewrites relative `url(...)` and `@import "..."` paths inside CSS files to match (leaving comments, `http(s)://`, `//`, `data:`, root-relative `/` and `#` references alone). Missing relative targets in CSS are left unrewritten with a warning on stderr; circular CSS imports stop `runserver` and `collectstatic` with the cycle chain.
+  - It pre-compresses text assets up to 2 MB each (CSS, JS, SVG, JSON and similar formats, when smaller) into gzip and zstd in memory, and reads larger or already-compressed files (images, fonts, video; up to 64 MB per file) from disk on demand, checking each disk read against its startup hash so an edited file can't poison an immutable cache. Files over 64 MB are skipped with a warning on stderr.
+  - `static("camp/style.css")` returns the hashed address. If a template names a file that isn't in the index, the page still renders with the unhashed address and logs the missing path to stderr once so one typo can't take down a live page.
+  - Only indexed files are served — both their hashed paths (`Cache-Control: public, max-age=31536000, immutable`) and their logical paths (`Cache-Control: public, max-age=60`). Anything else under `static_url` (including unknown hashes) returns a plain 404 without hitting your views; non-`GET`/`HEAD` requests under `static_url` return 405 (`Allow: GET, HEAD`).
+  - Responses negotiate `Accept-Encoding` (`zstd`, `gzip`, `identity`, with `q` values, returning `406 Not Acceptable` if every available encoding is refused and setting `Vary: Accept-Encoding` on compressible files), answer `If-None-Match` (`304 Not Modified`) with per-encoding `ETag`s, and handle `HEAD` without buffering disk files.
+
+In both modes, hidden files and folders (names starting with `.`) and symlinks are ignored, and a missing folder in `static_dirs` (such as the default `static/` on an admin-only site) is skipped cleanly.
 
 ### Use a CDN
 
-Set `static_url` to your CDN's address with a path prefix, such as `https://cdn.example.com/static/`, and point the CDN's origin at your site. `static(...)` writes full CDN URLs, and djugular serves the matching path (`/static/...`) for origin pulls. A bare host with no path prefix (such as `https://cdn.example.com/`) isn't served locally so it can't hijack `/`.
+Set `static_url` to your CDN's address with a path prefix, such as `https://cdn.example.com/static/`, and point the CDN's origin at your site. `static(...)` writes full CDN URLs, and djugular serves the matching path (`/static/...`) for origin pulls (make sure the origin hostname is in `allowed_hosts`). A bare host with no path prefix (such as `https://cdn.example.com/`) isn't served locally so it can't hijack `/`. If you serve fonts or ES modules from another origin, configure CORS headers on the CDN.
 
 ### Export with `collectstatic`
 
-If you want nginx, Caddy, or a bucket (S3, R2) to serve your static files directly instead of djugular, `collectstatic` writes the exact same hashed files, logical copies, `.gz` and `.zst` copies, and a `staticfiles.json` manifest into `static_root`:
+If you want nginx, Caddy, or a bucket (S3, R2) to serve your static files directly instead of djugular, `collectstatic` writes the exact same hashed files, logical copies, `.gz` and `.zst` copies (for compressible files up to 64 MB), and a `staticfiles.json` manifest into `static_root`:
 
 ```sh
 ./camp-site collectstatic            # export hashed and compressed files into static_root
@@ -181,7 +183,9 @@ If you want nginx, Caddy, or a bucket (S3, R2) to serve your static files direct
 ./camp-site collectstatic --dry-run  # show what would be written without writing
 ```
 
-`static_root` must be its own folder: it can't be `/`, the current folder, or overlap any folder in `static_dirs` (same folder, inside one, or containing one). `--clear` refuses to empty an existing non-empty folder unless it already contains a `staticfiles.json` written by `collectstatic`. `runserver` doesn't read `static_root`.
+`static_root` must be its own folder: it can't be `/`, the current folder, a symlink, or overlap any folder in `static_dirs` (same folder, inside one, or containing one). `collectstatic` refuses to write into or `--clear` an existing non-empty folder unless it already contains a valid `staticfiles.json` written by `collectstatic`, and validates all files and CSS imports before clearing anything.
+
+`runserver` doesn't read `static_root` — even when nginx, Caddy, or a bucket serves `static_root`, keep `static/` next to your binary so `runserver` computes the same hashes.
 
 ## Build scripts and styles with Vite
 
@@ -229,7 +233,7 @@ blood build camp.main -o camp-site
 
 Run `npx vite build` first if you use Vite, and `./camp-site collectstatic` only if you want nginx, Caddy or a bucket to serve static files instead of djugular.
 
-The program is one file, but it reads `templates/` and `static/`, and `migrate` needs the database. If that's a SQLite file, read [SQLite in production](sqlite.md) first, and turn on its [backups](bloodbank.md). Put a server such as Caddy or nginx in front to handle HTTPS, and set `https: true` in your [settings](#settings). Blood's own TLS hasn't been audited.
+The program is one file, but it reads `templates/` and `static/` (even when nginx, Caddy, or a bucket serves `static_root`), and `migrate` needs the database. If that's a SQLite file, read [SQLite in production](sqlite.md) first, and turn on its [backups](bloodbank.md). Put a server such as Caddy or nginx in front to handle HTTPS, and set `https: true` in your [settings](#settings). Blood's own TLS hasn't been audited.
 
 Unlike Django's, `runserver` is the real server. There's no Gunicorn to add. Run it under something that starts it again if it stops, such as systemd or your container's restart policy. In Python a mistake like dividing by zero ends one request. In Blood it ends the program, and every request it was answering.
 

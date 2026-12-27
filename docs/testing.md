@@ -55,7 +55,7 @@ test "strangers are sent to log in" {
 }
 ```
 
-`client.post(path, [("title", "Lights under the lake")])` sends a form, with a CSRF token. `client.login(user)?` skips the login page.
+`client.post(path, [("title", "Lights under the lake")])` sends a form, with a CSRF token. `client.login(user)?` skips the login page. With `debug` off (the default in `Settings`), `Config` indexes `static_dirs` on first static access so tests exercise hashed static URLs without starting `runserver`. With `debug` on, templates calling `static(...)` check `static_dirs` on disk.
 
 For a React, Vue or Svelte page, [`djugular.testing.inertia`](inertia.md#test-it) reads its props.
 
