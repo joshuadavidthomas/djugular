@@ -11,6 +11,7 @@ The parts of djugular, and the piece of Django each one ports. Inertia, bloodban
 - [intake](intake.md): forms and format-agnostic schemas (`intake.Schema`).
 - [APIs](api.md): format-agnostic REST, OpenAPI 3.1, SSE, WebSockets, and generated TypeScript clients.
 - [Inertia](inertia.md): React, Vue and Svelte pages, and Vite.
+- [drip](drip.md): background tasks, database/immediate queues, retries, cron schedules, and `runworker`.
 - [morgue](morgue.md): the admin, what it needs, and what it can't do in Blood.
 - [vitals](vitals.md): a debug toolbar.
 - [specimens](specimens.md): made-up rows for tests.

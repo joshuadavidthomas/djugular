@@ -16,7 +16,7 @@ By something in djugular's docs, or by Blood:
 |---|---|
 | django-debug-toolbar, django-silk | [vitals](parts/vitals.md) |
 | factory_boy, model-bakery | [specimens](parts/specimens.md) |
-| Celery, django-tasks, for queueing | [drip](../docs/drip.md), though not [on a schedule](#first) |
+| Celery, django-tasks, django-celery-beat | [drip](parts/drip.md) (queues, retries, and cron schedules) |
 | django-redis | [`djugular.cache.Redis`](../docs/cache.md) |
 | django-environ, python-dotenv, dj-database-url | [`djugular.Env` and `.env` files](../docs/project.md#settings-from-the-environment), on Blood's [`config`](raw/2026-12-23-blood-for-packages.md) |
 | django-csp | [`csp` in the settings](../docs/middleware.md#content-security-policy), as in Django since 6.0 |

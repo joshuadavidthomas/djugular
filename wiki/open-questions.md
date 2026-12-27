@@ -82,6 +82,8 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **Many-to-many fields in a form:** the docs have no widget for one. → [intake](parts/intake.md#open)
 - **An admin without functions:** whether it's enough, now that a rule can limit rows by who is asking. → [morgue](parts/morgue.md#open)
 - **Global admin template self-extension:** `admin/base_site.html` and per-model overrides extend built-ins today; self-extending the same filename waits on templatelet. → [morgue](parts/morgue.md#open)
+- **Daylight saving time for IANA time zones in drip:** `Settings.time_zone` uses fixed offsets today rather than full tzdb DST rules. → [drip](parts/drip.md#open)
+- **Concurrent jobs inside a single `runworker` process:** currently one job at a time per process (scale via multiple workers); whether to add `--concurrency N`. → [drip](parts/drip.md#open)
 - **How vitals hears about a query,** and whether Blood can say which line ran it. → [vitals](parts/vitals.md#open)
 - **Counting queries in a test.** → [vitals](parts/vitals.md#open)
 - **Which number a blank foreign key's specimen gets.** → [specimens](parts/specimens.md#open)

@@ -35,7 +35,7 @@ Josh picked Inertia + hybrid managed Vite next, after [a blind A/B test](sources
 
 ## Next: drip
 
-Josh picked `drip` (background tasks and cron scheduling) next. Docs in [docs/drip.md](../docs/drip.md).
+Josh picked `drip` (background tasks and cron scheduling) next. Design and notes in [drip](parts/drip.md) and [docs/drip.md](../docs/drip.md).
 
 - [x] `djugular.drip.Job` and `djugular.drip.ScheduleState` models, `bloodline` initial migration, and `djugular.drip.app()` registering `morgue` admin panels ("Retry failed jobs" and "Run now" actions).
 - [x] `djugular.drip.Queue` (`Database` with `hemorm.atomic` transactionality and `Immediate` synchronous runner), `Runner` (`NoTasks` default on `Host`), `enqueue<T>`, `enqueue_in<T>`, and `read<T>`.
