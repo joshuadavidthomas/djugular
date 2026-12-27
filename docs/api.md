@@ -36,15 +36,15 @@ pub struct IncidentIn {
 }
 
 impl intake.Check for IncidentIn {
-    fn check(self, mut errors: intake.Errors) {
-        if self.screams >= 5 && self.witnesses.is_empty() {
-            errors.add("witnesses", "witness_required", "Five or more screams need at least one witness.")
+    fn check(data: Self, mut errors: intake.Errors) {
+        if data.screams >= 5 && data.witnesses.is_empty() {
+            errors.add_code("witnesses", "witness_required", "Five or more screams need at least one witness.")
         }
     }
 }
 
 /// Filters and cursor for listing incidents.
-@derive(intake.Schema)
+@derive(intake.Schema, http.Query)
 pub struct IncidentQuery {
     @intake.Schema(max_length: 100) q: Option<str> = .None
     explained_only: bool = false
@@ -93,8 +93,9 @@ pub layer IncidentApiViews: IncidentApi needs { djugular.Web } {
     fn report(data: IncidentIn) -> IncidentOut fails { djugular.Error, hemorm.Error } {
         let user = djugular.api.login_required()?
         djugular.api.check(|mut errors| {
-            if Incident.objects().filter { i => i.title.iexact(data.title) }.exists()? {
-                errors.add("title", "duplicate", "That incident has already been filed.")
+            let taken = Incident.objects().filter { i => i.title.iexact(data.title) }.exists()?
+            if taken {
+                errors.add_code("title", "duplicate", "That incident has already been filed.")
             }
         })?
         shown(Incident.create(.{ title: data.title.clone(), report: data.report.clone(), screams: data.screams, reporter: user.key() })?)

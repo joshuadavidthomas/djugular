@@ -8,7 +8,7 @@ pub struct SchemaAttrs {
     pub max_length: u64 = 0
     pub min: i64 = 0
     pub max: i64 = 0
-    pub kind: hemorm.Kind = .Plain
+    pub kind: hemorm.Kind = hemorm.Kind.Plain
     pub pattern: str = ""
     pub rename: str = ""
     pub rename_all: Case = .None
@@ -23,17 +23,14 @@ pub enum Case { None, Camel, Snake, Kebab }
 pub enum TsType { Auto, String }
 
 /// Format-agnostic schema, validation, OpenAPI metadata, and TypeScript generation.
-@deriver(derive_schema, attrs: SchemaAttrs, outputs: ["default"])
+@deriver(derive_schema, attrs: SchemaAttrs, outputs: ["default", "impl std.Json for {T}"], uses: [std.Json, std.json.Bad, std.json.Token])
 pub trait Schema { fn count() -> u64 }
 
 pub struct Wrong { pub field: str, pub code: str = "invalid", pub message: str }
-pub struct Errors { pub items: Vec<Wrong> = [] }
-pub fn Errors.add(mut e: Errors, field: str, code: str, message: str) {
-    e.items.push(Wrong { field: field.clone(), code: code.clone(), message: message.clone() })
-}
+pub fn Errors.add_code(mut e: Errors, field: str, _code: str, message: str) { e.add(field, message) }
 
 /// Optional pure cross-field validation hook, enabled with `@intake.Schema(check: true)`.
-pub trait Check { fn check(self, mut errors: Errors) }
+pub trait Check { fn check(value: Self, mut errors: Errors) }
 
 pub enum Read<T> { Right { data: T }, Wrong { errors: Vec<Wrong> } }
 
@@ -53,9 +50,31 @@ pub fn read_cbor<T: Schema>(bytes: [u8]) -> Read<T> {
 }
 
 pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { schema_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn schema_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
     let me = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+    let json_trait = std.meta.declared_use(s, "std.Json")?
+    let bad_def = std.meta.declared_use(s, "std.json.Bad")?
+    let token_def = std.meta.declared_use(s, "std.json.Token")?
+    let missing = std.meta.enum_unit(mut b, token_def, "Missing")
     let n = std.meta.u64_lit(mut b, 1)
-    let items: Vec<std.meta.Item> = [std.meta.Item.Impl { trait_def: s.trait_def, self_type: me, fns: [std.meta.ImplFn { name: "count", overflow: .Default, body: n }] }]
+    let noop: std.meta.Expr = quote { () }
+    let fail_bad: std.meta.Expr = quote { fail $(bad_def) { at: 0u64, expected: "schema", found: $missing, field: std.Option.None } }
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Impl { trait_def: s.trait_def, self_type: me, fns: [std.meta.ImplFn { name: "count", overflow: .Default, body: n }] }
+        std.meta.Item.Impl {
+            trait_def: json_trait
+            self_type: me
+            fns: [
+                std.meta.ImplFn { name: "to_json", overflow: .Default, body: noop }
+                std.meta.ImplFn { name: "from_json", overflow: .Default, body: fail_bad }
+                std.meta.ImplFn { name: "from_json_at", overflow: .Default, body: fail_bad }
+                std.meta.ImplFn { name: "absent", overflow: .Default, body: fail_bad }
+            ]
+        }
+    ]
     std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
 }
