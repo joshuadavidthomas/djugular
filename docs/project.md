@@ -130,7 +130,7 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 | `runworker` | Runs [background tasks](drip.md), and queues the ones on a schedule |
 | `flag` | Turns [a feature flag](flags.md) on or off |
 | `clearsessions` | Removes old sessions |
-| `typescript` | Writes [types for Inertia's pages](inertia.md#typescript) |
+| `typescript` | Writes [API clients](api.md#typescript-client) and [types for Inertia's pages](inertia.md#typescript) |
 | `makemessages`, `compilemessages` | See [translation](i18n.md) |
 | `sendtestemail` | Checks that [mail](email.md) works |
 

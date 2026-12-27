@@ -101,7 +101,7 @@ fn explained(id: i64) -> Incident needs { djugular.Web } fails { djugular.Error,
 
 An address with something of the wrong type in it is a 404 too.
 
-A view that gives back [data](api.md) fails with JSON, and every other view with a page. If your view makes its own response, djugular leaves it alone, whatever its status.
+A view that gives back [data](api.md) fails with RFC 9457 Problem Details (in JSON or the negotiated format), and every other view with a page. If your view makes its own response, djugular leaves it alone, whatever its status.
 
 A `hemorm.Error` that reaches the end of a view is a 500. With `debug` on you get the autopsy, a page with the error, the request that caused it, and [what the page did before it died](vitals.md#read-it). Otherwise people get your own `500.html`. Add `404.html`, `403.html` and `400.html` for the others.
 

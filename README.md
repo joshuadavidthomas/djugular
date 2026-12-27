@@ -126,7 +126,7 @@ Then open <http://127.0.0.1:8000/camp/>, and log in to file an incident. Don't u
 - **[templatelet](docs/templatelet.md)**, templates: Jinja, without the Python.
 - **[intake](docs/intake.md)**, forms: made from a struct, with errors people can fix.
 - **[Views](docs/views.md)** and **[middleware](docs/middleware.md)**, on Blood's own HTTP server.
-- **[JSON APIs](docs/api.md)**: a struct in, a struct out, and every mistake pointed out at once.
+- **[APIs](docs/api.md)**: format-agnostic schemas (JSON, MessagePack, CBOR, NDJSON), OpenAPI 3.1, SSE, WebSockets and a generated TypeScript client.
 - **[React, Vue and Svelte](docs/inertia.md)**, through Inertia: a component where the template was, and no API to write.
 - **[Users, sessions and permissions](docs/auth.md)**, with login pages.
 - **[morgue](docs/morgue.md)**, the admin: built from your models, and staff only.

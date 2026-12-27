@@ -13,7 +13,7 @@ New here? Start with [the tutorial](tutorial.md), and bring a flashlight. The ex
 - [SQLite in production](sqlite.md)
 - [Backups](bloodbank.md), with bloodbank
 - [Views](views.md): URLs, requests and responses
-- [JSON APIs](api.md)
+- [APIs](api.md): JSON, MessagePack, CBOR, OpenAPI, SSE, WebSockets and TypeScript clients
 - [Templates](templatelet.md), in Jinja, with templatelet
 - [React, Vue and Svelte pages](inertia.md), with Inertia
 - [Forms](intake.md), with intake
