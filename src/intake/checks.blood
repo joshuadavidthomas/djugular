@@ -145,3 +145,152 @@ pub fn is_url(text: str) -> bool {
     let bare = host.strip_suffix(".") ?? host.clone()
     std.text.lower(host) == "localhost" || is_ipv4(host) || is_in_brackets(host, false) || is_domain(bare)
 }
+
+priv fn is_hex(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+
+/// RFC 4122 canonical UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+pub fn is_uuid(text: str) -> bool {
+    if text.len() != 36 { return false }
+    for i in 0..36u64 {
+        let b = text.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+        } else if !is_hex(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Lightweight pattern matcher for schema `pattern` constraints: supports `^`, `$`, `.`, `*`, `+`, `?`,
+/// character classes `[a-z0-9_-]` / `[^...]`, escapes (`\d`, `\w`, `\s`, `\.`), and top-level `|` alternation.
+pub fn matches_pattern(text: str, pattern: str) -> bool {
+    if pattern.is_empty() { return true }
+    let t: Vec<u32> = []
+    for c: u32 in text.chars() { t.push(c) }
+    for alt in split_alts(pattern) {
+        let p: Vec<u32> = []
+        for c: u32 in alt.chars() { p.push(c) }
+        if match_branch(t, p) { return true }
+    }
+    false
+}
+
+priv fn split_alts(pattern: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let in_class = false
+    let esc = false
+    for c in pattern.chars() {
+        if esc {
+            cur.push(std.text.from_scalar(c))
+            esc = false
+            continue
+        }
+        if c == '\\' {
+            cur.push("\\")
+            esc = true
+            continue
+        }
+        if c == '[' { in_class = true; cur.push("["); continue }
+        if c == ']' && in_class { in_class = false; cur.push("]"); continue }
+        if c == '|' && !in_class {
+            out.push(cur.clone())
+            cur = ""
+            continue
+        }
+        cur.push(std.text.from_scalar(c))
+    }
+    out.push(cur)
+    out
+}
+
+priv fn match_branch(t: Vec<u32>, p: Vec<u32>) -> bool {
+    let anchored_start = !p.is_empty() && p[0] == '^'
+    let start_p: u64 = if anchored_start { 1 } else { 0 }
+    if anchored_start { return match_here(t, 0, p, start_p, 0) }
+    for i in 0..=t.len() {
+        if match_here(t, i, p, start_p, 0) { return true }
+    }
+    false
+}
+
+priv fn match_here(t: Vec<u32>, ti: u64, p: Vec<u32>, pi: u64, steps: u64) -> bool {
+    if steps > 4096 { return false }
+    if pi >= p.len() { return true }
+    if p[pi] == '$' && pi + 1 == p.len() { return ti == t.len() }
+    let (atom_end, ok_atom) = next_atom(p, pi)
+    if !ok_atom { return false }
+    let quant: u32 = if atom_end < p.len() && (p[atom_end] == '*' || p[atom_end] == '+' || p[atom_end] == '?') { p[atom_end] } else { 0 }
+    let next_pi = if quant != 0 { atom_end + 1 } else { atom_end }
+    if quant == '*' {
+        if match_here(t, ti, p, next_pi, steps + 1) { return true }
+        let cur = ti
+        while cur < t.len() && atom_matches(t[cur], p, pi, atom_end) {
+            cur += 1
+            if match_here(t, cur, p, next_pi, steps + 1) { return true }
+        }
+        return false
+    }
+    if quant == '+' {
+        let cur = ti
+        while cur < t.len() && atom_matches(t[cur], p, pi, atom_end) {
+            cur += 1
+            if match_here(t, cur, p, next_pi, steps + 1) { return true }
+        }
+        return false
+    }
+    if quant == '?' {
+        if ti < t.len() && atom_matches(t[ti], p, pi, atom_end) && match_here(t, ti + 1, p, next_pi, steps + 1) { return true }
+        return match_here(t, ti, p, next_pi, steps + 1)
+    }
+    ti < t.len() && atom_matches(t[ti], p, pi, atom_end) && match_here(t, ti + 1, p, next_pi, steps + 1)
+}
+
+priv fn next_atom(p: Vec<u32>, pi: u64) -> (u64, bool) {
+    if p[pi] == '\\' {
+        return if pi + 1 < p.len() { (pi + 2, true) } else { (pi + 1, false) }
+    }
+    if p[pi] == '[' {
+        let i = pi + 1
+        if i < p.len() && p[i] == '^' { i += 1 }
+        if i < p.len() && p[i] == ']' { i += 1 }
+        while i < p.len() {
+            if p[i] == '\\' && i + 1 < p.len() { i += 2; continue }
+            if p[i] == ']' { return (i + 1, true) }
+            i += 1
+        }
+        return (p.len(), false)
+    }
+    (pi + 1, true)
+}
+
+priv fn atom_matches(ch: u32, p: Vec<u32>, pi: u64, end: u64) -> bool {
+    if p[pi] == '.' { return ch != '\n' }
+    if p[pi] == '\\' && pi + 1 < end {
+        let k = p[pi + 1]
+        if k == 'd' { return ch >= '0' && ch <= '9' }
+        if k == 'w' { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' }
+        if k == 's' { return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' }
+        return ch == k
+    }
+    if p[pi] == '[' && end >= pi + 2 {
+        let neg = p[pi + 1] == '^'
+        let i = if neg { pi + 2 } else { pi + 1 }
+        let matched = false
+        while i < end - 1 {
+            let lo = p[i]
+            if lo == '\\' && i + 1 < end - 1 { lo = p[i + 1]; i += 2 } else { i += 1 }
+            if i + 1 < end - 1 && p[i] == '-' {
+                i += 1
+                let hi = p[i]
+                if hi == '\\' && i + 1 < end - 1 { hi = p[i + 1]; i += 2 } else { i += 1 }
+                if ch >= lo && ch <= hi { matched = true }
+            } else if ch == lo {
+                matched = true
+            }
+        }
+        return if neg { !matched } else { matched }
+    }
+    ch == p[pi]
+}

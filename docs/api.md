@@ -1,7 +1,7 @@
 # APIs
 
 > [!WARNING]
-> APIs aren't built yet. This page describes the plan.
+> What works: `intake.Schema` (JSON, MessagePack, CBOR, NDJSON, query structs, multi-error validation, `impl intake.Check`), `djugular.api.check`, `Content-Type` / `Accept` negotiation, RFC 9457 Problem Details, Bearer tokens, cursor and offset pagination, `djugular.Cors`, `djugular.RateLimit`, `djugular.api.rate_limit`, `/openapi.json` (3.1), `/docs/` (Scalar in debug), and `blood run -- typescript`. [Streaming and WebSockets](#streaming-and-websockets) aren't built yet.
 
 Some of the people asking about Camp Redwater are programs. A view for them takes a struct and gives one back, and djugular handles the wire format, validation, errors, OpenAPI document and TypeScript client.
 
@@ -44,7 +44,7 @@ impl intake.Check for IncidentIn {
 }
 
 /// Filters and cursor for listing incidents.
-@derive(intake.Schema, http.Query)
+@derive(intake.Schema)
 pub struct IncidentQuery {
     @intake.Schema(max_length: 100) q: Option<str> = .None
     explained_only: bool = false

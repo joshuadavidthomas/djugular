@@ -1,0 +1,395 @@
+namespace djugular.api
+
+// OpenAPI 3.1.0 document generator, Scalar interactive docs UI, per-action rate limiting, and `djugular.api.app()`.
+
+/// Add this to `settings.apps` for API tokens, `/openapi.json`, and `/docs/` (in debug).
+pub fn app() -> djugular.App {
+    let t = ApiToken.fields()
+    djugular.App {
+        name: "api"
+        models: [ApiToken.model()]
+        migrations: djugular.api.migrations.all()
+        installed: true
+        admin: [
+            djugular.morgue.ModelAdmin {
+                model: ApiToken.model()
+                list_display: [t.name.name(), t.prefix.name(), t.user.name(), t.revoked.name(), t.last_used_at.name()]
+                list_filter: [t.revoked.name()]
+                search_fields: [t.name.name(), t.prefix.name()]
+                readonly_fields: [t.prefix.name(), t.created_at.name(), t.last_used_at.name()]
+            }
+        ]
+    }
+}
+
+/// Per-action rate limit inside a view. Fails with 429 Problem Details when exceeded.
+pub fn rate_limit(key: str, max: u64, window_secs: u64) needs { djugular.Web } fails { djugular.Error } {
+    let (allowed, reset_secs) = djugular.Configuration.rate_limit_take(key, max, window_secs)
+    if !allowed {
+        let accept = djugular.Request.header("Accept") ?? ""
+        let ans = problem_response(429, "Rate limit exceeded. Try again in $reset_secs seconds.", accept)
+            .with_header("Retry-After", "$reset_secs")
+            .with_header("X-RateLimit-Limit", "$max")
+            .with_header("X-RateLimit-Remaining", "0")
+            .with_header("X-RateLimit-Reset", "$reset_secs")
+        fail djugular.Error.Answered { response: ans }
+    }
+}
+
+/// Builds an OpenAPI 3.1.0 JSON document from the site's route contract and compile-time schema specs.
+pub fn openapi_json(contract: http.ApiContract, schemas: [intake.SchemaSpec]) -> str {
+    let wire = openapi_wire(contract, schemas)
+    intake.wire_to_json(wire)
+}
+
+/// Serves `/openapi.json` and `/docs/` (when `debug` is on) when `djugular.api.app()` is installed.
+pub fn serve_docs(method: http.Method, path: str) -> Option<http.Response> needs { djugular.Configuration } {
+    if !djugular.Configuration.has_app("api") { return .None }
+    if !(method is .Get | .Head) { return .None }
+    if path == "/openapi.json" {
+        let json = openapi_json(djugular.Configuration.api_contract(), djugular.Configuration.api_schemas())
+        return .Some(http.Response.text(200, json).with_content_type(JSON_TYPE))
+    }
+    if !djugular.Configuration.debug() { return .None }
+    if path == "/docs" { return .Some(http.Response.status(301).with_header("Location", "/docs/")) }
+    if path == "/docs/" { return .Some(http.Response.text(200, SCALAR_HTML.clone()).with_content_type("text/html; charset=utf-8")) }
+    .None
+}
+
+priv const SCALAR_HTML: str = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>API Docs</title>\n</head>\n<body>\n<script id=\"api-reference\" data-url=\"/openapi.json\"></script>\n<script src=\"https://cdn.jsdelivr.net/npm/@scalar/api-reference\"></script>\n</body>\n</html>\n"
+
+priv fn is_api_endpoint(e: http.EndpointContract) -> bool {
+    let has_body = false
+    for p in e.params { if p.location is .Body { has_body = true } }
+    has_body || (e.response_type != "" && e.response_type != "http.Response" && e.response_type != "Response")
+}
+
+priv fn short_type_name(full: str) -> str {
+    let trimmed = full.trim()
+    // Handle `djugular.api.CursorPage<camp.IncidentOut>` -> `CursorPage_IncidentOut`
+    let found_lt: Option<u64> = try trimmed.find("<")
+    if found_lt is .Some(lt) {
+        if trimmed.ends_with(">") {
+            let outer = last_segment(trimmed[0..lt].clone())
+            let inner = short_type_name(trimmed[lt + 1..trimmed.len() - 1].clone())
+            return "${outer}_$inner"
+        }
+    }
+    last_segment(trimmed.clone())
+}
+
+priv fn last_segment(path: str) -> str {
+    let parts = path.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn openapi_wire(contract: http.ApiContract, schemas: [intake.SchemaSpec]) -> intake.Wire {
+    let all_defs: Vec<intake.NamedSchema> = []
+    for sp in schemas { intake.merge_defs(mut all_defs, sp.defs) }
+
+    // Group API endpoints by path.
+    let path_order: Vec<str> = []
+    for e in contract.endpoints {
+        if !is_api_endpoint(e) { continue }
+        if !path_order.contains(e.path) { path_order.push(e.path.clone()) }
+    }
+
+    let path_entries: Vec<(str, intake.Wire)> = []
+    for p in path_order {
+        let ops: Vec<(str, intake.Wire)> = []
+        for e in contract.endpoints {
+            if !is_api_endpoint(e) || e.path != p { continue }
+            let m = std.text.lower(http.method_name(e.method))
+            ops.push((m, operation_wire(e, all_defs)))
+        }
+        path_entries.push((p.clone(), .Map { entries: ops }))
+    }
+
+    // Components / schemas
+    let comp_schemas: Vec<(str, intake.Wire)> = []
+    for d in all_defs {
+        comp_schemas.push((d.name.clone(), named_to_json_schema(d)))
+    }
+    comp_schemas.push(("ValidationError", validation_error_schema()))
+    comp_schemas.push(("ProblemDetails", problem_details_schema()))
+
+    let security_schemes: intake.Wire = .Map { entries: [
+        ("bearerAuth", .Map { entries: [
+            ("type", .Str { value: "http" })
+            ("scheme", .Str { value: "bearer" })
+        ] })
+        ("sessionAuth", .Map { entries: [
+            ("type", .Str { value: "apiKey" })
+            ("in", .Str { value: "cookie" })
+            ("name", .Str { value: "sessionid" })
+        ] })
+    ] }
+
+    .Map { entries: [
+        ("openapi", .Str { value: "3.1.0" })
+        ("info", .Map { entries: [
+            ("title", .Str { value: if contract.name.is_empty() { "djugular API" } else { contract.name.clone() } })
+            ("version", .Str { value: "1.0.0" })
+        ] })
+        ("paths", .Map { entries: path_entries })
+        ("components", .Map { entries: [
+            ("schemas", .Map { entries: comp_schemas })
+            ("securitySchemes", security_schemes)
+        ] })
+    ] }
+}
+
+priv fn operation_wire(e: http.EndpointContract, defs: [intake.NamedSchema]) -> intake.Wire {
+    let entries: Vec<(str, intake.Wire)> = [
+        ("operationId", .Str { value: e.operation.clone() })
+    ]
+    if !e.summary.is_empty() { entries.push(("summary", .Str { value: e.summary.clone() })) }
+
+    let params: Vec<intake.Wire> = []
+    let body_type = ""
+    for p in e.params {
+        match p.location {
+            .Path => params.push(.Map { entries: [
+                ("name", .Str { value: p.wire_name.clone() })
+                ("in", .Str { value: "path" })
+                ("required", .Bool { value: true })
+                ("schema", primitive_type_name_schema(p.type_name))
+            ] })
+            .Query => {
+                // If this is a query struct known in `defs`, expand its fields into individual query parameters!
+                let short = short_type_name(p.type_name)
+                let expanded = false
+                for d in defs {
+                    if d.name == short {
+                        if d.body is .Object { fields } {
+                            for f in fields {
+                                let pe: Vec<(str, intake.Wire)> = [
+                                    ("name", .Str { value: f.wire_name.clone() })
+                                    ("in", .Str { value: "query" })
+                                    ("required", .Bool { value: f.required })
+                                    ("schema", field_to_json_schema(f))
+                                ]
+                                if !f.doc.is_empty() { pe.push(("description", .Str { value: f.doc.clone() })) }
+                                params.push(.Map { entries: pe })
+                            }
+                            expanded = true
+                            break
+                        }
+                    }
+                }
+                if !expanded {
+                    params.push(.Map { entries: [
+                        ("name", .Str { value: p.wire_name.clone() })
+                        ("in", .Str { value: "query" })
+                        ("required", .Bool { value: p.required })
+                        ("schema", primitive_type_name_schema(p.type_name))
+                    ] })
+                }
+            }
+            .Header => params.push(.Map { entries: [
+                ("name", .Str { value: p.wire_name.clone() })
+                ("in", .Str { value: "header" })
+                ("required", .Bool { value: p.required })
+                ("schema", primitive_type_name_schema(p.type_name))
+            ] })
+            .Cookie => params.push(.Map { entries: [
+                ("name", .Str { value: p.wire_name.clone() })
+                ("in", .Str { value: "cookie" })
+                ("required", .Bool { value: p.required })
+                ("schema", primitive_type_name_schema(p.type_name))
+            ] })
+            .Body => body_type = short_type_name(p.type_name)
+            _ => ()
+        }
+    }
+    if !params.is_empty() { entries.push(("parameters", .List { items: params })) }
+
+    if !body_type.is_empty() {
+        let schema_ref: intake.Wire = .Map { entries: [("$$ref", .Str { value: "#/components/schemas/$body_type" })] }
+        let media: intake.Wire = .Map { entries: [("schema", schema_ref)] }
+        entries.push(("requestBody", .Map { entries: [
+            ("required", .Bool { value: true })
+            ("content", .Map { entries: [
+                (JSON_TYPE, media.clone())
+                (MSGPACK_TYPE, media.clone())
+                (CBOR_TYPE, media)
+            ] })
+        ] }))
+    }
+
+    let res_entries: Vec<(str, intake.Wire)> = []
+    let ret_name = short_type_name(e.response_type)
+    let ok_obj: Vec<(str, intake.Wire)> = [("description", .Str { value: "Success" })]
+    if !ret_name.is_empty() && ret_name != "()" {
+        let ret_ref: intake.Wire = .Map { entries: [("$$ref", .Str { value: "#/components/schemas/$ret_name" })] }
+        let media: intake.Wire = .Map { entries: [("schema", ret_ref)] }
+        ok_obj.push(("content", .Map { entries: [
+            (JSON_TYPE, media.clone())
+            (MSGPACK_TYPE, media.clone())
+            (CBOR_TYPE, media)
+        ] }))
+    }
+    res_entries.push(("${e.status}", .Map { entries: ok_obj }))
+
+    let prob_ref: intake.Wire = .Map { entries: [("$$ref", .Str { value: "#/components/schemas/ProblemDetails" })] }
+    let prob_content: intake.Wire = .Map { entries: [(PROBLEM_JSON, .Map { entries: [("schema", prob_ref)] })] }
+    res_entries.push(("422", .Map { entries: [("description", .Str { value: "Validation Error" }), ("content", prob_content.clone())] }))
+    res_entries.push(("default", .Map { entries: [("description", .Str { value: "Error" }), ("content", prob_content)] }))
+
+    entries.push(("responses", .Map { entries: res_entries }))
+    .Map { entries }
+}
+
+priv fn primitive_type_name_schema(name: str) -> intake.Wire {
+    let s = last_segment(name)
+    match s {
+        "i64" | "i32" | "i16" | "u64" | "u32" | "u16" => .Map { entries: [("type", .Str { value: "integer" })] }
+        "f64" | "f32" => .Map { entries: [("type", .Str { value: "number" })] }
+        "bool" => .Map { entries: [("type", .Str { value: "boolean" })] }
+        _ => .Map { entries: [("type", .Str { value: "string" })] }
+    }
+}
+
+priv fn named_to_json_schema(d: intake.NamedSchema) -> intake.Wire {
+    let w = typespec_to_json_schema(d.body)
+    if d.doc.is_empty() { return w }
+    match w {
+        .Map { entries } => {
+            let out = entries.clone()
+            out.push(("description", .Str { value: d.doc.clone() }))
+            .Map { entries: out }
+        }
+        other => other
+    }
+}
+
+priv fn typespec_to_json_schema(t: intake.TypeSpec) -> intake.Wire {
+    match t {
+        .Str => .Map { entries: [("type", .Str { value: "string" })] }
+        .Bool => .Map { entries: [("type", .Str { value: "boolean" })] }
+        .Int { bits, signed } => {
+            let es: Vec<(str, intake.Wire)> = [("type", .Str { value: "integer" })]
+            if bits == 64 { es.push(("format", .Str { value: if signed { "int64" } else { "uint64" } })) }
+            if !signed { es.push(("minimum", .Int { value: 0 })) }
+            .Map { entries: es }
+        }
+        .Float => .Map { entries: [("type", .Str { value: "number" })] }
+        .Bytes => .Map { entries: [("type", .Str { value: "string" }), ("contentEncoding", .Str { value: "base64" })] }
+        .Timestamp => .Map { entries: [("type", .Str { value: "string" }), ("format", .Str { value: "date-time" })] }
+        .Any => .Map { entries: [] }
+        .Ref { name } => .Map { entries: [("$$ref", .Str { value: "#/components/schemas/$name" })] }
+        .Option { of } => {
+            let inner = if of.is_empty() { intake.Wire.Map { entries: [] } } else { typespec_to_json_schema(of[0]) }
+            .Map { entries: [("anyOf", .List { items: [inner, .Map { entries: [("type", .Str { value: "null" })] }] })] }
+        }
+        .List { of } => {
+            let inner = if of.is_empty() { intake.Wire.Map { entries: [] } } else { typespec_to_json_schema(of[0]) }
+            .Map { entries: [("type", .Str { value: "array" }), ("items", inner)] }
+        }
+        .Object { fields } => {
+            let props: Vec<(str, intake.Wire)> = []
+            let req: Vec<intake.Wire> = []
+            for f in fields {
+                props.push((f.wire_name.clone(), field_to_json_schema(f)))
+                if f.required { req.push(.Str { value: f.wire_name.clone() }) }
+            }
+            let es: Vec<(str, intake.Wire)> = [
+                ("type", .Str { value: "object" })
+                ("properties", .Map { entries: props })
+                ("additionalProperties", .Bool { value: false })
+            ]
+            if !req.is_empty() { es.push(("required", .List { items: req })) }
+            .Map { entries: es }
+        }
+        .Enum { tag, variants } => {
+            let branches: Vec<intake.Wire> = []
+            for v in variants {
+                if !tag.is_empty() {
+                    let props: Vec<(str, intake.Wire)> = [(tag.clone(), .Map { entries: [("const", .Str { value: v.wire_name.clone() })] })]
+                    let req: Vec<intake.Wire> = [.Str { value: tag.clone() }]
+                    for f in v.fields {
+                        props.push((f.wire_name.clone(), field_to_json_schema(f)))
+                        if f.required { req.push(.Str { value: f.wire_name.clone() }) }
+                    }
+                    branches.push(.Map { entries: [
+                        ("type", .Str { value: "object" })
+                        ("properties", .Map { entries: props })
+                        ("required", .List { items: req })
+                        ("additionalProperties", .Bool { value: false })
+                    ] })
+                } else if v.fields.is_empty() {
+                    branches.push(.Map { entries: [("const", .Str { value: v.wire_name.clone() })] })
+                } else {
+                    let inner_props: Vec<(str, intake.Wire)> = []
+                    let inner_req: Vec<intake.Wire> = []
+                    for f in v.fields {
+                        inner_props.push((f.wire_name.clone(), field_to_json_schema(f)))
+                        if f.required { inner_req.push(.Str { value: f.wire_name.clone() }) }
+                    }
+                    let inner_es: Vec<(str, intake.Wire)> = [("type", .Str { value: "object" }), ("properties", .Map { entries: inner_props })]
+                    if !inner_req.is_empty() { inner_es.push(("required", .List { items: inner_req })) }
+                    branches.push(.Map { entries: [
+                        ("type", .Str { value: "object" })
+                        ("properties", .Map { entries: [(v.wire_name.clone(), .Map { entries: inner_es })] })
+                        ("required", .List { items: [.Str { value: v.wire_name.clone() }] })
+                        ("additionalProperties", .Bool { value: false })
+                    ] })
+                }
+            }
+            let es: Vec<(str, intake.Wire)> = [("oneOf", .List { items: branches })]
+            if !tag.is_empty() { es.push(("discriminator", .Map { entries: [("propertyName", .Str { value: tag.clone() })] })) }
+            .Map { entries: es }
+        }
+    }
+}
+
+priv fn field_to_json_schema(f: intake.FieldSpec) -> intake.Wire {
+    let base = if f.rules.ts_type == .String {
+        intake.Wire.Map { entries: [("type", .Str { value: "string" }), ("format", .Str { value: "int64" })] }
+    } else {
+        typespec_to_json_schema(f.ty)
+    }
+    let .Map { entries } = base else { return base }
+    let es = entries.clone()
+    if !f.doc.is_empty() { es.push(("description", .Str { value: f.doc.clone() })) }
+    let is_list = f.ty is .List { .. }
+    if f.rules.min_length > 0 { es.push((if is_list { "minItems" } else { "minLength" }, .Uint { value: f.rules.min_length })) }
+    if f.rules.max_length > 0 { es.push((if is_list { "maxItems" } else { "maxLength" }, .Uint { value: f.rules.max_length })) }
+    if f.rules.has_min { es.push(("minimum", .Int { value: f.rules.min })) }
+    if f.rules.has_max { es.push(("maximum", .Int { value: f.rules.max })) }
+    if !f.rules.pattern.is_empty() { es.push(("pattern", .Str { value: f.rules.pattern.clone() })) }
+    match f.rules.kind {
+        .Email => es.push(("format", .Str { value: "email" }))
+        .Url => es.push(("format", .Str { value: "uri" }))
+        .Uuid => es.push(("format", .Str { value: "uuid" }))
+        .Slug => es.push(("pattern", .Str { value: "^[a-zA-Z0-9_-]+$" }))
+        .Plain => ()
+    }
+    .Map { entries: es }
+}
+
+priv fn validation_error_schema() -> intake.Wire {
+    .Map { entries: [
+        ("type", .Str { value: "object" })
+        ("properties", .Map { entries: [
+            ("field", .Map { entries: [("type", .Str { value: "string" })] })
+            ("code", .Map { entries: [("type", .Str { value: "string" })] })
+            ("message", .Map { entries: [("type", .Str { value: "string" })] })
+        ] })
+        ("required", .List { items: [.Str { value: "field" }, .Str { value: "code" }, .Str { value: "message" }] })
+    ] }
+}
+
+priv fn problem_details_schema() -> intake.Wire {
+    .Map { entries: [
+        ("type", .Str { value: "object" })
+        ("properties", .Map { entries: [
+            ("type", .Map { entries: [("type", .Str { value: "string" })] })
+            ("title", .Map { entries: [("type", .Str { value: "string" })] })
+            ("status", .Map { entries: [("type", .Str { value: "integer" })] })
+            ("detail", .Map { entries: [("type", .Str { value: "string" })] })
+            ("errors", .Map { entries: [("type", .Str { value: "array" }), ("items", .Map { entries: [("$$ref", .Str { value: "#/components/schemas/ValidationError" })] })] })
+        ] })
+        ("required", .List { items: [.Str { value: "type" }, .Str { value: "title" }, .Str { value: "status" }, .Str { value: "detail" }] })
+    ] }
+}

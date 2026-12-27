@@ -1,0 +1,65 @@
+namespace djugular.api
+
+// Bearer API tokens, hashed at rest, manageable in morgue, and integrated with djugular.auth.
+
+/// A personal API token for Bearer authentication. Only its SHA-256 hash is stored.
+@derive(hemorm.Model)
+@hemorm.Model(ordering: "-created_at", display: "name")
+pub struct ApiToken {
+    pub id: i64 = 0
+    @hemorm.Model(on_delete: .Cascade) pub user: hemorm.ForeignKey<djugular.auth.User>
+    @hemorm.Model(max_length: 120) pub name: str
+    @hemorm.Model(max_length: 16, editable: false) pub prefix: str = ""
+    @hemorm.Model(max_length: 64, unique: true, editable: false, secret: true) pub token_hash: str
+    @hemorm.Model(auto_now_add: true, editable: false) pub created_at: std.time.Timestamp = std.time.Timestamp { ns: 0 }
+    @hemorm.Model(editable: false) pub last_used_at: Option<std.time.Timestamp> = .None
+    pub revoked: bool = false
+}
+
+/// Creates a new Bearer token for `user` and returns the raw secret once.
+pub fn create_token(user: djugular.auth.User, name: str) -> str needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let raw = "dj_${djugular.Configuration.new_secret()}${djugular.Configuration.new_secret()}"
+    let prefix = if raw.len() >= 11 { raw[0..11].clone() } else { raw.clone() }
+    let hash = djugular.hashed_key(raw)
+    let _ = ApiToken.create(ApiToken {
+        user: user.key()
+        name: name.clone()
+        prefix
+        token_hash: hash
+        created_at: djugular.Configuration.now()
+    })?
+    raw
+}
+
+/// Revokes a token by ID so future requests carrying it fail with 401.
+pub fn revoke_token(token_id: i64) needs { hemorm.Db } fails { hemorm.Error } {
+    let _ = ApiToken.objects().filter { t => t.id.eq(token_id) }.update { t => [t.revoked.set(true)] }?
+}
+
+/// Extracts the token from an `Authorization: Bearer <token>` header, if present.
+pub fn bearer_from_header(header: Option<str>) -> Option<str> {
+    let h = (header ?? "").trim()
+    if h.len() <= 7 { return .None }
+    let head = std.text.lower(h[0..7])
+    if head != "bearer " { return .None }
+    let tok = h[7..h.len()].trim()
+    if tok.is_empty() { .None } else { .Some(tok) }
+}
+
+/// Looks up the active user for a raw Bearer token, if valid and unrevoked.
+pub fn user_for_bearer(raw_token: str) -> Option<djugular.auth.User> needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let hash = djugular.hashed_key(raw_token)
+    let .Some(tok) = ApiToken.objects().filter { t => t.token_hash.eq(hash).and(t.revoked.eq(false)) }.first()? else { return .None }
+    let user = try { tok.user.get()? } catch { _ => return .None }
+    if !user.is_active { return .None }
+    if djugular.Configuration.confirm_email() && !user.is_superuser && !user.has_confirmed_email() { return .None }
+    let now = djugular.Configuration.now()
+    let tid = tok.id
+    let _: Option<u64> = try ApiToken.objects().filter { t => t.id.eq(tid) }.update { t => [t.last_used_at.set(.Some(now))] }
+    .Some(user)
+}
+
+/// Returns the authenticated user (from Bearer token or session), or fails with 401 Unauthorized.
+pub fn login_required() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    djugular.auth.user()? ?? fail djugular.Error.Unauthorized
+}

@@ -63,6 +63,12 @@ pub service Configuration {
     fn add_urls(mut b: http.RouterBuilder) -> Option<http.RouteConflict> from {}
     /// Every view's method, path and name.
     fn urls() -> Vec<(str, str, str)>
+    /// The site's full HTTP API contract, for OpenAPI and TypeScript generation.
+    fn api_contract() -> http.ApiContract
+    /// Compile-time `intake.SchemaSpec` list collected from all mounted API views.
+    fn api_schemas() -> Vec<intake.SchemaSpec>
+    /// Consumes one per-action rate-limit slot; returns `(allowed, reset_secs)`.
+    fn rate_limit_take(key: str, max: u64, window_secs: u64) -> (bool, u64)
 }
 
 pub layer Config(move settings: Settings): Configuration needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
@@ -70,6 +76,8 @@ pub layer Config(move settings: Settings): Configuration needs { std.sys.Random,
     defer drop_address(move place)
     let statics: std.sync.Shared<std.sync.Mutex<StaticSlot>> = new_static_slot()
     defer drop_static_slot(move statics)
+    let limiter: std.sync.Shared<std.sync.Mutex<LimiterStore>> = new_limiter()
+    defer drop_limiter(move limiter)
     fn debug() -> bool { settings.debug }
     fn allows(host: str) -> bool { host_allowed(host, settings.allowed_hosts, settings.debug) }
     fn https() -> bool { settings.https }
@@ -119,6 +127,12 @@ pub layer Config(move settings: Settings): Configuration needs { std.sys.Random,
     }
     fn add_urls(mut b: http.RouterBuilder) -> Option<http.RouteConflict> { b = settings.urls.table.clone(); settings.urls.clash.clone() }
     fn urls() -> Vec<(str, str, str)> { [(http.method_name(e.method), e.path.clone(), e.operation.clone()) for e in settings.urls.contract.endpoints] }
+    fn api_contract() -> http.ApiContract { settings.urls.contract.clone() }
+    fn api_schemas() -> Vec<intake.SchemaSpec> { settings.urls.schemas.clone() }
+    fn rate_limit_take(key: str, max: u64, window_secs: u64) -> (bool, u64) {
+        let res = take_slot(limiter, key, max, window_secs, std.time.wall_ns() / 1000000000)
+        (res.allowed, res.reset_secs)
+    }
 }
 
 /// A project with no apps and no URLs.
@@ -160,6 +174,9 @@ pub layer Config.Default: Configuration {
     fn answers_json(_method: http.Method, _pattern: str) -> bool { false }
     fn add_urls(mut _b: http.RouterBuilder) -> Option<http.RouteConflict> { .None }
     fn urls() -> Vec<(str, str, str)> { [] }
+    fn api_contract() -> http.ApiContract { http.ApiContract { name: "djugular" } }
+    fn api_schemas() -> Vec<intake.SchemaSpec> { [] }
+    fn rate_limit_take(_key: str, _max: u64, _window_secs: u64) -> (bool, u64) { (true, 0) }
 }
 
 priv fn app_installed(apps: [App], name: str) -> bool {

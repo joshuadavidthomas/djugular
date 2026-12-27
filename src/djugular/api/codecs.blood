@@ -1,0 +1,248 @@
+namespace djugular.api
+
+// Format-agnostic request/response codecs, Content-Type / Accept negotiation, and RFC 9457 Problem Details.
+
+@derive(Copy, Eq, Show)
+pub enum WireFormat { Json, MsgPack, Cbor }
+
+pub const PROBLEM_JSON: str = "application/problem+json"
+pub const JSON_TYPE: str = "application/json"
+pub const MSGPACK_TYPE: str = "application/msgpack"
+pub const CBOR_TYPE: str = "application/cbor"
+
+pub fn format_media_type(f: WireFormat, problem: bool = false) -> str {
+    match f {
+        .Json => if problem { PROBLEM_JSON } else { JSON_TYPE }
+        .MsgPack => MSGPACK_TYPE
+        .Cbor => CBOR_TYPE
+    }
+}
+
+/// Parses a `Content-Type` header (stripping parameters like `; charset=utf-8`).
+/// Empty header defaults to JSON.
+pub fn parse_content_type(raw: str) -> Option<WireFormat> {
+    let trimmed = std.text.lower(raw.split(";")[0].trim())
+    if trimmed.is_empty() || trimmed == JSON_TYPE || trimmed == PROBLEM_JSON || trimmed.ends_with("+json") { return .Some(.Json) }
+    if trimmed == MSGPACK_TYPE || trimmed == "application/x-msgpack" { return .Some(.MsgPack) }
+    if trimmed == CBOR_TYPE || trimmed.ends_with("+cbor") { return .Some(.Cbor) }
+    .None
+}
+
+/// RFC 9110 `Accept` negotiation across JSON, MessagePack, and CBOR.
+/// Returns `None` when every supported format is explicitly excluded (e.g. `Accept: application/xml`).
+pub fn negotiate_accept(raw: str) -> Option<WireFormat> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Some(.Json) }
+    let q_json: f64 = -1.0
+    let q_mp: f64 = -1.0
+    let q_cbor: f64 = -1.0
+    let q_star_app: f64 = -1.0
+    let q_star_all: f64 = -1.0
+
+    for item in trimmed.split(",") {
+        let parts = item.split(";")
+        let media = std.text.lower(parts[0].trim())
+        if media.is_empty() { continue }
+        let q: f64 = 1.0
+        for i in 1..parts.len() {
+            let p = parts[i].trim()
+            if std.text.lower(p).starts_with("q=") {
+                let parsed: Option<f64> = try std.num.parse_f64(p[2..p.len()].trim())
+                if parsed is .Some(v) && v >= 0.0 && v <= 1.0 { q = v }
+            }
+        }
+        if media == JSON_TYPE || media == PROBLEM_JSON { q_json = max_f64(q_json, q) }
+        else if media == MSGPACK_TYPE || media == "application/x-msgpack" { q_mp = max_f64(q_mp, q) }
+        else if media == CBOR_TYPE { q_cbor = max_f64(q_cbor, q) }
+        else if media == "application/*" { q_star_app = max_f64(q_star_app, q) }
+        else if media == "*/*" { q_star_all = max_f64(q_star_all, q) }
+    }
+
+    let eff_json = effective_q(q_json, q_star_app, q_star_all)
+    let eff_mp = effective_q(q_mp, q_star_app, q_star_all)
+    let eff_cbor = effective_q(q_cbor, q_star_app, q_star_all)
+
+    // Tie-break in favor of JSON, then MessagePack, then CBOR.
+    let best_q: f64 = 0.0
+    let best: Option<WireFormat> = .None
+    if eff_json > best_q { best_q = eff_json; best = .Some(.Json) }
+    if eff_mp > best_q { best_q = eff_mp; best = .Some(.MsgPack) }
+    if eff_cbor > best_q { best_q = eff_cbor; best = .Some(.Cbor) }
+    best
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+priv fn effective_q(specific: f64, app_star: f64, all_star: f64) -> f64 {
+    if specific >= 0.0 { return specific }
+    if app_star >= 0.0 { return app_star }
+    if all_star >= 0.0 { return all_star }
+    0.0
+}
+
+// ── RFC 9457 Problem Details ────────────────────────────────────────────────
+
+pub fn status_title(status: u16) -> str {
+    match status {
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        406 => "Not Acceptable"
+        409 => "Conflict"
+        415 => "Unsupported Media Type"
+        422 => "Unprocessable Content"
+        429 => "Too Many Requests"
+        500 => "Internal Server Error"
+        503 => "Service Unavailable"
+        _ => "Error $status"
+    }
+}
+
+pub fn problem_wire(status: u16, detail: str, problem_type: str = "about:blank", errors: [intake.Wrong] = []) -> intake.Wire {
+    let entries: Vec<(str, intake.Wire)> = [
+        ("type", .Str { value: problem_type.clone() })
+        ("title", .Str { value: status_title(status) })
+        ("status", .Int { value: status.to_i64() })
+        ("detail", .Str { value: detail.clone() })
+    ]
+    if !errors.is_empty() {
+        let items: Vec<intake.Wire> = []
+        for e in errors {
+            items.push(.Map { entries: [
+                ("field", .Str { value: e.field.clone() })
+                ("code", .Str { value: e.code.clone() })
+                ("message", .Str { value: e.message.clone() })
+            ] })
+        }
+        entries.push(("errors", .List { items }))
+    }
+    .Map { entries }
+}
+
+pub fn encode_wire_response(status: u16, w: intake.Wire, format: WireFormat, problem: bool = false) -> http.Response {
+    let ct = format_media_type(format, problem)
+    match format {
+        .Json => http.Response.text(status, intake.wire_to_json(w)).with_content_type(ct)
+        .MsgPack => http.Response.bytes(status, intake.wire_to_msgpack(w)).with_content_type(ct)
+        .Cbor => http.Response.bytes(status, intake.wire_to_cbor(w)).with_content_type(ct)
+    }
+}
+
+pub fn problem_response(status: u16, detail: str, accept: str = "", problem_type: str = "about:blank") -> http.Response {
+    let fmt = negotiate_accept(accept) ?? .Json
+    encode_wire_response(status, problem_wire(status, detail, problem_type, []), fmt, true)
+}
+
+pub fn validation_response(errors: [intake.Wrong], accept: str = "") -> http.Response {
+    let fmt = negotiate_accept(accept) ?? .Json
+    encode_wire_response(422, problem_wire(422, "One or more fields are invalid.", "https://djugular.dev/problems/validation", errors), fmt, true)
+}
+
+// ── derive_views hooks (body, query, response negotiation) ──────────────────
+
+priv fn req_header(req: http.Request, name: str) -> str {
+    let at = req.head.headers.off.to_u64()
+    let block = std.text.from_utf8_lossy(req.rx.view_of()[at..at + req.head.headers.len.to_u64()].to_vec())
+    let low = std.text.lower(name)
+    for line in block.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.lower(line[0..colon]) == low { return line[colon + 1..line.len()].trim() }
+    }
+    ""
+}
+
+/// Decodes and validates a request body (JSON, MessagePack, or CBOR) into any `intake.Schema` type.
+pub fn decode_body<T: intake.Schema>(req: http.Request) -> T fails { http.Answered } {
+    let ct = req_header(req, "Content-Type")
+    let accept = req_header(req, "Accept")
+    let .Some(fmt) = parse_content_type(ct) else {
+        fail http.Answered { answer: problem_response(415, "Unsupported Content-Type \"$ct\". Supported: application/json, application/msgpack, application/cbor.", accept) }
+    }
+    let raw = req.body_bytes().to_vec()
+    let read = match fmt {
+        .Json => {
+            let text = try { std.text.from_utf8(raw)? } catch { _ => fail http.Answered { answer: problem_response(400, "Invalid UTF-8 in JSON request body.", accept) } }
+            intake.read_json<T>(text)
+        }
+        .MsgPack => intake.read_msgpack<T>(raw)
+        .Cbor => intake.read_cbor<T>(raw)
+    }
+    match read {
+        .Right { data } => data
+        .Wrong { errors } => {
+            if errors.len() == 1 && errors[0].code == "parse_error" {
+                fail http.Answered { answer: problem_response(400, errors[0].message, accept) }
+            }
+            fail http.Answered { answer: validation_response(errors, accept) }
+        }
+    }
+}
+
+/// Decodes and validates `@http.query_struct` pairs into any `intake.Schema` type.
+pub fn decode_query<Q: intake.Schema>(pairs: [(str, str)]) -> Q fails { http.Answered } {
+    match intake.read_query<Q>(pairs) {
+        .Right { data } => data
+        .Wrong { errors } => fail http.Answered { answer: validation_response(errors, "") }
+    }
+}
+
+/// Encodes a query struct into URL query pairs for `Service.Url` and `Service.Client`.
+pub fn write_query<Q: intake.Schema>(value: Q, mut out: str, mut has_any: bool) {
+    let w = intake.Schema.encode_wire<Q>(value)
+    if w is .Map { entries } {
+        for e in entries {
+            write_query_entry(e.0, e.1, mut out, mut has_any)
+        }
+    }
+}
+
+priv fn write_query_entry(key: str, w: intake.Wire, mut out: str, mut has_any: bool) {
+    match w {
+        .Null => ()
+        .Bool { value } => push_query_pair(key, if value { "true" } else { "false" }, mut out, mut has_any)
+        .Int { value } => push_query_pair(key, "$value", mut out, mut has_any)
+        .Uint { value } => push_query_pair(key, "$value", mut out, mut has_any)
+        .Float { value } => push_query_pair(key, "$value", mut out, mut has_any)
+        .Str { value } => push_query_pair(key, value, mut out, mut has_any)
+        .List { items } => {
+            for item in items { write_query_entry(key, item, mut out, mut has_any) }
+        }
+        _ => ()
+    }
+}
+
+priv fn push_query_pair(key: str, val: str, mut out: str, mut has_any: bool) {
+    if has_any { out.push("&") }
+    std.enc.push_percent(mut out, key, .Query)
+    out.push("=")
+    std.enc.push_percent(mut out, val, .Query)
+    has_any = true
+}
+
+/// Negotiates response wire format (`JSON` / `MessagePack` / `CBOR`) from `Accept` for API endpoints.
+pub fn negotiate_response(move r: http.Response, accept: str, is_api: bool) -> http.Response {
+    if !is_api { return r }
+    let ct = std.text.lower(r.content_type.split(";")[0].trim())
+    let is_json_body = ct == JSON_TYPE || ct == PROBLEM_JSON
+    if !is_json_body { return r }
+    let .Some(fmt) = negotiate_accept(accept) else {
+        let ans = problem_response(406, "Not Acceptable. Supported media types: application/json, application/msgpack, application/cbor.", "")
+        return djugular.varying(move ans, "Accept")
+    }
+    if fmt == .Json { return djugular.varying(move r, "Accept") }
+    let text = std.text.from_utf8_lossy(r.body.as_bytes().to_vec())
+    let wire = try { intake.json_to_wire(text)? } catch { _ => return djugular.varying(move r, "Accept") }
+    let out = encode_wire_response(r.status, wire, fmt, ct == PROBLEM_JSON)
+    out.headers = r.headers.clone()
+    djugular.varying(move out, "Accept")
+}
+
+/// Runs database-aware or cross-field validation inside a view, failing with 422 Problem Details if any error is added.
+@inline
+pub fn check(run: |mut intake.Errors| -> () fails E) fails { djugular.Error, E } {
+    let errors = intake.errors_new()
+    run(mut errors)?
+    if !errors.is_empty() { fail djugular.Error.Validation { errors: errors.wrong() } }
+}

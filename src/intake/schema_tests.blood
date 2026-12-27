@@ -1,0 +1,161 @@
+namespace intake
+
+// Tests for format-agnostic `intake.Schema`, codecs (JSON, MessagePack, CBOR, NDJSON, query),
+// multi-error validation, `impl intake.Check`, tagged/untagged enums, and `SchemaSpec`.
+
+@derive(Eq, Show, Schema)
+struct WitnessPayload {
+    @Schema(min_length: 1, max_length: 50) name: str
+    @Schema(kind: .Email) email: str
+}
+
+@derive(Eq, Show, Schema)
+@Schema(check: true)
+struct ReportPayload {
+    @Schema(min_length: 1, max_length: 100) title: str
+    report: str = ""
+    @Schema(min: 0, max: 100) screams: i64 = 0
+    @Schema(max_length: 3) witnesses: Vec<WitnessPayload> = []
+    @Schema(kind: .Uuid) tracking_id: Option<str> = .None
+    @Schema(pattern: "^CABIN-[0-9]+$") cabin_code: Option<str> = .None
+}
+
+impl Check for ReportPayload {
+    fn check(data: Self, mut errors: Errors) {
+        if data.screams >= 5 && data.witnesses.is_empty() {
+            errors.add_code("witnesses", "witness_required", "Five or more screams need at least one witness.")
+        }
+    }
+}
+
+@derive(Eq, Show, Schema)
+@Schema(rename_all: .Camel, forbid_unknown: false)
+struct CamelConfig {
+    first_name: str
+    @Schema(ts_type: .String) big_id: i64
+    is_active: bool = true
+}
+
+@derive(Eq, Show, Schema)
+@Schema(tag: "type")
+enum TaggedEvent {
+    Reported { title: str, screams: i64 }
+    Ping
+}
+
+@derive(Eq, Show, Schema)
+enum ExternalEvent {
+    Alert { level: i64 }
+    Quiet
+}
+
+@derive(Eq, Show, Schema)
+struct QueryFilter {
+    @Schema(max_length: 40) q: Option<str> = .None
+    explained_only: bool = false
+    @Schema(min: 0) min_screams: Option<i64> = .None
+    @Schema(min: 1, max: 100) limit: u64 = 25
+}
+
+test "intake.Schema round-trips across JSON, MessagePack, CBOR, and std.Json" {
+    let payload = ReportPayload {
+        title: "Noises by the dock"
+        report: "Heard splashing."
+        screams: 6
+        witnesses: [WitnessPayload { name: "Robin", email: "robin@example.com" }]
+        tracking_id: .Some("550e8400-e29b-41d4-a716-446655440000")
+        cabin_code: .Some("CABIN-11")
+    }
+    // JSON
+    let json = write_json(payload)
+    assert read_json<ReportPayload>(json) == .Right { data: payload.clone() }
+    // MessagePack
+    let mp = write_msgpack(payload)
+    assert read_msgpack<ReportPayload>(mp) == .Right { data: payload.clone() }
+    // CBOR
+    let cb = write_cbor(payload)
+    assert read_cbor<ReportPayload>(cb) == .Right { data: payload.clone() }
+    // std.Json bridge (no double-derive needed)
+    let bridged = std.json.encode(payload)
+    let back = std.json.decode<ReportPayload>(bridged) catch { _ => { assert false; payload.clone() } }
+    assert back == payload
+}
+
+test "intake.Schema accumulates all nested errors and rejects unknown keys by default" {
+    let raw = "{\"title\":\"\",\"screams\":-2,\"extra\":1,\"witnesses\":[{\"name\":\"\",\"email\":\"nope\"}],\"tracking_id\":\"bad\",\"cabin_code\":\"ROOM-1\"}"
+    match read_json<ReportPayload>(raw) {
+        .Right { .. } => assert false
+        .Wrong { errors } => {
+            let fields = [e.field.clone() for e in errors]
+            let codes = [e.code.clone() for e in errors]
+            assert fields.contains("extra") && codes.contains("unknown_field")
+            assert fields.contains("title") && codes.contains("min_length")
+            assert fields.contains("screams") && codes.contains("min_value")
+            assert fields.contains("witnesses.0.name")
+            assert fields.contains("witnesses.0.email") && codes.contains("invalid_email")
+            assert fields.contains("tracking_id") && codes.contains("invalid_uuid")
+            assert fields.contains("cabin_code") && codes.contains("pattern")
+        }
+    }
+}
+
+test "intake.Schema runs pure Check hook in the same pass and evaluates defaults" {
+    // Missing defaults work when valid
+    let ok = read_json<ReportPayload>("{\"title\":\"Quiet night\"}")
+    assert ok == .Right { data: ReportPayload { title: "Quiet night" } }
+    // Cross-field invariant triggers when screams >= 5 with no witnesses
+    match read_json<ReportPayload>("{\"title\":\"Dock\",\"screams\":7}") {
+        .Right { .. } => assert false
+        .Wrong { errors } => {
+            assert errors.len() == 1
+            assert errors[0].field == "witnesses" && errors[0].code == "witness_required"
+        }
+    }
+}
+
+test "intake.Schema supports rename_all, forbid_unknown: false, and ts_type: .String" {
+    let raw = "{\"firstName\":\"Robin\",\"bigId\":9007199254740993,\"ignored\":true}"
+    match read_json<CamelConfig>(raw) {
+        .Right { data } => {
+            assert data.first_name == "Robin" && data.big_id == 9007199254740993 && data.is_active
+            let encoded = write_json(data)
+            assert encoded.contains("\"firstName\":\"Robin\"")
+            assert encoded.contains("\"bigId\":\"9007199254740993\"")
+        }
+        .Wrong { .. } => assert false
+    }
+}
+
+test "intake.Schema encodes and decodes tagged and external enums across formats" {
+    let t1 = TaggedEvent.Reported { title: "Fog", screams: 2 }
+    let t2 = TaggedEvent.Ping
+    assert write_json(t1).contains("\"type\":\"Reported\"")
+    assert read_json<TaggedEvent>(write_json(t1)) == .Right { data: t1.clone() }
+    assert read_msgpack<TaggedEvent>(write_msgpack(t1)) == .Right { data: t1.clone() }
+    assert read_cbor<TaggedEvent>(write_cbor(t2)) == .Right { data: t2.clone() }
+
+    let e1 = ExternalEvent.Alert { level: 3 }
+    let e2 = ExternalEvent.Quiet
+    assert write_json(e2) == "\"Quiet\""
+    assert read_json<ExternalEvent>(write_json(e1)) == .Right { data: e1.clone() }
+    assert read_cbor<ExternalEvent>(write_cbor(e1)) == .Right { data: e1.clone() }
+    assert read_msgpack<ExternalEvent>(write_msgpack(e2)) == .Right { data: e2.clone() }
+}
+
+test "intake.Schema decodes query parameters with coercion and validates limits" {
+    match read_query<QueryFilter>([("q", "lake"), ("explained_only", "true"), ("min_screams", "3"), ("limit", "50")]) {
+        .Right { data } => assert data == QueryFilter { q: .Some("lake"), explained_only: true, min_screams: .Some(3), limit: 50 }
+        .Wrong { .. } => assert false
+    }
+    match read_query<QueryFilter>([("limit", "500"), ("min_screams", "-1")]) {
+        .Right { .. } => assert false
+        .Wrong { errors } => assert errors.len() == 2
+    }
+}
+
+test "intake.Schema builds complete SchemaSpec graph with transitive definitions" {
+    let sp = schema_of<ReportPayload>()
+    assert sp.name == "ReportPayload"
+    let def_names = [d.name.clone() for d in sp.defs]
+    assert def_names.contains("ReportPayload") && def_names.contains("WitnessPayload")
+}

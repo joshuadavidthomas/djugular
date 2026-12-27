@@ -1,0 +1,525 @@
+namespace intake
+
+// Format-agnostic wire value IR and codecs (JSON, MessagePack, CBOR, NDJSON, query pairs).
+
+/// Any value read from or written to a wire format.
+@derive(Eq, Show)
+pub enum Wire {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Uint { value: u64 }
+    Float { value: f64 }
+    Str { value: str }
+    Bytes { value: Vec<u8> }
+    List { items: Vec<Wire> }
+    Map { entries: Vec<(str, Wire)> }
+}
+
+/// Failure while parsing raw bytes into a [[Wire]] tree (malformed JSON, truncated MessagePack/CBOR, etc.).
+@derive(Eq, Show)
+pub struct CodecError { pub message: str }
+
+/// Wire encoder for a media type (e.g. `application/json`, `application/msgpack`, `application/cbor`).
+pub trait Encoder {
+    fn media_type() -> str
+    fn encode(w: Wire) -> Vec<u8>
+}
+
+/// Wire decoder for a media type.
+pub trait Decoder {
+    fn media_type() -> str
+    fn decode(bytes: [u8]) -> Wire fails { CodecError }
+}
+
+pub struct JsonCodec {}
+pub struct MsgPackCodec {}
+pub struct CborCodec {}
+
+impl Encoder for JsonCodec {
+    fn media_type() -> str { "application/json" }
+    fn encode(w: Wire) -> Vec<u8> { str_bytes(wire_to_json(w)) }
+}
+impl Decoder for JsonCodec {
+    fn media_type() -> str { "application/json" }
+    fn decode(bytes: [u8]) -> Wire fails { CodecError } {
+        let text = try { std.text.from_utf8(bytes.to_vec())? } catch { _ => fail CodecError { message: "Invalid UTF-8 in JSON payload." } }
+        json_to_wire(text)?
+    }
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+impl Encoder for MsgPackCodec {
+    fn media_type() -> str { "application/msgpack" }
+    fn encode(w: Wire) -> Vec<u8> { wire_to_msgpack(w) }
+}
+impl Decoder for MsgPackCodec {
+    fn media_type() -> str { "application/msgpack" }
+    fn decode(bytes: [u8]) -> Wire fails { CodecError } { msgpack_to_wire(bytes)? }
+}
+
+impl Encoder for CborCodec {
+    fn media_type() -> str { "application/cbor" }
+    fn encode(w: Wire) -> Vec<u8> { wire_to_cbor(w) }
+}
+impl Decoder for CborCodec {
+    fn media_type() -> str { "application/cbor" }
+    fn decode(bytes: [u8]) -> Wire fails { CodecError } { cbor_to_wire(bytes)? }
+}
+
+// ── JSON codec ──────────────────────────────────────────────────────────────
+
+pub fn json_to_wire(text: str) -> Wire fails { CodecError } {
+    let val = try { std.json.Value.parse(text)? } catch {
+        e => fail CodecError { message: "Invalid JSON at byte ${e.at}: expected ${e.expected}." }
+    }
+    json_value_to_wire(val)
+}
+
+pub fn json_value_to_wire(v: std.json.Value) -> Wire {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool { value }
+        .Number { value } => number_to_wire(value.text)
+        .Str { value } => .Str { value: value.clone() }
+        .List { items } => {
+            let out: Vec<Wire> = []
+            for i in 0..items.len() { out.push(json_value_to_wire(items[i])) }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let entries: Vec<(str, Wire)> = []
+            for i in 0..keys.len() { entries.push((keys[i].clone(), json_value_to_wire(values[i]))) }
+            .Map { entries }
+        }
+    }
+}
+
+priv fn number_to_wire(text: str) -> Wire {
+    if !text.contains(".") && !text.contains("e") && !text.contains("E") {
+        let signed: Option<i64> = try std.num.parse_i64(text)
+        if signed is .Some(n) { return .Int { value: n } }
+        let unsigned: Option<u64> = try std.num.parse_u64(text)
+        if unsigned is .Some(n) { return .Uint { value: n } }
+    }
+    let flt: Option<f64> = try std.num.parse_f64(text)
+    .Float { value: flt ?? 0.0 }
+}
+
+pub fn wire_to_json(w: Wire) -> str {
+    let out = ""
+    push_json_wire(mut out, w)
+    out
+}
+
+priv fn push_json_wire(mut out: str, w: Wire) {
+    match w {
+        .Null => out.push("null")
+        .Bool { value } => out.push(if value { "true" } else { "false" })
+        .Int { value } => out.push("$value")
+        .Uint { value } => out.push("$value")
+        .Float { value } => {
+            if value.is_finite() { out.push("$value") } else { out.push("null") }
+        }
+        .Str { value } => out.push(std.json.encode(value))
+        .Bytes { value } => out.push(std.json.encode(std.enc.base64_str(value, .Standard)))
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                push_json_wire(mut out, items[i])
+            }
+            out.push("]")
+        }
+        .Map { entries } => {
+            out.push("{")
+            for i in 0..entries.len() {
+                if i > 0 { out.push(",") }
+                out.push(std.json.encode(entries[i].0))
+                out.push(":")
+                push_json_wire(mut out, entries[i].1)
+            }
+            out.push("}")
+        }
+    }
+}
+
+/// NDJSON: encodes one wire value as a compact JSON line ending in `\n`.
+pub fn wire_to_ndjson_line(w: Wire) -> str { "${wire_to_json(w)}\n" }
+
+/// NDJSON: parses newline-delimited JSON records, skipping blank lines.
+pub fn ndjson_to_wires(text: str) -> Vec<Wire> fails { CodecError } {
+    let out: Vec<Wire> = []
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        out.push(json_to_wire(trimmed)?)
+    }
+    out
+}
+
+/// Converts URL query pairs into a [[Wire.Map]]. Repeated keys become a [[Wire.List]].
+pub fn query_pairs_to_wire(pairs: [(str, str)]) -> Wire {
+    let entries: Vec<(str, Wire)> = []
+    for p in pairs {
+        let found = false
+        for i in 0..entries.len() {
+            if entries[i].0 == p.0 {
+                found = true
+                match entries[i].1 {
+                    .List { items } => {
+                        let next = items.clone()
+                        next.push(.Str { value: p.1.clone() })
+                        entries[i] = (p.0.clone(), .List { items: next })
+                    }
+                    other => {
+                        entries[i] = (p.0.clone(), .List { items: [other.clone(), .Str { value: p.1.clone() }] })
+                    }
+                }
+                break
+            }
+        }
+        if !found { entries.push((p.0.clone(), .Str { value: p.1.clone() })) }
+    }
+    .Map { entries }
+}
+
+// ── MessagePack codec ───────────────────────────────────────────────────────
+
+pub fn wire_to_msgpack(w: Wire) -> Vec<u8> {
+    let out: Vec<u8> = []
+    mp_encode(mut out, w)
+    out
+}
+
+priv fn push_be16(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+priv fn push_be32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+priv fn push_be64(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 56) & 0xFF).to_u8())
+    out.push(((v >> 48) & 0xFF).to_u8())
+    out.push(((v >> 40) & 0xFF).to_u8())
+    out.push(((v >> 32) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+priv fn mp_encode_uint(mut out: Vec<u8>, v: u64) {
+    if v <= 0x7F { out.push(v.to_u8()) }
+    else if v <= 0xFF { out.push(0xCC); out.push(v.to_u8()) }
+    else if v <= 0xFFFF { out.push(0xCD); push_be16(mut out, v.to_u16()) }
+    else if v <= 0xFFFFFFFF { out.push(0xCE); push_be32(mut out, v.to_u32()) }
+    else { out.push(0xCF); push_be64(mut out, v) }
+}
+
+priv fn mp_encode_int(mut out: Vec<u8>, v: i64) {
+    if v >= 0 { mp_encode_uint(mut out, v.to_u64()); return }
+    if v >= -32 { out.push((v & 0xFF).to_u8()) }
+    else if v >= -128 { out.push(0xD0); out.push((v & 0xFF).to_u8()) }
+    else if v >= -32768 { out.push(0xD1); push_be16(mut out, (v & 0xFFFF).to_u16()) }
+    else if v >= -2147483648 { out.push(0xD2); push_be32(mut out, (v & 0xFFFFFFFF).to_u32()) }
+    else { out.push(0xD3); push_be64(mut out, v.to_u64()) }
+}
+
+priv fn mp_encode_str(mut out: Vec<u8>, s: str) {
+    let n = s.len()
+    if n <= 31 { out.push((0xA0 | n).to_u8()) }
+    else if n <= 0xFF { out.push(0xD9); out.push(n.to_u8()) }
+    else if n <= 0xFFFF { out.push(0xDA); push_be16(mut out, n.to_u16()) }
+    else { out.push(0xDB); push_be32(mut out, n.to_u32()) }
+    for i in 0..n { out.push(s.byte(i)) }
+}
+
+priv fn mp_encode_bin(mut out: Vec<u8>, bs: [u8]) {
+    let n = bs.len()
+    if n <= 0xFF { out.push(0xC4); out.push(n.to_u8()) }
+    else if n <= 0xFFFF { out.push(0xC5); push_be16(mut out, n.to_u16()) }
+    else { out.push(0xC6); push_be32(mut out, n.to_u32()) }
+    for b in bs { out.push(b) }
+}
+
+priv fn mp_encode(mut out: Vec<u8>, w: Wire) {
+    match w {
+        .Null => out.push(0xC0)
+        .Bool { value } => out.push(if value { 0xC3 } else { 0xC2 })
+        .Int { value } => mp_encode_int(mut out, value)
+        .Uint { value } => mp_encode_uint(mut out, value)
+        .Float { value } => {
+            out.push(0xCB)
+            push_be64(mut out, std.f64.to_bits(value))
+        }
+        .Str { value } => mp_encode_str(mut out, value)
+        .Bytes { value } => mp_encode_bin(mut out, value)
+        .List { items } => {
+            let n = items.len()
+            if n <= 15 { out.push((0x90 | n).to_u8()) }
+            else if n <= 0xFFFF { out.push(0xDC); push_be16(mut out, n.to_u16()) }
+            else { out.push(0xDD); push_be32(mut out, n.to_u32()) }
+            for item in items { mp_encode(mut out, item) }
+        }
+        .Map { entries } => {
+            let n = entries.len()
+            if n <= 15 { out.push((0x80 | n).to_u8()) }
+            else if n <= 0xFFFF { out.push(0xDE); push_be16(mut out, n.to_u16()) }
+            else { out.push(0xDF); push_be32(mut out, n.to_u32()) }
+            for e in entries {
+                mp_encode_str(mut out, e.0)
+                mp_encode(mut out, e.1)
+            }
+        }
+    }
+}
+
+pub fn msgpack_to_wire(bytes: [u8]) -> Wire fails { CodecError } {
+    let at: u64 = 0
+    let w = mp_decode(bytes, mut at, 0)?
+    if at != bytes.len() { fail CodecError { message: "Trailing bytes in MessagePack payload." } }
+    w
+}
+
+priv fn mp_byte(bs: [u8], mut at: u64) -> u8 fails { CodecError } {
+    if at >= bs.len() { fail CodecError { message: "Unexpected end of MessagePack input." } }
+    let b = bs[at]
+    at += 1
+    b
+}
+
+priv fn mp_u16(bs: [u8], mut at: u64) -> u16 fails { CodecError } {
+    let a = mp_byte(bs, mut at)?.to_u16()
+    let b = mp_byte(bs, mut at)?.to_u16()
+    (a << 8) | b
+}
+
+priv fn mp_u32(bs: [u8], mut at: u64) -> u32 fails { CodecError } {
+    let a = mp_u16(bs, mut at)?.to_u32()
+    let b = mp_u16(bs, mut at)?.to_u32()
+    (a << 16) | b
+}
+
+priv fn mp_u64(bs: [u8], mut at: u64) -> u64 fails { CodecError } {
+    let a = mp_u32(bs, mut at)?.to_u64()
+    let b = mp_u32(bs, mut at)?.to_u64()
+    (a << 32) | b
+}
+
+priv fn mp_slice(bs: [u8], mut at: u64, n: u64) -> Vec<u8> fails { CodecError } {
+    if n > bs.len() || at > bs.len() - n { fail CodecError { message: "Truncated MessagePack value." } }
+    let out = bs[at..at + n].to_vec()
+    at += n
+    out
+}
+
+priv fn mp_str(bs: [u8], mut at: u64, n: u64) -> str fails { CodecError } {
+    let raw = mp_slice(bs, mut at, n)?
+    try { std.text.from_utf8(raw)? } catch { _ => fail CodecError { message: "Invalid UTF-8 in MessagePack string." } }
+}
+
+priv fn mp_decode(bs: [u8], mut at: u64, depth: u64) -> Wire fails { CodecError } {
+    if depth > 64 { fail CodecError { message: "MessagePack nesting too deep." } }
+    let tag = mp_byte(bs, mut at)?
+    if tag <= 0x7F { return .Int { value: tag.to_i64() } }
+    if tag >= 0xE0 { return .Int { value: tag.to_i64() - 256 } }
+    if tag >= 0xA0 && tag <= 0xBF { return .Str { value: mp_str(bs, mut at, (tag & 0x1F).to_u64())? } }
+    if tag >= 0x90 && tag <= 0x9F { return mp_array(bs, mut at, (tag & 0x0F).to_u64(), depth + 1)? }
+    if tag >= 0x80 && tag <= 0x8F { return mp_map(bs, mut at, (tag & 0x0F).to_u64(), depth + 1)? }
+    match tag {
+        0xC0 => .Null
+        0xC2 => .Bool { value: false }
+        0xC3 => .Bool { value: true }
+        0xC4 => { let n = mp_byte(bs, mut at)?.to_u64(); .Bytes { value: mp_slice(bs, mut at, n)? } }
+        0xC5 => { let n = mp_u16(bs, mut at)?.to_u64(); .Bytes { value: mp_slice(bs, mut at, n)? } }
+        0xC6 => { let n = mp_u32(bs, mut at)?.to_u64(); .Bytes { value: mp_slice(bs, mut at, n)? } }
+        0xCA => .Float { value: std.f32.from_bits(mp_u32(bs, mut at)?).to_f64() }
+        0xCB => .Float { value: std.f64.from_bits(mp_u64(bs, mut at)?) }
+        0xCC => .Int { value: mp_byte(bs, mut at)?.to_i64() }
+        0xCD => .Int { value: mp_u16(bs, mut at)?.to_i64() }
+        0xCE => .Int { value: mp_u32(bs, mut at)?.to_i64() }
+        0xCF => {
+            let u = mp_u64(bs, mut at)?
+            if u <= 9223372036854775807u64 { .Int { value: u.to_i64() } } else { .Uint { value: u } }
+        }
+        0xD0 => {
+            let b = mp_byte(bs, mut at)?.to_i64()
+            .Int { value: if b >= 128 { b - 256 } else { b } }
+        }
+        0xD1 => {
+            let v = mp_u16(bs, mut at)?.to_i64()
+            .Int { value: if v >= 32768 { v - 65536 } else { v } }
+        }
+        0xD2 => {
+            let v = mp_u32(bs, mut at)?.to_i64()
+            .Int { value: if v >= 2147483648 { v - 4294967296 } else { v } }
+        }
+        0xD3 => .Int { value: mp_u64(bs, mut at)?.to_i64() }
+        0xD9 => { let n = mp_byte(bs, mut at)?.to_u64(); .Str { value: mp_str(bs, mut at, n)? } }
+        0xDA => { let n = mp_u16(bs, mut at)?.to_u64(); .Str { value: mp_str(bs, mut at, n)? } }
+        0xDB => { let n = mp_u32(bs, mut at)?.to_u64(); .Str { value: mp_str(bs, mut at, n)? } }
+        0xDC => { let n = mp_u16(bs, mut at)?.to_u64(); mp_array(bs, mut at, n, depth + 1)? }
+        0xDD => { let n = mp_u32(bs, mut at)?.to_u64(); mp_array(bs, mut at, n, depth + 1)? }
+        0xDE => { let n = mp_u16(bs, mut at)?.to_u64(); mp_map(bs, mut at, n, depth + 1)? }
+        0xDF => { let n = mp_u32(bs, mut at)?.to_u64(); mp_map(bs, mut at, n, depth + 1)? }
+        _ => fail CodecError { message: "Unsupported MessagePack tag 0x${std.enc.hex_str([tag])}." }
+    }
+}
+
+priv fn mp_array(bs: [u8], mut at: u64, n: u64, depth: u64) -> Wire fails { CodecError } {
+    let items: Vec<Wire> = []
+    for _ in 0..n { items.push(mp_decode(bs, mut at, depth)?) }
+    .List { items }
+}
+
+priv fn mp_map(bs: [u8], mut at: u64, n: u64, depth: u64) -> Wire fails { CodecError } {
+    let entries: Vec<(str, Wire)> = []
+    for _ in 0..n {
+        let key = match mp_decode(bs, mut at, depth)? {
+            .Str { value } => value
+            _ => fail CodecError { message: "MessagePack map keys must be strings." }
+        }
+        entries.push((key, mp_decode(bs, mut at, depth)?))
+    }
+    .Map { entries }
+}
+
+// ── CBOR codec (RFC 8949) ───────────────────────────────────────────────────
+
+pub fn wire_to_cbor(w: Wire) -> Vec<u8> {
+    let out: Vec<u8> = []
+    cbor_encode(mut out, w)
+    out
+}
+
+priv fn cbor_head(mut out: Vec<u8>, major: u8, val: u64) {
+    let hi = (major << 5)
+    if val < 24 { out.push(hi | val.to_u8()) }
+    else if val <= 0xFF { out.push(hi | 24); out.push(val.to_u8()) }
+    else if val <= 0xFFFF { out.push(hi | 25); push_be16(mut out, val.to_u16()) }
+    else if val <= 0xFFFFFFFF { out.push(hi | 26); push_be32(mut out, val.to_u32()) }
+    else { out.push(hi | 27); push_be64(mut out, val) }
+}
+
+priv fn cbor_encode(mut out: Vec<u8>, w: Wire) {
+    match w {
+        .Null => out.push(0xF6)
+        .Bool { value } => out.push(if value { 0xF5 } else { 0xF4 })
+        .Uint { value } => cbor_head(mut out, 0, value)
+        .Int { value } => {
+            if value >= 0 { cbor_head(mut out, 0, value.to_u64()) }
+            else { cbor_head(mut out, 1, (-1 - value).to_u64()) }
+        }
+        .Float { value } => {
+            out.push(0xFB)
+            push_be64(mut out, std.f64.to_bits(value))
+        }
+        .Bytes { value } => {
+            cbor_head(mut out, 2, value.len())
+            for b in value { out.push(b) }
+        }
+        .Str { value } => {
+            cbor_head(mut out, 3, value.len())
+            for i in 0..value.len() { out.push(value.byte(i)) }
+        }
+        .List { items } => {
+            cbor_head(mut out, 4, items.len())
+            for item in items { cbor_encode(mut out, item) }
+        }
+        .Map { entries } => {
+            cbor_head(mut out, 5, entries.len())
+            for e in entries {
+                cbor_head(mut out, 3, e.0.len())
+                for i in 0..e.0.len() { out.push(e.0.byte(i)) }
+                cbor_encode(mut out, e.1)
+            }
+        }
+    }
+}
+
+pub fn cbor_to_wire(bytes: [u8]) -> Wire fails { CodecError } {
+    let at: u64 = 0
+    let w = cbor_decode(bytes, mut at, 0)?
+    if at != bytes.len() { fail CodecError { message: "Trailing bytes in CBOR payload." } }
+    w
+}
+
+priv fn cbor_arg(bs: [u8], mut at: u64, ai: u8) -> u64 fails { CodecError } {
+    if ai < 24 { return ai.to_u64() }
+    match ai {
+        24 => mp_byte(bs, mut at)?.to_u64()
+        25 => mp_u16(bs, mut at)?.to_u64()
+        26 => mp_u32(bs, mut at)?.to_u64()
+        27 => mp_u64(bs, mut at)?
+        _ => fail CodecError { message: "Unsupported CBOR additional info $ai." }
+    }
+}
+
+priv fn cbor_decode(bs: [u8], mut at: u64, depth: u64) -> Wire fails { CodecError } {
+    if depth > 64 { fail CodecError { message: "CBOR nesting too deep." } }
+    let head = mp_byte(bs, mut at)?
+    let major = head >> 5
+    let ai = head & 0x1F
+    match major {
+        0 => {
+            let u = cbor_arg(bs, mut at, ai)?
+            if u <= 9223372036854775807u64 { .Int { value: u.to_i64() } } else { .Uint { value: u } }
+        }
+        1 => {
+            let u = cbor_arg(bs, mut at, ai)?
+            if u > 9223372036854775807u64 { fail CodecError { message: "CBOR negative integer out of i64 range." } }
+            .Int { value: -1 - u.to_i64() }
+        }
+        2 => {
+            let n = cbor_arg(bs, mut at, ai)?
+            .Bytes { value: mp_slice(bs, mut at, n)? }
+        }
+        3 => {
+            let n = cbor_arg(bs, mut at, ai)?
+            .Str { value: mp_str(bs, mut at, n)? }
+        }
+        4 => {
+            let n = cbor_arg(bs, mut at, ai)?
+            let items: Vec<Wire> = []
+            for _ in 0..n { items.push(cbor_decode(bs, mut at, depth + 1)?) }
+            .List { items }
+        }
+        5 => {
+            let n = cbor_arg(bs, mut at, ai)?
+            let entries: Vec<(str, Wire)> = []
+            for _ in 0..n {
+                let key = match cbor_decode(bs, mut at, depth + 1)? {
+                    .Str { value } => value
+                    _ => fail CodecError { message: "CBOR map keys must be strings." }
+                }
+                entries.push((key, cbor_decode(bs, mut at, depth + 1)?))
+            }
+            .Map { entries }
+        }
+        6 => {
+            let _tag = cbor_arg(bs, mut at, ai)?
+            cbor_decode(bs, mut at, depth + 1)?
+        }
+        7 => match ai {
+            20 => .Bool { value: false }
+            21 => .Bool { value: true }
+            22 | 23 => .Null
+            26 => .Float { value: std.f32.from_bits(mp_u32(bs, mut at)?).to_f64() }
+            27 => .Float { value: std.f64.from_bits(mp_u64(bs, mut at)?) }
+            _ => fail CodecError { message: "Unsupported CBOR simple value $ai." }
+        }
+        _ => fail CodecError { message: "Invalid CBOR major type." }
+    }
+}
