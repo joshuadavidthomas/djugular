@@ -4,18 +4,34 @@ React, Vue and Svelte pages without an API: what inertia-django and django-vite 
 
 ## In the framework today
 
-Nothing is built yet. [React, Vue and Svelte pages](../../docs/inertia.md) and [Vite](../../docs/project.md#build-scripts-and-styles-with-vite) draft the API.
+Being built in two passes following the [blind 2x2 A/B test](../sources/2026-12-27-josh-inertia-vite.md). [React, Vue and Svelte pages](../../docs/inertia.md) and [Vite](../../docs/project.md#build-scripts-and-styles-with-vite) describe the adopted design.
 
 ## Direction
 
-Josh [wants it built in](../sources/2026-12-23-josh-inertia.md), as it is in Laravel's Rust and Go frameworks, and [pointed to dj-inertiajs](../sources/2026-12-23-josh-dj-inertiajs.md) for the API. A new project [starts with templates](../sources/2026-12-23-josh-inertia-choices.md), where both Laravel ports start with React. Proposed: make Inertia one command away, once there's a command to start a project. The rest is an agent's draft:
+Josh [wants it built in](../sources/2026-12-23-josh-inertia.md), as it is in Laravel's Rust and Go frameworks, [pointed to dj-inertiajs](../sources/2026-12-23-josh-dj-inertiajs.md) for the API, and asked to [integrate Vite instead of requiring two build chains](../sources/2026-12-27-josh-inertia-vite.md). A new project [starts with templates](../sources/2026-12-23-josh-inertia-choices.md), where both Laravel ports start with React.
+
+## What the blind A/B test settled
+
+Proposal B ("Schema-Unified + Zero-Duplication Vite Bridge + Typed Routes") outscored Proposal A on both models (Opus: 6.50 vs 6.00; Astra: 7.00 vs 6.50), and both Proposal A runs independently requested Proposal B's first-party Vite plugin and single-prefix proxy ([raw results](../raw/2026-12-27-inertia-ab-results.md)):
+
+- **Hybrid managed Vite (`djugular.vite.Assets`):** Separate layer from `djugular.Settings`. `.Managed` (default) writes `.djugular/vite.json`, scaffolds a tiny `djugular()` Vite plugin that sets `base: "/__vite/"` in dev, spawns Vite from `runserver`, and reverse-proxies `/__vite/*` (HTTP via `http.PipeLane.Live` + HMR WebSocket via `http.Outcome.Upgrade` / `http.Duplex`) on one origin (`:8000`). `.External { url }` opts out cleanly; `.BuildOnly` reads `manifest.json` only; `djugular.vite.Fake` keeps Blood unit tests independent of Node.
+- **One Vite layout tag (`{{ vite_head("frontend/app.tsx") }}`):** Emits React refresh + same-origin HMR in dev, or hashed script/CSS from `manifest.json` in prod (with CSP nonce). `static.blood` skips double-hashing manifest-listed files.
+- **Schema-unified pages and validation:** `@derive(djugular.inertia.Page)` builds on `intake.Schema` (reusing `ts_type: .String`, tagged enums, doc comments, and refusing `hemorm.Model` fields). `djugular.inertia.validate<T>()?` / `validate_to` and `djugular.inertia.check` decode JSON or form bodies in one pass, flash errors to session, and `303`-redirect back to a validated same-origin `Referer` (preventing open redirects). Classic `intake.Form` + `set_errors(form)` remains supported.
+- **Unified TypeScript (`frontend/djugular.ts`) + `typescript --check`:** Emits `export type` aliases (satisfying Inertia's `PageProps` index-signature constraint, with `?` on `defer`/`optional` props), `SharedProps`, `FlashMessage`, Wayfinder-style typed `routes.*` helpers from `Site.urls()`, and the existing API client in one file.
+- **Protocol & session safety:** `error_component` directly on `djugular.inertia.Config`, `Vary: X-Inertia`, script-safe JSON (`<\/script>`), `303` on mutating redirects, `409 X-Inertia-Location` for version mismatch and non-Inertia targets, automatic history clearing on logout, and dev SSR via Vite's `/__inertia_ssr` with graceful CSR fallback.
+
+## Two-pass build plan
+
+1. **Pass 1 (Core Inertia + Vite Manifest/Fake + Unified TS):** `djugular.vite.Assets` (`manifest.json`, `Fake`, `vite_head`/`vite_asset`/`vite_asset_url`/`vite_react_refresh`, no double-hashing in `static.blood`), `@derive(djugular.inertia.Page)` on `intake.Schema`, full Inertia protocol (`Prop` defer/optional/always/once/merge/scroll, `Shared`, `validate`/`check`/`set_errors`, `Request.inertia()`, `error_component`, `encrypt_history` + logout clear, `djugular.testing.inertia`), and unified `frontend/djugular.ts` (page `type`s, `SharedProps`, Wayfinder `routes.*`, `--check`).
+2. **Pass 2 (Managed Vite + `/__vite/` Proxy + HMR + SSR + `build`):** `std.sys.spawn_io` supervised Vite, `.djugular/vite.json` + scaffolded `djugular()` plugin, `/__vite/*` HTTP (`http.PipeLane.Live`) & HMR WebSocket (`http.Outcome.Upgrade` / `http.Duplex`) proxy in `server.blood`, dev & prod SSR with CSR fallback, and `blood run -- build`.
+
+## Design notes (earlier draft)
 
 - **A page is a struct,** and its component is named above it. Both Laravel ports take a loose list of props first and a struct second. Here there's only the struct, as with a template's context.
-- **A page can't send a model.** Its fields have to be JSON, and models aren't, so nothing reaches the browser unless somebody wrote it down. inertia-django sends every editable field except `password`.
-- **The same derive writes the TypeScript type,** which [neither Laravel guide has](../raw/2026-12-23-inertia.md#laravels-two-ports).
-- **Forms are intake's.** `Request.post()` has to read JSON, because [that's how Inertia sends them](../raw/2026-12-23-dj-inertiajs.md#a-problem-forms-sent-as-json).
+- **A page can't send a model.** Its fields have to be `intake.Schema` or `std.Json`, so nothing reaches the browser unless somebody wrote it down. inertia-django sends every editable field except `password`.
+- **Forms are intake's.** `Request.post()` reads JSON as well as form-encoded bodies, because [that's how Inertia sends them](../raw/2026-12-23-dj-inertiajs.md#a-problem-forms-sent-as-json).
 - **Nothing to add to middleware.** `render` handles what a stale browser needs, djugular answers with a 303 where Inertia needs one, and takes the CSRF token under Inertia's name as well as Django's.
-- **Vite works without Inertia,** with django-vite's tag names, for people who only want Tailwind or TypeScript.
+- **Vite works without Inertia,** for people who only want Tailwind or TypeScript.
 - **No joke in the name.** People will search for Inertia.
 
 ## From dj-inertiajs
