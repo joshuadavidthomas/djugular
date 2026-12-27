@@ -1,0 +1,635 @@
+namespace djugular
+
+/// Services needed by views that render Inertia pages.
+pub bundle Inertia = { djugular.inertia.Config.Empty, djugular.inertia.NoShared, djugular.vite.NoVite }
+
+/// What Inertia says about the current request, or `.None` on an ordinary browser visit.
+pub fn Request.inertia() -> Option<djugular.inertia.Details> needs { Request } {
+    if Request.header("X-Inertia") != .Some("true") { return .None }
+    let partial_data: Option<Vec<str>> = match Request.header("X-Inertia-Partial-Data") {
+        .Some(raw) if !raw.trim().is_empty() => .Some([s.trim() for s in raw.split(",") if !s.trim().is_empty()])
+        _ => .None
+    }
+    let partial_except: Option<Vec<str>> = match Request.header("X-Inertia-Partial-Except") {
+        .Some(raw) if !raw.trim().is_empty() => .Some([s.trim() for s in raw.split(",") if !s.trim().is_empty()])
+        _ => .None
+    }
+    let reset: Vec<str> = match Request.header("X-Inertia-Reset") {
+        .Some(raw) if !raw.trim().is_empty() => [s.trim() for s in raw.split(",") if !s.trim().is_empty()]
+        _ => []
+    }
+    let except_once: Vec<str> = match Request.header("X-Inertia-Except-Once-Props") {
+        .Some(raw) if !raw.trim().is_empty() => [s.trim() for s in raw.split(",") if !s.trim().is_empty()]
+        _ => []
+    }
+    .Some(djugular.inertia.Details {
+        version: Request.header("X-Inertia-Version")
+        partial_component: Request.header("X-Inertia-Partial-Component")
+        partial_data
+        partial_except
+        reset
+        except_once_props: except_once
+        merge_intent: Request.header("X-Inertia-Infinite-Scroll-Merge-Intent") ?? "append"
+        prefetch: std.text.lower(Request.header("Purpose") ?? "") == "prefetch"
+    })
+}
+
+namespace djugular.inertia
+
+// Core Inertia v2/v3 protocol: Setup, Config, Shared, Page trait, Prop/Loader, Scroll,
+// partial reloads, deferred/once/merge/scroll metadata, history encryption, and HTML layout rendering.
+
+pub const SESSION_ERRORS_KEY: str = "_inertia_errors"
+pub const SESSION_CLEAR_HISTORY_KEY: str = "_inertia_clear_history"
+
+/// Configuration for `djugular.inertia.Config`.
+pub struct Settings {
+    pub layout: str
+    pub version: Option<str> = .None
+    pub encrypt_history: bool = false
+    pub error_component: Option<str> = .None
+}
+
+/// Active Inertia configuration service.
+pub service Setup default Config.Empty {
+    fn layout() -> str
+    fn version() -> Option<str>
+    fn encrypt_history() -> bool
+    fn error_component() -> Option<str>
+}
+
+pub layer Config(move settings: Settings): Setup {
+    fn layout() -> str { settings.layout.clone() }
+    fn version() -> Option<str> { settings.version.clone() }
+    fn encrypt_history() -> bool { settings.encrypt_history }
+    fn error_component() -> Option<str> { settings.error_component.clone() }
+}
+
+pub layer Config.Empty: Setup {
+    fn layout() -> str { "" }
+    fn version() -> Option<str> { .None }
+    fn encrypt_history() -> bool { false }
+    fn error_component() -> Option<str> { .None }
+}
+
+/// Props sent with every Inertia page (like Django context processors).
+pub service Shared default NoShared {
+    fn props() -> Vec<Sent> fails { hemorm.Error }
+}
+
+pub layer NoShared: Shared {
+    fn props() -> Vec<Sent> fails { hemorm.Error } { [] }
+}
+
+/// Attributes accepted on `@djugular.inertia.Page(...)` structs and fields.
+pub struct PageAttrs {
+    // On the page struct
+    pub component: str = ""
+    pub shared: bool = false
+    pub encrypt_history: bool = false
+    // When a prop is sent
+    pub optional: bool = false
+    pub defer: bool = false
+    pub always: bool = false
+    pub group: str = ""
+    pub rescue: bool = false
+    // How the browser merges it
+    pub merge: bool = false
+    pub prepend: bool = false
+    pub deep_merge: bool = false
+    pub at: str = ""
+    pub match_on: str = ""
+    // How long the browser caches it across visits
+    pub once: bool = false
+    pub key: str = ""
+    pub expires_in: i64 = 0
+}
+
+/// Metadata attached to one serialized Inertia prop.
+@derive(Eq, Show)
+pub struct PropMeta {
+    pub when: str = ""
+    pub group: str = ""
+    pub merge: bool = false
+    pub prepend: bool = false
+    pub deep_merge: bool = false
+    pub at: str = ""
+    pub match_on: str = ""
+    pub once: bool = false
+    pub once_key: str = ""
+    pub expires_in: i64 = 0
+    pub is_scroll: bool = false
+}
+
+/// A lazy/deferred/optional/once prop value.
+pub struct Prop<T> { priv value: Option<T> = .None }
+
+/// Typed loader handle generated on `{Page}.Props` for each `Prop<T>` field.
+pub struct Loader<T> {
+    priv component: str
+    priv name: str
+    priv when: str
+    priv rescue: bool = false
+    priv once_key: str = ""
+}
+
+/// One prop serialized as JSON (or `.None` if omitted on this request).
+pub struct Sent {
+    pub name: str
+    pub json: Option<str>
+    pub meta: PropMeta = PropMeta {}
+}
+
+/// Compile-time metadata emitted by `{Page}.page()` for `App.pages`, `typescript`, and tests.
+@derive(Eq, Show)
+pub struct PageInfo {
+    pub component: str
+    pub shared: bool = false
+    pub type_name: str = ""
+    pub typescript: str
+}
+
+/// Derives Inertia page serialization, typed lazy `Props` loaders, and TypeScript type generation.
+@deriver(
+    derive_page,
+    attrs: PageAttrs,
+    outputs: ["default", "struct {T}.Props", "fn {T}.props", "fn {T}.page"],
+    uses: [Loader, loader, now, later, PageInfo, PropMeta, std.Option],
+)
+pub trait Page {
+    fn component() -> str
+    fn encrypt_history() -> Option<bool>
+    fn sent(p: Self) -> Vec<Sent>
+}
+
+pub fn loader<T>(component: str, name: str, when: str, rescue: bool = false, once_key: str = "") -> Loader<T> {
+    Loader { component: component.clone(), name: name.clone(), when: when.clone(), rescue, once_key: once_key.clone() }
+}
+
+pub fn now<T: std.Json>(name: str, value: T, meta: PropMeta = PropMeta {}) -> Sent {
+    Sent { name: name.clone(), json: .Some(std.json.encode(value)), meta: meta.clone() }
+}
+
+pub fn later<T: std.Json>(name: str, prop: Prop<T>, meta: PropMeta = PropMeta {}) -> Sent {
+    Sent {
+        name: name.clone()
+        json: match prop.value {
+            .Some(value) => .Some(std.json.encode(value))
+            .None => .None
+        }
+        meta: meta.clone()
+    }
+}
+
+/// Parsed Inertia headers from `djugular.Request.inertia()`.
+pub struct Details {
+    pub version: Option<str>
+    pub partial_component: Option<str>
+    pub partial_data: Option<Vec<str>>
+    pub partial_except: Option<Vec<str>>
+    pub reset: Vec<str>
+    pub except_once_props: Vec<str>
+    pub merge_intent: str
+    pub prefetch: bool
+}
+
+/// True when this request is a partial reload targeting `page`.
+pub fn Details.is_partial(d: Details, page: PageInfo) -> bool {
+    d.partial_component == .Some(page.component.clone())
+}
+
+pub struct LoadOptions { pub fresh: bool = false }
+
+/// Evaluates `make` only when the current request will actually include this prop.
+pub fn Loader.load<T>(l: Loader<T>, make: || -> T fails E, options: LoadOptions = LoadOptions {}) -> Prop<T> needs { djugular.Request } fails E {
+    if !prop_wanted(l.component, l.name, l.when, l.once_key, options.fresh) {
+        return Prop {}
+    }
+    Prop { value: .Some(make()?) }
+}
+
+/// Evaluates a fallible closure wrapped as `Option<T>` (e.g. `|| { try load_slow() }`),
+/// keeping the prop omitted on `.None` so a `defer: true, rescue: true` prop doesn't fail the whole page.
+@inline
+pub fn Loader.load_opt<T>(l: Loader<T>, make: || -> Option<T>, options: LoadOptions = LoadOptions {}) -> Prop<T> needs { djugular.Request } {
+    if !prop_wanted(l.component, l.name, l.when, l.once_key, options.fresh) {
+        return Prop {}
+    }
+    Prop { value: make() }
+}
+
+priv fn prop_wanted(component: str, name: str, when: str, once_key: str, fresh: bool) -> bool needs { djugular.Request } {
+    let is_partial = djugular.Request.header("X-Inertia-Partial-Component") == .Some(component.clone())
+    if !is_partial {
+        if when == "optional" || when == "defer" { return false }
+        if !once_key.is_empty() && !fresh {
+            if listed(djugular.Request.header("X-Inertia-Except-Once-Props") ?? "", once_key) { return false }
+        }
+        return true
+    }
+    if when == "always" { return true }
+    if listed(djugular.Request.header("X-Inertia-Partial-Except") ?? "", name) { return false }
+    match djugular.Request.header("X-Inertia-Partial-Data") {
+        .Some(only) => listed(only, name)
+        .None => true
+    }
+}
+
+priv fn listed(names: str, name: str) -> bool {
+    for n in names.split(",") { if n.trim() == name { return true } }
+    false
+}
+
+/// Paginated list shape compatible with Inertia `<InfiniteScroll>`.
+@derive(std.Json)
+pub struct Scroll<T> {
+    pub data: Vec<T>
+    pub current_page: u64
+    pub next_page: Option<u64> = .None
+    pub previous_page: Option<u64> = .None
+    pub page_name: str = "page"
+}
+
+/// Converts a `djugular.Page<M>` into an Inertia [[Scroll]] by mapping each model through `show`.
+@inline
+pub fn scroll<M, T>(page: djugular.Page<M>, show: |M| -> T) -> Scroll<T> {
+    Scroll {
+        data: [show(m) for m in page.object_list]
+        current_page: page.number
+        next_page: if page.number < page.num_pages { .Some(page.number + 1) } else { .None }
+        previous_page: if page.number > 1 { .Some(page.number - 1) } else { .None }
+    }
+}
+
+/// Per-render overrides for `djugular.inertia.render`.
+pub struct RenderOptions {
+    pub layout: str = ""
+    pub layout_data: Vec<templatelet.Entry> = []
+    pub status: u16 = 200
+    pub encrypt_history: Option<bool> = .None
+}
+
+/// Serializes `Shared` props structs (`@djugular.inertia.Page(shared: true)`).
+pub fn props<P: Page>(page: P) -> Vec<Sent> { Page.sent(page) }
+
+/// Marks encrypted browser history to be cleared on the next Inertia response.
+pub fn clear_history() needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    djugular.session.set(SESSION_CLEAR_HISTORY_KEY, "1")?
+}
+
+/// Forces a full-page browser visit to `url` (answers `409` with `X-Inertia-Location` on Inertia requests).
+pub fn location(url: str) -> http.Response needs { djugular.Request } {
+    if djugular.Request.inertia() is .None {
+        djugular.redirect(url)
+    } else {
+        http.Response.status(409).with_header("X-Inertia-Location", url).with_header("Vary", "X-Inertia")
+    }
+}
+
+/// Renders an Inertia page as JSON (for `X-Inertia: true` visits) or full HTML through the configured layout.
+pub fn render<P: Page>(page: P, options: RenderOptions = RenderOptions {}) -> http.Response needs { djugular.Web, djugular.Inertia } fails { djugular.Error, hemorm.Error } {
+    let component = Page.component<P>()
+    let page_enc = Page.encrypt_history<P>()
+    let page_sent = Page.sent(page)
+    render_component(component, page_sent, page_enc, options)?
+}
+
+/// Renders an Inertia error page when `error_component` is configured on `djugular.inertia.Config`.
+pub fn render_error(status: u16, message: str) -> Option<http.Response> needs { djugular.Web, djugular.Inertia } {
+    let .Some(comp) = Setup.error_component() else { return .None }
+    if comp.is_empty() { return .None }
+    let sent: Vec<Sent> = [
+        Sent { name: "status", json: .Some("$status") }
+        Sent { name: "message", json: .Some(std.json.encode(message)) }
+    ]
+    let res: Option<http.Response> = try render_component(comp, sent, .None, RenderOptions { status })
+    res
+}
+
+priv fn render_component(component: str, page_sent: Vec<Sent>, page_encrypt: Option<bool>, options: RenderOptions) -> http.Response needs { djugular.Web, djugular.Inertia } fails { djugular.Error, hemorm.Error } {
+    // Ensure a CSRF cookie is issued for browser Inertia pages so subsequent form posts succeed automatically.
+    let _ = djugular.csrf_token()
+
+    let version = Setup.version() ?? djugular.vite.Runtime.version()
+    let details = djugular.Request.inertia()
+    let url = current_request_url()
+
+    // Version mismatch on a GET Inertia visit triggers a hard reload via 409 X-Inertia-Location.
+    if details is .Some(d) && djugular.Request.method() == http.Method.Get {
+        if d.version is .Some(client_ver) && !client_ver.is_empty() && !version.is_empty() && client_ver != version {
+            return http.Response.status(409)
+                .with_header("X-Inertia-Location", url)
+                .with_header("Vary", "X-Inertia")
+        }
+    }
+
+    // Merge shared props and page props (page props win on name collision).
+    let combined: Vec<Sent> = Shared.props()?
+    for sp in page_sent {
+        let replaced = false
+        for i in 0..combined.len() {
+            if combined[i].name == sp.name {
+                combined[i] = sp.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced { combined.push(sp.clone()) }
+    }
+
+    let is_partial = match details {
+        .Some(d) => d.partial_component == .Some(component.clone())
+        .None => false
+    }
+    let reset_list = match details { .Some(d) => d.reset.clone(), .None => [] }
+    let except_once = match details { .Some(d) => d.except_once_props.clone(), .None => [] }
+
+    // Filter props for initial vs. partial reload and collect Inertia protocol metadata.
+    let prop_pairs: Vec<str> = []
+    let deferred_groups: Vec<(str, Vec<str>)> = []
+    let merge_props: Vec<str> = []
+    let prepend_props: Vec<str> = []
+    let deep_merge_props: Vec<str> = []
+    let match_props_on: Vec<str> = []
+    let once_entries: Vec<str> = []
+    let scroll_entries: Vec<str> = []
+
+    let now_ms: i64 = djugular.Configuration.now().ns / 1_000_000
+
+    for item in combined {
+        let m = item.meta
+        let reset = reset_list.contains(item.name)
+
+        // Track deferred props on non-partial visits so the client fetches them right after paint.
+        if !is_partial && m.when == "defer" {
+            let grp = if m.group.is_empty() { "default" } else { m.group.clone() }
+            add_deferred(mut deferred_groups, grp, item.name)
+            continue
+        }
+
+        // Check whether this prop should be included on the current response.
+        let include = if !is_partial {
+            if m.when == "optional" { false }
+            else if m.once && item.json is .None { false }
+            else if m.once && !m.once_key.is_empty() && except_once.contains(m.once_key) && item.json is .None { false }
+            else { true }
+        } else {
+            if m.when == "always" { true }
+            else {
+                let allowed = match details {
+                    .Some(d) => {
+                        let ex = match d.partial_except { .Some(e) => e.contains(item.name), .None => false }
+                        let inc = match d.partial_data { .Some(only) => only.contains(item.name), .None => true }
+                        inc && !ex
+                    }
+                    .None => true
+                }
+                allowed
+            }
+        }
+        if !include { continue }
+
+        if item.json is .Some(raw_json) {
+            prop_pairs.push("${std.json.encode(item.name)}:$raw_json")
+
+            // Collect merge / prepend / deepMerge / matchOn metadata (unless client asked to reset).
+            if !reset {
+                let target = if m.at.is_empty() { item.name.clone() } else { "${item.name}.${m.at}" }
+                if m.merge { merge_props.push(target.clone()) }
+                if m.prepend { prepend_props.push(target.clone()) }
+                if m.deep_merge { deep_merge_props.push(target.clone()) }
+                if !m.match_on.is_empty() { match_props_on.push("$target.${m.match_on}") }
+                if m.is_scroll {
+                    let s_meta = "${std.json.encode(item.name)}:{\"pageName\":\"page\",\"previousPage\":null,\"nextPage\":null,\"currentPage\":1}"
+                    if extract_scroll_meta(item.name, raw_json) is .Some(sm) {
+                        scroll_entries.push(sm)
+                    } else {
+                        scroll_entries.push(s_meta)
+                    }
+                    if !merge_props.contains("${item.name}.data") {
+                        merge_props.push("${item.name}.data")
+                    }
+                }
+            }
+            if m.once {
+                let k = if m.once_key.is_empty() { item.name.clone() } else { m.once_key.clone() }
+                let exp = if m.expires_in > 0 { "${now_ms + m.expires_in * 1000}" } else { "null" }
+                once_entries.push("${std.json.encode(k)}:{\"prop\":${std.json.encode(item.name)},\"expiresAt\":$exp}")
+            }
+        }
+    }
+
+    // One-shot flashed validation errors (always included as `props.errors`, matching Inertia spec).
+    let errors_json = take_flashed_errors()?
+    let has_errors_prop = false
+    for item in combined { if item.name == "errors" { has_errors_prop = true } }
+    if !has_errors_prop {
+        prop_pairs.push("\"errors\":$errors_json")
+    }
+
+    // One-shot flashed messages (`flash.messages`).
+    let msgs = djugular.messages.take()?
+    let flash_json = if msgs.is_empty() {
+        ""
+    } else {
+        let ms: Vec<str> = []
+        for m in msgs {
+            ms.push("{\"level\":${std.json.encode(m.level)},\"message\":${std.json.encode(m.message)}}")
+        }
+        "{\"messages\":[${std.text.join(ms, ",")}]}"
+    }
+
+    // One-shot clearHistory flag (also set automatically on logout).
+    let clear_hist = match djugular.session.get(SESSION_CLEAR_HISTORY_KEY)? {
+        .Some(_) => { djugular.session.delete(SESSION_CLEAR_HISTORY_KEY)?; true }
+        .None => false
+    }
+    let encrypt_hist = options.encrypt_history ?? page_encrypt ?? Setup.encrypt_history()
+
+    // Assemble the Inertia page JSON object.
+    let top: Vec<str> = [
+        "\"component\":${std.json.encode(component)}"
+        "\"props\":{${std.text.join(prop_pairs, ",")}}"
+        "\"url\":${std.json.encode(url)}"
+        "\"version\":${std.json.encode(version)}"
+        "\"encryptHistory\":${if encrypt_hist { "true" } else { "false" }}"
+        "\"clearHistory\":${if clear_hist { "true" } else { "false" }}"
+    ]
+    if !deferred_groups.is_empty() {
+        let gs: Vec<str> = []
+        for g in deferred_groups {
+            let names = [std.json.encode(n) for n in g.1]
+            gs.push("${std.json.encode(g.0)}:[${std.text.join(names, ",")}]")
+        }
+        top.push("\"deferredProps\":{${std.text.join(gs, ",")}}")
+    }
+    if !merge_props.is_empty() {
+        top.push("\"mergeProps\":[${std.text.join([std.json.encode(x) for x in merge_props], ",")}]")
+    }
+    if !prepend_props.is_empty() {
+        top.push("\"prependProps\":[${std.text.join([std.json.encode(x) for x in prepend_props], ",")}]")
+    }
+    if !deep_merge_props.is_empty() {
+        top.push("\"deepMergeProps\":[${std.text.join([std.json.encode(x) for x in deep_merge_props], ",")}]")
+    }
+    if !match_props_on.is_empty() {
+        top.push("\"matchPropsOn\":[${std.text.join([std.json.encode(x) for x in match_props_on], ",")}]")
+    }
+    if !once_entries.is_empty() {
+        top.push("\"onceProps\":{${std.text.join(once_entries, ",")}}")
+    }
+    if !scroll_entries.is_empty() {
+        top.push("\"scrollProps\":{${std.text.join(scroll_entries, ",")}}")
+    }
+    if !flash_json.is_empty() {
+        top.push("\"flash\":$flash_json")
+    }
+
+    let page_json = "{${std.text.join(top, ",")}}"
+
+    // XHR Inertia visit: return JSON directly.
+    if details.is_some() {
+        return http.Response.text(options.status, page_json)
+            .with_content_type("application/json")
+            .with_header("X-Inertia", "true")
+            .with_header("Vary", "X-Inertia")
+    }
+
+    // Initial full HTML visit: render layout template (or fall back to minimal HTML if no layout set).
+    let layout = if !options.layout.is_empty() { options.layout.clone() } else { Setup.layout() }
+    if layout.is_empty() {
+        let html = "<!doctype html><html><head></head><body>${default_body_div("app", page_json)}</body></html>"
+        return http.Response.text(options.status, html)
+            .with_content_type("text/html; charset=utf-8")
+            .with_header("Vary", "X-Inertia")
+    }
+
+    let ctx_entries: Vec<templatelet.Entry> = []
+    if json_to_template_value(page_json) is .Some(pv) {
+        ctx_entries.push(templatelet.Entry { key: "page", value: pv })
+    }
+    for extra in options.layout_data { ctx_entries.push(extra.clone()) }
+    for shared_ctx in move djugular.Shared.context()? {
+        let taken = false
+        for e in ctx_entries { if e.key == shared_ctx.key { taken = true } }
+        if !taken { ctx_entries.push(shared_ctx) }
+    }
+
+    // SSR hook (Pass 2 provides live HTTP SSR; returns ("", "") when disabled or unreachable).
+    let (ssr_head, ssr_body) = try_ssr_render(page_json)
+
+    let rendered = provide { djugular.vite.Templates, InertiaTemplates(ssr_head, ssr_body, page_json) } {
+        try { djugular.render_raw_template(layout, .Map { entries: ctx_entries })? }
+        catch { e => fail djugular.Error.Broken { message: templatelet.Error.message(e) } }
+    }
+
+    http.Response.text(options.status, rendered)
+        .with_content_type("text/html; charset=utf-8")
+        .with_header("Vary", "X-Inertia")
+}
+
+/// Template functions `inertia_head()` and `inertia_body(id="app")` layered onto Inertia layout rendering.
+priv layer InertiaTemplates(ssr_head: str, ssr_body: str, page_json: str): templatelet.Templates needs { templatelet.Templates } {
+    fn has(kind: templatelet.Kind, name: str) -> bool {
+        (kind == .Function && (name == "inertia_head" || name == "inertia_body")) || templatelet.Templates.has(kind, name)
+    }
+    fn run_function(name: str, args: templatelet.Args) -> templatelet.Value fails { templatelet.Refused } {
+        if templatelet.Templates.has(.Function, name) { return templatelet.Templates.run_function(name, args)? }
+        if name == "inertia_head" {
+            return templatelet.Context.to_value(templatelet.Safe { html: ssr_head.clone() })
+        }
+        if name == "inertia_body" {
+            let id = "app"
+            for n in args.named { if n.key == "id" { id = n.value.to_text() } }
+            let html = if !ssr_body.is_empty() { ssr_body.clone() } else { default_body_div(id, page_json) }
+            return templatelet.Context.to_value(templatelet.Safe { html })
+        }
+        templatelet.Templates.run_function(name, args)?
+    }
+    ..
+}
+
+/// Escapes `page_json` safely for embedding inside HTML `data-page="..."` (also neutralizing `</script>`).
+pub fn default_body_div(id: str, page_json: str) -> str {
+    let safe = page_json
+        .replace("&", "&amp;")
+        .replace("\"", "&quot;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    let safe_id = id.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+    "<div id=\"$safe_id\" data-page=\"$safe\"></div>"
+}
+
+/// Hook for Pass 2 SSR (currently returns empty so CSR renders cleanly; replaced by live SSR client in Pass 2).
+priv fn try_ssr_render(_page_json: str) -> (str, str) { ("", "") }
+
+priv fn current_request_url() -> str needs { djugular.Request } {
+    let inc = djugular.Request.incoming()
+    let path = inc.path
+    if inc.query.is_empty() { path } else { "$path?${djugular.encoded(inc.query)}" }
+}
+
+priv fn take_flashed_errors() -> str needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    match djugular.session.get(SESSION_ERRORS_KEY)? {
+        .Some(raw) => {
+            djugular.session.delete(SESSION_ERRORS_KEY)?
+            if raw.trim().is_empty() { "{}" } else { raw }
+        }
+        .None => "{}"
+    }
+}
+
+priv fn add_deferred(mut groups: Vec<(str, Vec<str>)>, group: str, name: str) {
+    for i in 0..groups.len() {
+        if groups[i].0 == group {
+            if !groups[i].1.contains(name) { groups[i].1.push(name.clone()) }
+            return
+        }
+    }
+    groups.push((group.clone(), [name.clone()]))
+}
+
+priv fn extract_scroll_meta(name: str, raw_json: str) -> Option<str> {
+    let val: Option<std.json.Value> = try std.json.Value.parse(raw_json)
+    let .Some(v) = val else { return .None }
+    let cur = v.get_view("current_page")?.encode()
+    let next = match v.get_view("next_page") { .Some(n) => n.encode(), .None => "null" }
+    let prev = match v.get_view("previous_page") { .Some(p) => p.encode(), .None => "null" }
+    let pname = match v.get_view("page_name") { .Some(pn) => pn.encode(), .None => "\"page\"" }
+    .Some("${std.json.encode(name)}:{\"pageName\":$pname,\"previousPage\":$prev,\"nextPage\":$next,\"currentPage\":$cur}")
+}
+
+priv fn json_to_template_value(raw: str) -> Option<templatelet.Value> {
+    let val: Option<std.json.Value> = try std.json.Value.parse(raw)
+    match val {
+        .Some(v) => .Some(json_val_to_tpl(v))
+        .None => .None
+    }
+}
+
+priv fn json_val_to_tpl(v: std.json.Value) -> templatelet.Value {
+    match v {
+        .Null => templatelet.Value.Null
+        .Bool { value } => templatelet.Value.Bool { value }
+        .Number { value } => {
+            let as_i: Option<i64> = try std.num.parse_i64(value.text)
+            match as_i {
+                .Some(n) => templatelet.Value.Int { value: n }
+                .None => templatelet.text(value.text)
+            }
+        }
+        .Str { value } => templatelet.text(value)
+        .List { items } => {
+            let out: Vec<templatelet.Value> = []
+            for i in 0..items.len() { out.push(json_val_to_tpl(items[i])) }
+            templatelet.Value.List { items: out }
+        }
+        .Object { keys, values } => {
+            let entries: Vec<templatelet.Entry> = []
+            for i in 0..keys.len() {
+                entries.push(templatelet.Entry { key: keys[i].clone(), value: json_val_to_tpl(values[i]) })
+            }
+            templatelet.Value.Map { entries }
+        }
+    }
+}

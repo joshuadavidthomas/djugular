@@ -2,9 +2,10 @@ namespace djugular.api
 
 // TypeScript type & typed fetch client generator (`blood run -- typescript [out.ts]`).
 
-/// Generates TypeScript interfaces, discriminated unions, ProblemDetails error types, and a typed
-/// `createApiClient` (covering fetch endpoints, SSE subscriptions, and WebSocket clients).
-pub fn typescript(contract: http.ApiContract, schemas: [intake.SchemaSpec], sse: Vec<SseSpec> = [], sockets: Vec<SocketSpec> = []) -> str {
+/// Generates unified TypeScript types for API schemas, Inertia pages (`export type` aliases),
+/// Wayfinder-style typed `routes.*` helpers, ProblemDetails errors, and `createApiClient`
+/// (fetch endpoints, SSE subscriptions, and WebSocket clients).
+pub fn typescript(contract: http.ApiContract, schemas: [intake.SchemaSpec], sse: Vec<SseSpec> = [], sockets: Vec<SocketSpec> = [], pages: Vec<djugular.inertia.PageInfo> = []) -> str {
     let all_defs: Vec<intake.NamedSchema> = []
     for sp in schemas { intake.merge_defs(mut all_defs, sp.defs) }
     for topic in sse { intake.merge_defs(mut all_defs, topic.event_schema.defs) }
@@ -61,6 +62,56 @@ pub fn typescript(contract: http.ApiContract, schemas: [intake.SchemaSpec], sse:
                 out.push("export type ${d.name} = ${ts_type(other)};\n\n")
             }
         }
+    }
+
+    if !pages.is_empty() {
+        out.push("export type FlashMessage = {\n  level: string;\n  message: string;\n};\n\n")
+        out.push("export type InertiaFlash = {\n  messages?: FlashMessage[];\n};\n\n")
+        out.push("export type InertiaErrors = Record<string, string>;\n\n")
+        let shared_names: Vec<str> = []
+        for p in pages {
+            out.push(p.typescript)
+            out.push("\n")
+            if p.shared && !p.type_name.is_empty() {
+                shared_names.push(p.type_name.clone())
+            }
+        }
+        if !shared_names.is_empty() {
+            out.push("export type SharedProps = ${std.text.join(shared_names, " & ")} & { errors: InertiaErrors };\n\n")
+        }
+    }
+
+    if !contract.endpoints.is_empty() {
+        out.push("export const routes = {\n")
+        let seen_names: Vec<str> = []
+        for e in contract.endpoints {
+            if e.operation.is_empty() { continue }
+            let base_name = ts_method_name(e.operation)
+            let method_low = std.text.lower(http.method_name(e.method))
+            let key = if seen_names.contains(base_name) {
+                "${base_name}${ts_pascal_name(method_low)}"
+            } else {
+                base_name
+            }
+            if seen_names.contains(key) { continue }
+            seen_names.push(key.clone())
+
+            let args: Vec<str> = []
+            for p in e.params {
+                if p.location == .Path {
+                    args.push("${p.name}: ${ts_prim(p.type_name)}")
+                }
+            }
+            let arg_sig = std.text.join(args, ", ")
+            let path_tpl = ts_path_template(e.path)
+            let form_part = if method_low == "post" || method_low == "put" || method_low == "patch" || method_low == "delete" {
+                ", form: ($arg_sig): { action: string; method: \"$method_low\" } => ({ action: `$path_tpl`, method: \"$method_low\" })"
+            } else {
+                ""
+            }
+            out.push("  $key: Object.assign(($arg_sig): string => `$path_tpl`, { url: ($arg_sig): string => `$path_tpl`, method: \"$method_low\" as const$form_part }),\n")
+        }
+        out.push("} as const;\n\n")
     }
 
     // Typed fetch client
@@ -164,15 +215,33 @@ pub fn typescript(contract: http.ApiContract, schemas: [intake.SchemaSpec], sse:
     out
 }
 
-/// CLI handler for `blood run -- typescript [output_path]`.
+/// CLI handler for `blood run -- typescript [--check] [output_path]`.
 pub fn typescript_command(args: [str]) needs { djugular.Configuration, std.sys.Fs, std.sys.Stdio } fails { djugular.Error } {
-    let target = if args.is_empty() { "frontend/djugular.ts" } else { args[0].clone() }
+    let check_only = false
+    let target = "frontend/djugular.ts"
+    for a in args {
+        if a == "--check" { check_only = true }
+        else if !a.starts_with("-") { target = a.clone() }
+    }
     let content = typescript(
         djugular.Configuration.api_contract(),
         djugular.Configuration.api_schemas(),
         djugular.Configuration.api_sse(),
         djugular.Configuration.api_sockets(),
+        djugular.Configuration.api_pages(),
     )
+    if check_only {
+        let existing_bytes: Option<Vec<u8>> = try std.sys.Fs.read(target)
+        let existing = match existing_bytes {
+            .Some(bs) => std.text.from_utf8_lossy(bs)
+            .None => fail djugular.Error.Broken { message: "$target does not exist. Run `blood run -- typescript`." }
+        }
+        if existing != content {
+            fail djugular.Error.Broken { message: "$target is out of date. Run `blood run -- typescript`." }
+        }
+        std.sys.Stdio.eprintln("$target is up to date.")
+        return
+    }
     let found_slash: Option<u64> = try target.rfind("/")
     if found_slash is .Some(slash) {
         let dir = target[0..slash]

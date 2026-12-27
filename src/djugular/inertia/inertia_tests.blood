@@ -1,0 +1,342 @@
+namespace djugular.inertia
+
+// Pass 1 tests for Inertia + Vite:
+// - `@derive(djugular.inertia.Page)` on `intake.Schema` structs (`Prop`, `Scroll`, `Shared`, `encrypt_history`)
+// - Full HTML layout rendering (`vite_head`, `inertia_head`, `inertia_body`, safe escaping, `Vary: X-Inertia`, `XSRF-TOKEN`)
+// - Partial reloads (`X-Inertia-Partial-*`), deferred props, `once` props + `X-Inertia-Except-Once-Props` + `fresh: true`, `merge`/`match_on`
+// - Asset version mismatch (`409 X-Inertia-Location`)
+// - `validate<T>()?`, `validate_to`, `check_to`, `set_errors(form)` with JSON & form bodies + same-origin `Referer` open-redirect protection
+// - `PUT`/`PATCH`/`DELETE` `302` -> `303`, `login_required()` `409 X-Inertia-Location` on Inertia requests, `logout()` auto-clearing history, `X-XSRF-TOKEN` CSRF
+// - `djugular.vite.Assets` (`parse_manifest`, transitive CSS, `.Managed` `/__vite/` + React refresh, `.External`, prod manifest + CSP nonce, `Fake`, `.djugular/vite.json` bridge)
+// - `static.blood` skipping double-hashing on Vite manifest outputs
+// - Unified `typescript` (`export type`, `SharedProps`, Wayfinder `routes.*` with `.form()`, `--check`)
+
+@derive(intake.Schema)
+struct TrailOut {
+    pub id: i64
+    pub name: str
+    @intake.Schema(ts_type: .String) pub external_id: i64 = 0
+}
+
+@derive(intake.Schema)
+struct WitnessOut {
+    pub name: str
+}
+
+@derive(intake.Schema)
+@intake.Schema(check: true)
+struct ReportIn {
+    @intake.Schema(min_length: 1, max_length: 200) title: str
+    report: str = ""
+    @intake.Schema(min: 0) screams: i64 = 0
+    witnesses: Vec<str> = []
+}
+
+impl intake.Check for ReportIn {
+    fn check(data: Self, mut errors: intake.Errors) {
+        if data.screams >= 5 && data.witnesses.is_empty() {
+            errors.add("witnesses", "Five or more screams need at least one witness.")
+        }
+    }
+}
+
+@derive(djugular.inertia.Page)
+@djugular.inertia.Page(shared: true)
+struct SharedCamp {
+    pub camp: str
+    pub counselor: Option<str>
+}
+
+layer CampShared: Shared needs { djugular.Web } {
+    fn props() -> Vec<Sent> fails { hemorm.Error } {
+        let who: Option<str> = match djugular.auth.user()? {
+            .Some(u) => .Some(u.username.clone())
+            .None => .None
+        }
+        props(SharedCamp { camp: "Redwater", counselor: who })
+    }
+}
+
+@derive(djugular.inertia.Page)
+@djugular.inertia.Page(component: "Trails/Show", encrypt_history: true)
+struct ShowTrail {
+    pub trail: TrailOut
+    @djugular.inertia.Page(defer: true, group: "slow", rescue: true)
+    pub witnesses: Prop<Vec<WitnessOut>>
+    @djugular.inertia.Page(once: true, key: "cabins", expires_in: 3600)
+    pub cabins: Prop<Vec<str>>
+    @djugular.inertia.Page(always: true)
+    pub badge: str
+}
+
+@derive(djugular.inertia.Page)
+@djugular.inertia.Page(component: "Trails/Index")
+struct TrailIndex {
+    @djugular.inertia.Page(match_on: "id")
+    pub trails: Scroll<TrailOut>
+}
+
+@derive(djugular.Views)
+service TrailSite {
+    @http.get(path: "/trails/{id}/")
+    fn show(id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
+
+    @http.post(path: "/trails/new/")
+    fn create() -> http.Response fails { djugular.Error, hemorm.Error }
+
+    @http.delete(path: "/trails/{id}/")
+    fn destroy(id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
+
+    @http.get(path: "/trails/secret/")
+    fn secret() -> http.Response fails { djugular.Error, hemorm.Error }
+
+    @http.post(path: "/trails/logout/")
+    fn sign_out() -> http.Response fails { djugular.Error, hemorm.Error }
+}
+
+layer TrailViews: TrailSite needs { djugular.Web, djugular.Inertia } {
+    fn show(id: i64) -> http.Response fails { djugular.Error, hemorm.Error } {
+        let p = ShowTrail.props()
+        let fresh_cabins = djugular.Request.get("fresh") == .Some("1")
+        render(ShowTrail {
+            trail: TrailOut { id, name: "Pine </script> Trail", external_id: 9007199254740993 }
+            witnesses: p.witnesses.load(|| { [WitnessOut { name: "Robin" }] })
+            cabins: p.cabins.load(|| { ["Birch", "Cedar"] }, LoadOptions { fresh: fresh_cabins })
+            badge: "open"
+        })?
+    }
+    fn create() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let data = validate_to<ReportIn>("/trails/new/")?
+        check_to("/trails/new/", |mut errors| {
+            if data.title == "Taken" {
+                errors.add("title", "Already filed.")
+            }
+        })?
+        djugular.messages.success("Filed ${data.title}!")?
+        djugular.redirect("/trails/1/")
+    }
+    fn destroy(_id: i64) -> http.Response fails { djugular.Error, hemorm.Error } {
+        djugular.redirect("/trails/1/")
+    }
+    fn secret() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let _ = djugular.auth.login_required()?
+        http.Response.ok("ok")
+    }
+    fn sign_out() -> http.Response fails { djugular.Error, hemorm.Error } {
+        djugular.auth.logout()?
+        djugular.redirect("/trails/1/")
+    }
+}
+
+@derive(djugular.Serve)
+fn trail_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.Inertia } {
+    provide { CampShared, TrailViews, TrailSite.App } { http.App.handle(mut req) }
+}
+
+const APP_LAYOUT: str = "<!doctype html><html><head>{{ vite_head(\"frontend/app.tsx\") }}{{ inertia_head() }}<title>{{ page.props.trail.name }}</title></head><body>{{ inertia_body() }}</body></html>"
+
+fn trail_settings(debug: bool = false) -> djugular.Settings {
+    let app = djugular.App {
+        name: "trails"
+        pages: [ShowTrail.page(), TrailIndex.page(), SharedCamp.page()]
+    }
+    djugular.Settings {
+        apps: [djugular.auth.app(), app]
+        urls: TrailSite.urls()
+        secret_key: "inertia-test-secret"
+        debug
+        allowed_hosts: ["localhost", "camp.example"]
+    }
+}
+
+test "Inertia initial HTML render escapes script tags, emits Vite tags, Vary, and XSRF-TOKEN" {
+    provide { djugular.Host, hemorm.Memory, djugular.Config(trail_settings()), templatelet.Memory([("app.html", APP_LAYOUT)]), djugular.vite.Fake, Config(layout: "app.html"), trail_visitors.Server } {
+        djugular.testing.create_tables()?
+        let res = djugular.whole_answer(.Get, "/trails/7/", "Host: localhost\r\n", "")
+        assert res.status == 200
+        assert res.content_type.contains("text/html")
+        assert (res.header("Vary") ?? "").contains("X-Inertia")
+        assert res.headers.contains("XSRF-TOKEN=")
+        let html = if res.body is .Text(t) { t.clone() } else { "" }
+        assert html.contains("<script type=\"module\" src=\"/static/build/frontend/app.tsx\"></script>")
+        assert !html.contains("Pine </script> Trail")
+        assert html.contains("data-page=\"")
+
+        let page = djugular.testing.inertia(res)?
+        assert page.component == "Trails/Show"
+        assert page.version == "test"
+        assert page.text("trail.name") == "Pine </script> Trail"
+        assert page.text("camp") == "Redwater"
+        assert page.prop("witnesses") is .None
+        assert page.prop("cabins") is .Some(_)
+        assert page.deferred_props.encode().contains("\"slow\":[\"witnesses\"]")
+        assert page.data.encode().contains("\"encryptHistory\":true")
+        assert page.data.encode().contains("\"onceProps\":{\"cabins\":")
+    }
+}
+
+test "Inertia partial reload, once-prop skipping, fresh override, and 409 version mismatch" {
+    provide { djugular.Host, hemorm.Memory, djugular.Config(trail_settings()), templatelet.Memory([("app.html", APP_LAYOUT)]), djugular.vite.Fake, Config(layout: "app.html", version: .Some("v2")), trail_visitors.Server } {
+        djugular.testing.create_tables()?
+
+        // Version mismatch triggers 409 X-Inertia-Location.
+        let stale = djugular.whole_answer(.Get, "/trails/7/", "Host: localhost\r\nX-Inertia: true\r\nX-Inertia-Version: v1\r\n", "")
+        assert stale.status == 409
+        assert stale.header("X-Inertia-Location") == .Some("/trails/7/")
+
+        // Partial reload for deferred `witnesses` includes `witnesses` + `always` prop `badge`, omits `trail`.
+        let partial = djugular.whole_answer(.Get, "/trails/7/", "Host: localhost\r\nX-Inertia: true\r\nX-Inertia-Version: v2\r\nX-Inertia-Partial-Component: Trails/Show\r\nX-Inertia-Partial-Data: witnesses\r\n", "")
+        assert partial.status == 200
+        assert partial.header("X-Inertia") == .Some("true")
+        let pp = djugular.testing.inertia(partial)?
+        assert pp.prop("witnesses") is .Some(_)
+        assert pp.text("badge") == "open"
+        assert pp.prop("trail") is .None
+
+        // X-Inertia-Except-Once-Props omits `cabins`, unless `fresh: true` (`?fresh=1`) forces it.
+        let cached = djugular.whole_answer(.Get, "/trails/7/", "Host: localhost\r\nX-Inertia: true\r\nX-Inertia-Version: v2\r\nX-Inertia-Except-Once-Props: cabins\r\n", "")
+        assert djugular.testing.inertia(cached)?.prop("cabins") is .None
+
+        let forced = djugular.whole_answer(.Get, "/trails/7/?fresh=1", "Host: localhost\r\nX-Inertia: true\r\nX-Inertia-Version: v2\r\nX-Inertia-Except-Once-Props: cabins\r\n", "")
+        assert djugular.testing.inertia(forced)?.prop("cabins") is .Some(_)
+    }
+}
+
+test "Inertia validate/check flashes errors, blocks open-redirect Referer, accepts X-XSRF-TOKEN, converts DELETE 302 to 303, 409s login_required, and clears history on logout" {
+    provide { djugular.Host, hemorm.Memory, djugular.Config(trail_settings()), templatelet.Memory([("app.html", APP_LAYOUT)]), djugular.vite.Fake, Config(layout: "app.html"), trail_visitors.Server } {
+        djugular.testing.create_tables()?
+        let user = djugular.auth.create_user("scout", "s@example.com", "correct horse")?
+        let c = djugular.testing.inertia_client()
+        c.login(user)?
+
+        // Cross-origin Referer is rejected; falls back to `/trails/new/` with 303 and flashes validation errors.
+        let bad_post = djugular.whole_answer(
+            .Post,
+            "/trails/new/",
+            "Host: camp.example\r\nX-Inertia: true\r\nReferer: https://evil.example/phish\r\nContent-Type: application/json\r\nCookie: csrftoken=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; sessionid=${c.cookie("sessionid") ?? ""}\r\nX-XSRF-TOKEN: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n",
+            "{\"title\":\"Big Bear\",\"screams\":6,\"witnesses\":[]}",
+        )
+        assert bad_post.status == 303
+        assert bad_post.header("Location") == .Some("/trails/new/")
+
+        // Next Inertia page receives the flashed cross-field error once, then clears it.
+        let next_res = c.get("/trails/1/")
+        let next_page = djugular.testing.inertia(next_res)?
+        assert next_page.errors.encode().contains("Five or more screams need at least one witness.")
+        let after_res = c.get("/trails/1/")
+        assert djugular.testing.inertia(after_res)?.errors.encode() == "{}"
+
+        // Valid JSON post via inertia_client flashes success message and redirects.
+        let ok_post = c.post_json("/trails/new/", "{\"title\":\"Lantern\",\"screams\":2}")
+        assert ok_post.status == 302 && ok_post.header("Location") == .Some("/trails/1/")
+        let flash_page = djugular.testing.inertia(c.get("/trails/1/"))?
+        assert flash_page.flash.encode().contains("Filed Lantern!")
+        assert flash_page.text("counselor") == "scout"
+
+        // DELETE redirect converts 302 -> 303 on Inertia requests.
+        let del_res = djugular.whole_answer(
+            .Delete,
+            "/trails/1/",
+            "Host: camp.example\r\nX-Inertia: true\r\nCookie: csrftoken=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nX-XSRF-TOKEN: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n",
+            "",
+        )
+        assert del_res.status == 303
+
+        // Unauthenticated Inertia visit to login_required returns 409 X-Inertia-Location.
+        let anon = djugular.whole_answer(.Get, "/trails/secret/", "Host: localhost\r\nX-Inertia: true\r\n", "")
+        assert anon.status == 409
+        assert (anon.header("X-Inertia-Location") ?? "").starts_with("/accounts/login/")
+
+        // Logout automatically sets clearHistory: true on the next Inertia page.
+        let out_res = c.post_json("/trails/logout/", "{}")
+        assert out_res.status == 302
+        let after_logout = djugular.testing.inertia(c.get("/trails/1/"))?
+        assert after_logout.data.encode().contains("\"clearHistory\":true")
+    }
+}
+
+test "Vite Assets parses manifest.json, collects transitive CSS, emits /__vite/ dev tags with React refresh, and static.blood skips double-hashing" {
+    let manifest = "{\"frontend/app.tsx\":{\"file\":\"assets/app-1234abcd.js\",\"src\":\"frontend/app.tsx\",\"isEntry\":true,\"css\":[\"assets/app-9999eeee.css\"],\"imports\":[\"_shared.js\"]},\"_shared.js\":{\"file\":\"assets/shared-5555ffff.js\",\"css\":[\"assets/shared-7777aaaa.css\"]}}"
+    let chunks = djugular.vite.parse_manifest(manifest)?
+    assert chunks.len() == 2
+    let built = djugular.vite.manifest_built_paths(manifest)
+    assert built.contains("assets/app-1234abcd.js")
+    assert built.contains("assets/app-9999eeee.css")
+    assert built.contains("assets/shared-7777aaaa.css")
+
+    // Managed dev mode emits single-prefix /__vite/ tags + React Fast Refresh preamble.
+    provide { djugular.Host, djugular.Config(trail_settings(true)), djugular.vite.Assets(djugular.vite.Options { mode: .Managed, react: .Some(true) }) } {
+        let head = djugular.vite.Runtime.head_html("frontend/app.tsx", "abc123")?
+        assert head.contains("nonce=\"abc123\"")
+        assert head.contains("/__vite/@react-refresh")
+        assert head.contains("/__vite/@vite/client")
+        assert head.contains("/__vite/frontend/app.tsx")
+        assert djugular.vite.Runtime.dev_proxy_target() == .Some("http://127.0.0.1:5173")
+    }
+
+    // External dev mode emits external URL and disables proxy.
+    provide { djugular.Host, djugular.Config(trail_settings(true)), djugular.vite.Assets(djugular.vite.Options { mode: .External { url: "http://localhost:5173" }, react: .Some(false) }) } {
+        let head = djugular.vite.Runtime.head_html("frontend/app.tsx", "")?
+        assert !head.contains("@react-refresh")
+        assert head.contains("http://localhost:5173/@vite/client")
+        assert head.contains("http://localhost:5173/frontend/app.tsx")
+        assert djugular.vite.Runtime.dev_proxy_target() is .None
+    }
+
+    // Production manifest mode + static.blood skipping double-hashing on manifest outputs.
+    let tmp = "/tmp/djugular_vite_pass1_test"
+    provide { std.sys.Host } {
+        let _: Option<()> = try std.sys.Fs.remove_tree(tmp)
+        std.sys.Fs.make_dir_all("$tmp/static/build/assets")?
+        std.sys.write_text("$tmp/static/build/manifest.json", manifest)?
+        std.sys.write_text("$tmp/static/build/assets/app-1234abcd.js", "console.log('hi')")?
+        std.sys.write_text("$tmp/static/build/assets/app-9999eeee.css", "body{color:red}")?
+        std.sys.write_text("$tmp/static/build/assets/shared-5555ffff.js", "export const x=1")?
+        std.sys.write_text("$tmp/static/build/assets/shared-7777aaaa.css", "a{color:blue}")?
+        std.sys.write_text("$tmp/static/plain.css", "p{margin:0}")?
+
+        let st = djugular.Settings {
+            apps: []
+            urls: TrailSite.urls()
+            secret_key: "x"
+            debug: false
+            static_dirs: ["$tmp/static"]
+        }
+        provide { djugular.Host, djugular.Config(st), djugular.vite.Assets(djugular.vite.Options { root: tmp.clone(), out_dir: "static/build", mode: .BuildOnly }) } {
+            let head = djugular.vite.Runtime.head_html("frontend/app.tsx", "n1")?
+            assert head.contains("/static/build/assets/shared-7777aaaa.css")
+            assert head.contains("/static/build/assets/app-9999eeee.css")
+            assert head.contains("/static/build/assets/app-1234abcd.js")
+            assert head.contains("nonce=\"n1\"")
+            assert djugular.vite.Runtime.version() != "dev" && djugular.vite.Runtime.version() != "1.0"
+
+            // static.blood preserves Vite's already-hashed filename without double-hashing!
+            assert djugular.Configuration.static_file("build/assets/app-1234abcd.js")? == "/static/build/assets/app-1234abcd.js"
+            // Non-manifest plain.css still gets content-hashed as usual!
+            let plain_url = djugular.Configuration.static_file("plain.css")?
+            assert plain_url != "/static/plain.css" && plain_url.starts_with("/static/plain.")
+        }
+        let _: Option<()> = try std.sys.Fs.remove_tree(tmp)
+    }
+}
+
+test "Unified TypeScript emits export type pages, SharedProps, ts_type String, and Wayfinder routes with .form()" {
+    provide { djugular.Host, hemorm.Memory, djugular.Config(trail_settings()), templatelet.Memory([]) } {
+        let ts = djugular.api.typescript(
+            djugular.Configuration.api_contract(),
+            [intake.schema_of<TrailOut>()],
+            djugular.Configuration.api_sse(),
+            djugular.Configuration.api_sockets(),
+            djugular.Configuration.api_pages(),
+        )
+        assert ts.contains("export type FlashMessage =")
+        assert ts.contains("export type ShowTrail = {")
+        assert ts.contains("witnesses?: Array<{ name: string }>")
+        assert ts.contains("external_id?: string;")
+        assert ts.contains("export type SharedProps = SharedCamp & { errors: InertiaErrors };")
+        assert ts.contains("export const routes = {")
+        assert ts.contains("show: Object.assign((id: number): string => `/trails/$${encodeURIComponent(String(id))}/`")
+        assert ts.contains("create: Object.assign((): string => `/trails/new/`")
+        assert ts.contains("form: (): { action: string; method: \"post\" } => ({ action: `/trails/new/`, method: \"post\" })")
+    }
+}

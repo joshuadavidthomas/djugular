@@ -6,6 +6,7 @@ pub struct Incoming {
     pub path: str = "/"
     pub query: Vec<(str, str)> = []
     pub post: Vec<(str, str)> = []
+    pub raw_body: str = ""
     pub headers: Vec<(str, str)> = []
     /// Who's asking, when that's known already.
     signed_in: Option<djugular.auth.User> = .None
@@ -13,14 +14,51 @@ pub struct Incoming {
 
 pub fn read_request(req: http.Request) -> Incoming {
     let headers = header_lines(req)
-    let form = std.text.lower(named(headers, "Content-Type") ?? "").starts_with("application/x-www-form-urlencoded")
+    let ct = std.text.lower(named(headers, "Content-Type") ?? "")
+    let raw_body = std.text.from_utf8_lossy(req.body_bytes().to_vec())
+    let post: Vec<(str, str)> = if ct.starts_with("application/x-www-form-urlencoded") {
+        http.Form.parse(raw_body)
+    } else if ct.contains("json") {
+        json_post_pairs(raw_body)
+    } else {
+        []
+    }
     Incoming {
         method: req.method()
         path: decoded_path(req)
         query: http.Form.parse(std.text.from_utf8_lossy(req.query().to_vec()))
-        post: if form { http.Form.parse(std.text.from_utf8_lossy(req.body_bytes().to_vec())) } else { [] }
+        post
+        raw_body
         headers
     }
+}
+
+/// Flattens top-level JSON object fields into `(key, value)` pairs so `intake.Form` works on Inertia JSON posts.
+priv fn json_post_pairs(raw: str) -> Vec<(str, str)> {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(raw)
+    let .Some(.Object { keys, values }) = parsed else { return [] }
+    let out: Vec<(str, str)> = []
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        match values[i] {
+            .Str { value } => out.push((k, value.clone()))
+            .Number { value } => out.push((k, value.text.clone()))
+            .Bool { value } => out.push((k, if value { "true" } else { "false" }))
+            .Null => ()
+            .List { items } => {
+                for j in 0..items.len() {
+                    match items[j] {
+                        .Str { value } => out.push((k.clone(), value.clone()))
+                        .Number { value } => out.push((k.clone(), value.text.clone()))
+                        .Bool { value } => out.push((k.clone(), if value { "true" } else { "false" }))
+                        _ => ()
+                    }
+                }
+            }
+            .Object { .. } => out.push((k, values[i].encode()))
+        }
+    }
+    out
 }
 
 priv fn raw_path(req: http.Request) -> str { std.text.from_utf8_lossy(req.path().to_vec()) }
@@ -68,6 +106,8 @@ pub service Request {
     fn get_all(name: str) -> Vec<str>
     /// What a form sent.
     fn post() -> Vec<(str, str)>
+    /// The raw request body text (e.g. JSON submitted by Inertia).
+    fn raw_body() -> str
     fn header(name: str) -> Option<str>
     fn cookie(name: str) -> Option<str>
     /// All of it.
@@ -117,6 +157,7 @@ pub layer Request.Of(move r: Incoming): Request {
     fn get(name: str) -> Option<str> { last_of(r.query, name) }
     fn get_all(name: str) -> Vec<str> { [q.1.clone() for q in r.query if q.0 == name] }
     fn post() -> Vec<(str, str)> { r.post.clone() }
+    fn raw_body() -> str { r.raw_body.clone() }
     fn header(name: str) -> Option<str> { named(r.headers, name) }
     fn cookie(name: str) -> Option<str> { http.Cookie.get(named(r.headers, "Cookie") ?? "", name) }
     fn incoming() -> Incoming { with_user(r, visit_of(note)) }
@@ -133,6 +174,7 @@ pub layer Request.Empty: Request {
     fn get(_name: str) -> Option<str> { .None }
     fn get_all(_name: str) -> Vec<str> { [] }
     fn post() -> Vec<(str, str)> { [] }
+    fn raw_body() -> str { "" }
     fn header(_name: str) -> Option<str> { .None }
     fn cookie(_name: str) -> Option<str> { .None }
     fn incoming() -> Incoming { Incoming {} }

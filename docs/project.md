@@ -73,7 +73,6 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `workers` | `8` | How many requests can be answered [at the same moment](#answer-several-visitors-at-once) |
 | `https` | `false` | Set this once people reach your site over HTTPS. Cookies are then never sent without it, and [forms](middleware.md#csrf) have to come from the `https://` version |
 | `static_url`, `static_dirs`, `static_root` | `/static/`, `["static"]`, `staticfiles` | See [static files](#static-files) |
-| `vite_server`, `vite_build` | `http://localhost:5173`, `static/build` | See [Vite](#build-scripts-and-styles-with-vite) |
 | `login_url`, `login_redirect_url` | `/accounts/login/`, `/` | Where people are sent to log in, and where they go afterwards. See [login pages](auth.md#login-pages) |
 | `session_cookie_age` | `1209600` | Two weeks, in seconds |
 | `x_frame_options`, `ssl_redirect`, `hsts_seconds` | `DENY`, `false`, `0` | See [security headers](middleware.md#security-headers) |
@@ -96,6 +95,7 @@ What Django puts in settings as a class name, you provide:
 | `CACHES` | `djugular.cache.Memory`, `.Database`, `.Redis(..)` |
 | `TASKS` | `djugular.drip.Database`, `.Immediate` |
 | `STORAGES` | `djugular.files.Dir(..)`, `.S3(..)`, `.Memory` |
+| `DJANGO_VITE` | [`djugular.vite.Assets(..)`, `djugular.vite.Fake`](project.md#build-scripts-and-styles-with-vite) |
 
 If a view needs one and `main` doesn't provide it, the program doesn't compile.
 
@@ -125,12 +125,13 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 | `createsuperuser`, `changepassword` | See [users](auth.md) |
 | `check`, `check --deploy` | Looks for mistakes, and for settings that aren't safe in public |
 | `collectstatic` | Export hashed and compressed static files to `static_root` for nginx, Caddy or a bucket. See [static files](#static-files) |
+| `build` | Regenerate TypeScript types, run `vite build` (and `--ssr` if enabled), and export static files |
 | `backups`, `restore` | See [backups](bloodbank.md) |
 | `dumpdata`, `loaddata`, `flush` | Save rows as JSON, load them, or delete them all |
 | `runworker` | Runs [background tasks](drip.md), and queues the ones on a schedule |
 | `flag` | Turns [a feature flag](flags.md) on or off |
 | `clearsessions` | Removes old sessions |
-| `typescript` | Writes [API clients](api.md#typescript-client) and [types for Inertia's pages](inertia.md#typescript) |
+| `typescript` | Writes `frontend/djugular.ts` with [API clients](api.md#typescript-client), [Inertia page types](inertia.md#typescript), and typed route helpers (`--check` fails if stale) |
 | `makemessages`, `compilemessages` | See [translation](i18n.md) |
 | `sendtestemail` | Checks that [mail](email.md) works |
 
@@ -189,26 +190,26 @@ If you want nginx, Caddy, or a bucket (S3, R2) to serve your static files direct
 
 ## Build scripts and styles with Vite
 
-Plain files in `static/` need no building. For TypeScript, React or Tailwind, use [Vite](https://vite.dev), and load what it builds with functions named after django-vite's tags:
+Plain files in `static/` need no building. For TypeScript, React, Vue, Svelte or Tailwind, add `djugular.vite.Assets` in `main` and load your entry with `vite_head`:
 
 ```html
-{{ vite_react_refresh() }}
-{{ vite_asset("frontend/app.tsx") }}
+{{ vite_head("frontend/app.tsx") }}
 ```
 
 | Function | What it writes |
 |---|---|
-| `vite_asset("frontend/app.tsx")` | The script, and the styles it imports |
-| `vite_asset_url("frontend/lake.jpg")` | Only the address, for a file one of your scripts imports |
-| `vite_react_refresh()` | What React needs to update as you save. Leave it out if you don't use React |
+| `vite_head("frontend/app.tsx")` | In dev: React refresh preamble (when React is installed), HMR client, and the entry script. In prod: hashed `<script type="module">` and `<link rel="stylesheet">` tags from `manifest.json` |
+| `vite_asset("frontend/app.tsx")` | The entry script and its imported stylesheets |
+| `vite_asset_url("frontend/lake.jpg")` | Only the URL for an imported asset |
+| `vite_react_refresh()` | React Fast Refresh preamble alone (included automatically by `vite_head`) |
 
-With `debug` on, they point at `vite_server`, Vite's own server, which you start with `npx vite`. Otherwise they point at what `npx vite build` put in `vite_build`, and djugular reads the names from Vite's `manifest.json` when it starts. There's no `vite_hmr_client`, because `vite_asset` includes it.
+By default (`mode: .Managed`), `runserver` in `debug` mode writes `.djugular/vite.json`, spawns Vite (`bunx`, `pnpm`, or `npx`), and reverse-proxies everything under `/__vite/*` (HTTP modules and HMR WebSocket) on the same origin as your site (`http://localhost:8000`) so there's only one terminal and one port. To run Vite yourself in another terminal or container, pass `mode: .External { url: "http://localhost:5173" }`.
 
-Build before starting the site (or before `collectstatic`, if you export static files). Vite has already put a hash in each name, so djugular leaves those names alone once Vite support is built.
+For production, run `blood run -- build` (or `npx vite build` followed by `collectstatic`). Vite's `manifest.json` outputs are already content-hashed, so djugular serves them directly without double-hashing. In tests, provide `djugular.vite.Fake` so Blood tests never require Node or a built manifest.
 
-If you have [a policy](middleware.md#content-security-policy) with `'nonce'`, these use it.
+If you have [a policy](middleware.md#content-security-policy) with `'nonce'`, all Vite tags include it automatically.
 
-[Inertia](inertia.md#set-it-up) has a `vite.config.ts` to start from. It works without Inertia too, if you take out the plugin.
+[Inertia](inertia.md#set-it-up) has a `vite.config.ts` to start from. It works without Inertia too, if you take out the Inertia plugin.
 
 ## Answer several visitors at once
 

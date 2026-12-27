@@ -1,0 +1,263 @@
+namespace djugular.inertia
+
+// `@derive(djugular.inertia.Page)` — generates `{T}.Props`, `{T}.props()`, `{T}.page()`, and `impl Page for {T}`.
+// Refuses `hemorm.Model` fields (`ForeignKey`/`ManyToMany`) and validates all Inertia prop attribute combinations at compile time.
+
+@budget(max_steps: 4000000)
+pub fn derive_page(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { page_plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+priv fn method(name: str, return_type: std.meta.Ty, body: std.meta.Expr) -> std.meta.Item {
+    std.meta.Item.Fn { name: name.clone(), params: [], return_type, needs: [], overflow: .Default, body }
+}
+
+priv fn path_of(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    if s.types[ty.id] is .Named { def, .. } {
+        let info = std.meta.def_info(s, def)
+        return if info.generic_path != "" { info.generic_path.clone() } else { info.path.clone() }
+    }
+    ""
+}
+
+priv fn arguments(s: std.meta.Schema, ty: std.meta.Ty) -> Vec<std.meta.Ty> {
+    match s.types[ty.id] {
+        .Named { def, args } => if args.len() > 0 { args.clone() } else { std.meta.def_info(s, def).type_args.clone() }
+        _ => []
+    }
+}
+
+priv fn inside(s: std.meta.Schema, ty: std.meta.Ty) -> std.meta.Ty {
+    let args = arguments(s, ty)
+    if args.len() == 1 { args[0] } else { ty }
+}
+
+/// Checks for `ts_type: .String` on nested `intake.Schema` fields so 64-bit IDs emit `string` in TypeScript.
+priv fn field_wants_ts_string(args: [std.meta.AttrArg]) -> bool {
+    for arg in args {
+        if arg.key == "ts_type" {
+            if arg.value is .Variant { name } && name == "String" { return true }
+        }
+    }
+    false
+}
+
+/// Emits a TypeScript type expression for any serializable Blood type (refusing `hemorm` relation/model types).
+priv fn ts_of(s: std.meta.Schema, ty: std.meta.Ty, params: Vec<std.meta.Ty>, field: str, force_string: bool = false) -> str fails { std.meta.Refused } {
+    if force_string {
+        let path = path_of(s, ty)
+        if path == "std.Option" { return "string | null" }
+        return "string"
+    }
+    match s.types[ty.id] {
+        .Str => "string"
+        .Bool => "boolean"
+        .Scalar { .. } => "number"
+        .Param { index } if index.to_u64() < params.len() => ts_of(s, params[index.to_u64()], [], field)?
+        .Named { def, .. } => {
+            let path = path_of(s, ty)
+            if path == "hemorm.ForeignKey" || path == "hemorm.ManyToMany" || path == "hemorm.Key" {
+                fail std.meta.Refused { field: field.clone(), reason: "a page can't send a hemorm model or relation (`$path`): map it to an output struct first" }
+            }
+            if path == "std.Option" { return "${ts_of(s, inside(s, ty), params, field)?} | null" }
+            if path == "std.Vec" { return "Array<${ts_of(s, inside(s, ty), params, field)?}>" }
+            if path == "std.time.Timestamp" { return "string" }
+            let info = std.meta.def_info(s, def)
+            match info.shape {
+                .Struct { fields, .. } => {
+                    let parts: Vec<str> = []
+                    let inner = arguments(s, ty)
+                    for f in fields {
+                        let f_str = field_wants_ts_string(f.attrs)
+                        parts.push("${f.name}: ${ts_of(s, f.ty, inner, f.name, f_str)?}")
+                    }
+                    "{ ${std.text.join(parts, "; ")} }"
+                }
+                .Enum { variants, .. } => {
+                    let tag = enum_tag_attr(std.meta.def_attrs(s, def))
+                    let parts: Vec<str> = []
+                    for v in variants {
+                        if !tag.is_empty() {
+                            let fs: Vec<str> = ["$tag: '${v.name}'"]
+                            for vf in v.fields {
+                                fs.push("${vf.name}: ${ts_of(s, vf.ty, [], vf.name)?}")
+                            }
+                            parts.push("{ ${std.text.join(fs, "; ")} }")
+                        } else if v.fields.is_empty() {
+                            parts.push("'${v.name}'")
+                        } else {
+                            let fs: Vec<str> = []
+                            for vf in v.fields {
+                                fs.push("${vf.name}: ${ts_of(s, vf.ty, [], vf.name)?}")
+                            }
+                            parts.push("{ ${v.name}: { ${std.text.join(fs, "; ")} } }")
+                        }
+                    }
+                    std.text.join(parts, " | ")
+                }
+                _ => fail std.meta.Refused { field: field.clone(), reason: "a page can't send a `$path`" }
+            }
+        }
+        _ => fail std.meta.Refused { field: field.clone(), reason: "a page can't send this" }
+    }
+}
+
+priv fn enum_tag_attr(args: [std.meta.AttrArg]) -> str {
+    for arg in args {
+        if arg.key == "tag" {
+            if arg.value is .Str { value } { return value.clone() }
+        }
+    }
+    ""
+}
+
+priv struct CheckedField {
+    when: str
+    group: str
+    rescue: bool
+    merge: bool
+    prepend: bool
+    deep_merge: bool
+    at: str
+    match_on: str
+    once: bool
+    once_key: str
+    expires_in: i64
+    is_scroll: bool
+}
+
+/// Validates all Inertia prop attribute combinations at compile time.
+priv fn check_options(s: std.meta.Schema, f: std.meta.Field, is_prop: bool) -> CheckedField fails { std.meta.Refused } {
+    let a = f.attrs
+    let optional = std.meta.attr_bool(a, "optional")?
+    let defer_ = std.meta.attr_bool(a, "defer")?
+    let always = std.meta.attr_bool(a, "always")?
+    let once = std.meta.attr_bool(a, "once")?
+    let merge = std.meta.attr_bool(a, "merge")?
+    let prepend = std.meta.attr_bool(a, "prepend")?
+    let deep = std.meta.attr_bool(a, "deep_merge")?
+    let rescue = std.meta.attr_bool(a, "rescue")?
+    let group = std.meta.attr_str(a, "group", "")?
+    let at = std.meta.attr_str(a, "at", "")?
+    let match_on = std.meta.attr_str(a, "match_on", "")?
+    let key = std.meta.attr_str(a, "key", "")?
+    let expires_in = std.meta.attr_int(a, "expires_in", 0)?
+    let ty = if is_prop { inside(s, f.ty) } else { f.ty }
+    let scrolls = path_of(s, ty) == "djugular.inertia.Scroll"
+    let wrong = if (optional && defer_) || (optional && always) || (defer_ && always) { "use only one of `optional`, `defer` and `always`" }
+        else if !is_prop && (optional || defer_ || once) { "`optional`, `defer` and `once` need a `djugular.inertia.Prop<..>`" }
+        else if !defer_ && std.meta.has_attr(a, "group")? { "`group` needs `defer: true`" }
+        else if !defer_ && rescue { "`rescue` needs `defer: true`" }
+        else if merge && prepend { "use only one of `merge` and `prepend`" }
+        else if deep && (merge || prepend) { "`deep_merge` can't be used with `merge` or `prepend`" }
+        else if scrolls && (prepend || deep) { "a `Scroll` can't be used with `prepend` or `deep_merge`" }
+        else if std.meta.has_attr(a, "at")? && !merge && !prepend { "`at` needs `merge: true` or `prepend: true`" }
+        else if std.meta.has_attr(a, "match_on")? && !merge && !prepend && !deep && !scrolls { "`match_on` needs `merge`, `prepend`, `deep_merge` or a `Scroll`" }
+        else if !once && (std.meta.has_attr(a, "key")? || std.meta.has_attr(a, "expires_in")?) { "`key` and `expires_in` need `once: true`" }
+        else { "" }
+    if wrong != "" { fail std.meta.Refused { field: f.name.clone(), reason: wrong } }
+    let when = if optional { "optional" } else if defer_ { "defer" } else if always { "always" } else { "" }
+    let once_key = if once { if key.is_empty() { f.name.clone() } else { key } } else { "" }
+    CheckedField { when, group, rescue, merge, prepend, deep_merge: deep, at, match_on, once, once_key, expires_in, is_scroll: scrolls }
+}
+
+priv fn page_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields: Vec<std.meta.Field> = match info.shape {
+        .Struct { fields, .. } => fields
+        _ => fail std.meta.Refused { field: "", reason: "derive djugular.inertia.Page on a struct" }
+    }
+    let on_page = std.meta.def_attrs(s, s.target)
+    let component = std.meta.attr_str(on_page, "component", "")?
+    let is_shared = std.meta.attr_bool(on_page, "shared")?
+    if component == "" && !is_shared {
+        fail std.meta.Refused { field: "", reason: "a page needs `@djugular.inertia.Page(component: \"..\")`" }
+    }
+    let has_enc = std.meta.has_attr(on_page, "encrypt_history")?
+    let enc_val = std.meta.attr_bool(on_page, "encrypt_history")?
+
+    let loader_def = std.meta.declared_use(s, "djugular.inertia.Loader")?
+    let loader_fn = std.meta.declared_use(s, "djugular.inertia.loader")?
+    let now_fn = std.meta.declared_use(s, "djugular.inertia.now")?
+    let later_fn = std.meta.declared_use(s, "djugular.inertia.later")?
+    let info_def = std.meta.declared_use(s, "djugular.inertia.PageInfo")?
+    let meta_def = std.meta.declared_use(s, "djugular.inertia.PropMeta")?
+    let opt_def = std.meta.declared_use(s, "std.Option")?
+
+    let b = std.meta.builder(s)
+    let me = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+    let handles = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 0 })
+    let handles_def = std.meta.emitted_def(0)
+    let info_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: info_def, args: [] })
+    let page = std.meta.param(mut b, 0)
+
+    let loaders: Vec<std.meta.StructField> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    let sent: Vec<std.meta.Expr> = []
+    let types: Vec<str> = []
+
+    for f in fields {
+        let name = f.name
+        let is_prop = path_of(s, f.ty) == "djugular.inertia.Prop"
+        let cf = check_options(s, f, is_prop)?
+        let exp_lit = std.meta.push_expr(mut b, .Int { value: cf.expires_in })
+        let meta_expr: std.meta.Expr = quote {
+            $(meta_def) {
+                when: $(cf.when)
+                group: $(cf.group)
+                merge: $(cf.merge)
+                prepend: $(cf.prepend)
+                deep_merge: $(cf.deep_merge)
+                at: $(cf.at)
+                match_on: $(cf.match_on)
+                once: $(cf.once)
+                once_key: $(cf.once_key)
+                expires_in: $exp_lit
+                is_scroll: $(cf.is_scroll)
+            }
+        }
+        if is_prop {
+            let inner = inside(s, f.ty)
+            loaders.push(std.meta.StructField { name: name.clone(), ty: std.meta.push_ty(mut b, std.meta.TyNode.Named { def: loader_def, args: [inner] }) })
+            inits.push(std.meta.FieldInit {
+                name: name.clone()
+                value: quote { $(loader_fn)::<$(inner)>($component, $name, $(cf.when), $(cf.rescue), $(cf.once_key)) }
+            })
+            sent.push(quote { $(later_fn)::<$(inner)>($name, $page.$(f.name), $meta_expr) })
+            let mark = if cf.when == "optional" || cf.when == "defer" { "?" } else { "" }
+            types.push("  $name$mark: ${ts_of(s, inner, [], name)?}")
+        } else {
+            sent.push(quote { $(now_fn)::<$(f.ty)>($name, $page.$(f.name), $meta_expr) })
+            types.push("  $name: ${ts_of(s, f.ty, [], name)?}")
+        }
+    }
+
+    let target = info.name
+    let ts_block = if types.is_empty() {
+        "export type $target = Record<string, never>\n"
+    } else {
+        "export type $target = {\n${std.text.join(types, "\n")}\n}\n"
+    }
+
+    let enc_body: std.meta.Expr = if has_enc {
+        quote { $(opt_def).Some($enc_val) }
+    } else {
+        std.meta.enum_unit(mut b, opt_def, "None")
+    }
+
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Struct { name: "$target.Props", fields: loaders }
+        method("$target.props", handles, quote { $handles_def { ..$inits } })
+        method("$target.page", info_ty, quote { $(info_def) { component: $component, shared: $is_shared, type_name: $target, typescript: $ts_block } })
+        std.meta.Item.Impl {
+            trait_def: s.trait_def
+            self_type: me
+            fns: [
+                std.meta.ImplFn { name: "component", overflow: .Default, body: quote { $component } }
+                std.meta.ImplFn { name: "encrypt_history", overflow: .Default, body: enc_body }
+                std.meta.ImplFn { name: "sent", overflow: .Default, body: quote { [..$sent] } }
+            ]
+        }
+    ]
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}

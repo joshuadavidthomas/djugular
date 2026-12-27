@@ -77,7 +77,12 @@ priv fn with_csrf_cookie(move r: http.Response) -> http.Response needs { Request
     let secret = Request.csrf("")
     if secret.is_empty() { return r }
     let secure = if by_https(Request.header("X-Forwarded-Proto")) { "; Secure" } else { "" }
-    varying(r, "Cookie").with_added_header("Set-Cookie", "$COOKIE=$secret; Max-Age=$COOKIE_AGE; Path=/; SameSite=Lax$secure")
+    let is_inertia = r.header("X-Inertia").is_some() || (r.header("Vary") ?? "").contains("X-Inertia")
+    let out = varying(r, "Cookie").with_added_header("Set-Cookie", "$COOKIE=$secret; Max-Age=$COOKIE_AGE; Path=/; SameSite=Lax$secure")
+    if is_inertia {
+        out = out.with_added_header("Set-Cookie", "XSRF-TOKEN=$secret; Max-Age=$COOKIE_AGE; Path=/; SameSite=Lax$secure")
+    }
+    out
 }
 
 /// Whether the browser used HTTPS: always, by the settings, or by what a server in front says in `X-Forwarded-Proto`.
@@ -102,6 +107,14 @@ priv fn csrf_problem(r: Incoming) -> Option<str> needs { Configuration } {
     let .Some(secret) = secret_in(last_cookie(r.headers)) else { return .Some("There's no CSRF cookie. The page with the form needs `{{ csrf_input }}`, and the browser has to accept cookies.") }
     let token = last_of(r.post, FIELD) ?? ""
     if token.is_empty() { token = named(r.headers, "X-CSRFToken") ?? "" }
+    if token.is_empty() {
+        let xsrf = named(r.headers, "X-XSRF-TOKEN") ?? ""
+        if !xsrf.is_empty() {
+            let decoded = ""
+            std.enc.push_percent_decode_lossy(mut decoded, xsrf)
+            token = decoded
+        }
+    }
     if token.is_empty() { return .Some("The CSRF token is missing. Put `{{ csrf_input }}` in the form, or send `{{ csrf_token }}` in an `X-CSRFToken` header.") }
     if !std.crypto.ct_eq(unmasked(token) ?? "", secret) { return .Some("The CSRF token is wrong. The page may have been open since before you logged in, or in another browser. Load it again.") }
     .None

@@ -1,9 +1,9 @@
 # React, Vue and Svelte pages
 
 > [!WARNING]
-> Inertia support isn't built yet. This page describes the plan.
+> Inertia and Vite support is being built in two passes. This page describes the full design.
 
-[Inertia](https://laravel.com/inertia/docs) lets a view answer with a React, Vue or Svelte component instead of a template. You keep djugular's URLs, views, forms and logins. You don't write an API, or a second set of routes in JavaScript.
+[Inertia](https://laravel.com/inertia/docs) lets a view answer with a React, Vue or Svelte component instead of a template. You keep djugular's URLs, views, schemas, forms and logins. You don't write an API, or a second set of routes in JavaScript.
 
 At Camp Redwater the office wanted something that moves. Counselors keep turning up without that quality.
 
@@ -11,12 +11,12 @@ You can use it for some pages and [templates](templatelet.md) for the rest. The 
 
 ## Write a page
 
-The props are a struct, and `component` is the file that shows them:
+The props are a struct, and `component` is the file that shows them. Prop structs derive [`intake.Schema`](api.md#formats) (or `std.Json`):
 
 ```blood
 /// What a page may know about an incident.
-@derive(std.Json)
-pub struct IncidentOut { id: i64, title: str, report: str }
+@derive(intake.Schema)
+pub struct IncidentOut { pub id: i64, pub title: str, pub report: str }
 
 fn shown(incident: Incident) -> IncidentOut {
     IncidentOut { id: incident.id, title: incident.title.clone(), report: incident.report.clone() }
@@ -24,7 +24,7 @@ fn shown(incident: Incident) -> IncidentOut {
 
 @derive(djugular.inertia.Page)
 @djugular.inertia.Page(component: "Incidents/Show")
-pub struct ShowIncident { incident: IncidentOut }
+pub struct ShowIncident { pub incident: IncidentOut }
 
 @derive(djugular.Views)
 pub service IncidentPages {
@@ -40,18 +40,18 @@ pub layer IncidentPageViews: IncidentPages needs { djugular.Web, djugular.Inerti
 }
 ```
 
-The component is in `frontend/pages/Incidents/Show.tsx`:
+The component is in `frontend/pages/Incidents/Show.tsx`, importing generated page types and typed route helpers from `frontend/djugular.ts`:
 
 ```tsx
 import { Link } from '@inertiajs/react'
-import type { ShowIncident } from '../../djugular'
+import { routes, type ShowIncident } from '../../djugular'
 
 export default function Show({ incident }: ShowIncident) {
   return (
     <article>
       <h1>{incident.title}</h1>
       <p>{incident.report}</p>
-      <Link href="/">Back to the noticeboard</Link>
+      <Link href={routes.campIndex()}>Back to the noticeboard</Link>
     </article>
   )
 }
@@ -60,37 +60,33 @@ export default function Show({ incident }: ShowIncident) {
 The first visit gets HTML. After that, a `<Link>` fetches only the next page's props, and Inertia swaps the component.
 
 > [!CAUTION]
-> Everything in the struct reaches the browser, whether or not the component shows it. That's why a page can't send a model: write a struct with the fields people may see. When you add `killer` to `Incident`, nobody finds out from here.
+> Everything in the struct reaches the browser, whether or not the component shows it. That's why a page can't send a `hemorm.Model`: write an `intake.Schema` struct with the fields people may see. When you add `killer` to `Incident`, nobody finds out from here.
 
 ## Set it up
 
-You need [Node](https://nodejs.org) to build the components. These steps use React. For Vue or Svelte, change the packages.
+You need [Node](https://nodejs.org) (or [Bun](https://bun.sh)) to build the components. These steps use React. For Vue or Svelte, change the packages.
 
 ```sh
 npm install react react-dom @inertiajs/react
 npm install --save-dev vite @vitejs/plugin-react @inertiajs/vite typescript @types/react @types/react-dom
 ```
 
-`vite.config.ts` says where things go:
+`vite.config.ts` stays minimal with djugular's Vite helper (scaffolded automatically to `frontend/djugular-vite.mjs` when `runserver` or `build` starts):
 
 ```ts
 import inertia from '@inertiajs/vite'
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
+import { djugular } from './frontend/djugular-vite.mjs'
 
-export default defineConfig(({ command, isSsrBuild }) => ({
-  plugins: [react(), inertia({ ssr: { entry: 'frontend/app.tsx', host: '127.0.0.1' } })],
-  base: command === 'build' ? '/static/build/' : '/',
-  build: {
-    manifest: 'manifest.json',
-    outDir: isSsrBuild ? 'ssr' : 'static/build',
-    rollupOptions: { input: 'frontend/app.tsx' },
-  },
-  ssr: isSsrBuild ? { noExternal: true } : undefined,
-}))
+export default defineConfig({
+  plugins: [djugular(), react(), inertia()],
+})
 ```
 
-`frontend/app.tsx` starts it. It finds the components in `frontend/pages/` by itself:
+The `djugular()` plugin reads `.djugular/vite.json` (written automatically by `runserver` and `build`) so paths, `base`, `manifest.json`, port, and SSR output are defined once in Blood—never duplicated in `vite.config.ts`. In managed dev mode it sets `base: '/__vite/'` so every Vite module, virtual module (`/@id/`, `/@fs/`), `public/` file, and HMR WebSocket flows through djugular on one origin.
+
+`frontend/app.tsx` starts Inertia. It finds the components in `frontend/pages/` by itself:
 
 ```tsx
 import { createInertiaApp } from '@inertiajs/react'
@@ -98,15 +94,14 @@ import { createInertiaApp } from '@inertiajs/react'
 createInertiaApp()
 ```
 
-`templates/app.html` is the layout, the page around every page:
+`templates/app.html` is the layout around every page. `vite_head` emits React Fast Refresh (when React is installed) and the HMR client in dev, or the hashed script and stylesheets from `manifest.json` in production (with your CSP nonce if set):
 
 ```html
 <!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8">
-    {{ vite_react_refresh() }}
-    {{ vite_asset("frontend/app.tsx") }}
+    {{ vite_head("frontend/app.tsx") }}
     {{ inertia_head() }}
   </head>
   <body>
@@ -115,7 +110,7 @@ createInertiaApp()
 </html>
 ```
 
-Then name the layout in `main`, and tell your app which pages it has:
+Wire `djugular.vite.Assets` and `djugular.inertia.Config` in `main`, and list your app's pages:
 
 ```blood
 pub fn app() -> djugular.App {
@@ -133,7 +128,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
-        djugular.inertia.Config(layout: "app.html")
+        djugular.vite.Assets(djugular.vite.Options { entry: "frontend/app.tsx" })
+        djugular.inertia.Config(layout: "app.html", error_component: .Some("Error"))
         visitors.Server
     } {
         djugular.manage()?
@@ -141,7 +137,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-`Urls` and `visitors` need it as well:
+`Urls` and `visitors` need `djugular.Inertia` as well:
 
 ```blood
 layer InertiaUrls: Site needs { djugular.Web, djugular.Inertia } {
@@ -156,16 +152,24 @@ fn inertia_visitors(mut req: http.Request) -> http.Response needs { djugular.Web
 
 If you forget either, the program doesn't compile.
 
-`blood run -- check` looks for each page's component, and tells you if the file isn't there.
-
-`djugular.inertia.Config` holds all of Inertia's settings:
+`djugular.inertia.Config` holds Inertia's settings:
 
 | Setting | Default | |
 |---|---|---|
 | `layout` | | The template around every page |
-| `version` | From Vite's build | When it changes, browsers with the old scripts reload the page on their next visit |
+| `version` | From Vite's manifest | When it changes, browsers with old scripts hard-reload (`409 X-Inertia-Location`) on their next visit |
 | `encrypt_history` | `false` | See [the back button](#clear-the-back-button) |
-| `ssr` | Off | See [drawing the first page on the server](#draw-the-first-page-on-the-server) |
+| `error_component` | `.None` | Optional Inertia page component (e.g. `.Some("Error")`) rendered for 4xx/5xx responses when `debug` is off |
+
+`djugular.vite.Options` holds Vite and SSR integration settings (see [Vite](project.md#build-scripts-and-styles-with-vite)):
+
+| Option | Default | |
+|---|---|---|
+| `mode` | `.Managed` | `.Managed` spawns Vite from `runserver` in debug and reverse-proxies `/__vite/*` (HTTP + HMR WebSocket) on the same origin; `.External { url }` points at a separately-run Vite server; `.BuildOnly` reads `manifest.json` only |
+| `root` | `"."` | Frontend project root (where `package.json` and `vite.config.ts` live) |
+| `entry` | `"frontend/app.tsx"` | Client entrypoint |
+| `out_dir` | `"static/build"` | Production build output directory |
+| `ssr` | `.Off` | `.Off`, `.Managed { entry: "frontend/ssr.tsx" }` (dev uses Vite's `/__inertia_ssr`; prod supervises the built SSR bundle), or `.External { url: "http://127.0.0.1:13714" }` |
 
 ### Use another layout
 
@@ -181,47 +185,64 @@ If your scripts look for an element that isn't called `app`, name it with `{{ in
 
 ## Run it
 
-While you work, run Vite next to djugular:
+In development, one command runs everything:
 
 ```sh
 blood run -- runserver
-npx vite
 ```
 
-With `debug` on, `vite_asset` loads your scripts from Vite, so a change shows up as soon as you save. For your real site, run `npx vite build` before starting the site (or before [`collectstatic`](project.md#static-files) if you export static files). See [Vite](project.md#build-scripts-and-styles-with-vite) for the rest.
+With `debug` on and `mode: .Managed`, `runserver` updates `frontend/djugular.ts` and `.djugular/vite.json`, spawns Vite (auto-detecting `bunx`, `pnpm`, or `npx`), proxies `/__vite/*` (including HMR WebSockets) on `http://localhost:8000`, and shuts Vite down cleanly on Control-C. If you prefer running Vite in its own terminal or container, switch to `mode: .External { url: "http://localhost:5173" }`.
+
+For production, one command builds TypeScript types, Vite assets (and SSR bundle when enabled), and static files without double-hashing Vite's hashed outputs:
+
+```sh
+blood run -- build
+```
 
 ## TypeScript
 
 ```sh
 blood run -- typescript
+blood run -- typescript --check
 ```
 
-This writes `frontend/djugular.d.ts`, with a type for each page:
+`typescript` writes one unified `frontend/djugular.ts` containing:
+
+- **Inertia page prop types** as `export type` aliases (satisfying `@inertiajs/react`'s `PageProps` constraint, with `?` on `defer` and `optional` props), plus `SharedProps` and `FlashMessage`.
+- **Typed route helpers (`routes`)** built from `Site.urls()`, so `<Link href={routes.campDetail(incident.id)}>` and `<Form {...routes.campCreate.form()}>` are type-checked end to end.
+- **API schemas & typed client** (`createApiClient`, SSE subscriptions, WebSocket clients) from [APIs](api.md#typescript-client).
 
 ```ts
 export type ShowIncident = {
-  incident: { id: number; title: string; report: string }
-}
+  incident: IncidentOut;
+};
+
+export const routes = {
+  campDetail: Object.assign(
+    (id: number) => `/incidents/${encodeURIComponent(String(id))}/`,
+    { url: (id: number) => `/incidents/${encodeURIComponent(String(id))}/`, method: "get" as const }
+  ),
+};
 ```
 
-Rename a field in Blood, and TypeScript points at every component that used the old name. With `debug` on, `runserver` writes the file each time it starts.
+Rename a field or URL parameter in Blood and TypeScript flags every component that used the old name. Use `blood run -- typescript --check` in CI to fail if the generated file is stale.
 
-JavaScript can't hold a whole number above 9,007,199,254,740,991 exactly. If you have some, send them as text.
+JavaScript can't hold a whole number above 9,007,199,254,740,991 (`2^53 - 1`) without precision loss. Annotate large 64-bit IDs with `@intake.Schema(ts_type: .String)` to emit and serialize them as strings.
 
 ## Send some of it later
 
-Give a slow prop the type `Prop`, and work it out in a block. The block runs only if the prop is being sent:
+Give a slow prop the type `Prop`, and work it out in a block. The block runs only if the prop is being sent. Field options use `@djugular.inertia.Page(...)`:
 
 ```blood
-@derive(std.Json)
-pub struct WitnessOut { id: i64, name: str, statement: str }
+@derive(intake.Schema)
+pub struct WitnessOut { pub id: i64, pub name: str, pub statement: str }
 
 @derive(djugular.inertia.Page)
 @djugular.inertia.Page(component: "Incidents/File")
 pub struct IncidentFile {
-    incident: IncidentOut
-    @djugular.inertia.Page(defer: true)
-    witnesses: djugular.inertia.Prop<Vec<WitnessOut>>
+    pub incident: IncidentOut
+    @djugular.inertia.Page(defer: true, rescue: true)
+    pub witnesses: djugular.inertia.Prop<Vec<WitnessOut>>
 }
 
 fn file(incident: Incident) -> http.Response needs { djugular.Web, djugular.Inertia } fails { djugular.Error, hemorm.Error } {
@@ -253,7 +274,7 @@ These say when a prop is sent. Use one at most:
 | Option | When |
 |---|---|
 | None | With the page. When the browser asks for other props, it's left out |
-| `defer: true` | Right after the page shows. Props with the same `group: "slow"` are asked for together. With `rescue: true`, an error in the block is logged, and the rest of the page still works |
+| `defer: true` | Right after the page shows. Props with the same `group: "slow"` are asked for together. With `rescue: true`, an error in the block is reported and the rest of the page still works |
 | `optional: true` | Only when the component asks, such as with `<WhenVisible>` |
 | `always: true` | Every time, even when the browser asked for other props |
 
@@ -278,7 +299,7 @@ To send a `once` prop again because it changed, use `props.plans.load(|| { .. },
 ```blood
 @derive(djugular.inertia.Page)
 @djugular.inertia.Page(component: "Incidents/Index")
-pub struct IncidentList { incidents: djugular.inertia.Scroll<IncidentOut> }
+pub struct IncidentList { pub incidents: djugular.inertia.Scroll<IncidentOut> }
 
 fn list() -> http.Response needs { djugular.Web, djugular.Inertia } fails { djugular.Error, hemorm.Error } {
     let page = djugular.paginate(Incident.objects().order_by { i => [i.id.desc()] }, 20)?
@@ -290,9 +311,26 @@ The rows are in `incidents.data`. To have the first ones come after the page sho
 
 ## Forms
 
-[Forms](intake.md) work as they do with templates, except when something's wrong. Then keep the errors with `djugular.inertia.set_errors(form)?`, and redirect to the page the form is on:
+Define the input with [`@derive(intake.Schema)`](api.md#check-what-comes-in) and call `djugular.inertia.validate<T>()?` (or `djugular.inertia.validate_to<T>(fallback)?`):
 
 ```blood
+@derive(intake.Schema)
+@intake.Schema(check: true)
+pub struct IncidentIn {
+    @intake.Schema(min_length: 1, max_length: 200) title: str
+    report: str = ""
+    @intake.Schema(min: 0) screams: i64 = 0
+    witnesses: Vec<str> = []
+}
+
+impl intake.Check for IncidentIn {
+    fn check(data: Self, mut errors: intake.Errors) {
+        if data.screams >= 5 && data.witnesses.is_empty() {
+            errors.add("witnesses", "Five or more screams need at least one witness.")
+        }
+    }
+}
+
 @derive(djugular.inertia.Page)
 @djugular.inertia.Page(component: "Incidents/New")
 pub struct NewIncident {}
@@ -303,22 +341,24 @@ fn new() -> http.Response needs { djugular.Web, djugular.Inertia } fails { djugu
 
 fn create() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
     let user = djugular.auth.login_required()?
-    let form = IncidentForm.bind(djugular.Request.post()).model(Incident.model())
-    match form.clean() {
-        .Some(data) => {
-            let incident = Incident.create(.{ title: data.title, report: data.report, reporter: user.key() })?
-            djugular.messages.success("Filed. Go back to your cabin.")?
-            djugular.redirect("/incidents/${incident.id}/")
+    let data = djugular.inertia.validate_to<IncidentIn>("/incidents/new/")?
+    djugular.inertia.check_to("/incidents/new/", |mut errors| {
+        let taken = Incident.objects().filter { i => i.title.iexact(data.title) }.exists()?
+        if taken {
+            errors.add("title", "That incident has already been filed.")
         }
-        .None => {
-            djugular.inertia.set_errors(form)?
-            djugular.redirect("/incidents/new/")
-        }
-    }
+    })?
+    let incident = Incident.create(.{ title: data.title, report: data.report, screams: data.screams, reporter: user.key() })?
+    djugular.messages.success("Filed. Go back to your cabin.")?
+    djugular.redirect("/incidents/${incident.id}/")
 }
 ```
 
-Inertia's `<Form>` keeps what was typed, and has the first error for each field:
+When validation fails, `validate` and `check` automatically flash the errors into the session and stop the view with a `303 See Other` redirect back to a validated same-origin `Referer` (or your fallback URL—never an external origin).
+
+Classic [`intake.Form`](intake.md) + `djugular.inertia.set_errors(form)?` + `djugular.redirect(...)` continues to work too, and `djugular.Request.post()` reads JSON bodies sent by Inertia as well as form-encoded bodies.
+
+Inertia's `<Form>` keeps what was typed, and shows each field's error:
 
 ```tsx
 <Form action="/incidents/new/" method="post">
@@ -334,9 +374,7 @@ Inertia's `<Form>` keeps what was typed, and has the first error for each field:
 </Form>
 ```
 
-The errors go out once, with the next page, as [messages](auth.md#messages) do. An error about the whole form is in `errors.__all__`, Django's name for it.
-
-Inertia sends a form as JSON. `djugular.Request.post()` reads that too, so `bind` doesn't change.
+Errors go out once, with the next page, as [messages](auth.md#messages) do. A whole-form error goes under `errors.__all__`.
 
 There's no CSRF token to add. Inertia sends it for you, and djugular [checks it](middleware.md#csrf) as usual.
 
@@ -344,21 +382,21 @@ Messages are in `usePage().flash.messages`, each with a `level` and a `message`.
 
 ## Redirect
 
-`djugular.redirect` works as usual. If the address somebody came to ends in something like `#witnesses`, `djugular.redirect(url, preserve_fragment: true)` keeps that part on the new one.
+`djugular.redirect` works as usual (automatically converting `302` to `303 See Other` on `PUT`, `PATCH`, and `DELETE` Inertia visits). If the address somebody came to ends in something like `#witnesses`, `djugular.redirect(url, preserve_fragment: true)` keeps that part on the new one.
 
-To send somebody to another site, or to a page that isn't Inertia's, use `djugular.inertia.location(url)`.
+To send an Inertia visit to another site or to a non-Inertia template page (such as a server-rendered login screen), use `djugular.inertia.location(url)` (which answers `409` with `X-Inertia-Location` on Inertia requests, or a normal redirect otherwise).
 
 ## Give every page a prop
 
 Write a layer for `djugular.inertia.Shared`:
 
 ```blood
-@derive(std.Json)
-pub struct CounselorOut { name: str }
+@derive(intake.Schema)
+pub struct CounselorOut { pub name: str }
 
 @derive(djugular.inertia.Page)
 @djugular.inertia.Page(shared: true)
-pub struct Everywhere { camp: str, counselor: Option<CounselorOut> }
+pub struct Everywhere { pub camp: str, pub counselor: Option<CounselorOut> }
 
 pub layer OnEveryPage: djugular.inertia.Shared needs { djugular.Web } {
     fn props() -> Vec<djugular.inertia.Sent> fails { hemorm.Error } {
@@ -370,7 +408,7 @@ pub layer OnEveryPage: djugular.inertia.Shared needs { djugular.Web } {
 
 Provide it in `visitors`, before `Urls`, because it asks who's logged in.
 
-Components read it with `usePage().props`, and it has a type there too. If a page has a prop with the same name, the page's wins.
+Components read it with `usePage().props`, and `SharedProps` is generated in `frontend/djugular.ts`. If a page has a prop with the same name, the page's wins.
 
 Unlike a template, a component doesn't get `user` unless you send it.
 
@@ -393,25 +431,19 @@ It also has `version`, `partial_component` and `partial_except`. You rarely need
 
 ## Errors
 
-When a view fails, Inertia shows the answer in a box over the page. With `debug` on, that's [the autopsy](views.md#stop-early). For your real site, use a page of your own by adding `djugular.inertia.ErrorPage("Error")` to `visitors`, after `Site.App`.
-
-`frontend/pages/Error.tsx` then gets the `status` and a `message`, along with the props every page has.
+When a view fails, Inertia shows the answer in a box over the page. With `debug` on, that's [the autopsy](views.md#stop-early). For your real site, set `error_component: .Some("Error")` on `djugular.inertia.Config` so 4xx/5xx responses render `frontend/pages/Error.tsx` with `status` and `message`, along with your shared props.
 
 ## Draw the first page on the server
 
-Without this, a first visit is an empty page until the scripts have loaded. To send finished HTML instead, build the components a second time and run them in Node, next to your site:
+Without this, a first visit is an empty page until the scripts have loaded. Turn on SSR in `djugular.vite.Options`:
 
-```sh
-npx vite build --ssr
-node ssr/app.js
-```
+- **Managed SSR (recommended):** set `ssr: .Managed { entry: "frontend/ssr.tsx" }`. In dev, djugular renders SSR through managed Vite's `/__inertia_ssr` endpoint with HMR. In production, `blood run -- build` runs `vite build --ssr`, and `runserver` supervises the SSR worker on `127.0.0.1`.
+- **External SSR:** set `ssr: .External { url: "http://127.0.0.1:13714" }` if you run Node/Bun SSR in a separate process or container.
 
-Then add `ssr: .Some("http://127.0.0.1:13714")` to `djugular.inertia.Config`. If Node isn't answering, djugular logs it and sends the page the usual way.
-
-With `debug` on, Vite does this itself, so there's nothing else to run.
+If the SSR server is unreachable or errors, djugular logs it and falls back cleanly to client-side rendering.
 
 > [!IMPORTANT]
-> Keep `host: '127.0.0.1'` in `vite.config.ts`. Without it, the Node server answers to the whole network, and anybody who can reach it can shut it down.
+> Keep external SSR bound to `127.0.0.1`. Without it, a Node SSR server answers to the whole network.
 
 ## Clear the back button
 
@@ -419,11 +451,11 @@ The browser keeps each page's props, so the back button works without a request.
 
 For one page, put `encrypt_history: true` or `false` next to its `component`, or give it to `render`.
 
-Logging out clears it for you. To clear it at another time, such as when somebody switches to another camp, use `djugular.inertia.clear_history()?`.
+Logging out clears it for you automatically. To clear it at another time, such as when somebody switches to another camp, use `djugular.inertia.clear_history()?`.
 
 ## Test it
 
-A test sees the props, and doesn't need Node:
+Provide `djugular.vite.Fake` so tests never depend on Node or a built `manifest.json`:
 
 ```blood
 test "witnesses are looked for later" {
@@ -432,6 +464,7 @@ test "witnesses are looked for later" {
         djugular.Config(settings())
         hemorm.Memory
         templatelet.Dir("templates")
+        djugular.vite.Fake
         djugular.inertia.Config(layout: "app.html")
     } {
         djugular.testing.create_tables()?
@@ -453,4 +486,4 @@ test "witnesses are looked for later" {
 }
 ```
 
-`page` also has `props`, `url` and `version`, and `data` is everything that was sent. It reads a first load and a later visit alike. To make a request the way a page that's already up does, add `.inertia()` to it, or use `djugular.testing.inertia_client()` to [test the whole site](testing.md#test-the-whole-site).
+`page` also has `props`, `url`, `version`, `deferred_props`, `errors`, `flash`, and `data` (everything that was sent). It reads a first load and a later visit alike. To make a request the way a page that's already up does, add `.inertia()` to it, or use `djugular.testing.inertia_client()` to [test the whole site](testing.md#test-the-whole-site).

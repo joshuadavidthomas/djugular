@@ -182,7 +182,20 @@ priv fn build_static_index(dirs: [str], include_admin: bool, precompress_memory:
     let rel_to_idx: std.Map<str, u64> = std.Map.with_capacity(n)
     for i in 0..n { std.Map.insert(mut rel_to_idx, files[i].rel.clone(), i) }
 
-    // Pre-read all CSS texts and hash all non-CSS files first.
+    // Files listed in a Vite `manifest.json` are already content-hashed and URL-rewritten by Vite.
+    let prehashed: std.Map<str, bool> = std.Map.new()
+    for i in 0..n {
+        let f = files[i]
+        if f.rel == "manifest.json" || f.rel.ends_with("/manifest.json") {
+            let raw = read_discovered_bytes(f)?
+            let prefix = if f.rel == "manifest.json" { "" } else { f.rel[0..f.rel.len() - 13].clone() }
+            for built in djugular.vite.manifest_built_paths(std.text.from_utf8_lossy(raw)) {
+                std.Map.insert(mut prehashed, "$prefix$built", true)
+            }
+        }
+    }
+
+    // Pre-read all CSS texts and hash all non-CSS (and pre-hashed Vite) files first.
     let css_texts: Vec<str> = []
     let final_bytes: Vec<Option<Vec<u8>>> = []
     let final_hashes: Vec<str> = []
@@ -191,7 +204,8 @@ priv fn build_static_index(dirs: [str], include_admin: bool, precompress_memory:
 
     for i in 0..n {
         let f = files[i]
-        if f.is_css {
+        let already_hashed = std.Map.contains_str(prehashed, f.rel)
+        if f.is_css && !already_hashed {
             let raw = read_discovered_bytes(f)?
             css_texts.push(std.text.from_utf8_lossy(raw))
             final_bytes.push(.None)
@@ -202,7 +216,7 @@ priv fn build_static_index(dirs: [str], include_admin: bool, precompress_memory:
             let raw = read_discovered_bytes(f)?
             let full = full_sha256(raw)
             let h = full[0..12].clone()
-            let hashed_rel = insert_hash(f.rel, h)
+            let hashed_rel = if already_hashed { f.rel.clone() } else { insert_hash(f.rel, h) }
             std.Map.insert(mut hashed_map, f.rel.clone(), hashed_rel)
             final_hashes.push(h)
             full_digests.push(full)
@@ -216,7 +230,7 @@ priv fn build_static_index(dirs: [str], include_admin: bool, precompress_memory:
     let visit_state: Vec<u8> = [0u8 for _ in 0..n]
     let stack: Vec<str> = []
     for i in 0..n {
-        if files[i].is_css && visit_state[i] == 0u8 {
+        if files[i].is_css && !std.Map.contains_str(prehashed, files[i].rel) && visit_state[i] == 0u8 {
             resolve_css_dfs(i, 0, files, css_texts, rel_to_idx, mut visit_state, mut stack, mut hashed_map, mut final_bytes, mut final_hashes, mut full_digests)?
         }
     }

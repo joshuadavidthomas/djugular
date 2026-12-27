@@ -1,0 +1,115 @@
+namespace djugular.inertia
+
+// Schema-first Inertia validation (`validate`, `validate_to`, `check`, `check_to`) and classic
+// `intake.Form` error flashing (`set_errors`), with same-origin `Referer` validation (preventing open redirects).
+
+/// Validates the incoming JSON or form-encoded body against `T: intake.Schema` (including `intake.Check`).
+/// On any validation mistake, flashes field errors into session and fails with a `303 See Other` redirect
+/// back to a validated same-origin `Referer` (or `"/"`).
+pub fn validate<T: intake.Schema>() -> T needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { djugular.Error, hemorm.Error } {
+    validate_to<T>("/")?
+}
+
+/// Like [[validate]], redirecting to `fallback` when no valid same-origin `Referer` header is present.
+pub fn validate_to<T: intake.Schema>(fallback: str) -> T needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { djugular.Error, hemorm.Error } {
+    let ct = std.text.lower(djugular.Request.header("Content-Type") ?? "")
+    let raw = djugular.Request.raw_body()
+    let read_result = if ct.contains("json") || raw.trim().starts_with("{") {
+        intake.read_json<T>(raw)
+    } else {
+        intake.read_query<T>(djugular.Request.post())
+    }
+    match read_result {
+        .Right { data } => data
+        .Wrong { errors } => {
+            flash_wrongs(errors)?
+            fail djugular.Error.Answered { response: redirect_back_303(fallback) }
+        }
+    }
+}
+
+/// Runs database-aware or request-aware validation inside a view; if any error is added,
+/// flashes all errors to session and fails with a `303 See Other` redirect back to a safe same-origin `Referer`.
+@inline
+pub fn check(run: |mut intake.Errors| -> () fails E) needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { djugular.Error, hemorm.Error, E } {
+    check_to("/", run)?
+}
+
+/// Like [[check]], using `fallback` when no valid same-origin `Referer` is present.
+@inline
+pub fn check_to(fallback: str, run: |mut intake.Errors| -> () fails E) needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { djugular.Error, hemorm.Error, E } {
+    let errors = intake.errors_new()
+    run(mut errors)?
+    if !errors.is_empty() {
+        flash_wrongs(errors.wrong())?
+        fail djugular.Error.Answered { response: redirect_back_303(fallback) }
+    }
+}
+
+/// Flashes a classic `intake.Bound<T>` form's errors into session for the next Inertia page (`__all__` for non-field errors).
+pub fn set_errors<T>(form: intake.Bound<T>) needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let pairs: Vec<(str, str)> = []
+    for err in form.errors() {
+        let key = if err.0.is_empty() { "__all__" } else { err.0.clone() }
+        // First message per field (matching dj-inertiajs default).
+        let seen = false
+        for p in pairs { if p.0 == key { seen = true } }
+        if !seen { pairs.push((key, err.1.clone())) }
+    }
+    store_error_pairs(pairs)?
+}
+
+priv fn flash_wrongs(wrongs: [intake.Wrong]) needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let pairs: Vec<(str, str)> = []
+    for w in wrongs {
+        let key = if w.field.is_empty() { "__all__" } else { w.field.clone() }
+        let seen = false
+        for p in pairs { if p.0 == key { seen = true } }
+        if !seen { pairs.push((key, w.message.clone())) }
+    }
+    store_error_pairs(pairs)?
+}
+
+priv fn store_error_pairs(pairs: [(str, str)]) needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let items: Vec<str> = []
+    for p in pairs {
+        items.push("${std.json.encode(p.0)}:${std.json.encode(p.1)}")
+    }
+    djugular.session.set(SESSION_ERRORS_KEY, "{${std.text.join(items, ",")}}")?
+}
+
+priv fn redirect_back_303(fallback: str) -> http.Response needs { djugular.Request, djugular.Configuration } {
+    http.Response.status(303).with_header("Location", safe_back_url(fallback))
+}
+
+/// Returns a safe relative path from a same-origin `Referer` header, or `fallback` if missing or cross-origin.
+/// Never redirects to an external origin (preventing open redirects from spoofed `Referer` headers).
+pub fn safe_back_url(fallback: str) -> str needs { djugular.Request, djugular.Configuration } {
+    let clean_fb = sanitize_relative(fallback)
+    let .Some(raw_ref) = djugular.Request.header("Referer") else { return clean_fb }
+    let r = raw_ref.trim()
+    if r.is_empty() { return clean_fb }
+    if r.starts_with("/") && !r.starts_with("//") { return r }
+    let scheme_end: Option<u64> = try r.find("://")
+    let .Some(at) = scheme_end else { return clean_fb }
+    let after = r[at + 3..r.len()]
+    let slash: Option<u64> = try after.find("/")
+    let origin = match slash {
+        .Some(s) => std.text.lower(r[0..at + 3 + s])
+        .None => std.text.lower(r)
+    }
+    let rel = match slash {
+        .Some(s) => after[s..after.len()].clone()
+        .None => "/"
+    }
+    let host = std.text.lower(djugular.Request.header("Host") ?? "")
+    let proto = std.text.lower((djugular.Request.header("X-Forwarded-Proto") ?? "").split(",")[0].trim())
+    let https = djugular.Configuration.https() || proto == "https"
+    let own = !host.is_empty() && (origin == "https://$host" || (!https && origin == "http://$host") || djugular.Configuration.csrf_trusts(origin))
+    if own { sanitize_relative(rel) } else { clean_fb }
+}
+
+priv fn sanitize_relative(url: str) -> str {
+    let u = url.trim()
+    if u.is_empty() || !u.starts_with("/") || u.starts_with("//") { "/" } else { u }
+}

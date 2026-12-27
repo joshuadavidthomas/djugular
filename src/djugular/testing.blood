@@ -15,6 +15,15 @@ pub fn post(path: str, data: [(str, str)]) -> djugular.Incoming {
     r
 }
 
+/// A JSON body sent to `path` (e.g. an Inertia form submission).
+pub fn post_json(path: str, body: str) -> djugular.Incoming {
+    let r = get(path)
+    r.method = .Post
+    r.raw_body = body.clone()
+    r.headers.push(("Content-Type", "application/json"))
+    r
+}
+
 /// The same request, with one more header.
 pub fn djugular.Incoming.with_header(move r: djugular.Incoming, name: str, value: str) -> djugular.Incoming {
     r.headers.push((name.clone(), value.clone()))
@@ -46,8 +55,10 @@ pub fn run_migrations() needs { hemorm.Db, djugular.Configuration } fails { djug
 pub fn deliver_mail() needs { hemorm.Db, templatelet.Templates, djugular.Configuration, djugular.mail.Mailer } fails { djugular.mail.Error, hemorm.Error } { djugular.mail.deliver_all()? }
 
 /// Visits the whole site, through its URLs and middleware, and keeps cookies between visits.
-pub struct Client { priv cookies: Vec<(str, str)> = [] }
+pub struct Client { priv cookies: Vec<(str, str)> = [], priv is_inertia: bool = false }
 pub fn client() -> Client { Client {} }
+/// A test client whose requests include `X-Inertia: true`.
+pub fn inertia_client() -> Client { Client { is_inertia: true } }
 
 pub fn Client.get(mut c: Client, path: str) -> http.Response needs { djugular.Website, djugular.Configuration } { c.visit(.Get, path, "", "") }
 
@@ -56,6 +67,13 @@ pub fn Client.post(mut c: Client, path: str, data: [(str, str)]) -> http.Respons
     if c.cookie("csrftoken") is .None { c.keep("csrftoken", djugular.Configuration.new_secret()) }
     let token = c.cookie("csrftoken") ?? ""
     c.visit(.Post, path, "Content-Type: application/x-www-form-urlencoded\r\nX-CSRFToken: $token\r\n", djugular.encoded(data))
+}
+
+/// Sends a JSON payload, with a CSRF token (matching Inertia's client requests).
+pub fn Client.post_json(mut c: Client, path: str, body: str) -> http.Response needs { djugular.Website, djugular.Configuration } {
+    if c.cookie("csrftoken") is .None { c.keep("csrftoken", djugular.Configuration.new_secret()) }
+    let token = c.cookie("csrftoken") ?? ""
+    c.visit(.Post, path, "Content-Type: application/json\r\nX-CSRFToken: $token\r\n", body)
 }
 
 /// Logs somebody in, without their password.
@@ -74,7 +92,8 @@ priv fn Client.keep(mut c: Client, name: str, value: str) {
 
 priv fn Client.visit(mut c: Client, method: http.Method, path: str, headers: str, body: str) -> http.Response needs { djugular.Website, djugular.Configuration } {
     let cookies = if c.cookies.is_empty() { "" } else { "Cookie: ${std.text.join(["${k.0}=${k.1}" for k in c.cookies], "; ")}\r\n" }
-    let r = djugular.whole_answer(method, path, "Host: ${djugular.Configuration.a_host()}\r\n$cookies$headers", body)
+    let inertia_hdr = if c.is_inertia { "X-Inertia: true\r\n" } else { "" }
+    let r = djugular.whole_answer(method, path, "Host: ${djugular.Configuration.a_host()}\r\n$inertia_hdr$cookies$headers", body)
     for line in r.headers.split("\r\n") {
         if !std.text.lower(line).starts_with("set-cookie:") { continue }
         let pair = line[11..line.len()].clone().split(";")[0].trim()
@@ -86,3 +105,86 @@ priv fn Client.visit(mut c: Client, method: http.Method, path: str, headers: str
 
 /// Sends anything at all, headers included, and keeps nothing.
 pub fn visit(method: http.Method, target: str, headers: str = "", body: str = "") -> http.Response needs { djugular.Website } { djugular.whole_answer(method, target, headers, body) }
+
+// ── Inertia testing helpers ─────────────────────────────────────────────────
+
+/// Marks a test request as an Inertia XHR visit (`X-Inertia: true`).
+pub fn djugular.Incoming.inertia(move r: djugular.Incoming) -> djugular.Incoming {
+    r.headers.push(("X-Inertia", "true"))
+    r
+}
+
+/// Marks a test request as an Inertia partial reload asking for `props` on `page`.
+pub fn djugular.Incoming.only(move r: djugular.Incoming, page: djugular.inertia.PageInfo, props: [str]) -> djugular.Incoming {
+    r.headers.push(("X-Inertia", "true"))
+    r.headers.push(("X-Inertia-Partial-Component", page.component.clone()))
+    r.headers.push(("X-Inertia-Partial-Data", std.text.join([p.clone() for p in props], ",")))
+    r
+}
+
+/// Parsed Inertia page payload extracted from either a JSON Inertia response or an HTML `data-page` response.
+pub struct InertiaPage {
+    pub component: str
+    pub props: std.json.Value
+    pub url: str
+    pub version: str
+    pub deferred_props: std.json.Value
+    pub errors: std.json.Value
+    pub flash: std.json.Value
+    pub data: std.json.Value
+}
+
+/// Extracts and parses the Inertia page object from either an initial HTML response or an `X-Inertia` JSON response.
+pub fn inertia(response: http.Response) -> InertiaPage fails { djugular.Error } {
+    let raw = if response.body is .Text(t) { t.clone() } else { "" }
+    let json_text = if raw.trim().starts_with("{") {
+        raw
+    } else {
+        extract_data_page(raw) ?? fail djugular.Error.Broken { message: "that isn't an Inertia page" }
+    }
+    let data = try { std.json.Value.parse(json_text)? } catch { _ => fail djugular.Error.Broken { message: "that isn't an Inertia page" } }
+    let props = data.get("props") ?? std.json.Value.Null
+    let errors = props.get("errors") ?? std.json.Value.Null
+    InertiaPage {
+        component: text_of(data, "component")
+        props
+        url: text_of(data, "url")
+        version: text_of(data, "version")
+        deferred_props: data.get("deferredProps") ?? std.json.Value.Null
+        errors
+        flash: data.get("flash") ?? std.json.Value.Null
+        data
+    }
+}
+
+priv fn extract_data_page(html: str) -> Option<str> {
+    let marker = "data-page=\""
+    let at: Option<u64> = try html.find(marker)
+    let .Some(start) = at else { return .None }
+    let rest = html[start + marker.len()..html.len()]
+    let end_opt: Option<u64> = try rest.find("\"")
+    let .Some(end) = end_opt else { return .None }
+    let escaped = rest[0..end].clone()
+    .Some(escaped.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+}
+
+priv fn text_of(data: std.json.Value, name: str) -> str {
+    (data.get(name) ?? std.json.Value.Null).as_str() ?? ""
+}
+
+/// Looks up a nested prop by dotted path (e.g. `incident.title`).
+pub fn InertiaPage.prop(p: InertiaPage, path: str) -> Option<std.json.Value> {
+    let at = p.props.clone()
+    for name in path.split(".") {
+        at = at.get_view(name)?.to_owned()
+    }
+    .Some(at)
+}
+
+/// Returns the string representation of a nested prop (or `""` if missing).
+pub fn InertiaPage.text(p: InertiaPage, path: str) -> str {
+    match p.prop(path) {
+        .Some(v) => v.as_str() ?? v.encode()
+        .None => ""
+    }
+}
