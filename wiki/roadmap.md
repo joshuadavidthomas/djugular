@@ -33,6 +33,16 @@ Josh picked Inertia + hybrid managed Vite next, after [a blind A/B test](sources
 - [x] **Pass 1:** `djugular.vite.Assets` (`manifest.json`, `Fake`, `vite_head`/`vite_asset`/`vite_asset_url`/`vite_react_refresh`, no double-hashing in `static.blood`), `@derive(djugular.inertia.Page)`, full Inertia protocol (`Prop`, `Scroll`, `Shared`, `validate`/`check`/`set_errors`, `Request.inertia()`, `error_component`, `encrypt_history` + logout clear, `djugular.testing.inertia`), and unified `frontend/djugular.ts` (`export type` page props, `SharedProps`, Wayfinder `routes.*`, `--check`).
 - [x] **Pass 2:** Managed Vite process supervision (`std.sys.spawn_io`), `.djugular/vite.json` + scaffolded `djugular()` plugin, `/__vite/*` HTTP (`http.PipeLane.Live`) & HMR WebSocket (`http.Outcome.Upgrade` / `http.Duplex`) proxy in `server.blood`, dev/prod SSR with CSR fallback, and `blood run -- build`.
 
+## Next: drip
+
+Josh picked `drip` (background tasks and cron scheduling) next. Docs in [docs/drip.md](../docs/drip.md).
+
+- [x] `djugular.drip.Job` and `djugular.drip.ScheduleState` models, `bloodline` initial migration, and `djugular.drip.app()` registering `morgue` admin panels ("Retry failed jobs" and "Run now" actions).
+- [x] `djugular.drip.Queue` (`Database` with `hemorm.atomic` transactionality and `Immediate` synchronous runner), `Runner` (`NoTasks` default on `Host`), `enqueue<T>`, `enqueue_in<T>`, and `read<T>`.
+- [x] Pure-Blood 5-field cron parser (`*`, steps, ranges, lists, Sunday 0/7, `@hourly`/`@daily`/`@weekly`/`@monthly`, Vixie day/weekday rules, `Settings.time_zone` offsets) and `App.schedule` (`djugular.drip.cron`).
+- [x] Multi-worker-safe `run_next` / `tick_schedules` (atomic lease claiming + 10-minute stale-lease reclamation, exponential backoff retries, dead-lettering + `djugular.Reports`, missed-run single-enqueue deduplication) and `blood run -- runworker [--queue NAME] [--once]`.
+- [x] Removed `djugular.drip` stubs so [docs/drip.md](../docs/drip.md) type-checks against the real package.
+
 ## The docs
 
 Josh wants the API right in the README and docs before any code ([source](sources/2026-12-23-josh-docs-first.md)).
@@ -134,7 +144,7 @@ Josh put them next ([source](sources/2026-12-23-josh-users-next.md)):
 
 ## Later
 
-Inertia, drip, vitals and specimens, in an order Josh hasn't set.
+vitals and specimens, in an order Josh hasn't set.
 
 After Django's own parts, [the packages everybody installs](packages.md#first), then [the next ones](packages.md#next), and eventually [a CMS](packages.md#a-cms). Josh hasn't set an order.
 

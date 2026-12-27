@@ -1,0 +1,83 @@
+namespace djugular.drip
+
+// Database models for `drip`: `Job` (queued/running/done/failed tasks) and `ScheduleState`
+// (distributed cron coordination + morgue admin "Run now" trigger).
+
+/// One queued or completed background task stored in the database (`drip_job`).
+@derive(hemorm.Model)
+@hemorm.Model(ordering: "id")
+pub struct Job {
+    pub id: i64 = 0
+    /// JSON-serialized task payload (from `djugular.drip.enqueue`).
+    pub payload: str
+    /// Logical queue name (defaults to `"default"`).
+    @hemorm.Model(max_length: 50, index: true) pub queue: str = "default"
+    /// `waiting`, `running`, `done`, or `failed`.
+    @hemorm.Model(max_length: 12, index: true) pub state: str = "waiting"
+    pub tries: i32 = 0
+    pub max_tries: i32 = 5
+    /// Earliest timestamp when a worker may claim this job.
+    pub run_at: std.time.Timestamp = std.time.Timestamp { ns: 0 }
+    /// Lease expiry while `state == "running"`; if a worker crashes, another worker reclaims after this time.
+    pub claimed_until: Option<std.time.Timestamp> = .None
+    @hemorm.Model(auto_now_add: true) pub created_at: std.time.Timestamp = std.time.Timestamp { ns: 0 }
+    pub finished_at: Option<std.time.Timestamp> = .None
+    /// Last failure detail if a try failed.
+    @hemorm.Model(blank: true) pub error: str = ""
+    /// Optional cron schedule name if this job was queued by a schedule.
+    @hemorm.Model(max_length: 100, blank: true) pub schedule_name: str = ""
+}
+
+/// Persistent state for one scheduled cron task (`drip_schedulestate`), ensuring multiple workers
+/// queue each occurrence exactly once and letting staff trigger runs from `morgue`.
+@derive(hemorm.Model)
+@hemorm.Model(ordering: "name", display: "name")
+pub struct ScheduleState {
+    pub id: i64 = 0
+    @hemorm.Model(max_length: 100, unique: true) pub name: str
+    @hemorm.Model(max_length: 100) pub cron: str
+    pub last_run_at: Option<std.time.Timestamp> = .None
+    pub next_run_at: Option<std.time.Timestamp> = .None
+    /// Set by the admin's "Run now" action to enqueue one immediate run on the next worker tick.
+    pub run_now: bool = false
+}
+
+/// Add `djugular.drip.app()` to `settings.apps` for the database-backed task queue and `morgue` admin panels.
+pub fn app() -> djugular.App {
+    let j = Job.fields()
+    let s = ScheduleState.fields()
+    djugular.App {
+        name: "drip"
+        models: [Job.model(), ScheduleState.model()]
+        migrations: djugular.drip.migrations.all()
+        installed: true
+        admin: [
+            djugular.morgue.ModelAdmin {
+                model: Job.model()
+                list_display: [j.id.name(), j.queue.name(), j.state.name(), j.tries.name(), j.run_at.name(), j.schedule_name.name(), j.error.name()]
+                list_filter: [j.state.name(), j.queue.name()]
+                search_fields: [j.payload.name(), j.error.name(), j.schedule_name.name()]
+                readonly_fields: [j.payload.name(), j.queue.name(), j.state.name(), j.tries.name(), j.max_tries.name(), j.run_at.name(), j.claimed_until.name(), j.created_at.name(), j.finished_at.name(), j.error.name(), j.schedule_name.name()]
+                can_add: false
+                can_change: false
+                actions: [
+                    djugular.morgue.action(
+                        "Retry failed jobs",
+                        [j.state.set("waiting"), j.tries.set(0), j.claimed_until.set(.None), j.finished_at.set(.None), j.error.set("")],
+                    ).only(j.state.eq("failed"))
+                ]
+            }
+            djugular.morgue.ModelAdmin {
+                model: ScheduleState.model()
+                list_display: [s.name.name(), s.cron.name(), s.last_run_at.name(), s.next_run_at.name(), s.run_now.name()]
+                search_fields: [s.name.name(), s.cron.name()]
+                readonly_fields: [s.name.name(), s.cron.name(), s.last_run_at.name(), s.next_run_at.name()]
+                can_add: false
+                can_change: false
+                actions: [
+                    djugular.morgue.action("Run now", [s.run_now.set(true)])
+                ]
+            }
+        ]
+    }
+}

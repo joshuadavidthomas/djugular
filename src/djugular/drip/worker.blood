@@ -1,0 +1,274 @@
+namespace djugular.drip
+
+// Multi-worker-safe job runner (`run_next`, `run_all`), exponential backoff & dead-lettering,
+// distributed cron scheduler (`tick_schedules`), and the `blood run -- runworker` CLI command.
+
+priv const SEC_NS: i64 = 1_000_000_000
+/// How long a claimed job lease lasts before another worker may reclaim it if the original worker crashed (10 minutes).
+priv const LEASE_NS: i64 = 600 * SEC_NS
+
+/// Result of attempting to run one due job.
+@derive(Eq, Show)
+pub enum Step {
+    Idle
+    Done
+    Retry
+    Failed
+}
+
+/// Claims and executes the next due job in the database (safe across multiple concurrent workers).
+pub fn run_next(queue: str = "") -> Step needs { hemorm.Db, djugular.Configuration, djugular.Reports, Runner, std.sys.Stdio } fails { hemorm.Error } {
+    let now = djugular.Configuration.now()
+    let base = if queue.is_empty() {
+        Job.objects()
+    } else {
+        Job.objects().filter { j => j.queue.eq(queue) }
+    }
+    let due = base.filter { j =>
+        (j.state.eq("waiting").and(j.run_at.lte(now)))
+            .or(j.state.eq("running").and(j.claimed_until.is_not_null()).and(j.claimed_until.lte(now)))
+    }.order_by { j => [j.run_at.asc(), j.id.asc()] }.first()?
+
+    let .Some(job) = due else { return .Idle }
+    let (id, prev_state, prev_tries) = (job.id, job.state.clone(), job.tries)
+    let lease_until = std.time.Timestamp { ns: now.ns + LEASE_NS }
+
+    // Optimistic atomic claim: only one worker can transition `(id, prev_state, prev_tries)`.
+    let claimed = Job.objects()
+        .filter { j => j.id.eq(id).and(j.state.eq(prev_state)).and(j.tries.eq(prev_tries)) }
+        .update { j => [j.state.set("running"), j.tries.add(1), j.claimed_until.set(.Some(lease_until))] }?
+    if claimed == 0 {
+        // Another worker won the race; let the caller immediately try the next job.
+        return .Done
+    }
+
+    let attempt = prev_tries + 1
+    let run_err: Option<str> = try {
+        Runner.run(job.payload)?
+        .None
+    } catch {
+        djugular.Error.Broken { message } => .Some(message)
+        djugular.Error.NotFound => .Some("not found")
+        djugular.Error.PermissionDenied => .Some("permission denied")
+        djugular.Error.Unauthorized => .Some("unauthorized")
+        djugular.Error.BadRequest => .Some("bad request")
+        djugular.Error.Validation { .. } => .Some("validation error")
+        djugular.Error.Answered { .. } => .Some("early response")
+        djugular.mail.Error.Invalid { message } => .Some("mail invalid: $message")
+        djugular.mail.Error.Unreachable { message } => .Some("mail unreachable: $message")
+        djugular.mail.Error.Refused { message, .. } => .Some("mail refused: $message")
+        hemorm.Error.DatabaseError { message } => .Some("database error: $message")
+        hemorm.Error.IntegrityError { message } => .Some("integrity error: $message")
+        hemorm.Error.Refused { message } => .Some("refused: $message")
+        hemorm.Error.DoesNotExist => .Some("row does not exist")
+        _ => .Some("task failed")
+    }
+
+    let after = djugular.Configuration.now()
+    match run_err {
+        .None => {
+            let _ = Job.objects()
+                .filter { j => j.id.eq(id) }
+                .update { j => [j.state.set("done"), j.claimed_until.set(.None), j.finished_at.set(.Some(after)), j.error.set("")] }?
+            .Done
+        }
+        .Some(msg) => {
+            if attempt >= job.max_tries {
+                let _ = Job.objects()
+                    .filter { j => j.id.eq(id) }
+                    .update { j => [j.state.set("failed"), j.claimed_until.set(.None), j.finished_at.set(.Some(after)), j.error.set(msg.clone())] }?
+                djugular.Reports.failed(djugular.Report {
+                    method: "DRIP"
+                    path: job.queue.clone()
+                    error: "Job #$id failed permanently after $attempt tries: $msg"
+                })
+                return .Failed
+            }
+            let wait_secs = backoff_secs(attempt)
+            let next_at = std.time.Timestamp { ns: after.ns + wait_secs * SEC_NS }
+            let _ = Job.objects()
+                .filter { j => j.id.eq(id) }
+                .update { j => [j.state.set("waiting"), j.claimed_until.set(.None), j.run_at.set(next_at), j.error.set(msg.clone())] }?
+            std.sys.Stdio.eprintln("drip: job #$id failed (try $attempt/${job.max_tries}): $msg — retrying in ${wait_secs}s")
+            .Retry
+        }
+    }
+}
+
+/// Exponential retry backoff in seconds: 15s, 60s, 300s, 900s, 3600s.
+pub fn backoff_secs(attempt: i32) -> i64 {
+    match attempt {
+        0 | 1 => 15
+        2 => 60
+        3 => 300
+        4 => 900
+        _ => 3600
+    }
+}
+
+/// Synchronizes registered `App.schedule` entries into `drip_schedulestate`, enqueues any schedule
+/// that is due (at most once even across multiple concurrent workers or missed downtime), and honors
+/// `morgue` admin "Run now" triggers. Returns how many scheduled jobs were enqueued.
+pub fn tick_schedules() -> u64 needs { hemorm.Db, djugular.Configuration } fails { djugular.Error, hemorm.Error } {
+    let schedules = djugular.Configuration.schedules()
+    if schedules.is_empty() { return 0 }
+    let tz_off = tz_offset_seconds(djugular.Configuration.time_zone())
+    let now = djugular.Configuration.now()
+    let now_secs = now.ns / SEC_NS
+    let queued: u64 = 0
+
+    for sched in schedules {
+        let parsed = parse_cron(sched.when)?
+        let next_secs = parsed.next_after(now_secs, tz_off) ?? (now_secs + 3600)
+        let next_ts = std.time.Timestamp { ns: next_secs * SEC_NS }
+
+        let existing = ScheduleState.objects().filter { s => s.name.eq(sched.name) }.first()?
+        let row = match existing {
+            .Some(r) => {
+                // Keep stored cron expression in sync if the user changed it in code.
+                if r.cron != sched.when {
+                    let rid = r.id
+                    let _ = ScheduleState.objects().filter { s => s.id.eq(rid) }.update { s => [s.cron.set(sched.when.clone()), s.next_run_at.set(.Some(next_ts))] }?
+                    ScheduleState.objects().filter { s => s.id.eq(rid) }.first()? ?? r
+                } else {
+                    r
+                }
+            }
+            .None => {
+                // Insert initial schedule row; handle race if another worker created it simultaneously.
+                let created: Option<ScheduleState> = try ScheduleState.create(ScheduleState {
+                    name: sched.name.clone()
+                    cron: sched.when.clone()
+                    last_run_at: .None
+                    next_run_at: .Some(next_ts)
+                    run_now: false
+                })
+                match created {
+                    .Some(r) => r
+                    .None => {
+                        let reread = ScheduleState.objects().filter { s => s.name.eq(sched.name) }.first()?
+                        match reread {
+                            .Some(r) => r
+                            .None => continue
+                        }
+                    }
+                }
+            }
+        }
+
+        let rid = row.id
+        // 1. Honor admin "Run now" button atomically.
+        if row.run_now {
+            let won = ScheduleState.objects()
+                .filter { s => s.id.eq(rid).and(s.run_now.eq(true)) }
+                .update { s => [s.run_now.set(false), s.last_run_at.set(.Some(now))] }?
+            if won > 0 {
+                insert_job(sched.task, "default", now, sched.name)?
+                queued += 1
+            }
+        }
+
+        // 2. Check if scheduled `next_run_at` is due (or missed while workers were stopped).
+        if row.next_run_at is .Some(due_at) && due_at.ns <= now.ns {
+            let won = ScheduleState.objects()
+                .filter { s => s.id.eq(rid).and(s.next_run_at.eq(due_at)) }
+                .update { s => [s.last_run_at.set(.Some(now)), s.next_run_at.set(.Some(next_ts))] }?
+            if won > 0 {
+                insert_job(sched.task, "default", now, sched.name)?
+                queued += 1
+            }
+        }
+    }
+    queued
+}
+
+/// Runs all currently due scheduled and queued jobs until the queue is idle (convenient for tests and `--once`).
+pub fn run_all(queue: str = "") -> u64 needs { hemorm.Db, djugular.Configuration, djugular.Reports, Runner, std.sys.Stdio } fails { djugular.Error, hemorm.Error } {
+    let _ = tick_schedules()?
+    let ran: u64 = 0
+    loop {
+        match run_next(queue)? {
+            .Idle => break
+            .Done | .Retry | .Failed => ran += 1
+        }
+    }
+    ran
+}
+
+/// Validates every cron expression declared in `Configuration.schedules()`.
+pub fn check_schedules() needs { djugular.Configuration } fails { djugular.Error } {
+    for s in djugular.Configuration.schedules() {
+        let _ = parse_cron(s.when)?
+    }
+}
+
+/// CLI handler for `blood run -- runworker [--queue NAME] [--once]`.
+pub fn runworker_command(args: [str]) needs { hemorm.Db, djugular.Configuration, djugular.Reports, Runner, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { djugular.Error } {
+    let queue = ""
+    let once = false
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--once" {
+            once = true
+        } else if args[i] == "--queue" && i + 1 < args.len() {
+            queue = args[i + 1].clone()
+            i += 1
+        }
+        i += 1
+    }
+
+    check_schedules()?
+
+    if once {
+        let count = try { run_all(queue)? } catch {
+            djugular.Error.Broken { message } => fail djugular.Error.Broken { message }
+            hemorm.Error.DatabaseError { message } => fail djugular.Error.Broken { message: "runworker database error: $message" }
+            hemorm.Error.IntegrityError { message } => fail djugular.Error.Broken { message: "runworker integrity error: $message" }
+            hemorm.Error.Refused { message } => fail djugular.Error.Broken { message: "runworker refused: $message" }
+            hemorm.Error.DoesNotExist => fail djugular.Error.Broken { message: "runworker: row does not exist" }
+            _ => fail djugular.Error.Broken { message: "runworker failed" }
+        }
+        std.sys.Stdio.eprintln("drip: processed $count job(s).")
+        return
+    }
+
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail djugular.Error.Broken { message: "can't listen for Control-C: ${e.kind.message()}" } }
+    defer { let _: Option<()> = try std.sys.Signals.close(move signals) }
+
+    let q_label = if queue.is_empty() { "all queues" } else { "queue \"$queue\"" }
+    std.sys.Stdio.eprintln("drip worker running ($q_label). Press Control-C to stop.")
+
+    loop {
+        if signal_received(signals) { break }
+        let busy = try {
+            let _ = tick_schedules()?
+            !(run_next(queue)? is .Idle)
+        } catch {
+            djugular.Error.Broken { message } => {
+                std.sys.Stdio.eprintln("drip worker error: $message")
+                false
+            }
+            hemorm.Error.DatabaseError { message } => {
+                std.sys.Stdio.eprintln("drip worker database error: $message")
+                false
+            }
+            _ => {
+                std.sys.Stdio.eprintln("drip worker error")
+                false
+            }
+        }
+        if !busy {
+            let waited: Option<Option<std.sys.Signal>> = try std.sys.Signals.wait(signals, .Some(250_000_000u64))
+            if waited is .Some(.Some(_)) { break }
+        }
+    }
+    std.sys.Stdio.eprintln("drip worker stopped.")
+}
+
+priv fn signal_received(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let sig: Option<Option<std.sys.Signal>> = try std.sys.Signals.try_recv(signals)
+    match sig {
+        .Some(.Some(_)) => true
+        _ => false
+    }
+}

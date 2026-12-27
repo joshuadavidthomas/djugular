@@ -1,0 +1,236 @@
+namespace djugular.drip
+
+// Standard 5-field cron expression parser & next-occurrence calculator (`minute hour day month weekday`),
+// plus time zone offset resolution. Supports `*`, `*/step`, `a-b`, `a-b/step`, comma lists, Sunday as 0 or 7,
+// and `@hourly` / `@daily` / `@midnight` / `@weekly` / `@monthly` shorthands.
+
+/// Parsed 5-field cron schedule using bitmasks for O(1) matching.
+@derive(Eq, Show)
+pub struct CronSchedule {
+    pub raw: str
+    /// Bits 0..=59
+    pub minutes: u64
+    /// Bits 0..=23
+    pub hours: u64
+    /// Bits 1..=31
+    pub days: u64
+    /// Bits 1..=12
+    pub months: u64
+    /// Bits 0..=6 (0 = Sunday .. 6 = Saturday)
+    pub weekdays: u64
+    pub day_wild: bool
+    pub weekday_wild: bool
+}
+
+/// Parses a 5-field cron expression (`minute hour day month weekday`) or `@hourly`/`@daily`/`@weekly`/`@monthly`.
+pub fn parse_cron(expr: str) -> CronSchedule fails { djugular.Error } {
+    let trimmed = expr.trim()
+    let expanded = match std.text.lower(trimmed) {
+        "@hourly" => "0 * * * *"
+        "@daily" | "@midnight" => "0 0 * * *"
+        "@weekly" => "0 0 * * 0"
+        "@monthly" => "0 0 1 * *"
+        _ => trimmed
+    }
+    let parts: Vec<str> = []
+    for tok in expanded.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() { parts.push(t) }
+    }
+    if parts.len() != 5 {
+        fail djugular.Error.Broken { message: "invalid cron expression \"$expr\": expected 5 fields (minute hour day month weekday)" }
+    }
+    let minutes = parse_field(parts[0], 0, 59, false, expr)?
+    let hours = parse_field(parts[1], 0, 23, false, expr)?
+    let days = parse_field(parts[2], 1, 31, false, expr)?
+    let months = parse_field(parts[3], 1, 12, false, expr)?
+    let weekdays = parse_field(parts[4], 0, 7, true, expr)?
+    CronSchedule {
+        raw: trimmed.clone()
+        minutes
+        hours
+        days
+        months
+        weekdays
+        day_wild: parts[2] == "*"
+        weekday_wild: parts[4] == "*"
+    }
+}
+
+priv fn parse_field(field: str, min: u64, max: u64, is_dow: bool, orig: str) -> u64 fails { djugular.Error } {
+    let mask: u64 = 0
+    for item in field.split(",") {
+        let piece = item.trim()
+        if piece.is_empty() {
+            fail djugular.Error.Broken { message: "invalid cron expression \"$orig\": empty list item in \"$field\"" }
+        }
+        let slash: Option<u64> = try piece.find("/")
+        let (range_part, step) = match slash {
+            .Some(at) => {
+                let s_str = piece[at + 1..piece.len()]
+                let s_opt: Option<u64> = try std.num.parse_u64(s_str)
+                let s = s_opt ?? fail djugular.Error.Broken { message: "invalid cron step \"$s_str\" in \"$orig\"" }
+                if s == 0 { fail djugular.Error.Broken { message: "cron step cannot be 0 in \"$orig\"" } }
+                (piece[0..at].clone(), s)
+            }
+            .None => (piece.clone(), 1u64)
+        }
+
+        let (lo, hi) = if range_part == "*" {
+            (min, if is_dow { 6u64 } else { max })
+        } else {
+            let dash: Option<u64> = try range_part.find("-")
+            match dash {
+                .Some(d) => {
+                    let a = parse_cron_num(range_part[0..d], min, max, orig)?
+                    let b = parse_cron_num(range_part[d + 1..range_part.len()], min, max, orig)?
+                    if a > b { fail djugular.Error.Broken { message: "cron range $a-$b is backwards in \"$orig\"" } }
+                    (a, b)
+                }
+                .None => {
+                    let v = parse_cron_num(range_part, min, max, orig)?
+                    let end = if slash.is_some() { if is_dow { 6u64 } else { max } } else { v }
+                    (v, end)
+                }
+            }
+        }
+
+        let cur = lo
+        while cur <= hi {
+            let bit = if is_dow && cur == 7u64 { 0u64 } else { cur }
+            mask = mask | (1u64 << bit)
+            cur = cur + step
+        }
+    }
+    if mask == 0 {
+        fail djugular.Error.Broken { message: "cron field \"$field\" matches nothing in \"$orig\"" }
+    }
+    mask
+}
+
+priv fn parse_cron_num(s: str, min: u64, max: u64, orig: str) -> u64 fails { djugular.Error } {
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    let v = parsed ?? fail djugular.Error.Broken { message: "invalid cron number \"$s\" in \"$orig\"" }
+    if v < min || v > max {
+        fail djugular.Error.Broken { message: "cron value $v out of range $min..=$max in \"$orig\"" }
+    }
+    v
+}
+
+/// Civil date/time components derived from Unix epoch seconds (using Howard Hinnant's civil-from-days algorithm).
+pub struct CivilTime {
+    pub year: i64
+    pub month: u64
+    pub day: u64
+    pub hour: u64
+    pub minute: u64
+    /// 0 = Sunday .. 6 = Saturday
+    pub weekday: u64
+}
+
+pub fn civil_from_unix(unix_secs: i64) -> CivilTime {
+    let days = floor_div(unix_secs, 86400)
+    let sec_of_day = unix_secs - days * 86400
+    let hour = (sec_of_day / 3600).to_u64()
+    let minute = ((sec_of_day % 3600) / 60).to_u64()
+    // 1970-01-01 was a Thursday (weekday = 4).
+    let dow_rem = (days + 4) % 7
+    let weekday = (if dow_rem < 0 { dow_rem + 7 } else { dow_rem }).to_u64()
+
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    let year = y + (if m <= 2 { 1 } else { 0 })
+    CivilTime { year, month: m.to_u64(), day: d.to_u64(), hour, minute, weekday }
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+/// True when `unix_secs` (shifted by `tz_offset_secs`) matches the cron schedule.
+pub fn CronSchedule.matches(c: CronSchedule, unix_secs: i64, tz_offset_secs: i64 = 0) -> bool {
+    let ct = civil_from_unix(unix_secs + tz_offset_secs)
+    if (c.minutes & (1u64 << ct.minute)) == 0 { return false }
+    if (c.hours & (1u64 << ct.hour)) == 0 { return false }
+    if (c.months & (1u64 << ct.month)) == 0 { return false }
+    let day_ok = (c.days & (1u64 << ct.day)) != 0
+    let dow_ok = (c.weekdays & (1u64 << ct.weekday)) != 0
+    // Standard Vixie cron rule: if both day-of-month and weekday are restricted, EITHER matching triggers.
+    if !c.day_wild && !c.weekday_wild {
+        day_ok || dow_ok
+    } else {
+        day_ok && dow_ok
+    }
+}
+
+/// Finds the next Unix epoch second (at :00 seconds of a matching minute) strictly after `after_secs`.
+pub fn CronSchedule.next_after(c: CronSchedule, after_secs: i64, tz_offset_secs: i64 = 0) -> Option<i64> {
+    // Round up to the start of the next whole minute strictly after `after_secs`.
+    let candidate = (floor_div(after_secs, 60) + 1) * 60
+    // Search up to 4 years (~2.1M minutes), skipping whole days/hours when month/day/hour don't match.
+    let limit = candidate + 4 * 366 * 86400
+    while candidate <= limit {
+        let ct = civil_from_unix(candidate + tz_offset_secs)
+        if (c.months & (1u64 << ct.month)) == 0 {
+            candidate = candidate + (24 - ct.hour.to_i64()) * 3600 - ct.minute.to_i64() * 60
+            continue
+        }
+        let day_ok = (c.days & (1u64 << ct.day)) != 0
+        let dow_ok = (c.weekdays & (1u64 << ct.weekday)) != 0
+        let date_ok = if !c.day_wild && !c.weekday_wild { day_ok || dow_ok } else { day_ok && dow_ok }
+        if !date_ok {
+            candidate = candidate + (24 - ct.hour.to_i64()) * 3600 - ct.minute.to_i64() * 60
+            continue
+        }
+        if (c.hours & (1u64 << ct.hour)) == 0 {
+            candidate = candidate + (60 - ct.minute.to_i64()) * 60
+            continue
+        }
+        if (c.minutes & (1u64 << ct.minute)) != 0 {
+            return .Some(candidate)
+        }
+        candidate = candidate + 60
+    }
+    .None
+}
+
+/// Resolves a `time_zone` setting (`UTC`, `Z`, `+HH:MM`, `-HH:MM`, or common IANA zone names) to seconds east of UTC.
+pub fn tz_offset_seconds(tz: str) -> i64 {
+    let t = tz.trim()
+    if t.is_empty() || t == "UTC" || t == "Etc/UTC" || t == "GMT" || t == "Z" { return 0 }
+    if (t.starts_with("+") || t.starts_with("-")) && t.len() >= 5 {
+        let sign: i64 = if t.starts_with("-") { -1 } else { 1 }
+        let body = t[1..t.len()]
+        let colon: Option<u64> = try body.find(":")
+        let (h_str, m_str) = match colon {
+            .Some(c) => (body[0..c].clone(), body[c + 1..body.len()].clone())
+            .None if body.len() == 4 => (body[0..2].clone(), body[2..4].clone())
+            _ => ("", "")
+        }
+        let h: Option<i64> = try std.num.parse_i64(h_str)
+        let m: Option<i64> = try std.num.parse_i64(m_str)
+        if h is .Some(hh) && m is .Some(mm) {
+            return sign * (hh * 3600 + mm * 60)
+        }
+    }
+    match t {
+        "America/New_York" | "US/Eastern" => -5 * 3600
+        "America/Chicago" | "US/Central" => -6 * 3600
+        "America/Denver" | "US/Mountain" => -7 * 3600
+        "America/Los_Angeles" | "US/Pacific" => -8 * 3600
+        "Europe/London" => 0
+        "Europe/Berlin" | "Europe/Paris" => 1 * 3600
+        "Asia/Tokyo" => 9 * 3600
+        "Australia/Sydney" => 10 * 3600
+        _ => 0
+    }
+}

@@ -1,8 +1,5 @@
 # Background tasks
 
-> [!WARNING]
-> drip isn't built yet. This page describes the plan.
-
 drip is background tasks. A task is work to do after the response, such as making a report or asking another site for something, and drip gets through them a little at a time. For a single message there's [`send_later`](email.md), which needs none of this.
 
 List your tasks in an enum:
@@ -48,14 +45,14 @@ This isn't Django's `@task`, because Blood can't keep a list of functions that u
 
 ## Run them
 
-Provide `CampTasks` and a queue in `main`:
+Add `djugular.drip.app()` to `settings.apps` (and run `migrate`), then provide `CampTasks` and a queue in `main`:
 
 | Provide | What happens |
 |---|---|
-| `djugular.drip.Database` | Tasks wait in your database until `blood run -- runworker` runs them |
+| `djugular.drip.Database` | Tasks wait in your database until `blood run -- runworker` runs them (`--once` drains due jobs and exits; `--queue NAME` filters to one queue) |
 | `djugular.drip.Immediate` | They run right away, while you work on your site and in tests |
 
-Queue a task inside `hemorm.atomic`, and it's queued only if the transaction is saved. A task that fails is tried again, so write each one so that running it twice does no harm.
+Queue a task inside `hemorm.atomic`, and it's queued only if the transaction is saved. Use `djugular.drip.enqueue_in(task, delay_secs)` to schedule a one-off delayed task. A task that fails is tried again with exponential backoff (up to 5 tries, then marked `failed` and reported, with a "Retry failed jobs" action in [the admin](morgue.md)), so write each one so that running it twice does no harm.
 
 ## Run one on a schedule
 

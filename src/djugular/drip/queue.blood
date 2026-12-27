@@ -1,0 +1,105 @@
+namespace djugular.drip
+
+// Core `drip` services and helpers: `Queue`, `Runner`, `Database`, `Immediate`, `enqueue`, `enqueue_in`, `read`, `Scheduled`, and `cron`.
+
+/// Where tasks are sent when queued from views or schedules.
+pub service Queue {
+    fn push(task: str) -> () fails { djugular.Error }
+}
+
+/// Runs one queued task payload. Implement a layer matching your `Task` enum and provide it in `main`.
+pub service Runner default NoTasks {
+    fn run(task: str) -> () fails { djugular.Error, djugular.mail.Error, hemorm.Error }
+}
+
+/// Default no-op runner for sites that don't use background tasks.
+pub layer NoTasks: Runner {
+    fn run(_task: str) -> () fails { djugular.Error, djugular.mail.Error, hemorm.Error } { () }
+}
+
+/// Persists queued tasks in `drip_job` so `blood run -- runworker` processes them.
+/// Inside `hemorm.atomic`, the job commits or rolls back atomically with the surrounding transaction.
+pub layer Database: Queue needs { hemorm.Db } {
+    fn push(task: str) -> () fails { djugular.Error } {
+        insert_job(task, "default", std.time.Timestamp { ns: 0 }, "")?
+    }
+}
+
+/// Runs queued tasks synchronously right away — convenient for local dev and unit tests.
+pub layer Immediate: Queue needs { Runner } {
+    fn push(task: str) -> () fails { djugular.Error } {
+        try {
+            Runner.run(task)?
+        } catch {
+            djugular.Error.Broken { message } => fail djugular.Error.Broken { message }
+            djugular.Error.NotFound => fail djugular.Error.NotFound
+            djugular.Error.PermissionDenied => fail djugular.Error.PermissionDenied
+            djugular.Error.Unauthorized => fail djugular.Error.Unauthorized
+            djugular.Error.BadRequest => fail djugular.Error.BadRequest
+            djugular.Error.Validation { errors } => fail djugular.Error.Validation { errors }
+            djugular.Error.Answered { response } => fail djugular.Error.Answered { response }
+            djugular.mail.Error.Invalid { message } => fail djugular.Error.Broken { message: "mail error: $message" }
+            djugular.mail.Error.Unreachable { message } => fail djugular.Error.Broken { message: "mail error: $message" }
+            djugular.mail.Error.Refused { message, .. } => fail djugular.Error.Broken { message: "mail error: $message" }
+            hemorm.Error.DatabaseError { message } => fail djugular.Error.Broken { message: "database error: $message" }
+            hemorm.Error.IntegrityError { message } => fail djugular.Error.Broken { message: "database error: $message" }
+            hemorm.Error.Refused { message } => fail djugular.Error.Broken { message: "database error: $message" }
+            hemorm.Error.DoesNotExist => fail djugular.Error.Broken { message: "database error: row does not exist" }
+            _ => fail djugular.Error.Broken { message: "background task failed" }
+        }
+    }
+}
+
+/// Queues a JSON-serializable task enum value onto the active [[Queue]].
+pub fn enqueue<T: std.Json>(task: T) needs { Queue } fails { djugular.Error } {
+    Queue.push(std.json.encode(task))?
+}
+
+/// Queues a task directly into the database to run after `delay_secs` seconds (with optional `queue` name).
+pub fn enqueue_in<T: std.Json>(task: T, delay_secs: i64, queue: str = "default") needs { hemorm.Db, djugular.Configuration } fails { djugular.Error } {
+    let wait = if delay_secs < 0 { 0 } else { delay_secs }
+    let when = std.time.Timestamp { ns: djugular.Configuration.now().ns + wait * 1_000_000_000 }
+    insert_job(std.json.encode(task), queue, when, "")?
+}
+
+/// Decodes a task payload inside a [[Runner]] implementation.
+pub fn read<T: std.Json>(task: str) -> T fails { djugular.Error } {
+    try { std.json.decode<T>(task)? } catch { e => fail djugular.Error.Broken { message: "couldn't read task payload: ${std.text.show(e)}" } }
+}
+
+/// One recurring task entry registered on `App.schedule`.
+@derive(Eq, Show)
+pub struct Scheduled {
+    pub name: str
+    pub when: str
+    pub task: str
+}
+
+/// Declares a cron-scheduled task for `App.schedule` (`minute hour day month weekday`, or `@hourly`/`@daily`/`@weekly`/`@monthly`).
+pub fn cron<T: std.Json>(name: str, when: str, task: T) -> Scheduled {
+    Scheduled {
+        name: name.clone()
+        when: when.clone()
+        task: std.json.encode(task)
+    }
+}
+
+/// Inserts a `Job` row into `drip_job`, translating missing-table errors into an actionable message.
+fn insert_job(payload: str, queue: str, run_at: std.time.Timestamp, schedule_name: str) needs { hemorm.Db } fails { djugular.Error } {
+    try {
+        let _ = Job.create(Job {
+            payload: payload.clone()
+            queue: queue.clone()
+            state: "waiting"
+            tries: 0
+            max_tries: 5
+            run_at
+            schedule_name: schedule_name.clone()
+        })?
+    } catch {
+        hemorm.Error.DatabaseError { message } if message.contains("drip_job") => {
+            fail djugular.Error.Broken { message: "$message. Is `djugular.drip.app()` in your settings' `apps`, and have you run `migrate`?" }
+        }
+        e => fail djugular.Error.Broken { message: "couldn't enqueue job: ${hemorm.Error.message(e)}" }
+    }
+}
