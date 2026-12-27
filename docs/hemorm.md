@@ -431,7 +431,7 @@ pub layer Alarm(): hemorm.Db needs { hemorm.Db, djugular.drip.Queue } {
             let answer = hemorm.Db.run(query)?
             let filed: Vec<Incident> = answer.created()?
             for incident in filed {
-                try { djugular.drip.enqueue(Task.SoundTheAlarm { incident_id: incident.id })? } catch {
+                try { let _ = djugular.drip.enqueue(SoundTheAlarm { incident_id: incident.id })? } catch {
                     _ => fail hemorm.Error.DatabaseError { message: "couldn't queue the alarm" }
                 }
             }

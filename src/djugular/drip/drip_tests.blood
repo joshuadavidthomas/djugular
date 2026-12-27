@@ -1,51 +1,161 @@
 namespace djugular.drip
 
-// Comprehensive tests for `drip`:
-// - 5-field cron parser, aliases, Vixie day/weekday rules, civil calendar math, and time zone offsets
-// - `Immediate` and `Database` queues, `hemorm.atomic` rollback/commit safety, `enqueue_in`, queue filtering
-// - Exponential retry backoff, permanent failure dead-lettering + `Reports`, and crashed-worker lease reclamation
-// - Distributed cron scheduling (`tick_schedules`), missed-night single-enqueue guarantee, and admin `run_now` trigger
-// - `bloodline` migrations, `morgue.check()`, and `runworker --once`
+// Comprehensive tests for the redesigned `djugular.drip`:
+// - `@derive(std.Json, djugular.drip.Job)` + `@derive(djugular.drip.Jobs)` (lock_key interpolation, kind, aliases)
+// - Transactional `Database` queue (`hemorm.atomic` rollback/commit), uniqueness/dedup, priority, `Immediate`, `morgue.check()`, `drip.check()`
+// - Explicit `Outcome` (`.Done`, `.Snooze`, `.Discard`, `.Cancelled`), rolling-deploy-safe `.None` unrouted release, backoff retries, lock-key exclusivity, lease rescue
+// - Composable workflows: `batch(...).then(...).then(...)` with `on_failure: .Stop` / `.Continue`, empty batches, and `chain(...).then(...)`
+// - Parameterized cron schedules (`Missed.RunOnce` / `.Skip` / `.RunAll`), `ctx.scheduled_for()`, `run_now`, `prune_completed()`, and `runworker --once`
 
-@derive(std.Json, Eq, Show)
-enum CampJob {
-    Greet { who: str }
-    HeadCount
-    Boom { reason: str }
+@derive(std.Json, Job)
+@djugular.drip.Job(queue: "mail", max_attempts: 5, timeout_secs: 60, aliases: "camp.LegacyGreet")
+struct TestWelcome {
+    user_id: i64
 }
 
-priv struct LogState {
+@derive(std.Json, Job)
+@djugular.drip.Job(
+    queue: "alerts",
+    max_attempts: 3,
+    unique_secs: 300,
+    lock_key: "incident:{incident_id}",
+    backoff_secs: 15,
+    max_backoff_secs: 3600,
+)
+struct TestAlert {
+    incident_id: i64
+    urgent: bool = false
+}
+
+@derive(std.Json, Job)
+@djugular.drip.Job(queue: "reports")
+struct TestExport {
+    cabin_id: i64
+    week: str
+}
+
+@derive(std.Json, Job)
+@djugular.drip.Job(queue: "mail")
+struct TestSummary {
+    week: str
+}
+
+@derive(std.Json, Job)
+@djugular.drip.Job(queue: "maintenance")
+struct TestArchive {
+    week: str
+}
+
+@derive(std.Json, Job)
+@djugular.drip.Job(queue: "default", max_attempts: 2, backoff: .Fixed, backoff_secs: 20)
+struct TestBoom {
+    reason: str
+    discard: bool = false
+}
+
+@derive(std.Json, Job)
+@djugular.drip.Job(queue: "mail", kind: "camp.test_digest")
+struct TestDigest {
+    channel: str
+}
+
+@derive(std.Json, Job)
+@djugular.drip.Job(queue: "default")
+struct TestUnrouted {
+    tag: str
+}
+
+@derive(Jobs)
+enum TestCampJob {
+    Welcome(TestWelcome)
+    Alert(TestAlert)
+    Export(TestExport)
+    Summary(TestSummary)
+    Archive(TestArchive)
+    Boom(TestBoom)
+    Digest(TestDigest)
+}
+
+priv struct TestLog {
     ran: Vec<str> = []
     reports: Vec<str> = []
+    quiet_hours: bool = false
+    snooze_limit: i64 = 4
 }
 
-priv fn new_log() -> std.sync.Shared<std.sync.Mutex<LogState>> { std.sync.Shared.new_mutex(LogState {}) }
-priv fn drop_log(move s: std.sync.Shared<std.sync.Mutex<LogState>>) { std.sync.Shared.release_mutex(move s) }
-priv fn push_ran(s: std.sync.Shared<std.sync.Mutex<LogState>>, item: str) {
+priv fn new_log() -> std.sync.Shared<std.sync.Mutex<TestLog>> { std.sync.Shared.new_mutex(TestLog {}) }
+priv fn drop_log(move s: std.sync.Shared<std.sync.Mutex<TestLog>>) { std.sync.Shared.release_mutex(move s) }
+priv fn push_ran(s: std.sync.Shared<std.sync.Mutex<TestLog>>, item: str) {
     std.sync.Shared.with_mutex(s) { mut st => st.ran.push(item.clone()) }
 }
-priv fn ran_list(s: std.sync.Shared<std.sync.Mutex<LogState>>) -> Vec<str> {
-    std.sync.Shared.with_mutex<LogState, Vec<str>>(s) { mut st => st.ran.clone() }
+priv fn ran_list(s: std.sync.Shared<std.sync.Mutex<TestLog>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<TestLog, Vec<str>>(s) { mut st => st.ran.clone() }
 }
-priv fn push_report(s: std.sync.Shared<std.sync.Mutex<LogState>>, msg: str) {
+priv fn push_report(s: std.sync.Shared<std.sync.Mutex<TestLog>>, msg: str) {
     std.sync.Shared.with_mutex(s) { mut st => st.reports.push(msg.clone()) }
 }
-priv fn report_list(s: std.sync.Shared<std.sync.Mutex<LogState>>) -> Vec<str> {
-    std.sync.Shared.with_mutex<LogState, Vec<str>>(s) { mut st => st.reports.clone() }
+priv fn report_list(s: std.sync.Shared<std.sync.Mutex<TestLog>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<TestLog, Vec<str>>(s) { mut st => st.reports.clone() }
+}
+priv fn set_quiet(s: std.sync.Shared<std.sync.Mutex<TestLog>>, q: bool) {
+    std.sync.Shared.with_mutex(s) { mut st => st.quiet_hours = q }
+}
+priv fn is_quiet(s: std.sync.Shared<std.sync.Mutex<TestLog>>) -> bool {
+    std.sync.Shared.with_mutex<TestLog, bool>(s) { mut st => st.quiet_hours }
 }
 
-layer CampRunner(log: std.sync.Shared<std.sync.Mutex<LogState>>): Runner {
-    fn run(task: str) -> () fails { djugular.Error, djugular.mail.Error, hemorm.Error } {
-        let job: CampJob = read<CampJob>(task)?
-        match job {
-            .Greet { who } => push_ran(log, "greet:$who")
-            .HeadCount => push_ran(log, "head_count")
-            .Boom { reason } => fail djugular.Error.Broken { message: reason }
-        }
+layer TestWorker(log: std.sync.Shared<std.sync.Mutex<TestLog>>): Worker needs { hemorm.Db } {
+    fn perform(raw: RawJob, ctx: Ctx) -> Option<Outcome> fails { djugular.Error, djugular.mail.Error, hemorm.Error } {
+        let decoded = TestCampJob.try_decode(raw)?
+        let .Some(job) = decoded else { return .None }
+        .Some(match job {
+            .Welcome(j) => {
+                if j.user_id == 404 {
+                    .Discard { reason: "user 404 missing" }
+                } else {
+                    push_ran(log, "welcome:${j.user_id}")
+                    .Done
+                }
+            }
+            .Alert(j) => {
+                if is_quiet(log) {
+                    .Snooze { secs: 900 }
+                } else {
+                    push_ran(log, "alert:${j.incident_id}:${j.urgent}:s${ctx.snoozes()}")
+                    .Done
+                }
+            }
+            .Export(j) => {
+                if ctx.is_cancelled()? { return .Some(.Cancelled) }
+                ctx.heartbeat()?
+                ctx.progress(100, "cabin ${j.cabin_id} exported")?
+                push_ran(log, "export:${j.cabin_id}:${j.week}")
+                .Done
+            }
+            .Summary(j) => {
+                push_ran(log, "summary:${j.week}")
+                .Done
+            }
+            .Archive(j) => {
+                push_ran(log, "archive:${j.week}")
+                .Done
+            }
+            .Boom(j) => {
+                if j.discard {
+                    .Discard { reason: j.reason }
+                } else {
+                    fail djugular.Error.Broken { message: j.reason }
+                }
+            }
+            .Digest(j) => {
+                push_ran(log, "digest:${j.channel}:${ctx.scheduled_for().ns / 1_000_000_000}")
+                .Done
+            }
+        })
     }
 }
 
-layer CaptureReports(log: std.sync.Shared<std.sync.Mutex<LogState>>): djugular.Reports {
+layer CaptureReports(log: std.sync.Shared<std.sync.Mutex<TestLog>>): djugular.Reports {
     fn failed(report: djugular.Report) { push_report(log, report.error.clone()) }
 }
 
@@ -58,7 +168,8 @@ service DripSite {
 fn drip_settings(scheds: Vec<Scheduled> = [], tz: str = "UTC") -> djugular.Settings {
     let camp = djugular.App {
         name: "camp"
-        schedule: scheds.clone()
+        jobs: TestCampJob.specs()
+        schedules: scheds.clone()
     }
     djugular.Settings {
         apps: [djugular.auth.app(), app(), camp]
@@ -68,188 +179,298 @@ fn drip_settings(scheds: Vec<Scheduled> = [], tz: str = "UTC") -> djugular.Setti
     }
 }
 
-test "cron parser handles 5-field syntax, steps, ranges, Sunday 0/7, aliases, time zones, and rejects invalid expressions" {
+test "cron parser handles 5-field syntax, steps, ranges, Sunday 0/7, aliases, time zones, all_between, and rejects invalid expressions" {
     // 2026-12-23 12:00:00 UTC (Wednesday, weekday = 3)
     let noon_utc: i64 = 1798027200
     let c = civil_from_unix(noon_utc)
     assert c.year == 2026 && c.month == 12 && c.day == 23 && c.hour == 12 && c.minute == 0 && c.weekday == 3
 
-    // 9pm daily in UTC -> 2026-12-23 21:00:00 UTC (+9 hours)
     let nightly = parse_cron("0 21 * * *")?
     let next_utc = nightly.next_after(noon_utc, 0) ?? 0
     assert next_utc == noon_utc + 9 * 3600
-    assert nightly.matches(next_utc, 0)
-    assert !nightly.matches(noon_utc, 0)
+    assert nightly.matches(next_utc, 0) && !nightly.matches(noon_utc, 0)
 
-    // 9pm daily in America/Chicago (-06:00) -> 2026-12-24 03:00:00 UTC (+15 hours from noon UTC)
+    // all_between collects 3 nightly ticks over 3 days
+    let ticks = nightly.all_between(next_utc, next_utc + 2 * 86400 + 60, 0, 10)
+    assert ticks.len() == 3
+
     let chi_off = tz_offset_seconds("America/Chicago")
     assert chi_off == -6 * 3600
     let next_chi = nightly.next_after(noon_utc, chi_off) ?? 0
     assert next_chi == noon_utc + 15 * 3600
-    assert nightly.matches(next_chi, chi_off)
 
-    // Every 15 minutes during weekday hours
     let qtr = parse_cron("*/15 8-17 * * 1-5")?
     assert qtr.matches(noon_utc, 0)
-    let next_qtr = qtr.next_after(noon_utc, 0) ?? 0
-    assert next_qtr == noon_utc + 15 * 60
+    assert (qtr.next_after(noon_utc, 0) ?? 0) == noon_utc + 15 * 60
 
-    // Sunday as 7 matches Sunday (2026-12-27 00:00:00 UTC is +4 days - 12 hours from Wed noon)
     let sun_midnight = noon_utc + 3 * 86400 + 12 * 3600
-    let sun_cron = parse_cron("0 0 * * 7")?
-    assert sun_cron.matches(sun_midnight, 0)
-
-    // Shorthands
+    assert parse_cron("0 0 * * 7")?.matches(sun_midnight, 0)
     assert parse_cron("@hourly")?.matches(noon_utc, 0)
     assert parse_cron("@daily")?.matches(sun_midnight, 0)
     assert parse_cron("@weekly")?.matches(sun_midnight, 0)
 
-    // Invalid expressions fail cleanly
     for bad in ["", "* * *", "60 * * * *", "*/0 * * * *", "5-2 * * * *", "0 24 * * *", "0 0 0 * *", "0 0 * 13 *"] {
         let failed = try { let _ = parse_cron(bad)?; false } catch { _ => true }
         assert failed
     }
 }
 
-test "Immediate runs tasks synchronously; Database respects hemorm.atomic rollback and queue filtering" {
+test "drip derived Job/Jobs: transactional enqueue, deduplication, priority, aliases, Immediate, and startup checks" {
     let log = new_log()
     defer drop_log(move log)
 
+    // Verify compile-time lock_key interpolation & custom kind/aliases metadata.
+    assert Job.lock_key_of<TestAlert>(TestAlert { incident_id: 42, urgent: true }) == "incident:42"
+    assert Job.kind<TestDigest>() == "camp.test_digest"
+    assert Job.aliases<TestWelcome>() == ["camp.LegacyGreet"]
+
     provide { djugular.Host } {
-        provide { hemorm.Memory, templatelet.Memory([]), djugular.Config(drip_settings()), CampRunner(log), CaptureReports(log) } {
+        provide { hemorm.Memory, templatelet.Memory([]), djugular.Config(drip_settings()), TestWorker(log), CaptureReports(log) } {
             djugular.testing.run_migrations()?
             djugular.morgue.check()?
+            check()?
 
-            // 1. Immediate runs right away.
+            // 1. Immediate runs synchronously.
             provide { Immediate } {
-                enqueue(CampJob.Greet { who: "Robin" })?
+                let _ = enqueue(TestWelcome { user_id: 7 })?
             }
-            assert ran_list(log) == ["greet:Robin"]
+            assert ran_list(log) == ["welcome:7"]
 
-            // 2. Database inside rolled-back hemorm.atomic leaves 0 jobs.
+            // 2. Database respects hemorm.atomic rollback.
             provide { Database } {
-                let rolled_back = try {
+                let rolled = try {
                     hemorm.atomic(|| {
-                        enqueue(CampJob.Greet { who: "Ghost" })?
-                        fail djugular.Error.Broken { message: "abort tx" }
+                        let _ = enqueue(TestAlert { incident_id: 99, urgent: true })?
+                        fail djugular.Error.Broken { message: "abort" }
                     })?
                     false
                 } catch { _ => true }
-                assert rolled_back
-                assert Job.objects().count()? == 0
+                assert rolled
+                assert enqueued_of<TestAlert>()?.len() == 0
 
-                // Committed transaction persists job; run_next executes it and marks done.
-                hemorm.atomic(|| {
-                    enqueue(CampJob.Greet { who: "Sam" })?
-                })?
+                // Committed tx persists job; identical enqueue deduplicates within 300s!
+                let h1 = hemorm.atomic(|| { enqueue(TestAlert { incident_id: 99, urgent: true })? })?
+                assert !h1.deduplicated
+                let h2 = enqueue(TestAlert { incident_id: 99, urgent: true })?
+                assert h2.deduplicated && h2.id == h1.id
+                let alerts = enqueued_of<TestAlert>()?
+                assert alerts.len() == 1 && alerts[0].incident_id == 99 && alerts[0].urgent
+
+                // Priority ordering: higher priority runs first.
+                let _ = job(TestWelcome { user_id: 1 }).priority(0).enqueue()?
+                let _ = job(TestWelcome { user_id: 2 }).priority(50).enqueue()?
             }
-            assert Job.objects().count()? == 1
-            assert run_next()? == .Done
-            assert ran_list(log) == ["greet:Robin", "greet:Sam"]
-            let saved = Job.objects().first()? ?? fail djugular.Error.Broken { message: "missing job" }
-            assert saved.state == "done" && saved.tries == 1 && saved.finished_at.is_some()
+            assert run_next(["mail"])? == .Done
+            assert run_next(["mail"])? == .Done
+            assert ran_list(log) == ["welcome:7", "welcome:2", "welcome:1"]
 
-            // 3. Delayed job (`enqueue_in`) is not due yet; custom queue filtering works.
-            enqueue_in(CampJob.Greet { who: "Later" }, 300, "reports")?
-            assert run_next()? == .Idle
-            enqueue_in(CampJob.Greet { who: "ReportNow" }, 0, "reports")?
-            assert run_next("default")? == .Idle
-            assert run_next("reports")? == .Done
-            assert ran_list(log) == ["greet:Robin", "greet:Sam", "greet:ReportNow"]
-        }
-    }
-}
-
-test "drip retries failing jobs with exponential backoff, dead-letters after max_tries, and reclaims expired worker leases" {
-    let log = new_log()
-    defer drop_log(move log)
-
-    provide { djugular.Host } {
-        provide { hemorm.Memory, djugular.Config(drip_settings()), CampRunner(log), CaptureReports(log), Database } {
-            djugular.testing.run_migrations()?
+            // Legacy alias row still decodes cleanly into TestWelcome!
             let now = djugular.Configuration.now()
-
-            // Create a failing job with max_tries = 2.
-            let bad = Job.create(Job {
-                payload: std.json.encode(CampJob.Boom { reason: "paddle broke" })
-                state: "waiting"
-                tries: 0
-                max_tries: 2
+            let _ = JobRecord.create(JobRecord {
+                kind: "camp.LegacyGreet"
+                queue: "mail"
+                payload: std.json.encode(TestWelcome { user_id: 88 })
+                scheduled_at: now
                 run_at: now
             })?
-            let bid = bad.id
-
-            // First try fails -> scheduled for retry (+15s) and not immediately due.
-            assert run_next()? == .Retry
-            let after1 = Job.objects().filter { j => j.id.eq(bid) }.get()?
-            assert after1.state == "waiting" && after1.tries == 1 && after1.error == "paddle broke"
-            assert after1.run_at.ns >= now.ns + 15 * 1_000_000_000 && after1.run_at.ns <= now.ns + 20 * 1_000_000_000
-            assert run_next()? == .Idle
-
-            // Move run_at back to `now` -> second try hits max_tries -> permanently failed + reported.
-            let _ = Job.objects().filter { j => j.id.eq(bid) }.update { j => [j.run_at.set(now)] }?
-            assert run_next()? == .Failed
-            let after2 = Job.objects().filter { j => j.id.eq(bid) }.get()?
-            assert after2.state == "failed" && after2.tries == 2 && after2.finished_at.is_some()
-            assert report_list(log).len() == 1 && report_list(log)[0].contains("paddle broke")
-
-            // Stale lease (worker crashed while state == "running") is reclaimed and completed!
-            let expired = std.time.Timestamp { ns: now.ns - 1000 }
-            let stuck = Job.create(Job {
-                payload: std.json.encode(CampJob.Greet { who: "Rescued" })
-                state: "running"
-                tries: 1
-                max_tries: 5
-                run_at: expired
-                claimed_until: .Some(expired)
-            })?
-            let sid = stuck.id
-            assert run_next()? == .Done
-            assert ran_list(log) == ["greet:Rescued"]
-            let rescued = Job.objects().filter { j => j.id.eq(sid) }.get()?
-            assert rescued.state == "done" && rescued.tries == 2
+            assert run_next(["mail"])? == .Done
+            assert ran_list(log) == ["welcome:7", "welcome:2", "welcome:1", "welcome:88"]
         }
     }
 }
 
-test "cron scheduler queues missed nights once, deduplicates across workers, honors admin run_now, and runs via runworker --once" {
+test "drip outcomes: snooze without burning attempts, discard, cooperative cancel, lock_key exclusivity, unrouted safety, retries, and lease rescue" {
+    let log = new_log()
+    defer drop_log(move log)
+    set_quiet(log, true)
+
+    provide { djugular.Host } {
+        provide { hemorm.Memory, djugular.Config(drip_settings()), TestWorker(log), CaptureReports(log), Database } {
+            djugular.testing.run_migrations()?
+
+            // 1. Snooze 4 times on a max_attempts=3 job -> attempt stays 0, snoozes increments to 4, then succeeds!
+            let alert_h = enqueue(TestAlert { incident_id: 10, urgent: false })?
+            for _ in 0..4 {
+                assert run_next(["alerts"])? == .Snoozed
+                let snap = inspect(alert_h)?
+                assert snap.state == "waiting" && snap.attempt == 0
+                advance_secs(900)?
+            }
+            set_quiet(log, false)
+            assert run_next(["alerts"])? == .Done
+            let final_alert = inspect(alert_h)?
+            assert final_alert.state == "done" && final_alert.attempt == 1 && final_alert.snoozes == 4
+            assert ran_list(log) == ["alert:10:false:s4"]
+
+            // 2. Discard stops retries immediately and does NOT alert Reports.
+            let disc_h = enqueue(TestWelcome { user_id: 404 })?
+            assert run_next(["mail"])? == .Discarded
+            let disc_snap = inspect(disc_h)?
+            assert disc_snap.state == "discarded" && disc_snap.attempt == 1 && disc_snap.error.contains("404")
+            assert report_list(log).len() == 0
+
+            // 3. Cooperative cancel on waiting job marks cancelled immediately.
+            let c_h = enqueue(TestExport { cabin_id: 5, week: "2026-W30" })?
+            cancel(c_h)?
+            assert inspect(c_h)?.state == "cancelled"
+
+            // 4. Rolling-deploy safety: unknown job kind returns .None -> released without burning attempt, NOT discarded!
+            let unr_h = enqueue(TestUnrouted { tag: "v2-feature" })?
+            assert run_next()? == .Unrouted
+            let unr_snap = inspect(unr_h)?
+            assert unr_snap.state == "waiting" && unr_snap.attempt == 0
+            assert report_list(log).len() == 1 && report_list(log)[0].contains("unhandled job kind")
+            // Cancel it so it doesn't interfere with later steps.
+            cancel(unr_h)?
+
+            // 5. Retries with fixed 20s backoff, then dead-letters after max_attempts=2 + alerts Reports.
+            let boom_h = enqueue(TestBoom { reason: "oar snapped" })?
+            assert run_next()? == .Retry
+            assert inspect(boom_h)?.attempt == 1 && inspect(boom_h)?.state == "waiting"
+            assert run_next()? == .Idle
+            advance_secs(20)?
+            assert run_next()? == .Failed
+            assert inspect(boom_h)?.state == "failed" && inspect(boom_h)?.attempt == 2
+            assert report_list(log).len() == 2
+
+            // 6. Lock-key exclusivity: active running job on "incident:7" blocks another "incident:7" job, not "incident:8"!
+            let now = djugular.Configuration.now()
+            let future = std.time.Timestamp { ns: now.ns + 600 * 1_000_000_000 }
+            let _ = JobRecord.create(JobRecord {
+                kind: Job.kind<TestAlert>()
+                queue: "alerts"
+                payload: std.json.encode(TestAlert { incident_id: 7, urgent: false })
+                state: "running"
+                tries: 1
+                max_tries: 3
+                lock_key: "incident:7"
+                scheduled_at: now
+                run_at: now
+                claimed_until: .Some(future)
+            })?
+            let blocked_h = job(TestAlert { incident_id: 7, urgent: true }).unique_key("", 0).enqueue()?
+            let free_h = job(TestAlert { incident_id: 8, urgent: true }).unique_key("", 0).enqueue()?
+            assert run_next(["alerts"])? == .Done
+            assert inspect(free_h)?.state == "done"
+            assert inspect(blocked_h)?.state == "waiting"
+            // Expire the running lease -> reclaim & run!
+            advance_secs(601)?
+            assert run_next(["alerts"])? == .Done
+            assert run_next(["alerts"])? == .Done
+            assert inspect(blocked_h)?.state == "done"
+        }
+    }
+}
+
+test "drip workflows: batch -> summary -> archive, on_failure Stop/Continue, empty batch, and linear chains" {
     let log = new_log()
     defer drop_log(move log)
 
-    let scheds: Vec<Scheduled> = [cron("head_count", "0 21 * * *", CampJob.HeadCount)]
     provide { djugular.Host } {
-        provide { hemorm.Memory, djugular.Config(drip_settings(scheds)), CampRunner(log), CaptureReports(log) } {
+        provide { hemorm.Memory, djugular.Config(drip_settings()), TestWorker(log), CaptureReports(log), Database } {
             djugular.testing.run_migrations()?
+
+            // 1. Batch -> Summary -> Archive (composable .then().then()!)
+            let b = batch([
+                job(TestExport { cabin_id: 1, week: "2026-W30" }),
+                job(TestExport { cabin_id: 2, week: "2026-W30" }),
+            ], .Stop)
+                .then(TestSummary { week: "2026-W30" })
+                .then(TestArchive { week: "2026-W30" })
+                .enqueue()?
+            assert b.job_ids.len() == 2 && b.then_ids.len() == 2
+            assert inspect(JobHandle { id: b.then_ids[0] })?.state == "blocked"
+            assert inspect(JobHandle { id: b.then_ids[1] })?.state == "blocked"
+
+            // Draining runs exports, unblocks summary, then unblocks archive — all in order!
+            assert drain()? == 4
+            assert ran_list(log) == ["export:1:2026-W30", "export:2:2026-W30", "summary:2026-W30", "archive:2026-W30"]
+            assert inspect(JobHandle { id: b.job_ids[0] })?.progress == 100
+
+            // 2. on_failure: .Stop cancels downstream chain when a batch job discards/fails.
+            let b_stop = batch([
+                job(TestBoom { reason: "corrupt cabin", discard: true }),
+                job(TestExport { cabin_id: 3, week: "2026-W31" }),
+            ], .Stop)
+                .then(TestSummary { week: "2026-W31" })
+                .then(TestArchive { week: "2026-W31" })
+                .enqueue()?
+            let _ = drain()?
+            assert inspect(JobHandle { id: b_stop.then_ids[0] })?.state == "cancelled"
+            assert inspect(JobHandle { id: b_stop.then_ids[1] })?.state == "cancelled"
+
+            // 3. on_failure: .Continue still runs summary after all batch jobs reach terminal state.
+            let b_cont = batch([
+                job(TestBoom { reason: "minor glitch", discard: true }),
+                job(TestExport { cabin_id: 4, week: "2026-W32" }),
+            ], .Continue)
+                .then(TestSummary { week: "2026-W32" })
+                .enqueue()?
+            let _ = drain()?
+            assert inspect(JobHandle { id: b_cont.then_ids[0] })?.state == "done"
+
+            // 4. Empty batch completes immediately and runs its .then() callback!
+            let b_empty = batch([], .Stop)
+                .then(TestSummary { week: "2026-W33" })
+                .enqueue()?
+            assert drain()? == 1
+            assert inspect(JobHandle { id: b_empty.then_ids[0] })?.state == "done"
+
+            // 5. Linear chain: step1 -> step2.
+            let c_last = chain(TestSummary { week: "2026-W34" })
+                .then(TestArchive { week: "2026-W34" })
+                .enqueue()?
+            assert inspect(c_last)?.state == "blocked"
+            assert drain()? == 2
+            assert inspect(c_last)?.state == "done"
+        }
+    }
+}
+
+test "drip schedules: parameterized cron, Missed RunOnce/Skip/RunAll, scheduled_for, run_now, prune_completed, and runworker --once" {
+    let log = new_log()
+    defer drop_log(move log)
+
+    let scheds: Vec<Scheduled> = [
+        cron("digest_once", "0 21 * * *", TestDigest { channel: "once" }, .RunOnce),
+        cron("digest_skip", "0 21 * * *", TestDigest { channel: "skip" }, .Skip),
+        cron("digest_all", "0 21 * * *", TestDigest { channel: "all" }, .RunAll),
+    ]
+    provide { djugular.Host } {
+        provide { djugular.Workers, hemorm.Memory, djugular.Config(drip_settings(scheds)), TestWorker(log), CaptureReports(log) } {
+            djugular.testing.run_migrations()?
+            check()?
             let now = djugular.Configuration.now()
 
-            // Initial sync registers ScheduleState with future next_run_at (0 queued).
+            // Initial sync registers all 3 schedules with future next_run_at (0 queued).
             assert tick_schedules()? == 0
-            let row = ScheduleState.objects().filter { s => s.name.eq("head_count") }.get()?
-            assert row.cron == "0 21 * * *" && row.next_run_at.is_some()
 
-            // Simulate 3 missed nights by setting next_run_at 3 days in the past.
-            let three_days_ago = std.time.Timestamp { ns: now.ns - 3 * 86400 * 1_000_000_000 }
-            let rid = row.id
-            let _ = ScheduleState.objects().filter { s => s.id.eq(rid) }.update { s => [s.next_run_at.set(.Some(three_days_ago))] }?
+            // Simulate 3 missed days (set next_run_at to 2 days + 1 hour ago so 3 daily ticks elapsed: -49h, -25h, -1h).
+            let past = std.time.Timestamp { ns: now.ns - (2 * 86400 + 3600) * 1_000_000_000 }
+            let _ = ScheduleState.objects().update { s => [s.next_run_at.set(.Some(past))] }?
 
-            // Worker tick queues it ONCE (not 3 times) and advances next_run_at into the future.
-            assert tick_schedules()? == 1
-            // A second worker ticking immediately queues 0!
+            // Tick queues: 1 (RunOnce) + 0 (Skip) + 3 (RunAll) = 4 jobs!
+            assert tick_schedules()? == 4
+            // Second worker ticking immediately queues 0 (multi-worker deduplication).
             assert tick_schedules()? == 0
-            let after_due = ScheduleState.objects().filter { s => s.id.eq(rid) }.get()?
-            assert after_due.last_run_at.is_some()
-            if after_due.next_run_at is .Some(nxt) { assert nxt.ns > now.ns } else { assert false }
 
-            // `runworker --once` processes the queued scheduled job.
+            // `runworker --once` drains all 4 scheduled jobs!
             runworker_command(["--once"])?
-            assert ran_list(log) == ["head_count"]
+            let ran = ran_list(log)
+            assert ran.len() == 4
+            assert ran[0].starts_with("digest:once:")
+            assert ran[1].starts_with("digest:all:")
 
-            // Admin "Run now" action (`run_now: true`) queues one immediate run and resets `run_now: false`.
-            let _ = ScheduleState.objects().filter { s => s.id.eq(rid) }.update { s => [s.run_now.set(true)] }?
-            assert run_all()? == 1
-            assert ran_list(log) == ["head_count", "head_count"]
-            let after_now = ScheduleState.objects().filter { s => s.id.eq(rid) }.get()?
-            assert !after_now.run_now
+            // Admin "Run now" triggers digest_skip immediately.
+            let _ = ScheduleState.objects().filter { s => s.name.eq("digest_skip") }.update { s => [s.run_now.set(true)] }?
+            assert drain()? == 1
+            assert ran_list(log).len() == 5
+
+            // Retention pruning deletes terminal jobs older than 7 days.
+            let old = std.time.Timestamp { ns: now.ns - 10 * 86400 * 1_000_000_000 }
+            let _ = JobRecord.objects().update { j => [j.finished_at.set(.Some(old))] }?
+            assert prune_completed()? == 5
+            assert JobRecord.objects().count()? == 0
         }
     }
 }

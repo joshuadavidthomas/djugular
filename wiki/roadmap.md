@@ -35,13 +35,14 @@ Josh picked Inertia + hybrid managed Vite next, after [a blind A/B test](sources
 
 ## Next: drip
 
-Josh picked `drip` (background tasks and cron scheduling) next. Design and notes in [drip](parts/drip.md) and [docs/drip.md](../docs/drip.md).
+Josh picked `drip` (background tasks and cron scheduling) next, and asked for a blind 2x2 A/B test to redesign the API before finalizing it. Design and notes in [drip](parts/drip.md) and [docs/drip.md](../docs/drip.md).
 
-- [x] `djugular.drip.Job` and `djugular.drip.ScheduleState` models, `bloodline` initial migration, and `djugular.drip.app()` registering `morgue` admin panels ("Retry failed jobs" and "Run now" actions).
-- [x] `djugular.drip.Queue` (`Database` with `hemorm.atomic` transactionality and `Immediate` synchronous runner), `Runner` (`NoTasks` default on `Host`), `enqueue<T>`, `enqueue_in<T>`, and `read<T>`.
-- [x] Pure-Blood 5-field cron parser (`*`, steps, ranges, lists, Sunday 0/7, `@hourly`/`@daily`/`@weekly`/`@monthly`, Vixie day/weekday rules, `Settings.time_zone` offsets) and `App.schedule` (`djugular.drip.cron`).
-- [x] Multi-worker-safe `run_next` / `tick_schedules` (atomic lease claiming + 10-minute stale-lease reclamation, exponential backoff retries, dead-lettering + `djugular.Reports`, missed-run single-enqueue deduplication) and `blood run -- runworker [--queue NAME] [--once]`.
-- [x] Removed `djugular.drip` stubs so [docs/drip.md](../docs/drip.md) type-checks against the real package.
+- [x] Blind 2x2 A/B test comparing Service-First (`@derive(djugular.drip.Tasks)`) vs Job-Struct-First (`@derive(djugular.drip.Job)` + `@derive(djugular.drip.Jobs)`), synthesizing Proposal B + all 7 unanimous fixes into [docs/drip.md](../docs/drip.md).
+- [x] `@derive(djugular.drip.Job)` (stable `kind`, `aliases`, queue, priority, retries, backoff, uniqueness, compile-time checked `lock_key` templates) and `@derive(djugular.drip.Jobs)` (`try_decode` + `specs`).
+- [x] `JobRecord`, `BatchRecord`, and `ScheduleState` models, `bloodline` initial migration, and `djugular.drip.app()` registering `morgue` admin panels ("Retry failed jobs", "Cancel waiting jobs", and "Run now" actions).
+- [x] `Queue` (`Database` transactional with `hemorm.atomic`, `Immediate` synchronous), `Worker` (`NoWorker` default on `Host`), `Outcome` (`.Done`, `.Snooze`, `.Discard`, `.Cancelled`, rolling-deploy-safe `.None`), `Ctx` (`heartbeat`, `progress`, `is_cancelled`, `scheduled_for`, `snoozes`, `Ctx.fake`), `enqueue`/`job`, composable `chain`/`batch` (`.then(...)` with `.Stop`/`.Continue`), and test helpers (`enqueued_of`, `inspect`, `drain`, `advance_secs`, `cancel`).
+- [x] Pure-Blood 5-field cron parser (`*`, steps, ranges, lists, Sunday 0/7, aliases, Vixie day/weekday rules, `Settings.time_zone` offsets) and parameterized `App.schedules` (`Missed.RunOnce`/`.Skip`/`.RunAll`), plus `djugular.drip.check()`, `prune_completed()`, and `blood run -- runworker [--queues a,b] [--concurrency N] [--once] [--shutdown-timeout 30]`.
+- [x] Removed `djugular.drip` stubs so [docs/drip.md](../docs/drip.md) and [docs/hemorm.md](../docs/hemorm.md) type-check against the real package.
 
 ## The docs
 

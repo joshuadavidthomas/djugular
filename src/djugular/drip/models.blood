@@ -1,81 +1,129 @@
 namespace djugular.drip
 
-// Database models for `drip`: `Job` (queued/running/done/failed tasks) and `ScheduleState`
-// (distributed cron coordination + morgue admin "Run now" trigger).
+// Database models and `morgue` admin configuration for `drip` background jobs, batches, and cron schedules.
 
-/// One queued or completed background task stored in the database (`drip_job`).
+/// A queued, running, completed, failed, discarded, or cancelled background job.
 @derive(hemorm.Model)
-@hemorm.Model(ordering: "id")
-pub struct Job {
+@hemorm.Model(table: "drip_job", ordering: "-id", display: "kind")
+pub struct JobRecord {
     pub id: i64 = 0
-    /// JSON-serialized task payload (from `djugular.drip.enqueue`).
+    @hemorm.Model(max_length: 200) pub kind: str
+    @hemorm.Model(max_length: 100) pub queue: str = "default"
     pub payload: str
-    /// Logical queue name (defaults to `"default"`).
-    @hemorm.Model(max_length: 50, index: true) pub queue: str = "default"
-    /// `waiting`, `running`, `done`, or `failed`.
-    @hemorm.Model(max_length: 12, index: true) pub state: str = "waiting"
-    pub tries: i32 = 0
-    pub max_tries: i32 = 5
-    /// Earliest timestamp when a worker may claim this job.
+    /// One of `"waiting"`, `"blocked"`, `"running"`, `"done"`, `"failed"`, `"discarded"`, `"cancelled"`.
+    @hemorm.Model(max_length: 20) pub state: str = "waiting"
+    pub priority: i64 = 0
+    pub tries: i64 = 0
+    pub max_tries: i64 = 5
+    pub snoozes: i64 = 0
+    pub timeout_secs: i64 = 300
+    @hemorm.Model(max_length: 20) pub backoff_kind: str = "exponential"
+    pub backoff_secs: i64 = 15
+    pub max_backoff_secs: i64 = 3600
+    @hemorm.Model(max_length: 255) pub unique_key: str = ""
+    @hemorm.Model(max_length: 255) pub lock_key: str = ""
+    pub batch_id: Option<i64> = .None
+    pub after_job_id: Option<i64> = .None
+    pub after_batch_id: Option<i64> = .None
+    pub cancel_requested: bool = false
+    pub progress: i64 = 0
+    @hemorm.Model(max_length: 255) pub progress_note: str = ""
+    pub scheduled_at: std.time.Timestamp = std.time.Timestamp { ns: 0 }
     pub run_at: std.time.Timestamp = std.time.Timestamp { ns: 0 }
-    /// Lease expiry while `state == "running"`; if a worker crashes, another worker reclaims after this time.
     pub claimed_until: Option<std.time.Timestamp> = .None
+    pub error: str = ""
     @hemorm.Model(auto_now_add: true) pub created_at: std.time.Timestamp = std.time.Timestamp { ns: 0 }
     pub finished_at: Option<std.time.Timestamp> = .None
-    /// Last failure detail if a try failed.
-    @hemorm.Model(blank: true) pub error: str = ""
-    /// Optional cron schedule name if this job was queued by a schedule.
-    @hemorm.Model(max_length: 100, blank: true) pub schedule_name: str = ""
 }
 
-/// Persistent state for one scheduled cron task (`drip_schedulestate`), ensuring multiple workers
-/// queue each occurrence exactly once and letting staff trigger runs from `morgue`.
+/// A workflow batch of jobs that can trigger downstream `.then(...)` jobs on completion.
 @derive(hemorm.Model)
-@hemorm.Model(ordering: "name", display: "name")
+@hemorm.Model(table: "drip_batch", ordering: "-id", display: "state")
+pub struct BatchRecord {
+    pub id: i64 = 0
+    /// One of `"running"`, `"done"`, `"failed"`.
+    @hemorm.Model(max_length: 20) pub state: str = "running"
+    /// One of `"stop"`, `"continue"`.
+    @hemorm.Model(max_length: 20) pub on_failure: str = "stop"
+    pub total: i64 = 0
+    pub completed: i64 = 0
+    pub failed: i64 = 0
+    @hemorm.Model(auto_now_add: true) pub created_at: std.time.Timestamp = std.time.Timestamp { ns: 0 }
+    pub finished_at: Option<std.time.Timestamp> = .None
+}
+
+/// Persistent state for each cron schedule declared across `settings.apps`.
+@derive(hemorm.Model)
+@hemorm.Model(table: "drip_schedulestate", ordering: "name", display: "name")
 pub struct ScheduleState {
     pub id: i64 = 0
-    @hemorm.Model(max_length: 100, unique: true) pub name: str
+    @hemorm.Model(max_length: 120, unique: true) pub name: str
     @hemorm.Model(max_length: 100) pub cron: str
+    @hemorm.Model(max_length: 100) pub queue: str = "default"
+    @hemorm.Model(max_length: 200) pub kind: str = ""
+    @hemorm.Model(max_length: 20) pub missed: str = "run_once"
     pub last_run_at: Option<std.time.Timestamp> = .None
     pub next_run_at: Option<std.time.Timestamp> = .None
-    /// Set by the admin's "Run now" action to enqueue one immediate run on the next worker tick.
     pub run_now: bool = false
 }
 
-/// Add `djugular.drip.app()` to `settings.apps` for the database-backed task queue and `morgue` admin panels.
+/// Registers `drip`'s models, migrations, and `morgue` admin panels.
+/// Add `djugular.drip.app()` to `settings.apps` and run `migrate`.
 pub fn app() -> djugular.App {
-    let j = Job.fields()
+    let j = JobRecord.fields()
+    let b = BatchRecord.fields()
     let s = ScheduleState.fields()
     djugular.App {
         name: "drip"
-        models: [Job.model(), ScheduleState.model()]
+        models: [JobRecord.model(), BatchRecord.model(), ScheduleState.model()]
         migrations: djugular.drip.migrations.all()
         installed: true
         admin: [
-            djugular.morgue.ModelAdmin {
-                model: Job.model()
-                list_display: [j.id.name(), j.queue.name(), j.state.name(), j.tries.name(), j.run_at.name(), j.schedule_name.name(), j.error.name()]
-                list_filter: [j.state.name(), j.queue.name()]
-                search_fields: [j.payload.name(), j.error.name(), j.schedule_name.name()]
-                readonly_fields: [j.payload.name(), j.queue.name(), j.state.name(), j.tries.name(), j.max_tries.name(), j.run_at.name(), j.claimed_until.name(), j.created_at.name(), j.finished_at.name(), j.error.name(), j.schedule_name.name()]
+            .{
+                model: JobRecord.model()
+                list_display: [j.kind.name(), j.queue.name(), j.state.name(), j.priority.name(), j.tries.name(), j.progress.name(), j.run_at.name()]
+                list_filter: [j.state.name(), j.queue.name(), j.kind.name()]
+                search_fields: [j.kind.name(), j.queue.name(), j.error.name(), j.lock_key.name(), j.payload.name()]
+                readonly_fields: [j.kind.name(), j.queue.name(), j.payload.name(), j.state.name(), j.priority.name(), j.tries.name(), j.max_tries.name(), j.snoozes.name(), j.progress.name(), j.progress_note.name(), j.error.name(), j.created_at.name(), j.finished_at.name()]
                 can_add: false
-                can_change: false
                 actions: [
                     djugular.morgue.action(
                         "Retry failed jobs",
-                        [j.state.set("waiting"), j.tries.set(0), j.claimed_until.set(.None), j.finished_at.set(.None), j.error.set("")],
-                    ).only(j.state.eq("failed"))
+                        [
+                            j.state.set("waiting"),
+                            j.tries.set(0),
+                            j.cancel_requested.set(false),
+                            j.error.set(""),
+                            j.claimed_until.set(.None),
+                            j.finished_at.set(.None),
+                        ],
+                    ).only(j.state.eq("failed").or(j.state.eq("discarded"))),
+                    djugular.morgue.action(
+                        "Cancel waiting jobs",
+                        [
+                            j.state.set("cancelled"),
+                            j.cancel_requested.set(true),
+                        ],
+                    ).only(j.state.eq("waiting").or(j.state.eq("blocked"))),
                 ]
             }
-            djugular.morgue.ModelAdmin {
-                model: ScheduleState.model()
-                list_display: [s.name.name(), s.cron.name(), s.last_run_at.name(), s.next_run_at.name(), s.run_now.name()]
-                search_fields: [s.name.name(), s.cron.name()]
-                readonly_fields: [s.name.name(), s.cron.name(), s.last_run_at.name(), s.next_run_at.name()]
+            .{
+                model: BatchRecord.model()
+                list_display: [b.state.name(), b.on_failure.name(), b.total.name(), b.completed.name(), b.failed.name(), b.created_at.name()]
+                list_filter: [b.state.name(), b.on_failure.name()]
+                readonly_fields: [b.state.name(), b.on_failure.name(), b.total.name(), b.completed.name(), b.failed.name(), b.created_at.name(), b.finished_at.name()]
                 can_add: false
                 can_change: false
+            }
+            .{
+                model: ScheduleState.model()
+                list_display: [s.name.name(), s.cron.name(), s.kind.name(), s.missed.name(), s.last_run_at.name(), s.next_run_at.name(), s.run_now.name()]
+                list_filter: [s.queue.name(), s.missed.name(), s.run_now.name()]
+                search_fields: [s.name.name(), s.cron.name(), s.kind.name()]
+                readonly_fields: [s.name.name(), s.cron.name(), s.queue.name(), s.kind.name(), s.missed.name(), s.last_run_at.name(), s.next_run_at.name()]
+                can_add: false
                 actions: [
-                    djugular.morgue.action("Run now", [s.run_now.set(true)])
+                    djugular.morgue.action("Run now", [s.run_now.set(true)]),
                 ]
             }
         ]

@@ -1,0 +1,431 @@
+namespace djugular.drip
+
+// `@derive(djugular.drip.Job)` and `@derive(djugular.drip.Jobs)`:
+// - Each background job is a typed struct implementing `Job` (`spec`, `kind`, `aliases`, `encode_payload`, `decode_payload`, `lock_key_of`).
+// - Lock key templates like `"incident:{incident_id}"` are validated against the struct's fields at compile time.
+// - Each app groups its jobs in an enum with `@derive(djugular.drip.Jobs)`, generating `{T}.try_decode(raw)` and `{T}.specs()`.
+
+/// Retry backoff strategy for failed jobs.
+@derive(Copy, Eq, Show)
+pub enum Backoff {
+    /// Exponential backoff with deterministic jitter (`backoff_secs * 2^(attempt-1)` capped at `max_backoff_secs`).
+    Exponential
+    /// Fixed delay (`backoff_secs`) between retries.
+    Fixed
+}
+
+/// Catch-up behavior when one or more cron ticks were missed during worker downtime.
+@derive(Copy, Eq, Show)
+pub enum Missed {
+    /// Queue once on recovery regardless of how many ticks were missed (default).
+    RunOnce
+    /// Skip all missed ticks and jump straight to the next future tick.
+    Skip
+    /// Queue each missed tick (capped at 10 per worker tick to avoid storms).
+    RunAll
+}
+
+/// How a batch reacts when one of its jobs fails permanently, is discarded, or is cancelled.
+@derive(Copy, Eq, Show)
+pub enum OnFailure {
+    /// Cancel all downstream `.then(...)` jobs when any batch job fails/discards/cancels (default).
+    Stop
+    /// Wait until every batch job reaches any terminal state, then run downstream `.then(...)` jobs.
+    Continue
+}
+
+/// Attribute schema for `@djugular.drip.Job(...)` on job structs.
+pub struct JobAttrs {
+    pub kind: str = ""
+    pub aliases: str = ""
+    pub queue: str = "default"
+    pub priority: i64 = 0
+    pub max_attempts: i64 = 5
+    pub timeout_secs: i64 = 300
+    pub unique_secs: i64 = 0
+    pub unique_active: bool = false
+    pub lock_key: str = ""
+    pub backoff: Backoff = .Exponential
+    pub backoff_secs: i64 = 15
+    pub max_backoff_secs: i64 = 3600
+}
+
+/// Compile-time metadata for one `@derive(djugular.drip.Job)` struct.
+@derive(Eq, Show)
+pub struct JobSpec {
+    pub kind: str
+    pub aliases: Vec<str> = []
+    pub queue: str = "default"
+    pub priority: i64 = 0
+    pub max_attempts: i64 = 5
+    pub timeout_secs: i64 = 300
+    pub unique_secs: i64 = 0
+    pub unique_active: bool = false
+    pub backoff: Backoff = .Exponential
+    pub backoff_secs: i64 = 15
+    pub max_backoff_secs: i64 = 3600
+}
+
+/// Raw job passed to `Worker.perform(raw, ctx)` for typed decoding via `CampJob.try_decode(raw)?`.
+@derive(Eq, Show)
+pub struct RawJob {
+    pub id: i64
+    pub kind: str
+    pub payload: str
+    pub queue: str
+    pub priority: i64
+    pub attempt: i64
+    pub max_attempts: i64
+    pub snoozes: i64
+    pub scheduled_at: std.time.Timestamp
+}
+
+/// Helper used by derived `Job.encode_payload` / `decode_payload`.
+pub fn encode_json_payload<T: std.Json>(value: T) -> str { std.json.encode(value) }
+
+pub fn decode_json_payload<T: std.Json>(kind: str, text: str) -> T fails { djugular.Error } {
+    std.json.decode<T>(text) catch {
+        e => fail djugular.Error.Broken { message: "drip: failed to decode payload for `$kind`: ${std.text.show(e)}" }
+    }
+}
+
+pub fn split_aliases(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() { return out }
+    for part in raw.split(",") {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() { out.push(trimmed) }
+    }
+    out
+}
+
+pub fn kind_matches(actual: str, canonical: str, aliases: [str]) -> bool {
+    if actual == canonical { return true }
+    for a in aliases {
+        if actual == a { return true }
+    }
+    false
+}
+
+pub fn join_key_parts(parts: Vec<str>) -> str { std.text.join(parts, "") }
+pub fn key_part_str(v: str) -> str { v.clone() }
+pub fn key_part_i64(v: i64) -> str { "$v" }
+pub fn key_part_u64(v: u64) -> str { "$v" }
+pub fn key_part_i32(v: i32) -> str { "$v" }
+pub fn key_part_u32(v: u32) -> str { "$v" }
+pub fn key_part_bool(v: bool) -> str { if v { "true" } else { "false" } }
+
+/// Derives `djugular.drip.Job` for a `@derive(std.Json, djugular.drip.Job)` struct.
+@deriver(
+    derive_job,
+    attrs: JobAttrs,
+    outputs: ["default"],
+    uses: [
+        JobSpec,
+        Backoff,
+        encode_json_payload,
+        decode_json_payload,
+        split_aliases,
+        join_key_parts,
+        key_part_str,
+        key_part_i64,
+        key_part_u64,
+        key_part_i32,
+        key_part_u32,
+        key_part_bool,
+        djugular.Error,
+        std.Vec,
+    ],
+)
+pub trait Job {
+    fn spec() -> JobSpec
+    fn kind() -> str
+    fn aliases() -> Vec<str>
+    fn encode_payload(value: Self) -> str
+    fn decode_payload(text: str) -> Self fails { djugular.Error }
+    fn lock_key_of(value: Self) -> str
+}
+
+pub fn job_spec_of<T: Job>() -> JobSpec { Job.spec<T>() }
+pub fn job_kind_of<T: Job>() -> str { Job.kind<T>() }
+pub fn job_aliases_of<T: Job>() -> Vec<str> { Job.aliases<T>() }
+pub fn job_decode_of<T: Job>(text: str) -> T fails { djugular.Error } { Job.decode_payload<T>(text)? }
+
+/// Derives `djugular.drip.Jobs` (`{T}.try_decode(raw)` and `{T}.specs()`) for an app's job enum.
+@deriver(
+    derive_jobs,
+    outputs: ["default"],
+    uses: [
+        Job,
+        JobSpec,
+        RawJob,
+        job_spec_of,
+        job_kind_of,
+        job_aliases_of,
+        job_decode_of,
+        kind_matches,
+        djugular.Error,
+        std.Option,
+        std.Vec,
+    ],
+)
+pub trait Jobs {
+    fn try_decode(raw: RawJob) -> Option<Self> fails { djugular.Error }
+    fn specs() -> Vec<JobSpec>
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_job(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { job_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_jobs(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { jobs_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn attr_backoff(attrs: [std.meta.AttrArg]) -> str fails { std.meta.Refused } {
+    for arg in attrs {
+        if arg.key == "backoff" {
+            if arg.value is .Variant { name } {
+                if name == "Exponential" || name == "Fixed" { return name.clone() }
+                fail refuse("backoff", "expected `.Exponential` or `.Fixed`, got `.$name`")
+            }
+            fail refuse("backoff", "expected `.Exponential` or `.Fixed`")
+        }
+    }
+    "Exponential"
+}
+
+priv enum KeySeg {
+    Lit { text: str }
+    Field { name: str }
+}
+
+/// Parses `"incident:{incident_id}"` into literal and field segments, validating brace balance.
+priv fn parse_lock_template(tpl: str) -> Vec<KeySeg> fails { std.meta.Refused } {
+    let out: Vec<KeySeg> = []
+    let i: u64 = 0
+    let cur = ""
+    while i < tpl.len() {
+        let ch = tpl.byte(i)
+        if ch == 123u8 { // '{'
+            if !cur.is_empty() { out.push(.Lit { text: cur }); cur = "" }
+            i += 1
+            let start = i
+            while i < tpl.len() && tpl.byte(i) != 125u8 { i += 1 }
+            if i >= tpl.len() { fail refuse("lock_key", "unclosed `{` in lock_key template `$tpl`") }
+            let fname = tpl[start..i].trim()
+            if fname.is_empty() { fail refuse("lock_key", "empty `{}` placeholder in lock_key template `$tpl`") }
+            out.push(.Field { name: fname })
+            i += 1
+        } else if ch == 125u8 { // '}'
+            fail refuse("lock_key", "stray `}` in lock_key template `$tpl`")
+        } else {
+            cur = "$cur${tpl[i..i + 1]}"
+            i += 1
+        }
+    }
+    if !cur.is_empty() { out.push(.Lit { text: cur }) }
+    out
+}
+
+priv fn find_field(fields: [std.meta.Field], name: str) -> Option<std.meta.Field> {
+    for f in fields {
+        if f.name == name { return .Some(f.clone()) }
+    }
+    .None
+}
+
+priv fn job_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields: Vec<std.meta.Field> = match info.shape {
+        .Struct { fields, .. } => fields
+        _ => fail refuse("", "derive `djugular.drip.Job` on a struct")
+    }
+    let attrs = std.meta.def_attrs(s, s.target)
+    let default_kind = if !info.path.is_empty() { info.path.clone() } else { info.name.clone() }
+    let kind_raw = std.meta.attr_str(attrs, "kind", "")?
+    let kind = if kind_raw.trim().is_empty() { default_kind } else { kind_raw.trim() }
+    let aliases_raw = std.meta.attr_str(attrs, "aliases", "")?
+    let queue = std.meta.attr_str(attrs, "queue", "default")?
+    if queue.trim().is_empty() { fail refuse("queue", "`queue` cannot be empty") }
+    let priority = std.meta.attr_int(attrs, "priority", 0)?
+    let max_attempts = std.meta.attr_int(attrs, "max_attempts", 5)?
+    if max_attempts < 1 { fail refuse("max_attempts", "`max_attempts` must be at least 1") }
+    let timeout_secs = std.meta.attr_int(attrs, "timeout_secs", 300)?
+    if timeout_secs < 1 { fail refuse("timeout_secs", "`timeout_secs` must be at least 1") }
+    let unique_secs = std.meta.attr_int(attrs, "unique_secs", 0)?
+    if unique_secs < 0 { fail refuse("unique_secs", "`unique_secs` cannot be negative") }
+    let unique_active = std.meta.attr_bool(attrs, "unique_active")?
+    let lock_tpl = std.meta.attr_str(attrs, "lock_key", "")?
+    let backoff_name = attr_backoff(attrs)?
+    let backoff_secs = std.meta.attr_int(attrs, "backoff_secs", 15)?
+    if backoff_secs < 1 { fail refuse("backoff_secs", "`backoff_secs` must be at least 1") }
+    let max_backoff_secs = std.meta.attr_int(attrs, "max_backoff_secs", 3600)?
+    if max_backoff_secs < backoff_secs { fail refuse("max_backoff_secs", "`max_backoff_secs` must be >= `backoff_secs`") }
+
+    let spec_def = std.meta.declared_use(s, "djugular.drip.JobSpec")?
+    let backoff_def = std.meta.declared_use(s, "djugular.drip.Backoff")?
+    let enc_fn = std.meta.declared_use(s, "djugular.drip.encode_json_payload")?
+    let dec_fn = std.meta.declared_use(s, "djugular.drip.decode_json_payload")?
+    let split_fn = std.meta.declared_use(s, "djugular.drip.split_aliases")?
+    let join_fn = std.meta.declared_use(s, "djugular.drip.join_key_parts")?
+    let p_str = std.meta.declared_use(s, "djugular.drip.key_part_str")?
+    let p_i64 = std.meta.declared_use(s, "djugular.drip.key_part_i64")?
+    let p_u64 = std.meta.declared_use(s, "djugular.drip.key_part_u64")?
+    let p_i32 = std.meta.declared_use(s, "djugular.drip.key_part_i32")?
+    let p_u32 = std.meta.declared_use(s, "djugular.drip.key_part_u32")?
+    let p_bool = std.meta.declared_use(s, "djugular.drip.key_part_bool")?
+
+    let b = std.meta.builder(s)
+    let me = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let p0 = std.meta.param(mut b, 0)
+
+    let prio_e = std.meta.push_expr(mut b, .Int { value: priority })
+    let max_att_e = std.meta.push_expr(mut b, .Int { value: max_attempts })
+    let to_e = std.meta.push_expr(mut b, .Int { value: timeout_secs })
+    let uniq_e = std.meta.push_expr(mut b, .Int { value: unique_secs })
+    let bo_secs_e = std.meta.push_expr(mut b, .Int { value: backoff_secs })
+    let max_bo_e = std.meta.push_expr(mut b, .Int { value: max_backoff_secs })
+    let bo_var = std.meta.enum_unit(mut b, backoff_def, backoff_name)
+
+    let spec_body: std.meta.Expr = quote {
+        $(spec_def) {
+            kind: $kind
+            aliases: $(split_fn)($aliases_raw)
+            queue: $queue
+            priority: $prio_e
+            max_attempts: $max_att_e
+            timeout_secs: $to_e
+            unique_secs: $uniq_e
+            unique_active: $unique_active
+            backoff: $bo_var
+            backoff_secs: $bo_secs_e
+            max_backoff_secs: $max_bo_e
+        }
+    }
+
+    let lock_body: std.meta.Expr = if lock_tpl.is_empty() {
+        quote { "" }
+    } else {
+        let segs = parse_lock_template(lock_tpl)?
+        let part_exprs: Vec<std.meta.Expr> = []
+        for seg in segs {
+            match seg {
+                .Lit { text } => part_exprs.push(quote { $text })
+                .Field { name } => {
+                    let .Some(f) = find_field(fields, name) else {
+                        fail refuse("lock_key", "lock_key placeholder `{$name}` does not match any field on `${info.name}`")
+                    }
+                    let conv: std.meta.Expr = match s.types[f.ty.id] {
+                        .Str => quote { $(p_str)($p0.$(f.name)) }
+                        .Bool => quote { $(p_bool)($p0.$(f.name)) }
+                        .Scalar { kind: .I64 } => quote { $(p_i64)($p0.$(f.name)) }
+                        .Scalar { kind: .U64 } => quote { $(p_u64)($p0.$(f.name)) }
+                        .Scalar { kind: .I32 } => quote { $(p_i32)($p0.$(f.name)) }
+                        .Scalar { kind: .U32 } => quote { $(p_u32)($p0.$(f.name)) }
+                        .Scalar { kind: .Bool } => quote { $(p_bool)($p0.$(f.name)) }
+                        _ => fail refuse("lock_key", "lock_key field `{$name}` must be `str`, `i64`, `u64`, `i32`, `u32`, or `bool`")
+                    }
+                    part_exprs.push(conv)
+                }
+            }
+        }
+        quote { $(join_fn)([..$part_exprs]) }
+    }
+
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Impl {
+            trait_def: s.trait_def
+            self_type: me
+            fns: [
+                std.meta.ImplFn { name: "spec", overflow: .Default, body: spec_body }
+                std.meta.ImplFn { name: "kind", overflow: .Default, body: quote { $kind } }
+                std.meta.ImplFn { name: "aliases", overflow: .Default, body: quote { $(split_fn)($aliases_raw) } }
+                std.meta.ImplFn { name: "encode_payload", overflow: .Default, body: quote { $(enc_fn)::<$me>($p0) } }
+                std.meta.ImplFn { name: "decode_payload", overflow: .Default, body: quote { $(dec_fn)::<$me>($kind, $p0)? } }
+                std.meta.ImplFn { name: "lock_key_of", overflow: .Default, body: lock_body }
+            ]
+        }
+    ]
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+priv fn jobs_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let variants: Vec<std.meta.Variant> = match info.shape {
+        .Enum { variants, .. } => variants
+        _ => fail refuse("", "derive `djugular.drip.Jobs` on an enum whose variants each wrap one `djugular.drip.Job` struct")
+    }
+    if variants.is_empty() {
+        fail refuse("", "a `djugular.drip.Jobs` enum must have at least one variant")
+    }
+
+    let spec_fn = std.meta.declared_use(s, "djugular.drip.job_spec_of")?
+    let kind_fn = std.meta.declared_use(s, "djugular.drip.job_kind_of")?
+    let aliases_fn = std.meta.declared_use(s, "djugular.drip.job_aliases_of")?
+    let decode_fn = std.meta.declared_use(s, "djugular.drip.job_decode_of")?
+    let matches_fn = std.meta.declared_use(s, "djugular.drip.kind_matches")?
+    let opt_def = std.meta.declared_use(s, "std.Option")?
+
+    let b = std.meta.builder(s)
+    let me = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let p_raw = std.meta.param(mut b, 0)
+
+    let spec_exprs: Vec<std.meta.Expr> = []
+    let opt_none = std.meta.enum_unit(mut b, opt_def, "None")
+    let try_body = opt_none
+
+    let idx: i64 = variants.len().to_i64() - 1
+    while idx >= 0 {
+        let v = variants[idx.to_u64()]
+        if v.fields.len() != 1 {
+            fail refuse(v.name, "each variant of a `djugular.drip.Jobs` enum must wrap exactly one `djugular.drip.Job` struct")
+        }
+        let vf = v.fields[0]
+        let v_ty = vf.ty
+        let dec_try = quote { $(decode_fn)::<$v_ty>($p_raw.payload)? }
+        let wrapped = if v.positional {
+            std.meta.push_expr(mut b, .Call {
+                callee: s.target
+                type_args: []
+                has_member: true
+                member: v.name.clone()
+                args: [std.meta.read_arg(dec_try)]
+            })
+        } else {
+            std.meta.push_expr(mut b, .EnumInit {
+                ty: s.target
+                type_args: []
+                variant: v.name.clone()
+                fields: [std.meta.FieldInit { name: vf.name.clone(), value: dec_try }]
+            })
+        }
+        let some_val = quote { $(opt_def).Some { value: $wrapped } }
+        let cond = quote { $(matches_fn)($p_raw.kind, $(kind_fn)::<$v_ty>(), $(aliases_fn)::<$v_ty>()) }
+        try_body = std.meta.push_expr(mut b, .If { cond, then_branch: some_val, else_branch: try_body })
+        idx -= 1
+    }
+
+    for v in variants {
+        let v_ty = v.fields[0].ty
+        spec_exprs.push(quote { $(spec_fn)::<$v_ty>() })
+    }
+
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Impl {
+            trait_def: s.trait_def
+            self_type: me
+            fns: [
+                std.meta.ImplFn { name: "try_decode", overflow: .Default, body: try_body }
+                std.meta.ImplFn { name: "specs", overflow: .Default, body: quote { [..$spec_exprs] } }
+            ]
+        }
+    ]
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
