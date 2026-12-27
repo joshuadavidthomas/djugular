@@ -7,12 +7,14 @@ URLs, the request, middleware and sessions: Django's `urls`, `http`, `views`, `m
 Enough to serve a page, in [src/djugular/](../../src/djugular). [src/camp/](../../src/camp) is a site that uses all of it.
 
 - **[Views](../../docs/views.md):** the request, `render`, `redirect`, `json`, errors, mounts, names such as `camp:detail`, and htmx.
-- **[Around the views](../../docs/middleware.md):** allowed hosts, static files while `debug` is on, the missing slash, CSRF, error pages and three security headers, then the project's own rules in `visitors`.
+- **[Around the views](../../docs/middleware.md):** allowed hosts, static files with `debug` on or off, the missing slash, CSRF, error pages and three security headers, then the project's own rules in `visitors`.
 - **[Users, sessions and messages](../../docs/auth.md),** in [src/djugular/auth/](../../src/djugular/auth): login pages, permissions, and `createsuperuser`.
 - **[Projects](../../docs/project.md):** the settings those need, `Shared`, `runserver`, and [bloodline's commands](bloodline.md).
 - **With a database:** `get_object_or_404`, `paginate`, and pages for hemorm's errors.
 
-Not built: other sites' logins, a second step, `collectstatic`, and the other commands.
+Not built: other sites' logins, a second step, and the remaining commands (`check`, `dumpdata`, `loaddata`, `flush`, `runworker`, `flag`, `typescript`, `makemessages`, `compilemessages`).
+
+- **Static files and optional `collectstatic`** live in [static.blood](../../src/djugular/static.blood), built after [Josh's UX redesign and council review](../sources/2026-12-27-josh-static-files.md). With `debug` on, djugular serves live from `static_dirs` + built-in admin assets (`Cache-Control: no-cache`) and fails loudly when `static(...)` names a missing file. With `debug` off, `Config` builds a shared O(1) index from `static_dirs` + built-in admin assets (eagerly in `runserver`, lazily in tests and mail): 12-char SHA-256 filenames, UTF-8 safe CSS `url(...)` and `@import "..."` rewriting via topological DFS (warning on missing relative targets, failing on cycles), in-memory `.gz`/`.zst` pre-compression up to 2 MB per text file (51 ms for ~1 MB of varied files), and disk-backed serving up to 64 MB verified against the startup digest. Only indexed files are served (404 for unknown hashes and misses, 405 for non-GET/HEAD, 406 when `Accept-Encoding` rejects all variants, per-encoding ETags with 304, `Body.SizedEmpty` for `HEAD`, and CDN origin-pull prefix extraction). `collectstatic [--clear] [--dry-run]` stays as an optional export command for nginx, Caddy or object storage, refusing unrelated non-empty destinations and validating collisions before clearing.
 
 - **`djugular.Views` changes five of `http.Api`'s calls,** not only the one for errors. Blood turns the `/` of an app at `/camp` into `/camp`, drops the mount's name from its views' names, and answers a bad value in a path with JSON. So a project's own URLs derive `djugular.Views` too.
 - **An error leaves its view as an unfinished answer,** and `djugular.finish` makes it a page, or JSON if the view answers with data. That happens after `visitors`, so a rule of the project's sees the status and not the page. A derive can only turn an error into a response, without the templates or settings a page needs.

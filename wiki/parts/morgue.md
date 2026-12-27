@@ -11,7 +11,7 @@ Built in `src/djugular/morgue/`, wired into [the example site](../../src/camp/ma
 Josh [agreed to the name](../sources/2026-12-23-josh-more-names.md#what-josh-decided) and [approved the reviewed plan](../sources/2026-12-26-josh-morgue.md#what-josh-decided):
 
 - The site is at `/admin/` (or any mount path), and `ModelAdmin` and its options keep Django's names.
-- Own clean Jinja templates, CSS and vanilla JS under Django's admin template names, served by `AdminViews` so it works with `debug` on or off before `collectstatic` exists.
+- Own clean Jinja templates, CSS and vanilla JS under Django's admin template names. `admin/base.html` links via `static("admin/admin.css")` and `static("admin/admin.js")`, and djugular indexes those built-in assets automatically alongside `static_dirs` (so the admin stays styled out of the box with `debug` on or off without running `collectstatic`, while `static_dirs` can override them and `collectstatic` exports them too). Mount-prefix discovery uses `autocomplete` instead of the removed `<admin>/static/{file}` route ([source](../sources/2026-12-27-josh-static-files.md)).
 - Superuser-only privilege management (`is_superuser`, `is_staff`, `groups`, `user.permissions`, `Group.permissions`, and editing/deleting/acting on superuser accounts), enforced as an invariant even if a project replaces `User`'s or `Group`'s `ModelAdmin`.
 - `morgue.check()` refuses writable registration of a `hooks: true` model unless `skip_hooks: true` is set.
 
