@@ -4,7 +4,7 @@ Forms: Django's `forms` and `ModelForm`, plus format-agnostic schemas (`intake.S
 
 ## In the framework today
 
-Built, and [the docs](../../docs/intake.md) describe it, apart from uploads and [`intake.Schema`](../../docs/api.md#formats). It's in [src/intake/](../../src/intake).
+Built, including [`intake.Schema`](../../docs/api.md#formats) (JSON, MessagePack, CBOR, NDJSON, query coercion, single-pass multi-error validation, and `SchemaSpec` IR); only uploads remain unbuilt. It's in [src/intake/](../../src/intake).
 
 - **Its HTML and its judgement are checked against Django 6.1.4,** with [saved cases](../testing-against-django.md#in-the-framework-today): one form in six states, and 224 values. It differs on five values, for a port that doesn't exist, a number that's too big, and what only Python reads as a number.
 - **A date and time gets the browser's picker,** `datetime-local`, where Django has a plain text box. That's an agent's choice.

@@ -24,7 +24,6 @@ Everything unanswered across the project, and every contradiction, by area, with
 ## APIs
 
 - **Pre-decode route auth attributes:** whether `derive_views` can strip `@djugular.api.auth` / `@djugular.api.public` before calling `http.derive_api(s)`, or whether mount-level auth in `Urls` / `visitors` is the right boundary. → [APIs](parts/api.md#open)
-- **`Accept` negotiation in `derive_views`:** passing `req` via AST rewrite vs reading `djugular.Request` when encoding responses. → [APIs](parts/api.md#open)
 - **`i64` in generated TypeScript:** `number` by default with opt-in `@intake.Schema(ts_type: .String)` vs `string` / `bigint` everywhere. → [APIs](parts/api.md#open)
 
 ## templatelet
