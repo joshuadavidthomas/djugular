@@ -9,10 +9,17 @@ pub service Configuration {
     fn https() -> bool
     /// Whether there's a secret to sign things with.
     fn has_secret() -> bool
-    /// The address of a static file.
-    fn static_file(path: str) -> str
+    /// The address of a static file. With `debug` on, fails if the file isn't in `static_dirs` or built-in admin assets.
+    fn static_file(path: str) -> str fails { NoAddress }
     fn static_url() -> str
     fn static_dirs() -> Vec<str>
+    fn static_root() -> str
+    /// Whether an app with this name is in `settings.apps`.
+    fn has_app(name: str) -> bool
+    /// Eagerly builds the production static index (failing on CSS cycles). No-op when `debug` is on.
+    fn prepare_static() fails { Error }
+    /// Serves a static file request under `static_url`, or returns `None` if `path` is outside `static_url`.
+    fn serve_static(method: http.Method, path: str, accept_encoding: str, if_none_match: str) -> Option<http.Response>
     fn frame_options() -> str
     /// How many requests can be answered at the same moment.
     fn workers() -> u64
@@ -58,16 +65,30 @@ pub service Configuration {
     fn urls() -> Vec<(str, str, str)>
 }
 
-pub layer Config(move settings: Settings): Configuration needs { std.sys.Random, std.sys.Clock } {
+pub layer Config(move settings: Settings): Configuration needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let place: std.sync.Shared<std.sync.Mutex<str>> = new_address()
     defer drop_address(move place)
+    let statics: std.sync.Shared<std.sync.Mutex<StaticSlot>> = new_static_slot()
+    defer drop_static_slot(move statics)
     fn debug() -> bool { settings.debug }
     fn allows(host: str) -> bool { host_allowed(host, settings.allowed_hosts, settings.debug) }
     fn https() -> bool { settings.https }
     fn has_secret() -> bool { !settings.secret_key.trim().is_empty() }
-    fn static_file(path: str) -> str { static_address(settings.static_url, path) }
+    fn static_file(path: str) -> str fails { NoAddress } {
+        resolve_static_url(statics, settings.debug, settings.static_url, settings.static_dirs, app_installed(settings.apps, "admin"), path)?
+    }
     fn static_url() -> str { settings.static_url.clone() }
     fn static_dirs() -> Vec<str> { settings.static_dirs.clone() }
+    fn static_root() -> str { settings.static_root.clone() }
+    fn has_app(name: str) -> bool { app_installed(settings.apps, name) }
+    fn prepare_static() fails { Error } {
+        if !settings.debug {
+            ensure_static_index(statics, settings.static_dirs, settings.static_url, app_installed(settings.apps, "admin"))?
+        }
+    }
+    fn serve_static(method: http.Method, path: str, accept_encoding: str, if_none_match: str) -> Option<http.Response> {
+        serve_static_request(statics, settings.debug, settings.static_url, settings.static_dirs, app_installed(settings.apps, "admin"), method, path, accept_encoding, if_none_match)
+    }
     fn frame_options() -> str { settings.x_frame_options.clone() }
     fn workers() -> u64 { if settings.workers == 0 { 1 } else { settings.workers } }
     fn csrf_exempt(path: str) -> bool { path_listed(path, settings.csrf_exempt) }
@@ -106,9 +127,13 @@ pub layer Config.Default: Configuration {
     fn allows(host: str) -> bool { host_allowed(host, [], false) }
     fn https() -> bool { false }
     fn has_secret() -> bool { false }
-    fn static_file(path: str) -> str { static_address("/static/", path) }
+    fn static_file(path: str) -> str fails { NoAddress } { static_address("/static/", path) }
     fn static_url() -> str { "/static/" }
     fn static_dirs() -> Vec<str> { [] }
+    fn static_root() -> str { "staticfiles" }
+    fn has_app(_name: str) -> bool { false }
+    fn prepare_static() fails { Error } { () }
+    fn serve_static(_method: http.Method, _path: str, _accept_encoding: str, _if_none_match: str) -> Option<http.Response> { .None }
     fn frame_options() -> str { "DENY" }
     fn workers() -> u64 { 1 }
     fn csrf_exempt(_path: str) -> bool { false }
@@ -135,6 +160,11 @@ pub layer Config.Default: Configuration {
     fn answers_json(_method: http.Method, _pattern: str) -> bool { false }
     fn add_urls(mut _b: http.RouterBuilder) -> Option<http.RouteConflict> { .None }
     fn urls() -> Vec<(str, str, str)> { [] }
+}
+
+priv fn app_installed(apps: [App], name: str) -> bool {
+    for a in apps { if a.name == name { return true } }
+    false
 }
 
 priv fn all_models(apps: [App]) -> Vec<hemorm.ModelInfo> {

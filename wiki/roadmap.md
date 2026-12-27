@@ -64,7 +64,7 @@ Josh agreed to build enough HTTP for this before the ORM ([source](sources/2026-
 - [x] Django's standard middleware, as far as it goes without a database, and static files with `debug` on.
 - [x] [An example site](../src/camp) that runs.
 - [x] CSRF.
-- [ ] `collectstatic`, and static files with `debug` off.
+- [x] `collectstatic`, and static files with `debug` off.
 
 ## Then: hemorm
 

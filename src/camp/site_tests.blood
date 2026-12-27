@@ -26,7 +26,7 @@ test "a list, with links to each view" {
         assert page.status == 200
         assert page.response.content_type == "text/html; charset=utf-8"
         assert page.html.contains("<title>Incidents | Camp Redwater</title>")
-        assert page.html.contains("href=\"/static/camp/style.css\"")
+        assert page.html.contains("href=\"/static/camp/style.") && page.html.contains(".css\"")
         assert page.html.contains("<a href=\"/camp/incidents/1/\">Blood in the boathouse</a>")
         assert page.html.contains("The bell rang &lt;13&gt; times")
         assert page.html.contains("2 weapons found") && page.html.contains("1 weapon found")
@@ -54,11 +54,17 @@ test "one incident, and an app's own filter" {
 
 test "what isn't there gets the site's own page" {
     provide { std.sys.Host } {
-        for target in ["/camp/incidents/99/", "/camp/incidents/abc/", "/lake/", "/", "/static/camp/style.css"] {
+        for target in ["/camp/incidents/99/", "/camp/incidents/abc/", "/lake/", "/"] {
             let page = ask(target, false)?
             assert page.status == 404
             assert page.html.contains("last seen near the lake") && page.html.contains("href=\"/camp/\"")
         }
+        // Missing files under static_url return a plain 404 without invoking 404.html.
+        let gone = ask("/static/gone.css", false)?
+        assert gone.status == 404 && !gone.html.contains("last seen near the lake")
+        // Existing static files are served with debug off too (hashed & logical).
+        let css = ask("/static/camp/style.css", false)?
+        assert css.status == 200 && css.html.contains("Georgia")
     }
 }
 
@@ -171,5 +177,46 @@ test "filing an incident" {
 
         // From another site, there's no token.
         assert djugular.testing.visit(.Post, url, "Host: localhost\r\n", "").status == 403
+    }
+}
+
+test "camp serves hashed site and admin assets with debug off and exports via collectstatic" {
+    provide { djugular.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("camp-static-export")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = settings(false)
+        s.static_root = "${std.r#test.TempDir.path(tmp)}/staticfiles"
+        provide {
+            hemorm.Memory
+            djugular.Config(s)
+            templatelet.Dir("src/camp/templates")
+            official.Filter
+            djugular.mail.Memory
+            visitors.Server
+        } {
+            djugular.testing.run_migrations()?
+            // Production static serving works without collectstatic.
+            let page = djugular.testing.visit(.Get, "/camp/", "Host: localhost\r\n")
+            let html = std.text.from_utf8_lossy(page.body.as_bytes().to_vec())
+            let css_url = djugular.Configuration.static_file("camp/style.css")?
+            assert css_url.starts_with("/static/camp/style.") && css_url.ends_with(".css")
+            assert html.contains("href=\"$css_url\"")
+
+            let css = djugular.testing.visit(.Get, css_url, "Host: localhost\r\nAccept-Encoding: gzip\r\n")
+            assert css.status == 200
+            assert css.header("Content-Encoding") == .Some("gzip")
+            assert css.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+
+            // Admin pages link to hashed built-in assets and serve them out of the box.
+            let login_page = djugular.testing.visit(.Get, "/admin/login/", "Host: localhost\r\n")
+            let login_html = std.text.from_utf8_lossy(login_page.body.as_bytes().to_vec())
+            let admin_css_url = djugular.Configuration.static_file("admin/admin.css")?
+            assert login_html.contains("href=\"$admin_css_url\"")
+            assert djugular.testing.visit(.Get, admin_css_url, "Host: localhost\r\n").status == 200
+
+            // Optional collectstatic exports all 3 assets (site CSS + admin CSS/JS) cleanly.
+            let rep = djugular.collect_static(false, false)?
+            assert rep.total == 3 && rep.copied == 3 && rep.compressed == 6
+        }
     }
 }

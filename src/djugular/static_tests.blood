@@ -1,0 +1,380 @@
+namespace djugular
+
+@derive(Views)
+pub service StaticPages {
+    @http.get(path: "/")
+    fn home() -> http.Response fails { Error, hemorm.Error }
+    @http.get(path: "/*catchall")
+    fn catchall(catchall: str) -> http.Response { http.Response.ok("caught:$catchall") }
+}
+
+@derive(templatelet.Context)
+struct EmptyStaticCtx {}
+
+layer StaticPageViews: StaticPages needs { Web } {
+    fn home() -> http.Response fails { Error, hemorm.Error } { render("home.html", EmptyStaticCtx {})? }
+    fn catchall(catchall: str) -> http.Response { http.Response.ok("caught:$catchall") }
+}
+
+@derive(Serve)
+fn static_site(mut req: http.Request) -> http.Response needs { Web } {
+    provide { StaticPageViews, StaticPages.App } { http.App.handle(mut req) }
+}
+
+priv fn make_static_settings(dirs: Vec<str>, root: str, debug: bool, static_url: str = "/static/", with_admin: bool = false) -> Settings {
+    let apps: Vec<App> = if with_admin { [djugular.auth.app(), djugular.morgue.app()] } else { [] }
+    Settings {
+        apps
+        urls: StaticPages.urls()
+        secret_key: "static-test-secret"
+        debug
+        allowed_hosts: ["localhost"]
+        static_url: static_url.clone()
+        static_dirs: dirs.clone()
+        static_root: root.clone()
+    }
+}
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = parent_dir(path)
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "production static serving works from static_dirs without collectstatic" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("djugular-static-prod")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+        let dir1 = "$base/s1"
+        let dir2 = "$base/s2"
+        let out = "$base/staticfiles"
+
+        let css_line = "body { font-family: Georgia, serif; color: #1c1917; background: #faf7f2; margin: 0; padding: 1rem 2rem; }\n"
+        let css_big = "$css_line$css_line$css_line$css_line"
+        put_file("$dir1/camp/style.css", css_big)?
+        put_file("$dir2/camp/style.css", "/* shadowed by dir1 */")?
+        put_file("$dir2/camp/README", "Camp Redwater static readme")?
+        put_file("$dir1/camp/.hidden.css", "body { display: none; }")?
+        put_file("$dir1/.secret/leak.txt", "do not index")?
+        let png_bytes = "PNGDATA_PNGDATA_PNGDATA_PNGDATA_PNGDATA_PNGDATA_PNGDATA"
+        put_file("$dir1/camp/logo.png", png_bytes)?
+        // File symlink and directory symlink must both be ignored.
+        put_file("$base/outside/secret.txt", "outside secret")?
+        let _: Option<()> = try std.sys.Fs.symlink("$base/outside/secret.txt", "$dir1/camp/link.txt")
+        let _: Option<()> = try std.sys.Fs.symlink("$base/outside", "$dir1/linked_dir")
+
+        let s = make_static_settings([dir1.clone(), dir2.clone()], out.clone(), false, "/static/", true)
+        provide { Config(s), hemorm.Memory, templatelet.Memory([("home.html", "<link href=\"{{ static('camp/style.css') }}\"><link href=\"{{ static('/camp/style.css') }}\"><link href=\"{{ static('admin/admin.css') }}\"><link href=\"{{ static('missing.css') }}\">")]), NoShared, PrintReports, static_site.Server } {
+            Configuration.prepare_static()?
+
+            // Template static() resolves hashed names without collectstatic, and degrades gracefully on missing.
+            let page = whole_answer(.Get, "/", "Host: localhost\r\n")
+            assert page.status == 200
+            let html = std.text.from_utf8_lossy(page.body.as_bytes().to_vec())
+            let css_hash = short_sha256(std.bytes.of_str(css_big))
+            let hashed_css = "/static/camp/style.$css_hash.css"
+            assert html.contains("href=\"$hashed_css\"")
+            assert html.contains("href=\"/static/missing.css\"")
+            assert html.contains("/static/admin/admin.")
+
+            // Hashed CSS: 200, immutable, ETag, Vary: Accept-Encoding, nosniff.
+            let raw_r = whole_answer(.Get, hashed_css, "Host: localhost\r\n")
+            assert raw_r.status == 200
+            assert raw_r.content_type == "text/css; charset=utf-8"
+            assert raw_r.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+            assert raw_r.header("ETag") == .Some("\"$css_hash\"")
+            assert raw_r.header("Vary") == .Some("Accept-Encoding")
+            assert raw_r.header("Content-Encoding") is .None
+            assert raw_r.header("X-Content-Type-Options") == .Some("nosniff")
+            assert std.text.from_utf8_lossy(raw_r.body.as_bytes().to_vec()) == css_big
+
+            // Content negotiation: gzip, zstd, quality ties, identity preference, repeated headers, and 406.
+            let gz_r = whole_answer(.Get, hashed_css, "Host: localhost\r\nAccept-Encoding: gzip\r\n")
+            assert gz_r.status == 200 && gz_r.header("Content-Encoding") == .Some("gzip")
+            assert std.text.from_utf8_lossy(std.compress.gzip.decompress(gz_r.body.as_bytes(), 1_000_000)?) == css_big
+            let gz_etag = gz_r.header("ETag") ?? ""
+            assert gz_etag.ends_with("-gzip\"")
+
+            let zst_r = whole_answer(.Get, hashed_css, "Host: localhost\r\nAccept-Encoding: gzip\r\nAccept-Encoding: zstd\r\n")
+            assert zst_r.status == 200 && zst_r.header("Content-Encoding") == .Some("zstd")
+            assert std.text.from_utf8_lossy(std.compress.zstd.decompress(zst_r.body.as_bytes(), 1_000_000)?) == css_big
+
+            let pref_gz = whole_answer(.Get, hashed_css, "Host: localhost\r\nAccept-Encoding: gzip;q=1.0, zstd;q=0.5\r\n")
+            assert pref_gz.header("Content-Encoding") == .Some("gzip")
+
+            let pref_id = whole_answer(.Get, hashed_css, "Host: localhost\r\nAccept-Encoding: identity;q=1.0, gzip;q=0.1, zstd;q=0.1\r\n")
+            assert pref_id.status == 200 && pref_id.header("Content-Encoding") is .None
+            assert pref_id.header("Vary") == .Some("Accept-Encoding")
+
+            let q_zero = whole_answer(.Get, hashed_css, "Host: localhost\r\nAccept-Encoding: zstd;q=0, gzip;q=0\r\n")
+            assert q_zero.status == 200 && q_zero.header("Content-Encoding") is .None
+
+            let not_acc = whole_answer(.Get, hashed_css, "Host: localhost\r\nAccept-Encoding: br, identity;q=0\r\n")
+            assert not_acc.status == 406 && not_acc.header("Vary") == .Some("Accept-Encoding")
+
+            // If-None-Match (strong, weak W/, and *) -> 304 empty body preserving ETag, Cache-Control, Vary.
+            let r304 = whole_answer(.Get, hashed_css, "Host: localhost\r\nIf-None-Match: \"$css_hash\"\r\n")
+            assert r304.status == 304 && r304.body.as_bytes().is_empty()
+            assert r304.header("ETag") == .Some("\"$css_hash\"")
+            assert r304.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+            assert r304.header("Vary") == .Some("Accept-Encoding")
+
+            let r304_weak = whole_answer(.Get, hashed_css, "Host: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"other\"\r\nIf-None-Match: W/$gz_etag\r\n")
+            assert r304_weak.status == 304 && r304_weak.body.as_bytes().is_empty()
+
+            // Logical path gets max-age=60 (not immutable).
+            let plain_r = whole_answer(.Get, "/static/camp/style.css", "Host: localhost\r\n")
+            assert plain_r.status == 200 && plain_r.header("Cache-Control") == .Some("public, max-age=60")
+
+            // HEAD returns SizedEmpty(len) without buffering payload.
+            let head_r = whole_answer(.Head, hashed_css, "Host: localhost\r\n")
+            assert head_r.status == 200 && head_r.body.len() == css_big.len()
+            assert head_r.body is .SizedEmpty(_)
+
+            // Disk-backed binary file: no Vary: Accept-Encoding, HEAD SizedEmpty, 406 on identity;q=0.
+            let png_url = Configuration.static_file("camp/logo.png")?
+            let png_r = whole_answer(.Get, png_url, "Host: localhost\r\nAccept-Encoding: gzip, zstd\r\n")
+            assert png_r.status == 200 && png_r.header("Vary") is .None && png_r.header("Content-Encoding") is .None
+            assert std.text.from_utf8_lossy(png_r.body.as_bytes().to_vec()) == png_bytes
+            let png_head = whole_answer(.Head, png_url, "Host: localhost\r\n")
+            assert png_head.status == 200 && png_head.body.len() == png_bytes.len() && png_head.body is .SizedEmpty(_)
+            assert whole_answer(.Get, png_url, "Host: localhost\r\nAccept-Encoding: *;q=0\r\n").status == 406
+
+            // Mutating a disk-backed file after startup is refused (never serves mismatched bytes under immutable hash).
+            put_file("$dir1/camp/logo.png", "MUTATED_BYTES_AFTER_STARTUP_DO_NOT_SERVE")?
+            assert whole_answer(.Get, png_url, "Host: localhost\r\n").status == 404
+            assert whole_answer(.Head, png_url, "Host: localhost\r\n").status == 404
+
+            // Non-GET/HEAD under /static/ returns 405 with Allow: GET, HEAD.
+            let post_r = whole_answer(.Post, hashed_css, "Host: localhost\r\n")
+            assert post_r.status == 405 && post_r.header("Allow") == .Some("GET, HEAD")
+
+            // Unknown hashes, hidden files, symlinks, traversal return plain 404 (never fall through to catchall).
+            for forbidden in [
+                "/static/camp/style.deadbeefcafe.css"
+                "/static/camp/.hidden.css"
+                "/static/.secret/leak.txt"
+                "/static/camp/link.txt"
+                "/static/linked_dir/secret.txt"
+                "/static/../outside/secret.txt"
+                "/static/%2e%2e/outside/secret.txt"
+                "/static/staticfiles.json"
+            ] {
+                let r = whole_answer(.Get, forbidden, "Host: localhost\r\n")
+                assert r.status == 404
+                assert !std.text.from_utf8_lossy(r.body.as_bytes().to_vec()).contains("caught:")
+            }
+        }
+    }
+}
+
+test "debug mode serves live files, blocks symlinks, and fails loudly on missing static()" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("djugular-static-dbg")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+        let src = "$base/static"
+        put_file("$src/camp/style.css", "h1 { color: red; }")?
+        put_file("$base/outside/secret.txt", "secret")?
+        let _: Option<()> = try std.sys.Fs.symlink("$base/outside/secret.txt", "$src/camp/link.txt")
+        let _: Option<()> = try std.sys.Fs.symlink("$base/outside", "$src/linked_dir")
+
+        let s = make_static_settings([src.clone()], "$base/staticfiles", true, "/static/", true)
+        provide { Config(s), hemorm.Memory, templatelet.Memory([("home.html", "{{ static('camp/stlye.css') }}")]), NoShared, PrintReports, static_site.Server } {
+            // Missing static() in debug mode stops with error page naming the typo.
+            let bad = whole_answer(.Get, "/", "Host: localhost\r\n")
+            assert bad.status == 500
+            let html = std.text.from_utf8_lossy(bad.body.as_bytes().to_vec())
+            assert html.contains("camp/stlye.css")
+
+            // Existing files and built-in admin assets work with no-cache.
+            assert Configuration.static_file("camp/style.css")? == "/static/camp/style.css"
+            assert Configuration.static_file("admin/admin.css")? == "/static/admin/admin.css"
+            let css = whole_answer(.Get, "/static/camp/style.css", "Host: localhost\r\n")
+            assert css.status == 200 && css.header("Cache-Control") == .Some("no-cache")
+            let adm = whole_answer(.Get, "/static/admin/admin.css", "Host: localhost\r\n")
+            assert adm.status == 200 && std.text.from_utf8_lossy(adm.body.as_bytes().to_vec()).contains("header.topbar")
+
+            // File symlinks and intermediate symlinked dirs are refused in debug mode too.
+            assert whole_answer(.Get, "/static/camp/link.txt", "Host: localhost\r\n").status == 404
+            assert whole_answer(.Get, "/static/linked_dir/secret.txt", "Host: localhost\r\n").status == 404
+        }
+    }
+}
+
+test "CSS rewriting handles UTF-8, deep @import/url chains, missing targets, and cycles" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("djugular-css-deep")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+        let src = "$base/static"
+
+        // 5-deep chain: a -> b -> c -> d -> img/lake.png, plus UTF-8 BOM, .café, content: "×", comments, strings, missing target.
+        put_file("$src/img/lake.png", "lake-bytes-v1")?
+        put_file("$src/css/d.css", "\u{FEFF}.café { --crème: 1; content: \"×\"; background: url('../img/lake.png?v=1#top'); }\n/* url('../img/lake.png') */\n")?
+        put_file("$src/css/c.css", "@import \"d.css\";\n.c { background: url(\"missing.png\"); }\n")?
+        put_file("$src/css/b.css", "@import 'c.css' screen;\n.b { content: \"url(c.css)\"; }\n")?
+        put_file("$src/css/a.css", "@import url(\"b.css\");\n.a { background: url(\"https://example.com/a.png\"), url(\"data:image/gif;base64,R0lG\"), url(\"/abs.png\"); }\n")?
+
+        let s = make_static_settings([src.clone()], "$base/staticfiles", false)
+        provide { Config(s), hemorm.Memory, templatelet.Memory([]), NoShared, PrintReports, static_site.Server } {
+            Configuration.prepare_static()?
+            let lake_hash = short_sha256(std.bytes.of_str("lake-bytes-v1"))
+            let d_url = Configuration.static_file("css/d.css")?
+            let c_url = Configuration.static_file("css/c.css")?
+            let b_url = Configuration.static_file("css/b.css")?
+            let a_url = Configuration.static_file("css/a.css")?
+
+            let d_css = std.text.from_utf8_lossy(whole_answer(.Get, d_url, "Host: localhost\r\n").body.as_bytes().to_vec())
+            assert d_css.contains(".café") && d_css.contains("content: \"×\"")
+            assert d_css.contains("url('../img/lake.$lake_hash.png?v=1#top')")
+            assert d_css.contains("/* url('../img/lake.png') */")
+
+            let d_name = d_url["/static/css/".len()..d_url.len()].clone()
+            let c_css = std.text.from_utf8_lossy(whole_answer(.Get, c_url, "Host: localhost\r\n").body.as_bytes().to_vec())
+            assert c_css.contains("@import \"$d_name\";")
+            assert c_css.contains("url(\"missing.png\")")
+
+            let c_name = c_url["/static/css/".len()..c_url.len()].clone()
+            let b_css = std.text.from_utf8_lossy(whole_answer(.Get, b_url, "Host: localhost\r\n").body.as_bytes().to_vec())
+            assert b_css.contains("@import '$c_name' screen;")
+            assert b_css.contains("content: \"url(c.css)\"")
+
+            let b_name = b_url["/static/css/".len()..b_url.len()].clone()
+            let a_css = std.text.from_utf8_lossy(whole_answer(.Get, a_url, "Host: localhost\r\n").body.as_bytes().to_vec())
+            assert a_css.contains("@import url(\"$b_name\")")
+            assert a_css.contains("url(\"https://example.com/a.png\")")
+            assert a_css.contains("url(\"data:image/gif;base64,R0lG\")")
+            assert a_css.contains("url(\"/abs.png\")")
+        }
+
+        // Circular CSS imports fail startup (`prepare_static`) and `collect_static` with the cycle chain.
+        let cyc = "$base/cycle_static"
+        put_file("$cyc/x.css", "@import \"y.css\";")?
+        put_file("$cyc/y.css", "@import url(\"x.css\");")?
+        let s_cyc = make_static_settings([cyc.clone()], "$base/cycle_out", false)
+        provide { Config(s_cyc) } {
+            let err1 = try { Configuration.prepare_static()?; "" } catch { Error.Broken { message } => message, _ => "other" }
+            assert err1.contains("circular CSS import") && err1.contains("x.css -> y.css -> x.css")
+            let err2 = try { let _ = collect_static(false, false)?; "" } catch { Error.Broken { message } => message, _ => "other" }
+            assert err2.contains("circular CSS import")
+        }
+    }
+}
+
+test "CDN static_url supports https, protocol-relative, and bare host without hijacking root" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("djugular-cdn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+        let src = "$base/static"
+        put_file("$src/camp/app.js", "console.log('redwater');\n")?
+        let h = short_sha256(std.bytes.of_str("console.log('redwater');\n"))
+
+        // Full HTTPS CDN URL with /static/ prefix.
+        let s1 = make_static_settings([src.clone()], "$base/out1", false, "https://cdn.example.com/static/")
+        provide { Config(s1), hemorm.Memory, templatelet.Memory([("home.html", "{{ static('camp/app.js') }}")]), NoShared, PrintReports, static_site.Server } {
+            assert std.text.from_utf8_lossy(whole_answer(.Get, "/", "Host: localhost\r\n").body.as_bytes().to_vec()) == "https://cdn.example.com/static/camp/app.$h.js"
+            let origin = whole_answer(.Get, "/static/camp/app.$h.js", "Host: localhost\r\n")
+            assert origin.status == 200 && origin.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+        }
+
+        // Protocol-relative CDN URL //cdn.example.com/assets
+        let s2 = make_static_settings([src.clone()], "$base/out2", false, "//cdn.example.com/assets")
+        provide { Config(s2), hemorm.Memory, templatelet.Memory([]), NoShared, PrintReports, static_site.Server } {
+            assert Configuration.static_file("camp/app.js")? == "//cdn.example.com/assets/camp/app.$h.js"
+            assert whole_answer(.Get, "/assets/camp/app.$h.js", "Host: localhost\r\n").status == 200
+        }
+
+        // Bare CDN host with no path prefix does not hijack `/`.
+        let s3 = make_static_settings([src.clone()], "$base/out3", false, "https://cdn.example.com/")
+        provide { Config(s3), hemorm.Memory, templatelet.Memory([("home.html", "{{ static('camp/app.js') }}")]), NoShared, PrintReports, static_site.Server } {
+            let home = whole_answer(.Get, "/", "Host: localhost\r\n")
+            assert home.status == 200 && std.text.from_utf8_lossy(home.body.as_bytes().to_vec()) == "https://cdn.example.com/camp/app.$h.js"
+        }
+    }
+}
+
+test "collectstatic exports safely, validates collisions, and protects non-empty folders" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("djugular-export")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+        let src = "$base/static"
+        let out = "$base/staticfiles"
+
+        let css_line = "body { color: #e7dfd3; background: #14110f; font-family: Georgia, serif; }\n"
+        let css_big = "$css_line$css_line$css_line$css_line"
+        put_file("$src/camp/style.css", css_big)?
+        put_file("$src/camp/logo.png", "PNGDATA_PNGDATA_PNGDATA_PNGDATA_PNGDATA")?
+
+        let s = make_static_settings([src.clone()], out.clone(), false, "/static/", true)
+        provide { Config(s) } {
+            // Unknown CLI flag refused.
+            let bad_flag: Result<(), Error> = try collectstatic_command(["--bogus"])
+            assert bad_flag is .Err(_)
+
+            // Dry run writes nothing and matches real run counts.
+            let dry1 = collect_static(false, true)?
+            assert dry1.total == 4 && dry1.copied == 4 && dry1.unchanged == 0 && dry1.compressed == 6
+            assert !path_exists(out)
+
+            // Real run exports hashed, logical, .gz, .zst, and valid djugular staticfiles.json.
+            let real1 = collect_static(false, false)?
+            assert real1.total == 4 && real1.copied == 4 && real1.unchanged == 0 && real1.compressed == 6
+            assert has_valid_export_manifest(out)
+            assert !path_exists("$out/camp/logo.png.gz")
+
+            // Repeated dry run and real run both report 0 written, 4 unchanged, 0 newly compressed.
+            let dry2 = collect_static(false, true)?
+            assert dry2.copied == 0 && dry2.unchanged == 4 && dry2.compressed == 0
+            let real2 = collect_static(false, false)?
+            assert real2.copied == 0 && real2.unchanged == 4 && real2.compressed == 0
+
+            // --clear removes stale files when valid manifest is present.
+            put_file("$out/stale.txt", "old")?
+            let cleared = collect_static(true, false)?
+            assert cleared.copied == 4 && !path_exists("$out/stale.txt") && has_valid_export_manifest(out)
+        }
+
+        // Refuses writing into OR --clear-ing an unrelated non-empty folder (even with a fake non-djugular staticfiles.json).
+        let foreign = "$base/foreign_dir"
+        put_file("$foreign/important.txt", "keep me")?
+        put_file("$foreign/staticfiles.json", "{\"paths\":{}}")?
+        let s_foreign = make_static_settings([src.clone()], foreign.clone(), false)
+        provide { Config(s_foreign) } {
+            let r1: Result<CollectReport, Error> = try collect_static(false, false)
+            let r2: Result<CollectReport, Error> = try collect_static(true, false)
+            assert r1 is .Err(_) && r2 is .Err(_)
+            assert path_exists("$foreign/important.txt")
+        }
+
+        // Refuses dangerous/overlapping/symlinked static_root paths.
+        let sym_root = "$base/sym_root"
+        let _: Option<()> = try std.sys.Fs.symlink(out, sym_root)
+        for bad_root in ["", "/", "/..", ".", "..", src.clone(), "$src/nested", base.clone(), sym_root] {
+            let s_bad = make_static_settings([src.clone()], bad_root.clone(), false)
+            provide { Config(s_bad) } {
+                let res: Result<CollectReport, Error> = try collect_static(false, false)
+                assert res is .Err(_)
+            }
+        }
+
+        // Refuses source named Staticfiles.json or colliding with a generated .gz sidecar.
+        let bad_src1 = "$base/bad_manifest_src"
+        put_file("$bad_src1/Staticfiles.json", "{}")?
+        provide { Config(make_static_settings([bad_src1], "$base/bad_out1", false)) } {
+            let res: Result<CollectReport, Error> = try collect_static(false, false)
+            assert res is .Err(_)
+        }
+
+        let bad_src2 = "$base/bad_sidecar_src"
+        put_file("$bad_src2/camp/app.js", "console.log(1);")?
+        put_file("$bad_src2/camp/app.js.gz", "fake")?
+        provide { Config(make_static_settings([bad_src2], "$base/bad_out2", false)) } {
+            let res: Result<CollectReport, Error> = try collect_static(false, false)
+            assert res is .Err(_)
+        }
+    }
+}

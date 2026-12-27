@@ -16,7 +16,8 @@ pub layer Serving: http.App needs { Website } {
 /// What djugular answers without asking the project.
 pub fn intercept(req: http.Request) -> Option<http.Response> needs { Request, Configuration, std.sys.Fs } {
     if !Configuration.allows(Request.header("Host") ?? "") { return .Some(unfinished(400, "The site doesn't answer to \"${Request.header("Host") ?? ""}\". Add it to `allowed_hosts`.")) }
-    if static_reply(req, Request.path()) is .Some(r) { return .Some(r) }
+    let headers = Request.incoming().headers
+    if Configuration.serve_static(req.method(), Request.path(), joined_header(headers, "Accept-Encoding"), joined_header(headers, "If-None-Match")) is .Some(r) { return .Some(r) }
     if http.unmatched_response(req) is .Some(r) { return .Some(miss(req, move r)) }
     if csrf_problem(Request.incoming()) is .Some(why) { return .Some(unfinished(403, why)) }
     .None
@@ -45,27 +46,8 @@ priv fn miss(req: http.Request, move r: http.Response) -> http.Response needs { 
 /// What the site answers, without a server.
 fn whole_answer(method: http.Method, target: str, headers: str = "", body: str = "") -> http.Response needs { Website } { provide { Serving } { http.call(method, target, headers, body) } }
 
-priv const BIGGEST_FILE: u64 = 64_000_000
-
-/// A file from one of the static folders, while `debug` is on.
-priv fn static_reply(req: http.Request, path: str) -> Option<http.Response> needs { Configuration, std.sys.Fs } {
-    let base = Configuration.static_url()
-    if !Configuration.debug() || !base.starts_with("/") || base.len() < 2 || !path.starts_with(base) { return .None }
-    if !(req.method() is .Get | .Head) { return .None }
-    let file = inside(path[base.len()..path.len()].clone())?
-    for dir in Configuration.static_dirs() {
-        let found: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded("$dir/$file", BIGGEST_FILE)
-        if found is .Some(bytes) {
-            let kind = std.mime.from_path(file) ?? "application/octet-stream"
-            let text = kind.starts_with("text/") && !kind.contains("charset")
-            return .Some(http.Response.bytes(200, bytes.view_of().to_vec()).with_content_type(if text { "$kind; charset=utf-8" } else { kind }).with_header("Cache-Control", "no-cache"))
-        }
-    }
-    .None
-}
-
 /// A path that stays inside the folder it's read from, or nothing.
-priv fn inside(move path: str) -> Option<str> {
+fn inside(move path: str) -> Option<str> {
     if path.contains("\\") || path.contains("\0") || path.contains(":") { return .None }
     for part in path.split("/") { if part.is_empty() || part.starts_with(".") { return .None } }
     .Some(path)

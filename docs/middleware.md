@@ -1,7 +1,7 @@
 # Middleware
 
 > [!WARNING]
-> What works: everything on this page except [CORS](#let-other-sites-in), `ssl_redirect`, `hsts_seconds`, `check --deploy` and the [Content Security Policy](#content-security-policy). Static files are only served with `debug` on.
+> What works: everything on this page except [CORS](#let-other-sites-in), `ssl_redirect`, `hsts_seconds`, `check --deploy` and the [Content Security Policy](#content-security-policy).
 
 Middleware is code that runs around your views. In Django it's a list of classes. In djugular it's a function of your own, `visitors`, which answers everybody who comes to your site.
 

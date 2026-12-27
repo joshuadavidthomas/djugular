@@ -1,0 +1,1480 @@
+namespace djugular
+
+/// Maximum size of a single static file (64 MB). Larger files are skipped with a warning.
+priv const BIGGEST_FILE: u64 = 64_000_000
+
+/// Text assets up to 2 MB are pre-compressed into gzip and zstd in memory when `debug` is off.
+priv const IN_MEMORY_CAP: u64 = 2_000_000
+
+/// Maximum CSS dependency depth before aborting.
+priv const MAX_CSS_DEPTH: u64 = 64
+
+/// Name of the manifest written inside `static_root` by `collectstatic`.
+priv const MANIFEST_FILE: str = "staticfiles.json"
+priv const MANIFEST_GENERATOR: str = "djugular"
+
+/// One entry in the `staticfiles.json` manifest written by `collectstatic`.
+@derive(std.Json)
+pub struct ManifestEntry {
+    pub path: str
+    pub hashed: str
+    pub etag: str
+    pub immutable: bool = true
+}
+
+/// The manifest written by `collectstatic` into `static_root/staticfiles.json`.
+/// Fields have no defaults so decoding an unrelated JSON file cannot spoof a valid djugular manifest.
+@derive(std.Json)
+pub struct StaticManifest {
+    pub generator: str
+    pub version: u64
+    pub files: Vec<ManifestEntry>
+}
+
+/// Summary of what `collectstatic` did (or would do with `--dry-run`).
+pub struct CollectReport {
+    pub copied: u64 = 0
+    pub unchanged: u64 = 0
+    pub compressed: u64 = 0
+    pub skipped_duplicates: u64 = 0
+    pub total: u64 = 0
+}
+
+priv enum AssetStorage {
+    Memory {
+        raw: Vec<u8>
+        gz: Option<Vec<u8>>
+        zst: Option<Vec<u8>>
+        etag_gz: str
+        etag_zst: str
+    }
+    Disk {
+        base_dir: str
+        rel_path: str
+        full_digest: str
+        len: u64
+    }
+}
+
+priv struct IndexedAsset {
+    logical: str
+    hashed: str
+    hash: str
+    content_type: str
+    storage: AssetStorage
+}
+
+/// Immutable startup index of all static assets (from `static_dirs` + built-in admin assets).
+struct StaticIndex {
+    assets: Vec<IndexedAsset>
+    by_logical: std.Map<str, u64>
+    by_hashed: std.Map<str, u64>
+}
+
+priv enum IndexState {
+    Pending
+    Ready(StaticIndex)
+    Failed(str)
+}
+
+/// Shared per-`Config` holder for the production static index and deduplicated missing-file warnings.
+struct StaticSlot {
+    state: IndexState = .Pending
+    warned: std.Map<str, bool> = std.Map.new()
+}
+
+fn new_static_slot() -> std.sync.Shared<std.sync.Mutex<StaticSlot>> { std.sync.Shared.new_mutex(StaticSlot {}) }
+fn drop_static_slot(move slot: std.sync.Shared<std.sync.Mutex<StaticSlot>>) { std.sync.Shared.release_mutex(move slot) }
+
+// ── Index construction (shared by runserver, testing, and collectstatic) ───
+
+priv struct DiscoveredFile {
+    rel: str
+    base_dir: str       // "" for built-in embedded assets
+    embedded: Option<Vec<u8>>
+    size: u64
+    is_css: bool
+}
+
+priv struct BuildOutput {
+    index: StaticIndex
+    skipped_duplicates: u64
+}
+
+/// Ensures the `StaticIndex` inside `slot` is built (once per `Config`).
+fn ensure_static_index(slot: std.sync.Shared<std.sync.Mutex<StaticSlot>>, dirs: [str], static_url: str, include_admin: bool) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let existing: Option<Result<(), str>> = std.sync.Shared.with_mutex(slot) { mut st =>
+        match st.state {
+            .Ready(_) => Option<Result<(), str>>.Some(.Ok(()))
+            .Failed(msg) => Option<Result<(), str>>.Some(.Err(msg.clone()))
+            .Pending => Option<Result<(), str>>.None
+        }
+    }
+    if existing is .Some(res) {
+        match res {
+            .Ok(_) => return
+            .Err(msg) => fail Error.Broken { message: msg }
+        }
+    }
+
+    let serve_local = static_url_prefix(static_url).is_some()
+    let built: Result<BuildOutput, Error> = try build_static_index(dirs, include_admin, serve_local, false)
+    match move built {
+        .Ok(out) => {
+            std.sync.Shared.with_mutex(slot) { mut st =>
+                if st.state is .Pending {
+                    st.state = .Ready(move out.index)
+                }
+            }
+        }
+        .Err(e) => {
+            let msg = match e {
+                .Broken { message } => message
+                _ => "couldn't index static files"
+            }
+            std.sync.Shared.with_mutex(slot) { mut st =>
+                if st.state is .Pending {
+                    st.state = .Failed(msg.clone())
+                }
+            }
+            fail Error.Broken { message: msg }
+        }
+    }
+}
+
+/// Discovers, rewrites CSS (with cycle detection), hashes, and optionally pre-compresses all static assets.
+priv fn build_static_index(dirs: [str], include_admin: bool, precompress_memory: bool, for_export: bool) -> BuildOutput needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let files: Vec<DiscoveredFile> = []
+    let seen: std.Map<str, bool> = std.Map.new()
+    let skipped_duplicates: u64 = 0
+
+    for dir in dirs {
+        let base = clean_dir_path(dir)
+        if base.is_empty() { continue }
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(base)
+        // Skip missing or non-directory (including symlinked top-level dirs) cleanly.
+        if !(st is .Some(info) && info.kind == .Dir) { continue }
+        discover_dir(base, "", mut files, mut seen, mut skipped_duplicates)?
+    }
+
+    if include_admin {
+        for asset in djugular.morgue.static_files() {
+            if !std.Map.contains_str(seen, asset.0) {
+                let raw = std.bytes.of_str(asset.1)
+                let size = raw.len()
+                std.Map.insert(mut seen, asset.0.clone(), true)
+                files.push(DiscoveredFile {
+                    rel: asset.0.clone()
+                    base_dir: ""
+                    embedded: .Some(raw)
+                    size
+                    is_css: std.text.lower(asset.0).ends_with(".css")
+                })
+            } else {
+                skipped_duplicates += 1
+            }
+        }
+    }
+
+    std.slice.sort_by<DiscoveredFile>(mut files, |a, b| compare_str(a.rel, b.rel))
+
+    let n = files.len()
+    let rel_to_idx: std.Map<str, u64> = std.Map.with_capacity(n)
+    for i in 0..n { std.Map.insert(mut rel_to_idx, files[i].rel.clone(), i) }
+
+    // Pre-read all CSS texts and hash all non-CSS files first.
+    let css_texts: Vec<str> = []
+    let final_bytes: Vec<Option<Vec<u8>>> = []
+    let final_hashes: Vec<str> = []
+    let full_digests: Vec<str> = []
+    let hashed_map: std.Map<str, str> = std.Map.with_capacity(n)
+
+    for i in 0..n {
+        let f = files[i]
+        if f.is_css {
+            let raw = read_discovered_bytes(f)?
+            css_texts.push(std.text.from_utf8_lossy(raw))
+            final_bytes.push(.None)
+            final_hashes.push("")
+            full_digests.push("")
+        } else {
+            css_texts.push("")
+            let raw = read_discovered_bytes(f)?
+            let full = full_sha256(raw)
+            let h = full[0..12].clone()
+            let hashed_rel = insert_hash(f.rel, h)
+            std.Map.insert(mut hashed_map, f.rel.clone(), hashed_rel)
+            final_hashes.push(h)
+            full_digests.push(full)
+            // Keep small compressible or embedded assets in memory; drop large/binary bytes after hashing.
+            let keep_mem = f.embedded.is_some() || (!for_export && precompress_memory && is_compressible(f.rel) && raw.len() <= IN_MEMORY_CAP)
+            if keep_mem { final_bytes.push(.Some(raw)) } else { final_bytes.push(.None) }
+        }
+    }
+
+    // Topological 3-color DFS over CSS files: 0 = unvisited, 1 = visiting, 2 = done.
+    let visit_state: Vec<u8> = [0u8 for _ in 0..n]
+    let stack: Vec<str> = []
+    for i in 0..n {
+        if files[i].is_css && visit_state[i] == 0u8 {
+            resolve_css_dfs(i, 0, files, css_texts, rel_to_idx, mut visit_state, mut stack, mut hashed_map, mut final_bytes, mut final_hashes, mut full_digests)?
+        }
+    }
+
+    // Assemble final indexed assets and O(1) lookup maps.
+    let assets: Vec<IndexedAsset> = []
+    let by_logical: std.Map<str, u64> = std.Map.with_capacity(n)
+    let by_hashed: std.Map<str, u64> = std.Map.with_capacity(n)
+
+    for i in 0..n {
+        let f = files[i]
+        let h = final_hashes[i].clone()
+        let full_digest = full_digests[i].clone()
+        let hashed = std.Map.lookup_str<str>(hashed_map, f.rel) ?? insert_hash(f.rel, h)
+        let ct = content_type_for(f.rel)
+
+        let storage = match final_bytes[i].clone() {
+            .Some(raw) => {
+                let want_comp = !for_export && precompress_memory && is_compressible(f.rel) && raw.len() <= IN_MEMORY_CAP
+                let gz: Option<Vec<u8>> = .None
+                let zst: Option<Vec<u8>> = .None
+                let etag_gz = ""
+                let etag_zst = ""
+                if want_comp {
+                    let g = std.compress.gzip.compress(raw)
+                    if g.len() < raw.len() {
+                        etag_gz = "${short_sha256(g)}-gzip"
+                        gz = .Some(g)
+                    }
+                    let z = std.compress.zstd.compress(raw)
+                    if z.len() < raw.len() {
+                        etag_zst = "${short_sha256(z)}-zstd"
+                        zst = .Some(z)
+                    }
+                }
+                AssetStorage.Memory { raw, gz, zst, etag_gz, etag_zst }
+            }
+            .None => AssetStorage.Disk {
+                base_dir: f.base_dir.clone()
+                rel_path: f.rel.clone()
+                full_digest
+                len: f.size
+            }
+        }
+
+        let idx = assets.len()
+        std.Map.insert(mut by_logical, f.rel.clone(), idx)
+        std.Map.insert(mut by_hashed, hashed.clone(), idx)
+        assets.push(IndexedAsset {
+            logical: f.rel.clone()
+            hashed
+            hash: h
+            content_type: ct
+            storage
+        })
+    }
+
+    BuildOutput {
+        index: StaticIndex { assets, by_logical, by_hashed }
+        skipped_duplicates
+    }
+}
+
+priv fn read_discovered_bytes(f: DiscoveredFile) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if f.embedded is .Some(b) { return b.clone() }
+    let full = "${f.base_dir}/${f.rel}"
+    if !no_symlink_segments(f.base_dir, f.rel) {
+        fail Error.Broken { message: "refusing to read symlinked static file `$full`" }
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(full, BIGGEST_FILE) catch { e =>
+        fail Error.Broken { message: "couldn't read static file `$full`: ${e.kind.message()}" }
+    }
+    raw.view_of().to_vec()
+}
+
+priv fn resolve_css_dfs(
+    idx: u64
+    depth: u64
+    files: [DiscoveredFile]
+    css_texts: [str]
+    rel_to_idx: std.Map<str, u64>
+    mut visit_state: Vec<u8>
+    mut stack: Vec<str>
+    mut hashed_map: std.Map<str, str>
+    mut final_bytes: Vec<Option<Vec<u8>>>
+    mut final_hashes: Vec<str>
+    mut full_digests: Vec<str>
+) needs { std.sys.Stdio } fails { Error } {
+    if depth > MAX_CSS_DEPTH {
+        fail Error.Broken { message: "CSS import chain is deeper than $MAX_CSS_DEPTH files at `${files[idx].rel}`" }
+    }
+    visit_state[idx] = 1u8
+    stack.push(files[idx].rel.clone())
+
+    let rel = files[idx].rel.clone()
+    let css_dir = parent_dir(rel)
+    let text = css_texts[idx].clone()
+    let refs = scan_css_refs(text)
+
+    // First resolve all CSS dependencies in deterministic order.
+    for r in refs {
+        if resolve_local_css_dep(r.target, css_dir) is .Some(dep_rel) {
+            if std.Map.lookup_str<u64>(rel_to_idx, dep_rel) is .Some(dep_idx) {
+                if files[dep_idx].is_css {
+                    if visit_state[dep_idx] == 1u8 {
+                        let chain = format_cycle(stack, dep_rel)
+                        fail Error.Broken { message: "circular CSS import: $chain" }
+                    }
+                    if visit_state[dep_idx] == 0u8 {
+                        resolve_css_dfs(dep_idx, depth + 1, files, css_texts, rel_to_idx, mut visit_state, mut stack, mut hashed_map, mut final_bytes, mut final_hashes, mut full_digests)?
+                    }
+                }
+            }
+        }
+    }
+
+    // All dependencies now have their final hashes. Rewrite this CSS file once and hash the final bytes.
+    let rewritten = rewrite_css_with_refs(text, refs, css_dir, hashed_map, rel)
+    let bytes = std.bytes.of_str(rewritten)
+    let full = full_sha256(bytes)
+    let h = full[0..12].clone()
+    let hashed_rel = insert_hash(rel, h)
+    std.Map.insert(mut hashed_map, rel, hashed_rel)
+    final_hashes[idx] = h
+    full_digests[idx] = full
+    // Always keep rewritten CSS in memory so we never serve original unrewritten disk bytes under the new hash.
+    final_bytes[idx] = .Some(bytes)
+
+    stack.truncate(stack.len() - 1)
+    visit_state[idx] = 2u8
+}
+
+priv fn format_cycle(stack: [str], target: str) -> str {
+    let start: u64 = 0
+    for i in 0..stack.len() {
+        if stack[i] == target { start = i; break }
+    }
+    let parts: Vec<str> = [stack[i].clone() for i in start..stack.len()]
+    parts.push(target.clone())
+    std.text.join(parts, " -> ")
+}
+
+// ── Template `static("...")` lookup ─────────────────────────────────────────
+
+/// Resolves `static(path)` for `Config`.
+/// With `debug` on: checks `static_dirs` + admin assets on disk and fails if missing.
+/// With `debug` off: looks up in the startup index; if missing, logs once to stderr and falls back to the unhashed URL.
+fn resolve_static_url(
+    slot: std.sync.Shared<std.sync.Mutex<StaticSlot>>
+    debug: bool
+    static_url: str
+    dirs: [str]
+    include_admin: bool
+    path: str
+) -> str needs { std.sys.Fs, std.sys.Stdio } fails { NoAddress } {
+    let clean = strip_leading_slashes(path)
+    if clean.is_empty() { fail NoAddress { reason: "static needs the path of one file" } }
+
+    if debug {
+        let safe = inside(clean.clone()) ?? fail NoAddress { reason: "`$path` isn't a valid static file path" }
+        if debug_static_exists(dirs, include_admin, safe) {
+            return static_address(static_url, safe)
+        }
+        let where = if dirs.is_empty() { "static_dirs" } else { std.text.join([d.clone() for d in dirs], ", ") }
+        fail NoAddress { reason: "there's no `$safe` in $where" }
+    }
+
+    // Production (`debug: false`): ensure index is loaded (lazy in tests/mail, already ready in runserver).
+    let ensured: Result<(), Error> = try ensure_static_index(slot, dirs, static_url, include_admin)
+    if ensured is .Err(e) {
+        let msg = match e { .Broken { message } => message, _ => "couldn't index static files" }
+        warn_once(slot, "__index_error__", "static: $msg")
+        return static_address(static_url, clean)
+    }
+
+    let found: Option<str> = std.sync.Shared.with_mutex(slot) { mut st =>
+        match st.state {
+            .Ready(idx) => {
+                match std.Map.lookup_str<u64>(idx.by_logical, clean) {
+                    .Some(i) => Option<str>.Some(idx.assets[i].hashed.clone())
+                    .None => Option<str>.None
+                }
+            }
+            _ => Option<str>.None
+        }
+    }
+    if found is .Some(hashed) {
+        return static_address(static_url, hashed)
+    }
+    warn_once(slot, clean, "static file not found: `$clean`")
+    static_address(static_url, clean)
+}
+
+priv fn warn_once(slot: std.sync.Shared<std.sync.Mutex<StaticSlot>>, key: str, message: str) needs { std.sys.Stdio } {
+    let should_print = std.sync.Shared.with_mutex(slot) { mut st =>
+        if std.Map.contains_str(st.warned, key) {
+            false
+        } else {
+            std.Map.insert(mut st.warned, key.clone(), true)
+            true
+        }
+    }
+    if should_print { std.sys.Stdio.eprintln(message) }
+}
+
+priv fn debug_static_exists(dirs: [str], include_admin: bool, rel: str) -> bool needs { std.sys.Fs } {
+    for dir in dirs {
+        let base = clean_dir_path(dir)
+        if base.is_empty() { continue }
+        if no_symlink_segments(base, rel) {
+            let st: Option<std.sys.Stat> = try std.sys.Fs.stat("$base/$rel")
+            if st is .Some(info) && info.kind == .File { return true }
+        }
+    }
+    if include_admin {
+        for asset in djugular.morgue.static_files() {
+            if asset.0 == rel { return true }
+        }
+    }
+    false
+}
+
+// ── HTTP static file serving (debug on & debug off) ─────────────────────────
+
+/// Handles requests under the normalized `static_url` prefix.
+/// Returns `None` only when `path` is outside `static_url` (or `static_url` has no local path prefix).
+fn serve_static_request(
+    slot: std.sync.Shared<std.sync.Mutex<StaticSlot>>
+    debug: bool
+    static_url: str
+    dirs: [str]
+    include_admin: bool
+    method: http.Method
+    path: str
+    accept_encoding: str
+    if_none_match: str
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Stdio } {
+    let base = static_url_prefix(static_url)?
+    if !path.starts_with(base) { return .None }
+
+    if !(method is .Get | .Head) {
+        return .Some(http.Response.wrong_method("GET, HEAD"))
+    }
+    let rel = inside(path[base.len()..path.len()].clone()) ?? return .Some(plain_404())
+
+    if debug {
+        return .Some(serve_debug_file(dirs, include_admin, method, rel))
+    }
+    .Some(serve_production_file(slot, dirs, static_url, include_admin, method, rel, accept_encoding, if_none_match))
+}
+
+priv fn plain_404() -> http.Response {
+    http.Response.text(404, "Not Found").with_content_type("text/plain; charset=utf-8")
+}
+
+priv fn serve_debug_file(dirs: [str], include_admin: bool, method: http.Method, rel: str) -> http.Response needs { std.sys.Fs } {
+    for dir in dirs {
+        let base = clean_dir_path(dir)
+        if base.is_empty() { continue }
+        if !no_symlink_segments(base, rel) { continue }
+        let full = "$base/$rel"
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(full)
+        let .Some(info) = st else { continue }
+        if info.kind != .File || info.len > BIGGEST_FILE { continue }
+        if method is .Head {
+            return sized_head_response(content_type_for(rel), info.len, "no-cache", "", "", false)
+        }
+        let found: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(full, BIGGEST_FILE)
+        if found is .Some(bytes) {
+            return http.Response.bytes(200, bytes.view_of().to_vec())
+                .with_content_type(content_type_for(rel))
+                .with_header("Cache-Control", "no-cache")
+        }
+    }
+    if include_admin {
+        for asset in djugular.morgue.static_files() {
+            if asset.0 == rel {
+                let raw = std.bytes.of_str(asset.1)
+                if method is .Head {
+                    return sized_head_response(content_type_for(rel), raw.len(), "no-cache", "", "", false)
+                }
+                return http.Response.bytes(200, raw)
+                    .with_content_type(content_type_for(rel))
+                    .with_header("Cache-Control", "no-cache")
+            }
+        }
+    }
+    plain_404()
+}
+
+priv enum ServePlan {
+    Missing
+    NotAcceptable { varies: bool }
+    NotModified { etag: str, cache_control: str, varies: bool }
+    MemoryHead { content_type: str, len: u64, cache_control: str, etag: str, encoding: str, varies: bool }
+    MemoryGet { content_type: str, bytes: Vec<u8>, cache_control: str, etag: str, encoding: str, varies: bool }
+    Disk { base_dir: str, rel_path: str, full_digest: str, len: u64, content_type: str, cache_control: str, etag: str }
+}
+
+priv fn serve_production_file(
+    slot: std.sync.Shared<std.sync.Mutex<StaticSlot>>
+    dirs: [str]
+    static_url: str
+    include_admin: bool
+    method: http.Method
+    rel: str
+    accept_encoding: str
+    if_none_match: str
+) -> http.Response needs { std.sys.Fs, std.sys.Stdio } {
+    let ensured: Result<(), Error> = try ensure_static_index(slot, dirs, static_url, include_admin)
+    if ensured is .Err(_) { return plain_404() }
+
+    // Acquire mutex only for O(1) lookup + selecting the single matching variant; zero disk I/O under lock.
+    let plan: ServePlan = std.sync.Shared.with_mutex(slot) { mut st =>
+        let .Ready(idx) = st.state else { return ServePlan.Missing }
+        let matched: Option<(u64, bool)> = match std.Map.lookup_str<u64>(idx.by_hashed, rel) {
+            .Some(i) => Option<(u64, bool)>.Some((i, true))
+            .None => match std.Map.lookup_str<u64>(idx.by_logical, rel) {
+                .Some(i) => Option<(u64, bool)>.Some((i, false))
+                .None => Option<(u64, bool)>.None
+            }
+        }
+        let .Some(pair) = matched else { return ServePlan.Missing }
+        let asset = idx.assets[pair.0]
+        let cache_control = if pair.1 { "public, max-age=31536000, immutable" } else { "public, max-age=60" }
+
+        match asset.storage {
+            .Memory { raw, gz, zst, etag_gz, etag_zst } => {
+                let has_zst = zst.is_some()
+                let has_gz = gz.is_some()
+                let varies = has_zst || has_gz
+                let chosen = negotiate_encoding(accept_encoding, has_zst, has_gz)
+                let (enc, etag, sel_len) = match chosen {
+                    .NotAcceptable => return ServePlan.NotAcceptable { varies }
+                    .Zstd => ("zstd", "\"$etag_zst\"", match zst { .Some(b) => b.len(), .None => raw.len() })
+                    .Gzip => ("gzip", "\"$etag_gz\"", match gz { .Some(b) => b.len(), .None => raw.len() })
+                    .Identity => ("", "\"${asset.hash}\"", raw.len())
+                }
+                if etag_matches(if_none_match, etag) {
+                    return ServePlan.NotModified { etag, cache_control, varies }
+                }
+                if method is .Head {
+                    return ServePlan.MemoryHead { content_type: asset.content_type.clone(), len: sel_len, cache_control, etag, encoding: enc, varies }
+                }
+                let payload = match chosen {
+                    .Zstd => match zst { .Some(b) => b.clone(), .None => raw.clone() }
+                    .Gzip => match gz { .Some(b) => b.clone(), .None => raw.clone() }
+                    _ => raw.clone()
+                }
+                ServePlan.MemoryGet { content_type: asset.content_type.clone(), bytes: payload, cache_control, etag, encoding: enc, varies }
+            }
+            .Disk { base_dir, rel_path, full_digest, len } => {
+                if negotiate_encoding(accept_encoding, false, false) is .NotAcceptable {
+                    return ServePlan.NotAcceptable { varies: false }
+                }
+                ServePlan.Disk {
+                    base_dir: base_dir.clone()
+                    rel_path: rel_path.clone()
+                    full_digest: full_digest.clone()
+                    len
+                    content_type: asset.content_type.clone()
+                    cache_control
+                    etag: "\"${asset.hash}\""
+                }
+            }
+        }
+    }
+
+    match move plan {
+        .Missing => plain_404()
+        .NotAcceptable { varies } => {
+            let r = http.Response.text(406, "Not Acceptable").with_content_type("text/plain; charset=utf-8")
+            if varies { r.with_header("Vary", "Accept-Encoding") } else { r }
+        }
+        .NotModified { etag, cache_control, varies } => not_modified_response(etag, cache_control, varies)
+        .MemoryHead { content_type, len, cache_control, etag, encoding, varies } => {
+            sized_head_response(content_type, len, cache_control, etag, encoding, varies)
+        }
+        .MemoryGet { content_type, bytes, cache_control, etag, encoding, varies } => {
+            let r = http.Response.bytes(200, move bytes)
+                .with_content_type(content_type)
+                .with_header("Cache-Control", cache_control)
+                .with_header("ETag", etag)
+            if !encoding.is_empty() { r = r.with_header("Content-Encoding", encoding) }
+            if varies { r = r.with_header("Vary", "Accept-Encoding") }
+            r
+        }
+        .Disk { base_dir, rel_path, full_digest, len, content_type, cache_control, etag } => {
+            serve_disk_asset(base_dir, rel_path, full_digest, len, content_type, cache_control, etag, method, if_none_match)
+        }
+    }
+}
+
+priv fn serve_disk_asset(
+    base_dir: str
+    rel_path: str
+    full_digest: str
+    expected_len: u64
+    content_type: str
+    cache_control: str
+    etag: str
+    method: http.Method
+    if_none_match: str
+) -> http.Response needs { std.sys.Fs, std.sys.Stdio } {
+    let full = "$base_dir/$rel_path"
+    if !no_symlink_segments(base_dir, rel_path) {
+        std.sys.Stdio.eprintln("static: `$full` became a symlink after startup; refusing to serve")
+        return plain_404()
+    }
+    if method is .Head {
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(full)
+        let .Some(info) = st else { return plain_404() }
+        if info.kind != .File || info.len != expected_len {
+            std.sys.Stdio.eprintln("static: `$full` changed on disk after startup; refusing to serve")
+            return plain_404()
+        }
+        if etag_matches(if_none_match, etag) {
+            return not_modified_response(etag, cache_control, false)
+        }
+        return sized_head_response(content_type, expected_len, cache_control, etag, "", false)
+    }
+
+    let found: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(full, BIGGEST_FILE)
+    let .Some(bytes) = found else {
+        std.sys.Stdio.eprintln("static: `$full` is no longer readable; refusing to serve")
+        return plain_404()
+    }
+    let body = bytes.view_of().to_vec()
+    if body.len() != expected_len || full_sha256(body) != full_digest {
+        std.sys.Stdio.eprintln("static: `$full` changed on disk after startup; refusing to serve")
+        return plain_404()
+    }
+    if etag_matches(if_none_match, etag) {
+        return not_modified_response(etag, cache_control, false)
+    }
+    http.Response.bytes(200, move body)
+        .with_content_type(content_type)
+        .with_header("Cache-Control", cache_control)
+        .with_header("ETag", etag)
+}
+
+priv fn sized_head_response(content_type: str, len: u64, cache_control: str, etag: str, encoding: str, varies: bool) -> http.Response {
+    let r = http.Response { status: 200, content_type: content_type.clone(), headers: "", body: http.Body.SizedEmpty(len) }
+        .with_header("Cache-Control", cache_control)
+    if !etag.is_empty() { r = r.with_header("ETag", etag) }
+    if !encoding.is_empty() { r = r.with_header("Content-Encoding", encoding) }
+    if varies { r = r.with_header("Vary", "Accept-Encoding") }
+    r
+}
+
+priv fn not_modified_response(etag: str, cache_control: str, varies: bool) -> http.Response {
+    let r = http.Response.empty(304)
+        .with_header("ETag", etag)
+        .with_header("Cache-Control", cache_control)
+    if varies { r = r.with_header("Vary", "Accept-Encoding") }
+    r
+}
+
+/// Joins all request headers with the given name (case-insensitive) using `", "`.
+fn joined_header(headers: [(str, str)], name: str) -> str {
+    let low = std.text.lower(name)
+    let parts: Vec<str> = [h.1.clone() for h in headers if std.text.lower(h.0) == low]
+    std.text.join(parts, ", ")
+}
+
+// ── Optional export: `collectstatic [--clear] [--dry-run]` ──────────────────
+
+fn collectstatic_command(args: [str]) needs { Configuration, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let clear = false
+    let dry_run = false
+    for a in args {
+        match a {
+            "--clear" | "-c" => clear = true
+            "--dry-run" | "-n" => dry_run = true
+            _ => fail Error.Broken { message: "collectstatic doesn't know `$a`. Use `--clear` or `--dry-run`" }
+        }
+    }
+    let report = collect_static(clear, dry_run)?
+    let verb = if dry_run { "Would export" } else { "Exported" }
+    let extra = if report.unchanged > 0 { " (${report.unchanged} unchanged)" } else { "" }
+    let comp = if report.compressed > 0 { ", ${report.compressed} compressed" } else { "" }
+    let dups = if report.skipped_duplicates > 0 { ", ${report.skipped_duplicates} skipped duplicate${if report.skipped_duplicates == 1 { "" } else { "s" }}" } else { "" }
+    std.sys.Stdio.eprintln("$verb ${report.total} static file${if report.total == 1 { "" } else { "s" }} into ${Configuration.static_root()}: ${report.copied} written$extra$comp$dups.")
+}
+
+/// Exports hashed, logical, and compressed static files + `staticfiles.json` into `static_root`.
+pub fn collect_static(clear: bool, dry_run: bool) -> CollectReport needs { Configuration, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let root = clean_dir_path(Configuration.static_root())
+    let dirs = Configuration.static_dirs()
+
+    // 1. Validate destination safety BEFORE touching anything on disk.
+    validate_export_root(root, dirs)?
+
+    // 2. Discover, rewrite CSS (with cycle detection), and hash BEFORE `--clear` deletes anything.
+    let built = build_static_index(dirs, Configuration.has_app("admin"), false, true)?
+    let assets = built.index.assets
+
+    // 3. Check for ambiguous output collisions (manifest filename, hashed vs logical, source vs sidecars).
+    validate_export_collisions(assets)?
+
+    let report = CollectReport { skipped_duplicates: built.skipped_duplicates, total: assets.len() }
+    let entries: Vec<ManifestEntry> = []
+
+    if !dry_run {
+        if clear && path_exists(root) {
+            std.sys.Fs.remove_tree(root) catch { e => fail Error.Broken { message: "couldn't clear `$root`: ${e.kind.message()}" } }
+        }
+        std.sys.Fs.make_dir_all(root) catch { e => fail Error.Broken { message: "couldn't create `$root`: ${e.kind.message()}" } }
+    }
+
+    for asset in assets {
+        let raw = load_asset_bytes_for_export(asset)?
+        entries.push(ManifestEntry { path: asset.logical.clone(), hashed: asset.hashed.clone(), etag: asset.hash.clone(), immutable: true })
+
+        let hashed_dst = "$root/${asset.hashed}"
+        let plain_dst = "$root/${asset.logical}"
+        let hashed_exists = !clear && regular_file_exists(hashed_dst)
+
+        if hashed_exists {
+            report.unchanged += 1
+        } else {
+            report.copied += 1
+        }
+
+        let want_comp = is_compressible(asset.logical)
+        let gz_bytes: Option<Vec<u8>> = .None
+        let zst_bytes: Option<Vec<u8>> = .None
+        let need_gz = want_comp && (clear || !regular_file_exists("$hashed_dst.gz") || !hashed_exists)
+        let need_zst = want_comp && (clear || !regular_file_exists("$hashed_dst.zst") || !hashed_exists)
+        let need_plain_sync = !hashed_exists || !regular_file_exists(plain_dst) || plain_differs(plain_dst, raw)
+
+        if want_comp && (need_gz || need_plain_sync) {
+            let g = std.compress.gzip.compress(raw)
+            if g.len() < raw.len() { gz_bytes = .Some(g) }
+        }
+        if want_comp && (need_zst || need_plain_sync) {
+            let z = std.compress.zstd.compress(raw)
+            if z.len() < raw.len() { zst_bytes = .Some(z) }
+        }
+
+        if dry_run {
+            if need_gz && gz_bytes.is_some() { report.compressed += 1 }
+            if need_zst && zst_bytes.is_some() { report.compressed += 1 }
+            continue
+        }
+
+        ensure_parent_dir(hashed_dst)?
+        if !hashed_exists {
+            write_atomic_bytes(hashed_dst, raw)?
+        }
+        if plain_dst != hashed_dst && need_plain_sync {
+            ensure_parent_dir(plain_dst)?
+            write_atomic_bytes(plain_dst, raw)?
+        }
+
+        if want_comp {
+            match gz_bytes {
+                .Some(g) => {
+                    if need_gz {
+                        write_atomic_bytes("$hashed_dst.gz", g)?
+                        report.compressed += 1
+                    }
+                    if plain_dst != hashed_dst && (need_plain_sync || !regular_file_exists("$plain_dst.gz")) {
+                        write_atomic_bytes("$plain_dst.gz", g)?
+                    }
+                }
+                .None => {
+                    if plain_dst != hashed_dst && path_exists("$plain_dst.gz") {
+                        remove_stale_file("$plain_dst.gz")?
+                    }
+                }
+            }
+            match zst_bytes {
+                .Some(z) => {
+                    if need_zst {
+                        write_atomic_bytes("$hashed_dst.zst", z)?
+                        report.compressed += 1
+                    }
+                    if plain_dst != hashed_dst && (need_plain_sync || !regular_file_exists("$plain_dst.zst")) {
+                        write_atomic_bytes("$plain_dst.zst", z)?
+                    }
+                }
+                .None => {
+                    if plain_dst != hashed_dst && path_exists("$plain_dst.zst") {
+                        remove_stale_file("$plain_dst.zst")?
+                    }
+                }
+            }
+        }
+    }
+
+    if !dry_run {
+        let manifest = StaticManifest { generator: MANIFEST_GENERATOR, version: 1, files: entries }
+        let json = std.json.encode(manifest)
+        write_atomic_bytes("$root/$MANIFEST_FILE", std.bytes.of_str(json))?
+    }
+
+    report
+}
+
+priv fn load_asset_bytes_for_export(asset: IndexedAsset) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    match asset.storage {
+        .Memory { raw, .. } => raw.clone()
+        .Disk { base_dir, rel_path, .. } => {
+            let full = "$base_dir/$rel_path"
+            if !no_symlink_segments(base_dir, rel_path) {
+                fail Error.Broken { message: "refusing to export symlinked file `$full`" }
+            }
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(full, BIGGEST_FILE) catch { e =>
+                fail Error.Broken { message: "couldn't read `$full`: ${e.kind.message()}" }
+            }
+            raw.view_of().to_vec()
+        }
+    }
+}
+
+priv fn plain_differs(path: str, want: [u8]) -> bool needs { std.sys.Fs } {
+    let existing: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, BIGGEST_FILE)
+    match existing {
+        .Some(b) => b.view_of() != want
+        .None => true
+    }
+}
+
+priv fn remove_stale_file(path: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.remove(path) catch { e =>
+        fail Error.Broken { message: "couldn't remove stale compressed file `$path`: ${e.kind.message()}" }
+    }
+}
+
+/// Validates that `static_root` is safe to write/clear and isn't an unrelated non-empty directory.
+priv fn validate_export_root(root: str, dirs: [str]) needs { std.sys.Fs } fails { Error } {
+    if root.is_empty() { fail Error.Broken { message: "`static_root` is empty in your settings." } }
+
+    // Refuse if `static_root` itself is a symlink or non-directory.
+    let existing_st: Option<std.sys.Stat> = try std.sys.Fs.stat(root)
+    if existing_st is .Some(info) {
+        if info.kind == .Symlink {
+            fail Error.Broken { message: "`static_root` (`$root`) can't be a symlink." }
+        }
+        if info.kind != .Dir {
+            fail Error.Broken { message: "`static_root` (`$root`) exists and isn't a directory." }
+        }
+    }
+
+    let cwd = std.sys.Fs.resolve(".") catch { e =>
+        fail Error.Broken { message: "couldn't resolve current directory: ${e.kind.message()}" }
+    }
+    let cwd_norm = normalized_path(cwd)
+    let root_resolved = resolve_anchored(root, cwd_norm)?
+
+    if root_resolved == "/" || root_resolved == cwd_norm || cwd_norm.starts_with("$root_resolved/") {
+        fail Error.Broken { message: "`static_root` (`$root`) can't be `/`, the current folder, or an ancestor of it." }
+    }
+
+    for d in dirs {
+        let clean_d = clean_dir_path(d)
+        if clean_d.is_empty() { continue }
+        let d_resolved = resolve_anchored(clean_d, cwd_norm)?
+        if paths_overlap(root_resolved, d_resolved) {
+            fail Error.Broken { message: "`static_root` (`$root`) overlaps `static_dirs` entry `$d`. Put exported files in their own folder." }
+        }
+    }
+
+    // If `static_root` already exists and isn't empty, require a valid djugular `staticfiles.json` regular file.
+    if existing_st is .Some(_) {
+        let entries = std.sys.Fs.list(root) catch { e =>
+            fail Error.Broken { message: "couldn't list `$root`: ${e.kind.message()}" }
+        }
+        if !entries.is_empty() && !has_valid_export_manifest(root) {
+            fail Error.Broken { message: "`static_root` (`$root`) isn't empty and doesn't contain a valid `$MANIFEST_FILE` written by djugular. Point `static_root` at an empty or dedicated folder." }
+        }
+    }
+}
+
+priv fn has_valid_export_manifest(root: str) -> bool needs { std.sys.Fs } {
+    let path = "$root/$MANIFEST_FILE"
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if !(st is .Some(info) && info.kind == .File) { return false }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, BIGGEST_FILE)
+    let .Some(bytes) = raw else { return false }
+    let parsed: Option<StaticManifest> = try std.json.decode_bytes<StaticManifest>(bytes.view_of())
+    match parsed {
+        .Some(m) => m.generator == MANIFEST_GENERATOR && m.version == 1
+        .None => false
+    }
+}
+
+priv fn validate_export_collisions(assets: [IndexedAsset]) fails { Error } {
+    let outputs: std.Map<str, str> = std.Map.with_capacity(assets.len() * 4)
+    std.Map.insert(mut outputs, MANIFEST_FILE.clone(), "manifest")
+
+    // First register all logical paths and hashed paths.
+    for a in assets {
+        let low_log = std.text.lower(a.logical)
+        if low_log == MANIFEST_FILE {
+            fail Error.Broken { message: "static file `${a.logical}` collides with `$MANIFEST_FILE`" }
+        }
+        if std.Map.lookup_str<str>(outputs, a.logical) is .Some(prev) {
+            fail Error.Broken { message: "static output collision at `${a.logical}` (conflicts with $prev)" }
+        }
+        std.Map.insert(mut outputs, a.logical.clone(), "logical `${a.logical}`")
+
+        if a.hashed != a.logical {
+            if std.Map.lookup_str<str>(outputs, a.hashed) is .Some(prev) {
+                fail Error.Broken { message: "hashed static output `${a.hashed}` collides with $prev" }
+            }
+            std.Map.insert(mut outputs, a.hashed.clone(), "hashed `${a.hashed}`")
+        }
+    }
+
+    // Check generated .gz / .zst sidecars don't collide with any logical/hashed source file.
+    for a in assets {
+        if !is_compressible(a.logical) { continue }
+        for sidecar in ["${a.hashed}.gz", "${a.hashed}.zst", "${a.logical}.gz", "${a.logical}.zst"] {
+            if std.Map.lookup_str<str>(outputs, sidecar) is .Some(prev) {
+                fail Error.Broken { message: "generated compressed file `$sidecar` collides with $prev" }
+            }
+        }
+    }
+}
+
+/// Resolves `path` (even if trailing components don't exist yet) by anchoring relative paths to `cwd`
+/// and resolving the nearest existing ancestor via `std.sys.Fs.resolve`. Fails closed on OS errors.
+priv fn resolve_anchored(path: str, cwd: str) -> str needs { std.sys.Fs } fails { Error } {
+    let anchored = if path.starts_with("/") { normalized_path(path) } else { normalized_path("$cwd/$path") }
+    // Try direct resolve first (Blood's Fs.resolve handles existing paths and often nonexistent tails).
+    let direct: Option<str> = try std.sys.Fs.resolve(anchored)
+    if direct is .Some(r) { return normalized_path(r) }
+
+    // Walk up until we find an existing ancestor, resolve it, and re-append the remaining tail.
+    let probe = anchored.clone()
+    let tail: Vec<str> = []
+    while probe != "/" && !probe.is_empty() {
+        let res: Option<str> = try std.sys.Fs.resolve(probe)
+        if res is .Some(resolved_ancestor) {
+            let joined = normalized_path(resolved_ancestor)
+            let i = tail.len()
+            while i > 0 {
+                i -= 1
+                joined = if joined == "/" { "/${tail[i]}" } else { "$joined/${tail[i]}" }
+            }
+            return normalized_path(joined)
+        }
+        match last_index_of(probe, '/') {
+            .Some(0) => {
+                tail.push(probe[1..probe.len()].clone())
+                probe = "/"
+            }
+            .Some(pos) => {
+                tail.push(probe[pos + 1..probe.len()].clone())
+                probe = probe[0..pos].clone()
+            }
+            .None => break
+        }
+    }
+    fail Error.Broken { message: "couldn't resolve static path `$path`" }
+}
+
+// ── Static URL prefix & RFC 9110 Accept-Encoding / ETag ─────────────────────
+
+/// Extracts the local URL path prefix from `static_url`.
+/// Supports `"/static/"`, `"/static"`, `"https://cdn.example.com/static/"`, `"//cdn.example.com/static/"`.
+/// Returns `None` for empty or bare root (`"/"`, `"https://cdn.example.com/"`) so `/` is never hijacked.
+fn static_url_prefix(url: str) -> Option<str> {
+    let trimmed = url.trim()
+    if trimmed.is_empty() { return .None }
+    let path = trimmed.clone()
+    let scheme_pos: Option<u64> = try trimmed.find("://")
+    if scheme_pos is .Some(scheme) {
+        let after = trimmed[scheme + 3..trimmed.len()].clone()
+        let slash_pos: Option<u64> = try after.find("/")
+        let .Some(slash) = slash_pos else { return .None }
+        path = after[slash..after.len()].clone()
+    } else if trimmed.starts_with("//") {
+        let after = trimmed[2..trimmed.len()].clone()
+        let slash_pos: Option<u64> = try after.find("/")
+        let .Some(slash) = slash_pos else { return .None }
+        path = after[slash..after.len()].clone()
+    }
+    if !path.starts_with("/") { return .None }
+    let normalized = if path.ends_with("/") { path } else { "$path/" }
+    if normalized.len() < 2 { return .None }
+    .Some(normalized)
+}
+
+enum ChosenEncoding { Identity, Gzip, Zstd, NotAcceptable }
+
+/// RFC 9110 §12.5.3 `Accept-Encoding` negotiation over `zstd`, `gzip`, and `identity`.
+fn negotiate_encoding(header: str, has_zst: bool, has_gz: bool) -> ChosenEncoding {
+    if header.trim().is_empty() { return .Identity }
+    let q_zst: i64 = -1
+    let q_gz: i64 = -1
+    let q_id: i64 = -1
+    let q_star: i64 = -1
+
+    for raw_item in header.split(",") {
+        let item = raw_item.trim()
+        if item.is_empty() { continue }
+        let parts = item.split(";")
+        let coding = std.text.lower(parts[0].trim())
+        let q: i64 = 1000
+        let valid = true
+        for p_idx in 1..parts.len() {
+            let param = parts[p_idx].trim()
+            let eq_pos: Option<u64> = try param.find("=")
+            if eq_pos is .Some(eq) {
+                let k = std.text.lower(param[0..eq].trim())
+                if k == "q" {
+                    match parse_qvalue(param[eq + 1..param.len()].trim()) {
+                        .Some(v) => q = v
+                        .None => valid = false
+                    }
+                }
+            }
+        }
+        if !valid { continue }
+        if coding == "zstd" { if q_zst < 0 || q > q_zst { q_zst = q } }
+        else if coding == "gzip" || coding == "x-gzip" { if q_gz < 0 || q > q_gz { q_gz = q } }
+        else if coding == "identity" { if q_id < 0 || q > q_id { q_id = q } }
+        else if coding == "*" { q_star = q }
+    }
+
+    let eff_zst = if q_zst >= 0 { q_zst } else if q_star >= 0 { q_star } else { 0 }
+    let eff_gz = if q_gz >= 0 { q_gz } else if q_star >= 0 { q_star } else { 0 }
+    // RFC 9110: identity is acceptable unless explicitly excluded by `identity;q=0` or `*;q=0`.
+    let eff_id = if q_id >= 0 { q_id } else if q_star >= 0 { q_star } else { 1000 }
+
+    let best = ChosenEncoding.NotAcceptable
+    let best_q: i64 = 0
+
+    if eff_id > best_q { best_q = eff_id; best = .Identity }
+    if has_gz && eff_gz >= best_q && eff_gz > 0 { best_q = eff_gz; best = .Gzip }
+    if has_zst && eff_zst >= best_q && eff_zst > 0 { best = .Zstd }
+    best
+}
+
+priv fn parse_qvalue(s: str) -> Option<i64> {
+    if s.is_empty() || s.len() > 5 { return .None }
+    if s == "1" || s == "1." || s == "1.0" || s == "1.00" || s == "1.000" { return .Some(1000) }
+    if s == "0" || s == "0." { return .Some(0) }
+    if !s.starts_with("0.") { return .None }
+    let frac = s[2..s.len()]
+    if frac.is_empty() || frac.len() > 3 { return .None }
+    let val: i64 = 0
+    let scale: i64 = 100
+    for i in 0..frac.len() {
+        let b = frac.byte(i)
+        if b < '0' || b > '9' { return .None }
+        val += (b - '0').to_i64() * scale
+        scale /= 10
+    }
+    .Some(val)
+}
+
+/// Weak comparison for `If-None-Match` (RFC 9110 §13.1.2).
+fn etag_matches(header: str, current: str) -> bool {
+    let h = header.trim()
+    if h.is_empty() { return false }
+    if h == "*" { return true }
+    let want = strip_weak_prefix(current)
+    for raw in h.split(",") {
+        let token = strip_weak_prefix(raw.trim())
+        if token == "*" || token == want { return true }
+    }
+    false
+}
+
+priv fn strip_weak_prefix(tag: str) -> str {
+    if tag.starts_with("W/") || tag.starts_with("w/") { tag[2..tag.len()].clone() } else { tag.clone() }
+}
+
+// ── UTF-8 safe CSS `url(...)` & `@import "..."` scanner and rewriter ────────
+
+priv struct CssRef {
+    start: u64
+    end: u64
+    target: str
+}
+
+/// Scans `css` for `url(...)` and `@import "..."` / `@import '...'` references.
+/// Only inspects bytes (`u8`) and slices exclusively at known ASCII boundaries — safe on arbitrary UTF-8.
+priv fn scan_css_refs(css: str) -> Vec<CssRef> {
+    let refs: Vec<CssRef> = []
+    let i: u64 = 0
+    let n = css.len()
+    while i < n {
+        let b = css.byte(i)
+        // Skip /* ... */ comments verbatim.
+        if b == '/' && i + 1 < n && css.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(css.byte(i) == '*' && css.byte(i + 1) == '/') { i += 1 }
+            if i + 1 < n { i += 2 } else { i = n }
+            continue
+        }
+        // Match `@import` followed by whitespace and a quoted string `"..."` or `'...'`.
+        if b == '@' && i + 7 <= n && is_import_at(css, i) && (i == 0 || !is_css_ident_char(css.byte(i - 1))) {
+            let j = i + 7
+            if j < n && is_ws(css.byte(j)) {
+                while j < n && is_ws(css.byte(j)) { j += 1 }
+                if j < n && (css.byte(j) == '"' || css.byte(j) == '\'') {
+                    let q = css.byte(j)
+                    let val_start = j + 1
+                    let k = val_start
+                    while k < n {
+                        let c = css.byte(k)
+                        if c == '\\' && k + 1 < n { k += 2; continue }
+                        if c == q { break }
+                        k += 1
+                    }
+                    if k < n && css.byte(k) == q {
+                        refs.push(CssRef { start: val_start, end: k, target: css[val_start..k].clone() })
+                        i = k + 1
+                        continue
+                    }
+                }
+            }
+            i += 7
+            continue
+        }
+        // Skip quoted strings verbatim so `content: "url(a.png)"` isn't touched.
+        if b == '"' || b == '\'' {
+            let q = b
+            i += 1
+            while i < n {
+                let c = css.byte(i)
+                if c == '\\' && i + 1 < n { i += 2; continue }
+                i += 1
+                if c == q { break }
+            }
+            continue
+        }
+        // Match `url(` (case-insensitive) not preceded by a CSS identifier byte.
+        if (b == 'u' || b == 'U') && i + 4 <= n && is_url_open(css, i) && (i == 0 || !is_css_ident_char(css.byte(i - 1))) {
+            let j = i + 4
+            while j < n && is_ws(css.byte(j)) { j += 1 }
+            let quote_char: u8 = 0
+            if j < n && (css.byte(j) == '"' || css.byte(j) == '\'') {
+                quote_char = css.byte(j)
+                j += 1
+            }
+            let val_start = j
+            let val_end = j
+            let close_pos: Option<u64> = .None
+            if quote_char != 0 {
+                while j < n {
+                    let c = css.byte(j)
+                    if c == '\\' && j + 1 < n { j += 2; continue }
+                    if c == quote_char { val_end = j; j += 1; break }
+                    j += 1
+                }
+                while j < n && is_ws(css.byte(j)) { j += 1 }
+                if j < n && css.byte(j) == ')' { close_pos = .Some(j) }
+            } else {
+                while j < n && css.byte(j) != ')' && !is_ws(css.byte(j)) {
+                    if css.byte(j) == '\\' && j + 1 < n { j += 2; continue }
+                    j += 1
+                }
+                val_end = j
+                while j < n && is_ws(css.byte(j)) { j += 1 }
+                if j < n && css.byte(j) == ')' { close_pos = .Some(j) }
+            }
+            if close_pos is .Some(end_paren) {
+                refs.push(CssRef { start: val_start, end: val_end, target: css[val_start..val_end].clone() })
+                i = end_paren + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    refs
+}
+
+priv enum CssRewrite { External, Missing(str), Rewritten(str) }
+
+priv fn rewrite_css_with_refs(css: str, refs: [CssRef], css_dir: str, hashed_map: std.Map<str, str>, css_rel: str) -> str needs { std.sys.Stdio } {
+    if refs.is_empty() { return css.clone() }
+    let out = ""
+    let last: u64 = 0
+    for r in refs {
+        match resolve_css_target(r.target, css_dir, hashed_map) {
+            .Rewritten(new_target) => {
+                out.push(css[last..r.start])
+                out.push(new_target)
+                last = r.end
+            }
+            .Missing(missing_rel) => {
+                std.sys.Stdio.eprintln("static: `$css_rel` references missing file `$missing_rel`")
+            }
+            .External => ()
+        }
+    }
+    out.push(css[last..css.len()])
+    out
+}
+
+priv fn is_import_at(s: str, at: u64) -> bool {
+    let want = "@import"
+    for k in 0..7 {
+        let b = s.byte(at + k)
+        let lo = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lo != want.byte(k) { return false }
+    }
+    true
+}
+
+priv fn is_url_open(s: str, at: u64) -> bool {
+    let b0 = s.byte(at)
+    let b1 = s.byte(at + 1)
+    let b2 = s.byte(at + 2)
+    let b3 = s.byte(at + 3)
+    (b0 == 'u' || b0 == 'U') && (b1 == 'r' || b1 == 'R') && (b2 == 'l' || b2 == 'L') && b3 == '('
+}
+
+priv fn is_css_ident_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b >= 128u8
+}
+
+priv fn is_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+priv fn resolve_local_css_dep(target: str, css_dir: str) -> Option<str> {
+    if target.is_empty() { return .None }
+    let low = std.text.lower(target)
+    if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("//") || low.starts_with("data:") || target.starts_with("#") || target.starts_with("/") {
+        return .None
+    }
+    let split_at = target.len()
+    let q_pos: Option<u64> = try target.find("?")
+    if q_pos is .Some(q) { if q < split_at { split_at = q } }
+    let h_pos: Option<u64> = try target.find("#")
+    if h_pos is .Some(h) { if h < split_at { split_at = h } }
+    let rel_path = target[0..split_at].clone()
+    if rel_path.is_empty() { return .None }
+    resolve_relative_path(css_dir, rel_path)
+}
+
+priv fn resolve_css_target(target: str, css_dir: str, hashed_map: std.Map<str, str>) -> CssRewrite {
+    if target.is_empty() { return .External }
+    let low = std.text.lower(target)
+    if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("//") || low.starts_with("data:") || target.starts_with("#") || target.starts_with("/") {
+        return .External
+    }
+    let split_at = target.len()
+    let q_pos: Option<u64> = try target.find("?")
+    if q_pos is .Some(q) { if q < split_at { split_at = q } }
+    let h_pos: Option<u64> = try target.find("#")
+    if h_pos is .Some(h) { if h < split_at { split_at = h } }
+    let rel_path = target[0..split_at].clone()
+    let suffix = target[split_at..target.len()].clone()
+    if rel_path.is_empty() { return .External }
+
+    let .Some(resolved) = resolve_relative_path(css_dir, rel_path) else { return .External }
+    match std.Map.lookup_str<str>(hashed_map, resolved) {
+        .Some(hashed) => .Rewritten("${relative_from_dir(css_dir, hashed)}$suffix")
+        .None => .Missing(resolved)
+    }
+}
+
+priv fn resolve_relative_path(base_dir: str, rel: str) -> Option<str> {
+    let parts: Vec<str> = []
+    if !base_dir.is_empty() {
+        for p in base_dir.split("/") {
+            if !p.is_empty() && p != "." { parts.push(p.clone()) }
+        }
+    }
+    for p in rel.split("/") {
+        if p.is_empty() || p == "." { continue }
+        if p == ".." {
+            if parts.is_empty() { return .None }
+            parts.truncate(parts.len() - 1)
+            continue
+        }
+        parts.push(p.clone())
+    }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, "/")) }
+}
+
+priv fn relative_from_dir(from_dir: str, to_path: str) -> str {
+    if from_dir.is_empty() { return to_path.clone() }
+    let from_parts: Vec<str> = [p.clone() for p in from_dir.split("/") if !p.is_empty()]
+    let to_parts: Vec<str> = [p.clone() for p in to_path.split("/") if !p.is_empty()]
+    let common: u64 = 0
+    while common < from_parts.len() && common < to_parts.len() && from_parts[common] == to_parts[common] {
+        common += 1
+    }
+    let out: Vec<str> = []
+    for _ in common..from_parts.len() { out.push("..") }
+    for j in common..to_parts.len() { out.push(to_parts[j].clone()) }
+    std.text.join(out, "/")
+}
+
+// ── Directory walking, symlink checks, hashing & helpers ────────────────────
+
+priv fn discover_dir(root_dir: str, prefix: str, mut out: Vec<DiscoveredFile>, mut seen: std.Map<str, bool>, mut dups: u64) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let current = if prefix.is_empty() { root_dir.clone() } else { "$root_dir/$prefix" }
+    let entries = std.sys.Fs.list(current) catch { e => fail Error.Broken { message: "couldn't read `$current`: ${e.kind.message()}" } }
+    std.slice.sort_by<std.sys.DirEntry>(mut entries, |a, b| compare_str(a.name, b.name))
+    for e in entries {
+        if e.name.is_empty() || e.name.starts_with(".") { continue }
+        let rel = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        let full = "$root_dir/$rel"
+        // Always lstat to guarantee symlinks (files or directories) are skipped even if readdir returned unknown.
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(full)
+        let .Some(info) = st else { continue }
+        match info.kind {
+            .Dir => discover_dir(root_dir, rel, mut out, mut seen, mut dups)?
+            .File => {
+                if info.len > BIGGEST_FILE {
+                    std.sys.Stdio.eprintln("static: skipping `$full` (${info.len} bytes exceeds 64 MB limit)")
+                    continue
+                }
+                if std.Map.contains_str(seen, rel) {
+                    dups += 1
+                    continue
+                }
+                std.Map.insert(mut seen, rel.clone(), true)
+                out.push(DiscoveredFile {
+                    rel: rel.clone()
+                    base_dir: root_dir.clone()
+                    embedded: .None
+                    size: info.len
+                    is_css: std.text.lower(rel).ends_with(".css")
+                })
+            }
+            .Symlink | .Other => ()
+        }
+    }
+}
+
+/// Checks via `lstat` (`Fs.stat`) that `base_dir` itself and every component of `rel` inside it are non-symlinks.
+priv fn no_symlink_segments(base_dir: str, rel: str) -> bool needs { std.sys.Fs } {
+    let base_st: Option<std.sys.Stat> = try std.sys.Fs.stat(base_dir)
+    if !(base_st is .Some(info) && info.kind == .Dir) { return false }
+    let cur = base_dir.clone()
+    let parts = rel.split("/")
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.is_empty() || p.starts_with(".") { return false }
+        cur = "$cur/$p"
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(cur)
+        let .Some(info) = st else { return false }
+        if i + 1 < parts.len() {
+            if info.kind != .Dir { return false }
+        } else {
+            if info.kind != .File { return false }
+        }
+    }
+    true
+}
+
+priv fn paths_overlap(a: str, b: str) -> bool {
+    if a == b { return true }
+    if a == "/" || b == "/" { return true }
+    a.starts_with("$b/") || b.starts_with("$a/")
+}
+
+priv fn normalized_path(p: str) -> str {
+    let abs = p.starts_with("/")
+    let parts: Vec<str> = []
+    for seg in p.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                parts.truncate(parts.len() - 1)
+            } else if !abs {
+                parts.push("..")
+            }
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    if abs {
+        if parts.is_empty() { "/" } else { "/${std.text.join(parts, "/")}" }
+    } else {
+        if parts.is_empty() { "." } else { std.text.join(parts, "/") }
+    }
+}
+
+priv fn clean_dir_path(p: str) -> str {
+    let t = p.trim()
+    while t.len() > 1 && t.ends_with("/") { t = t[0..t.len() - 1].clone() }
+    t
+}
+
+priv fn strip_leading_slashes(p: str) -> str {
+    let s = p.clone()
+    while s.starts_with("/") { s = s[1..s.len()].clone() }
+    s
+}
+
+fn full_sha256(bytes: [u8]) -> str { hex(std.crypto.sha256(bytes)) }
+
+fn short_sha256(bytes: [u8]) -> str { full_sha256(bytes)[0..12].clone() }
+
+fn insert_hash(rel: str, hash: str) -> str {
+    let dir_end = match last_index_of(rel, '/') { .Some(pos) => pos + 1, .None => 0 }
+    let dir = rel[0..dir_end]
+    let name = rel[dir_end..rel.len()]
+    match last_index_of(name, '.') {
+        .Some(dot) if dot > 0 => "$dir${name[0..dot]}.$hash${name[dot..name.len()]}"
+        _ => "$dir$name.$hash"
+    }
+}
+
+priv fn content_type_for(file: str) -> str {
+    let kind = std.mime.from_path(file) ?? "application/octet-stream"
+    let text = kind.starts_with("text/") && !kind.contains("charset")
+    if text { "$kind; charset=utf-8" } else { kind }
+}
+
+priv fn is_compressible(path: str) -> bool {
+    let low = std.text.lower(path)
+    for ext in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".woff", ".woff2", ".mp4", ".webm", ".mp3", ".ogg", ".opus", ".flac", ".zip", ".gz", ".zst", ".br", ".bz2", ".xz", ".7z", ".pdf"] {
+        if low.ends_with(ext) { return false }
+    }
+    true
+}
+
+priv fn parent_dir(rel: str) -> str {
+    match last_index_of(rel, '/') {
+        .Some(pos) => rel[0..pos].clone()
+        .None => ""
+    }
+}
+
+priv fn last_index_of(s: str, ch: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == ch { return .Some(i) }
+    }
+    .None
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { _ => false }
+}
+
+priv fn regular_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    st is .Some(info) && info.kind == .File
+}
+
+priv fn ensure_parent_dir(file_path: str) needs { std.sys.Fs } fails { Error } {
+    let dir = parent_dir(file_path)
+    if dir.is_empty() { return }
+    std.sys.Fs.make_dir_all(dir) catch { e => fail Error.Broken { message: "couldn't create `$dir`: ${e.kind.message()}" } }
+}
+
+priv fn write_atomic_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write_atomic(path, bytes) catch { e => fail Error.Broken { message: "couldn't write `$path`: ${e.kind.message()}" } }
+}
+
+priv fn compare_str(a: str, b: str) -> std.Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a.byte(i) < b.byte(i) { return .Less }
+        if a.byte(i) > b.byte(i) { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
