@@ -23,7 +23,7 @@ Josh picked format-agnostic APIs, streaming, WebSockets, and TypeScript client g
 - [x] **Pass 1:** `intake.Schema` (JSON, MessagePack, CBOR, NDJSON codecs, single-pass multi-error validation, `impl intake.Check`, `SchemaGraph` IR).
 - [x] **Pass 1:** `derive_views` schema registry + `Content-Type`/`Accept` negotiation, RFC 9457 Problem Details, Bearer tokens + CSRF exemption, cursor & offset pagination, `djugular.Cors`, and `djugular.RateLimit`.
 - [x] **Pass 1:** `/openapi.json` (OpenAPI 3.1), `/docs/` (Scalar UI in debug), and `blood run -- typescript` (types + typed fetch client).
-- [ ] **Pass 2:** Upgrade `server.blood` to wire Blood's `http.SseHub` (`Topic<T>` SSE with `Last-Event-ID` & keepalives) and `http.PipeLane` (NDJSON `StreamWriter<T>` and `@derive(djugular.Socket)` WebSockets with pre-upgrade auth/`Origin` checks), plus SSE/WS codegen in `blood run -- typescript`.
+- [x] **Pass 2:** Upgrade `server.blood` to wire Blood's `http.SseHub` / `Outcome.Sse` (`Topic<T>` SSE with `Last-Event-ID` & keepalives), `Outcome.Pull` (chunked NDJSON `StreamWriter<T>`), and `Outcome.Upgrade` / `http.Duplex` (`@derive(djugular.Socket)` WebSockets with pre-upgrade auth/`Origin` checks), plus SSE/WS codegen in `blood run -- typescript`.
 
 ## The docs
 

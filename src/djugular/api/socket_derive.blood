@@ -1,0 +1,176 @@
+namespace djugular
+
+// `@derive(djugular.Socket)` — generates `{T}.SocketInfo`, `{T}.spec(path)`, `{T}.dispatch_text`, and `{T}.serve_duplex`.
+
+@budget(max_steps: 10000000)
+pub fn derive_socket(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { socket_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn sock_refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn socket_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Service { ops, .. } = info.shape else {
+        fail sock_refuse("", "derive `djugular.Socket` on a service with `on_connect`, `on_message`, and `on_close`")
+    }
+
+    let in_ty: Option<std.meta.Ty> = .None
+    let out_ty: Option<std.meta.Ty> = .None
+    let has_connect = false
+    let has_message = false
+    let has_close = false
+
+    for op in ops {
+        if op.sig.name == "on_connect" {
+            has_connect = true
+            if op.sig.params.len() >= 1 {
+                if ty_arg0(s, op.sig.params[0].ty) is .Some(o) { out_ty = .Some(o) }
+            }
+        } else if op.sig.name == "on_message" {
+            has_message = true
+            if op.sig.params.len() >= 2 {
+                if ty_arg0(s, op.sig.params[0].ty) is .Some(o) { out_ty = .Some(o) }
+                in_ty = .Some(op.sig.params[1].ty)
+            }
+        } else if op.sig.name == "on_close" {
+            has_close = true
+        }
+    }
+    if !has_connect || !has_message || !has_close {
+        fail sock_refuse("", "a `djugular.Socket` service must declare `on_connect`, `on_message`, and `on_close`")
+    }
+    let .Some(msg_in) = in_ty else { fail sock_refuse("on_message", "`on_message` must take `(conn: Conn<Out>, msg: In)`") }
+    let .Some(msg_out) = out_ty else { fail sock_refuse("on_connect", "`on_connect` must take `(conn: Conn<Out>)`") }
+
+    let b = std.meta.builder(s)
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    let u64_ty = std.meta.push_ty(mut b, .Scalar { kind: .U64 })
+    let unit_ty = std.meta.push_ty(mut b, .Unit)
+
+    let spec_def = std.meta.declared_use(s, "djugular.api.SocketSpec")?
+    let broker_def = std.meta.declared_use(s, "djugular.api.Broker")?
+    let ws_step_def = std.meta.declared_use(s, "djugular.api.WsStep")?
+    let make_spec_fn = std.meta.declared_use(s, "djugular.api.make_socket_spec")?
+    let conn_new_fn = std.meta.declared_use(s, "djugular.api.conn_new")?
+    let sleep_fn = std.meta.declared_use(s, "djugular.api.ws_sleep_poll")?
+    let new_bytes_fn = std.meta.declared_use(s, "djugular.api.ws_new_bytes")?
+    let close_duplex_fn = std.meta.declared_use(s, "djugular.api.ws_close_duplex")?
+    let read_json_fn = std.meta.declared_use(s, "intake.read_json")?
+    let read_def = std.meta.declared_use(s, "intake.Read")?
+    let send_err_fn = std.meta.declared_use(s, "djugular.api.ws_send_validation_error")?
+    let flush_fn = std.meta.declared_use(s, "djugular.api.flush_ws_outbound")?
+    let step_fn = std.meta.declared_use(s, "djugular.api.run_ws_frame_step")?
+    let duplex_def = std.meta.declared_use(s, "http.Duplex")?
+    let net_def = std.meta.declared_use(s, "std.sys.Net")?
+    let clock_def = std.meta.declared_use(s, "std.sys.Clock")?
+    let tasks_def = std.meta.declared_use(s, "std.tasks.Tasks")?
+    let bytes_def = std.meta.declared_use(s, "std.bytes.Bytes")?
+
+    let spec_ty = std.meta.push_ty(mut b, .Named { def: spec_def, args: [] })
+    let duplex_ty = std.meta.push_ty(mut b, .Named { def: duplex_def, args: [] })
+    let svc_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let broker_ty = std.meta.push_ty(mut b, .Named { def: broker_def, args: [] })
+    let net_ty = std.meta.push_ty(mut b, .Named { def: net_def, args: [] })
+    let clock_ty = std.meta.push_ty(mut b, .Named { def: clock_def, args: [] })
+    let tasks_ty = std.meta.push_ty(mut b, .Named { def: tasks_def, args: [] })
+    let bytes_ty = std.meta.push_ty(mut b, .Named { def: bytes_def, args: [] })
+    let ws_step_ty = std.meta.push_ty(mut b, .Named { def: ws_step_def, args: [] })
+    let bool_ty = std.meta.push_ty(mut b, .Scalar { kind: .Bool })
+    let flush_pair_ty = std.meta.push_ty(mut b, .Tuple { items: [duplex_ty, bool_ty] })
+    let step_pair_ty = std.meta.push_ty(mut b, .Tuple { items: [duplex_ty, ws_step_ty] })
+
+    let name = info.name
+    let p0 = std.meta.param(mut b, 0)
+    let p1 = std.meta.param(mut b, 1)
+
+    // 1. `{T}.spec(path: str) -> djugular.api.SocketSpec`
+    let spec_body: std.meta.Expr = quote {
+        $(make_spec_fn)::<$msg_in, $msg_out>($name, $p0)
+    }
+
+    // 2. `{T}.dispatch_text(conn_id: u64, raw: str) needs { {T}, Broker } fails { djugular.Error, hemorm.Error }`
+    let dispatch_body: std.meta.Expr = quote {
+        match $(read_json_fn)::<$msg_in>($p1) {
+            $(read_def).Right { data } => {
+                $(s.target).on_message($(conn_new_fn)::<$msg_out>($p0), data)?
+            }
+            $(read_def).Wrong { errors } => {
+                $(send_err_fn)($p0, errors)
+            }
+        }
+    }
+
+    // 3. `{T}.serve_duplex(move duplex: http.Duplex, conn_id: u64)` — drives a live RFC 6455 connection!
+    let dispatch_self = std.meta.emitted_def(2)
+    let serve_body: std.meta.Expr = quote {
+        $(broker_def).ws_register($p1)
+        let d: $duplex_ty = move $p0
+        let rx_buf: $bytes_ty = $(new_bytes_fn)()
+        let connected: bool = try {
+            $(s.target).on_connect($(conn_new_fn)::<$msg_out>($p1))?
+            true
+        } catch { _ => false }
+        if connected {
+            let open: bool = true
+            while open && !$(broker_def).is_closing() {
+                let flushed: $flush_pair_ty = $(flush_fn)(move d, $p1)
+                d = move flushed.0
+                if !flushed.1 { break }
+                let stepped: $step_pair_ty = $(step_fn)(move d, mut rx_buf)
+                d = move stepped.0
+                match stepped.1 {
+                    $(ws_step_def).Text { message } => {
+                        try { $(dispatch_self)($p1, message)? } catch { _ => () }
+                    }
+                    $(ws_step_def).Continue => {
+                        $(sleep_fn)()
+                    }
+                    $(ws_step_def).Close => { open = false }
+                }
+            }
+            let flushed_end: $flush_pair_ty = $(flush_fn)(move d, $p1)
+            d = move flushed_end.0
+            $(s.target).on_close($(conn_new_fn)::<$msg_out>($p1))
+        }
+        $(broker_def).ws_unregister($p1)
+        $(close_duplex_fn)(move d)
+    }
+
+    let items: Vec<std.meta.Item> = [
+        .Struct { name: "$name.SocketInfo", fields: [std.meta.StructField { name: "path", ty: str_ty, private: false }] }
+        .Fn {
+            name: "$name.spec"
+            params: [std.meta.ParamSig { name: "path", ty: str_ty, convention: .Read, attrs: [], refined: .None }]
+            return_type: spec_ty
+            needs: []
+            overflow: .Default
+            body: spec_body
+        }
+        .Fn {
+            name: "$name.dispatch_text"
+            params: [
+                std.meta.ParamSig { name: "conn_id", ty: u64_ty, convention: .Read, attrs: [], refined: .None }
+                std.meta.ParamSig { name: "raw", ty: str_ty, convention: .Read, attrs: [], refined: .None }
+            ]
+            return_type: unit_ty
+            needs: [svc_ty, broker_ty]
+            overflow: .Default
+            body: dispatch_body
+        }
+        .Fn {
+            name: "$name.serve_duplex"
+            params: [
+                std.meta.ParamSig { name: "duplex", ty: duplex_ty, convention: .Move, attrs: [], refined: .None }
+                std.meta.ParamSig { name: "conn_id", ty: u64_ty, convention: .Read, attrs: [], refined: .None }
+            ]
+            return_type: unit_ty
+            needs: [svc_ty, broker_ty, net_ty, clock_ty, tasks_ty]
+            overflow: .Default
+            body: serve_body
+        }
+    ]
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}

@@ -1,0 +1,461 @@
+namespace djugular.api
+
+// Tests for Pass 2: Broker, typed SSE Topics, Last-Event-ID replay, Origin checks,
+// chunked NDJSON StreamWriter (`Outcome.Pull`), `@derive(djugular.Socket)` (`Outcome.Upgrade` + `http.Duplex`),
+// and TypeScript SSE/WebSocket client generation.
+
+@derive(intake.Schema)
+@intake.Schema(tag: "type")
+enum LiveEvent {
+    Filed { id: i64, title: str }
+    Closed { id: i64 }
+}
+
+@derive(intake.Schema)
+struct ExportRow {
+    id: i64
+    title: str
+}
+
+@derive(intake.Schema)
+@intake.Schema(tag: "type")
+enum WsIn {
+    CheckIn {
+        @intake.Schema(min_length: 1, max_length: 50) cabin: str
+        @intake.Schema(min: 0) campers: i64
+    }
+    Ping
+}
+
+@derive(intake.Schema)
+@intake.Schema(tag: "type")
+enum WsOut {
+    Welcome { room: str }
+    CheckedIn { cabin: str, campers: i64 }
+    Pong
+}
+
+@derive(djugular.Socket)
+service CampSocket {
+    fn on_connect(conn: Conn<WsOut>) fails { djugular.Error, hemorm.Error }
+    fn on_message(conn: Conn<WsOut>, msg: WsIn) fails { djugular.Error, hemorm.Error }
+    fn on_close(conn: Conn<WsOut>)
+}
+
+layer CampSocketImpl: CampSocket needs { Broker } {
+    fn on_connect(conn: Conn<WsOut>) fails { djugular.Error, hemorm.Error } {
+        conn.join("cabin-checkins")?
+        conn.send(.Welcome { room: "cabin-checkins" })?
+    }
+    fn on_message(conn: Conn<WsOut>, msg: WsIn) fails { djugular.Error, hemorm.Error } {
+        match msg {
+            .CheckIn { cabin, campers } => broadcast("cabin-checkins", WsOut.CheckedIn { cabin: cabin.clone(), campers })?
+            .Ping => conn.send(.Pong)?
+        }
+    }
+    fn on_close(conn: Conn<WsOut>) {
+        conn.leave("cabin-checkins")
+    }
+}
+
+layer LiveSockets: Sockets needs { CampSocket, Broker, djugular.Configuration, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    fn paths() -> Vec<str> { ["/ws/camp/"] }
+    fn handshake(_path: str, req: http.Request) -> WsHandshake {
+        ws_handshake(req)
+    }
+    fn serve(path: str, conn_id: u64, move duplex: http.Duplex) -> Option<http.Duplex> {
+        if path == "/ws/camp/" {
+            CampSocket.serve_duplex(move duplex, conn_id)
+            return .None
+        }
+        .Some(move duplex)
+    }
+}
+
+@derive(djugular.Views)
+service RealtimeApi {
+    @http.get(path: "/api/ping/")
+    fn ping() -> http.Response fails { djugular.Error }
+
+    @http.get(path: "/api/events/")
+    fn events() -> http.Response fails { djugular.Error }
+
+    @http.get(path: "/api/export/")
+    fn export_rows() -> http.Response fails { djugular.Error }
+}
+
+layer RealtimeApiViews: RealtimeApi needs { djugular.Web } {
+    fn ping() -> http.Response fails { djugular.Error } {
+        http.Response.ok("pong")
+    }
+    fn events() -> http.Response fails { djugular.Error } {
+        sse_subscribe("incidents", 5000)?
+    }
+    fn export_rows() -> http.Response fails { djugular.Error } {
+        ndjson_stream<ExportRow>(|mut w| {
+            w.send(ExportRow { id: 1, title: "Canoe adrift" })?
+            w.send(ExportRow { id: 2, title: "Owl in mess hall" })?
+            w.send(ExportRow { id: 3, title: "Lantern low" })?
+        })?
+    }
+}
+
+@derive(djugular.Serve)
+fn realtime_visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    provide { RealtimeApiViews, RealtimeApi.App } { http.App.handle(mut req) }
+}
+
+fn realtime_settings() -> djugular.Settings {
+    let topic = Topic<LiveEvent> { name: "incidents" }
+    let app = djugular.App {
+        name: "camp"
+        sse: [topic.spec("/api/events/")]
+        sockets: [CampSocket.spec("/ws/camp/")]
+    }
+    djugular.Settings {
+        apps: [app]
+        urls: RealtimeApi.urls()
+        secret_key: "realtime-test-secret"
+        debug: true
+        allowed_hosts: ["localhost", "127.0.0.1", "camp.example"]
+        csrf_trusted_origins: ["https://trusted.example"]
+    }
+}
+
+test "Topic publish, Last-Event-ID replay, and SSE Origin enforcement" {
+    provide { djugular.Host, djugular.Workers, hemorm.Memory, djugular.Config(realtime_settings()), templatelet.Memory([]) } {
+        provide { http.SseHub.Memory(http.SseHubConfig {}), MemoryBroker(), realtime_visitors.Server } {
+            let topic = Topic<LiveEvent> { name: "incidents" }
+            let id1 = topic.publish(.Filed { id: 1, title: "Bear at dock" })?
+            let id2 = topic.publish(.Filed { id: 2, title: "Splash" })?
+            let id3 = topic.publish(.Closed { id: 1 })?
+            assert id1 == 1 && id2 == 2 && id3 == 3
+
+            let missed = Broker.replay_since("incidents", "1")
+            assert missed.len() == 2
+            assert missed[0].id == "2" && missed[0].data.contains("Splash")
+            assert missed[1].id == "3" && missed[1].data.contains("\"type\":\"Closed\"")
+            assert Broker.replay_since("incidents", "3").is_empty()
+
+            // Same-origin with cookie is allowed.
+            let ok_res = djugular.whole_answer(.Get, "/api/events/", "Host: camp.example\r\nOrigin: http://camp.example\r\nCookie: sessionid=abc\r\nLast-Event-ID: 1\r\n", "")
+            assert ok_res.status == 200
+            assert ok_res.content_type == "text/event-stream"
+            assert ok_res.headers.contains("X-Djugular-Sse-Topic: incidents")
+
+            // Trusted origin with cookie is allowed.
+            let trusted = djugular.whole_answer(.Get, "/api/events/", "Host: camp.example\r\nOrigin: https://trusted.example\r\nCookie: sessionid=abc\r\n", "")
+            assert trusted.status == 200
+
+            // Cross-origin with cookie is rejected with 403!
+            let bad_origin = djugular.whole_answer(.Get, "/api/events/", "Host: camp.example\r\nOrigin: https://evil.example\r\nCookie: sessionid=abc\r\n", "")
+            assert bad_origin.status == 403
+        }
+    }
+}
+
+test "NDJSON StreamWriter emits valid application/x-ndjson records" {
+    provide { djugular.Host, djugular.Workers, hemorm.Memory, djugular.Config(realtime_settings()), templatelet.Memory([]), realtime_visitors.Server } {
+        let res = djugular.whole_answer(.Get, "/api/export/", "Host: localhost\r\n", "")
+        assert res.status == 200
+        assert res.content_type == "application/x-ndjson"
+        assert res.headers.contains("X-Djugular-Pull-Stream: 1")
+        let body = if res.body is .Text(t) { t.clone() } else { "" }
+        let wires = intake.ndjson_to_wires(body)?
+        assert wires.len() == 3
+        let first = match intake.read_wire<ExportRow>(wires[0]) { .Right { data } => data, .Wrong { .. } => ExportRow { id: 0, title: "" } }
+        assert first.id == 1 && first.title == "Canoe adrift"
+    }
+}
+
+test "@derive(djugular.Socket) spec, room broadcast, validation errors, and handshake" {
+    provide { djugular.Host, djugular.Workers, hemorm.Memory, djugular.Config(realtime_settings()), templatelet.Memory([]) } {
+        provide { http.SseHub.Memory(http.SseHubConfig {}), MemoryBroker(), CampSocketImpl } {
+            let sp = CampSocket.spec("/ws/camp/")
+            assert sp.name == "CampSocket" && sp.path == "/ws/camp/"
+            assert sp.in_schema.defs.len() >= 1 && sp.out_schema.defs.len() >= 1
+
+            Broker.ws_register(101)
+            Broker.ws_register(102)
+            CampSocket.on_connect(Conn<WsOut> { id: 101 })?
+            CampSocket.on_connect(Conn<WsOut> { id: 102 })?
+            assert Broker.room_count("cabin-checkins") == 2
+
+            let m1 = Broker.ws_drain(101)
+            assert m1.len() == 1 && m1[0].contains("\"type\":\"Welcome\"")
+            let _ = Broker.ws_drain(102)
+
+            // Valid broadcast reaches both connections.
+            CampSocket.dispatch_text(101, "{\"type\":\"CheckIn\",\"cabin\":\"Pine\",\"campers\":12}")?
+            let b1 = Broker.ws_drain(101)
+            let b2 = Broker.ws_drain(102)
+            assert b1.len() == 1 && b1[0].contains("\"cabin\":\"Pine\"") && b1[0].contains("\"campers\":12")
+            assert b2.len() == 1 && b2[0].contains("\"cabin\":\"Pine\"")
+
+            // Ping replies only to sender.
+            CampSocket.dispatch_text(101, "{\"type\":\"Ping\"}")?
+            assert Broker.ws_drain(101).len() == 1
+            assert Broker.ws_drain(102).is_empty()
+
+            // Invalid message sends structured RFC 9457 422 Problem Details frame back to sender.
+            CampSocket.dispatch_text(101, "{\"type\":\"CheckIn\",\"cabin\":\"\",\"campers\":-2}")?
+            let errs = Broker.ws_drain(101)
+            assert errs.len() == 1
+            assert errs[0].contains("\"status\":422") && errs[0].contains("cabin") && errs[0].contains("campers")
+
+            CampSocket.on_close(Conn<WsOut> { id: 101 })
+            assert Broker.room_count("cabin-checkins") == 1
+            Broker.ws_unregister(101)
+            Broker.ws_unregister(102)
+        }
+    }
+}
+
+test "TypeScript codegen includes typed SSE subscriptions and WebSocket clients" {
+    provide { djugular.Host, hemorm.Memory, djugular.Config(realtime_settings()), templatelet.Memory([]) } {
+        let ts = typescript(
+            djugular.Configuration.api_contract(),
+            djugular.Configuration.api_schemas(),
+            djugular.Configuration.api_sse(),
+            djugular.Configuration.api_sockets(),
+        )
+        assert ts.contains("export type LiveEvent =")
+        assert ts.contains("export type WsIn =")
+        assert ts.contains("export type WsOut =")
+        assert ts.contains("export interface TypedSocket<In, Out>")
+        assert ts.contains("subscribeIncidents(onEvent: (event: LiveEvent, lastEventId: string) => void")
+        assert ts.contains("new EventSource(base + \"/api/events/\"")
+        assert ts.contains("connectCampSocket(handlers: SocketHandlers<WsOut>): TypedSocket<WsIn, WsOut>")
+        assert ts.contains("new WebSocket(wsBase + \"/ws/camp/\")")
+    }
+}
+
+// ── Live TCP Reactor Integration Tests ──────────────────────────────────────
+
+fn tcp_connect(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None) ?? return .None
+    .Some(move fd)
+}
+
+fn tcp_read_until(fd: std.os.Fd, needle: str, max_iters: u64) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..max_iters {
+        let n = std.sys.Net.recv(fd, mut buf) ?? 0
+        let text = std.text.from_utf8_lossy(buf.view_of().to_vec())
+        if text.contains(needle) { return text }
+        if n == 0 {
+            let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of().to_vec())
+}
+
+fn tcp_read_ws_frame(fd: std.os.Fd, mut buf: std.bytes.Bytes, max_iters: u64) -> Option<http.WsFrame> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    for _ in 0..max_iters {
+        match http.ws_decode_frame(buf.view_of(), 1_048_576u64) {
+            .Frame { frame, consumed } => {
+                if consumed >= buf.len() { buf.clear() } else {
+                    let rest = buf.view_range(consumed, buf.len()).to_vec()
+                    buf.clear()
+                    buf.push_bytes(rest)
+                }
+                return .Some(frame)
+            }
+            .TooLarge { .. } | .Malformed => return .None
+            .Incomplete => ()
+        }
+        let n = std.sys.Net.recv(fd, mut buf) ?? 0
+        if n == 0 {
+            let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+        }
+    }
+    .None
+}
+
+test "live TCP server streams SSE via SseHub + replay and NDJSON via Outcome.Pull" {
+    provide { djugular.Host, djugular.Workers, hemorm.Memory, djugular.Config(realtime_settings()), templatelet.Memory([]) } {
+        provide { http.SseHub.Memory(http.SseHubConfig {}), MemoryBroker(), realtime_visitors.Server } {
+            let topic = Topic<LiveEvent> { name: "incidents" }
+            // Pre-publish event #1 before the client connects so Last-Event-ID replay is exercised live.
+            let _ = topic.publish(.Filed { id: 10, title: "Early splash" })?
+
+            let signals = std.sys.Signals.open([.Usr2])?
+            defer { let _: Option<()> = try signals.close() }
+            let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 0 })?
+            defer handle.release()
+            let port = handle.port()
+
+            let (sse_ok, ping_ok, ndjson_ok) = scope {
+                let client = fork {
+                    let s_ok = false
+                    let p_ok = false
+                    let n_ok = false
+                    // 1. Live SSE stream with Last-Event-ID: 0 receives replayed event #1 AND live event #2!
+                    if tcp_connect(port) is .Some(sse_fd) {
+                        let _: Option<()> = try std.sys.Net.send(sse_fd, std.bytes.of_str("GET /api/events/ HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 0\r\n\r\n"))
+                        let first_part = tcp_read_until(sse_fd, "Early splash", 200)
+                        // While SSE stays open on the reactor, publish a live event AND verify regular HTTP still answers!
+                        let _: Option<u64> = try topic.publish(.Filed { id: 11, title: "Live owl" })
+                        let second_part = tcp_read_until(sse_fd, "Live owl", 200)
+                        let full_sse = "$first_part$second_part"
+                        s_ok = full_sse.contains("200 OK")
+                            && full_sse.contains("text/event-stream")
+                            && !full_sse.contains("X-Djugular-Sse-Topic")
+                            && full_sse.contains("Early splash")
+                            && full_sse.contains("Live owl")
+
+                        // Concurrent normal request while SSE is still open.
+                        if tcp_connect(port) is .Some(pfd) {
+                            let _: Option<()> = try std.sys.Net.send(pfd, std.bytes.of_str("GET /api/ping/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+                            let ptxt = tcp_read_until(pfd, "pong", 100)
+                            p_ok = ptxt.contains("200 OK") && ptxt.contains("pong")
+                            std.sys.Net.close_quiet(move pfd)
+                        }
+                        std.sys.Net.close_quiet(move sse_fd)
+                    }
+
+                    // 2. Live chunked NDJSON stream via Outcome.Pull.
+                    if tcp_connect(port) is .Some(nfd) {
+                        let _: Option<()> = try std.sys.Net.send(nfd, std.bytes.of_str("GET /api/export/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+                        let got = std.bytes.Bytes.new()
+                        while (std.sys.Net.recv(nfd, mut got) ?? 0) > 0 {}
+                        std.sys.Net.close_quiet(move nfd)
+                        let txt = std.text.from_utf8_lossy(got.view_of().to_vec())
+                        n_ok = txt.contains("200 OK")
+                            && txt.contains("application/x-ndjson")
+                            && !txt.contains("X-Djugular-Pull-Stream")
+                            && txt.contains("Canoe adrift")
+                            && txt.contains("Lantern low")
+                    }
+
+                    handle.shutdown()
+                    (s_ok, p_ok, n_ok)
+                }
+                let _: Option<()> = provide { djugular.Serving } { try djugular.serve_on(move server, signals, 2, 16) }
+                std.tasks.Task.join_ok(move client)
+            }
+
+            assert sse_ok
+            assert ping_ok
+            assert ndjson_ok
+        }
+    }
+}
+
+test "live TCP server handles WebSocket Upgrade, Origin 403, typed frames, validation 422, and PING/CLOSE" {
+    provide { djugular.Host, djugular.Workers, hemorm.Memory, djugular.Config(realtime_settings()), templatelet.Memory([]) } {
+        provide { http.SseHub.Memory(http.SseHubConfig {}), MemoryBroker(), CampSocketImpl, LiveSockets, realtime_visitors.Server } {
+            let signals = std.sys.Signals.open([.Usr2])?
+            defer { let _: Option<()> = try signals.close() }
+            let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 0 })?
+            defer handle.release()
+            let port = handle.port()
+
+            let (rejected_403, upgraded_101, got_welcome, got_pong_msg, got_checkin, got_validation_422, got_ws_pong) = scope {
+                let client = fork {
+                    let r403 = false
+                    let u101 = false
+                    let w_ok = false
+                    let p_ok = false
+                    let c_ok = false
+                    let v422 = false
+                    let kp_ok = false
+
+                    // 1. Cross-origin WebSocket with cookie is rejected with 403 BEFORE 101!
+                    if tcp_connect(port) is .Some(bad_fd) {
+                        let req = "GET /ws/camp/ HTTP/1.1\r\nHost: camp.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: https://evil.example\r\nCookie: sessionid=xyz\r\n\r\n"
+                        let _: Option<()> = try std.sys.Net.send(bad_fd, std.bytes.of_str(req))
+                        let resp = tcp_read_until(bad_fd, "origin not allowed", 100)
+                        r403 = resp.contains("403 Forbidden") && !resp.contains("101")
+                        std.sys.Net.close_quiet(move bad_fd)
+                    }
+
+                    // 2. Valid RFC 6455 upgrade succeeds with 101 and runs CampSocket over Duplex!
+                    if tcp_connect(port) is .Some(ws_fd) {
+                        let key = "dGhlIHNhbXBsZSBub25jZQ=="
+                        let expected_accept = http.websocket_accept_key(key)
+                        let req = "GET /ws/camp/ HTTP/1.1\r\nHost: camp.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\nOrigin: http://camp.example\r\nCookie: sessionid=xyz\r\n\r\n"
+                        let _: Option<()> = try std.sys.Net.send(ws_fd, std.bytes.of_str(req))
+
+                        // Read HTTP 101 head + any trailing WS bytes into `ws_buf`.
+                        let ws_buf = std.bytes.Bytes.new()
+                        let head_done = false
+                        for _ in 0..100 {
+                            let _ = std.sys.Net.recv(ws_fd, mut ws_buf) ?? 0
+                            let s = std.text.from_utf8_lossy(ws_buf.view_of().to_vec())
+                            let found_end: Option<u64> = try s.find("\r\n\r\n")
+                            if found_end is .Some(end_idx) {
+                                let head_text = s[0..end_idx]
+                                u101 = head_text.contains("101 Switching Protocols") && head_text.contains(expected_accept)
+                                let rest = ws_buf.view_range(end_idx + 4, ws_buf.len()).to_vec()
+                                ws_buf.clear()
+                                ws_buf.push_bytes(rest)
+                                head_done = true
+                                break
+                            }
+                            let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+                        }
+
+                        if head_done && u101 {
+                            // Receive Welcome sent by on_connect.
+                            if tcp_read_ws_frame(ws_fd, mut ws_buf, 100) is .Some(f0) {
+                                let txt0 = std.text.from_utf8_lossy(f0.payload)
+                                w_ok = f0.opcode == http.WS_OPCODE_TEXT && txt0.contains("\"type\":\"Welcome\"")
+                            }
+
+                            // Send masked Ping JSON message.
+                            let mask: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+                            let ping_frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str("{\"type\":\"Ping\"}"), .Some(mask))
+                            let _: Option<()> = try std.sys.Net.send(ws_fd, ping_frame.view_of())
+                            if tcp_read_ws_frame(ws_fd, mut ws_buf, 100) is .Some(f1) {
+                                let txt1 = std.text.from_utf8_lossy(f1.payload)
+                                p_ok = f1.opcode == http.WS_OPCODE_TEXT && txt1.contains("\"type\":\"Pong\"")
+                            }
+
+                            // Send masked CheckIn JSON message -> broadcast CheckedIn.
+                            let checkin_frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str("{\"type\":\"CheckIn\",\"cabin\":\"Birch\",\"campers\":8}"), .Some(mask))
+                            let _: Option<()> = try std.sys.Net.send(ws_fd, checkin_frame.view_of())
+                            if tcp_read_ws_frame(ws_fd, mut ws_buf, 100) is .Some(f2) {
+                                let txt2 = std.text.from_utf8_lossy(f2.payload)
+                                c_ok = f2.opcode == http.WS_OPCODE_TEXT && txt2.contains("\"cabin\":\"Birch\"") && txt2.contains("\"campers\":8")
+                            }
+
+                            // Send invalid CheckIn -> structured 422 Problem Details frame!
+                            let bad_frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str("{\"type\":\"CheckIn\",\"cabin\":\"Birch\",\"campers\":-5}"), .Some(mask))
+                            let _: Option<()> = try std.sys.Net.send(ws_fd, bad_frame.view_of())
+                            if tcp_read_ws_frame(ws_fd, mut ws_buf, 100) is .Some(f3) {
+                                let txt3 = std.text.from_utf8_lossy(f3.payload)
+                                v422 = f3.opcode == http.WS_OPCODE_TEXT && txt3.contains("\"status\":422") && txt3.contains("campers")
+                            }
+
+                            // Send RFC 6455 PING control frame -> receive PONG!
+                            let ctrl_ping = http.ws_encode_frame(true, http.WS_OPCODE_PING, std.bytes.of_str("hi"), .Some(mask))
+                            let _: Option<()> = try std.sys.Net.send(ws_fd, ctrl_ping.view_of())
+                            if tcp_read_ws_frame(ws_fd, mut ws_buf, 100) is .Some(f4) {
+                                kp_ok = f4.opcode == http.WS_OPCODE_PONG && std.text.from_utf8_lossy(f4.payload) == "hi"
+                            }
+
+                            // Send CLOSE frame cleanly.
+                            let close_frame = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [], .Some(mask))
+                            let _: Option<()> = try std.sys.Net.send(ws_fd, close_frame.view_of())
+                        }
+                        std.sys.Net.close_quiet(move ws_fd)
+                    }
+
+                    handle.shutdown()
+                    (r403, u101, w_ok, p_ok, c_ok, v422, kp_ok)
+                }
+                let _: Option<()> = provide { djugular.Serving } { try djugular.serve_on(move server, signals, 2, 16) }
+                std.tasks.Task.join_ok(move client)
+            }
+
+            assert rejected_403
+            assert upgraded_101
+            assert got_welcome
+            assert got_pong_msg
+            assert got_checkin
+            assert got_validation_422
+            assert got_ws_pong
+        }
+    }
+}

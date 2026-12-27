@@ -1,0 +1,286 @@
+namespace djugular
+
+/// Derives WebSocket protocol metadata, schema validation, and RFC 6455 connection driver for a
+/// lifecycle service (`on_connect`, `on_message`, `on_close`).
+@deriver(
+    derive_socket,
+    outputs: [
+        "struct {T}.SocketInfo",
+        "fn {T}.spec",
+        "fn {T}.dispatch_text",
+        "fn {T}.serve_duplex",
+    ],
+    uses: [
+        djugular.api.SocketSpec,
+        djugular.api.Conn,
+        djugular.api.Broker,
+        djugular.api.WsStep,
+        djugular.api.make_socket_spec,
+        djugular.api.conn_new,
+        djugular.api.ws_sleep_poll,
+        djugular.api.ws_new_bytes,
+        djugular.api.ws_close_duplex,
+        djugular.api.run_ws_frame_step,
+        djugular.api.flush_ws_outbound,
+        djugular.api.ws_send_validation_error,
+        djugular.Error,
+        hemorm.Error,
+        intake.SchemaSpec,
+        intake.schema_of,
+        intake.read_json,
+        intake.Read,
+        http.Duplex,
+        http.DuplexFlow,
+        http.WsDecoded,
+        http.ws_decode_frame,
+        http.ws_encode_frame,
+        http.WS_OPCODE_TEXT,
+        http.WS_OPCODE_CLOSE,
+        http.WS_OPCODE_PING,
+        http.WS_OPCODE_PONG,
+        std.sys.Net,
+        std.sys.Clock,
+        std.tasks.Tasks,
+        std.bytes.Bytes,
+        std.Option,
+    ],
+)
+pub trait Socket {}
+
+namespace djugular.api
+
+// WebSocket connection handle (`Conn<Out>`), RFC 6455 handshake + Origin check, and `Duplex` frame loop helpers.
+
+/// Metadata for a `@derive(djugular.Socket)` endpoint (drives TypeScript WebSocket client generation).
+@derive(Eq, Show)
+pub struct SocketSpec {
+    pub name: str
+    pub path: str
+    pub in_schema: intake.SchemaSpec
+    pub out_schema: intake.SchemaSpec
+}
+
+/// Typed handle to one live WebSocket connection. `Out` is the outbound `intake.Schema` message type.
+@derive(Copy, Eq, Show)
+pub struct Conn<Out> { pub id: u64 }
+
+pub fn conn_new<Out>(id: u64) -> Conn<Out> { Conn<Out> { id } }
+
+pub fn make_socket_spec<In: intake.Schema, Out: intake.Schema>(name: str, path: str) -> SocketSpec {
+    SocketSpec { name: name.clone(), path: path.clone(), in_schema: intake.schema_of<In>(), out_schema: intake.schema_of<Out>() }
+}
+
+pub fn ws_sleep_poll() needs { std.tasks.Tasks, std.sys.Clock } {
+    let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+}
+
+pub fn ws_new_bytes() -> std.bytes.Bytes { std.bytes.Bytes.new() }
+
+pub fn ws_close_duplex(move d: http.Duplex) needs { std.sys.Net } { http.Duplex.close(move d) }
+
+pub fn Conn.send<Out: intake.Schema>(c: Conn<Out>, msg: Out) needs { Broker } fails { djugular.Error } {
+    Broker.ws_send(c.id, intake.write_json<Out>(msg))?
+}
+
+pub fn Conn.join<Out>(c: Conn<Out>, room: str) needs { Broker } fails { djugular.Error } {
+    Broker.ws_join(c.id, room)
+}
+
+pub fn Conn.leave<Out>(c: Conn<Out>, room: str) needs { Broker } {
+    Broker.ws_leave(c.id, room)
+}
+
+/// Result of validating an HTTP/1.1 WebSocket upgrade request before sending `101 Switching Protocols`.
+pub enum WsHandshake {
+    Accepted { head: http.ResponseHead }
+    Rejected { response: http.Response }
+}
+
+/// One post-101 WebSocket connection handed off from the HTTP reactor to a dedicated socket task.
+pub linear struct AcceptedSocket {
+    pub path: str
+    pub conn_id: u64
+    pub duplex: http.Duplex
+}
+
+pub fn AcceptedSocket.new(path: str, conn_id: u64, move duplex: http.Duplex) -> AcceptedSocket {
+    AcceptedSocket { path: path.clone(), conn_id, duplex }
+}
+
+pub fn AcceptedSocket.into_parts(move s: AcceptedSocket) -> (str, u64, http.Duplex) {
+    let AcceptedSocket { path, conn_id, duplex } = move s
+    (path, conn_id, duplex)
+}
+
+pub fn AcceptedSocket.close(move s: AcceptedSocket) needs { std.sys.Net } {
+    let AcceptedSocket { duplex, .. } = move s
+    http.Duplex.close(move duplex)
+}
+
+/// Optional WebSocket endpoint registry wired into djugular's HTTP server.
+/// Registered paths run with `BodyPlan.Buffer` so `101 Switching Protocols` upgrades
+/// (`http.Outcome.Upgrade`) hand off `http.Duplex` connections without holding HTTP workers.
+pub service Sockets default NoSockets {
+    /// Registered WebSocket paths (e.g. `["/ws/camp/"]`).
+    fn paths() -> Vec<str>
+    /// Validates auth, `Origin`, and RFC 6455 headers before sending `101 Switching Protocols`.
+    fn handshake(path: str, req: http.Request) -> WsHandshake
+    /// Drives one upgraded WebSocket connection off the HTTP worker pool (e.g. `MySocket.serve_duplex`).
+    /// Return `.None` after consuming `duplex`, or `.Some(move duplex)` to decline and let the server close it.
+    fn serve(path: str, conn_id: u64, move duplex: http.Duplex) -> Option<http.Duplex>
+}
+
+/// Default empty WebSocket registry for projects without WebSocket endpoints.
+pub layer NoSockets: Sockets {
+    fn paths() -> Vec<str> { [] }
+    fn handshake(_path: str, _req: http.Request) -> WsHandshake {
+        .Rejected { response: problem_response(404, "WebSocket endpoint not found.", "") }
+    }
+    fn serve(_path: str, _conn_id: u64, move duplex: http.Duplex) -> Option<http.Duplex> {
+        .Some(move duplex)
+    }
+}
+
+/// Validates RFC 6455 WebSocket upgrade headers (`Upgrade`, `Connection`, `Sec-WebSocket-Version: 13`,
+/// `Sec-WebSocket-Key`) and enforces same-origin `Origin` checks when browser cookies are present.
+pub fn ws_handshake(req: http.Request) -> WsHandshake needs { djugular.Configuration } {
+    let upgrade = std.text.lower(ws_req_header(req, "Upgrade"))
+    let conn_hdr = std.text.lower(ws_req_header(req, "Connection"))
+    let version = ws_req_header(req, "Sec-WebSocket-Version")
+    let key = ws_req_header(req, "Sec-WebSocket-Key")
+    if upgrade != "websocket" || !conn_hdr.contains("upgrade") || version != "13" {
+        return .Rejected { response: problem_response(400, "Invalid WebSocket upgrade request.", "") }
+    }
+    let accept = http.websocket_accept_key(key)
+    if accept.is_empty() {
+        return .Rejected { response: problem_response(400, "Invalid Sec-WebSocket-Key header.", "") }
+    }
+    let has_cookie = !ws_req_header(req, "Cookie").is_empty()
+    let origin_raw = ws_req_header(req, "Origin")
+    let origin: Option<str> = if origin_raw.is_empty() { .None } else { .Some(origin_raw) }
+    let proto_raw = ws_req_header(req, "X-Forwarded-Proto")
+    let proto: Option<str> = if proto_raw.is_empty() { .None } else { .Some(proto_raw) }
+    let origin_ok: Option<()> = try check_stream_origin(origin, ws_req_header(req, "Host"), has_cookie, proto)
+    if origin_ok is .None {
+        return .Rejected { response: problem_response(403, "WebSocket origin not allowed.", "") }
+    }
+    let headers = http.ClientHeaders.new()
+    let _: Option<()> = try headers.set("Upgrade", "websocket")
+    let _: Option<()> = try headers.set("Connection", "Upgrade")
+    let _: Option<()> = try headers.set("Sec-WebSocket-Accept", accept)
+    .Accepted { head: http.ResponseHead { status: 101u16, headers } }
+}
+
+priv fn ws_req_header(req: http.Request, name: str) -> str {
+    let at = req.head.headers.off.to_u64()
+    let block = std.text.from_utf8_lossy(req.rx.view_of()[at..at + req.head.headers.len.to_u64()].to_vec())
+    let low = std.text.lower(name)
+    for line in block.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.lower(line[0..colon]) == low { return line[colon + 1..line.len()].trim() }
+    }
+    ""
+}
+
+/// Sends a structured RFC 9457 validation error JSON payload back over the WebSocket when a client frame fails schema validation.
+pub fn ws_send_validation_error(conn_id: u64, errors: [intake.Wrong]) needs { Broker } {
+    let text = intake.wire_to_json(problem_wire(422, "Invalid WebSocket message.", "https://djugular.dev/problems/validation", errors))
+    let _: Option<()> = try Broker.ws_send(conn_id, text)
+}
+
+/// Flushes all queued outbound messages for `conn_id` onto `duplex` as unmasked RFC 6455 TEXT frames.
+pub fn flush_ws_outbound(move duplex: http.Duplex, conn_id: u64) -> (http.Duplex, bool) needs { Broker, std.sys.Net } {
+    let d = move duplex
+    for text in Broker.ws_drain(conn_id) {
+        let bs: Vec<u8> = []
+        for i in 0..text.len() { bs.push(text.byte(i)) }
+        let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, bs, .None)
+        let (d2, ok) = write_all_duplex(move d, frame.view_of())
+        d = move d2
+        if !ok { return (move d, false) }
+    }
+    (move d, true)
+}
+
+priv fn write_all_duplex(move duplex: http.Duplex, data: [u8]) -> (http.Duplex, bool) needs { std.sys.Net } {
+    let d = move duplex
+    let off: u64 = 0
+    let spins: u64 = 0
+    while off < data.len() {
+        let (d2, flow) = http.Duplex.write(move d, data[off..data.len()])
+        d = move d2
+        match flow {
+            .Moved { n } => { off += n; spins = 0 }
+            .Blocked => {
+                spins += 1
+                if spins > 10000 { return (move d, false) }
+            }
+            .Ended | .Failed { .. } => return (move d, false)
+        }
+    }
+    (move d, true)
+}
+
+/// One decoded step from a live RFC 6455 WebSocket `Duplex` buffer.
+pub enum WsStep {
+    Text { message: str }
+    Continue
+    Close
+}
+
+/// Reads from `duplex` into `rx_buf`, decodes one RFC 6455 frame, answers PING with PONG and CLOSE with CLOSE.
+pub fn run_ws_frame_step(move duplex: http.Duplex, mut rx_buf: std.bytes.Bytes) -> (http.Duplex, WsStep) needs { std.sys.Net } {
+    let d = move duplex
+    // Try decoding any already-buffered frame first.
+    match http.ws_decode_frame(rx_buf.view_of(), 1_048_576u64) {
+        .Frame { frame, consumed } => {
+            consume_prefix(mut rx_buf, consumed)
+            return handle_decoded_frame(move d, frame)
+        }
+        .TooLarge { .. } | .Malformed => return (move d, .Close)
+        .Incomplete => ()
+    }
+    // Non-blocking read from socket.
+    let (d2, flow) = http.Duplex.read(move d, mut rx_buf, 65536u64)
+    d = move d2
+    match flow {
+        .Moved { .. } => {
+            match http.ws_decode_frame(rx_buf.view_of(), 1_048_576u64) {
+                .Frame { frame, consumed } => {
+                    consume_prefix(mut rx_buf, consumed)
+                    handle_decoded_frame(move d, frame)
+                }
+                .TooLarge { .. } | .Malformed => (move d, .Close)
+                .Incomplete => (move d, .Continue)
+            }
+        }
+        .Blocked => (move d, .Continue)
+        .Ended | .Failed { .. } => (move d, .Close)
+    }
+}
+
+priv fn consume_prefix(mut buf: std.bytes.Bytes, n: u64) {
+    if n >= buf.len() { buf.clear(); return }
+    let rest = buf.view_range(n, buf.len()).to_vec()
+    buf.clear()
+    buf.push_bytes(rest)
+}
+
+priv fn handle_decoded_frame(move duplex: http.Duplex, frame: http.WsFrame) -> (http.Duplex, WsStep) needs { std.sys.Net } {
+    let d = move duplex
+    if frame.opcode == http.WS_OPCODE_PING {
+        let pong = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload, .None)
+        let (d2, ok) = write_all_duplex(move d, pong.view_of())
+        return (move d2, if ok { .Continue } else { .Close })
+    }
+    if frame.opcode == http.WS_OPCODE_CLOSE {
+        let reply = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [], .None)
+        let (d2, _) = write_all_duplex(move d, reply.view_of())
+        return (move d2, .Close)
+    }
+    if frame.opcode == http.WS_OPCODE_TEXT {
+        let text = try { std.text.from_utf8(frame.payload)? } catch { _ => return (move d, .Close) }
+        return (move d, .Text { message: text })
+    }
+    (move d, .Continue)
+}

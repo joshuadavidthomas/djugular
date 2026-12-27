@@ -1,8 +1,5 @@
 # APIs
 
-> [!WARNING]
-> What works: `intake.Schema` (JSON, MessagePack, CBOR, NDJSON, query structs, multi-error validation, `impl intake.Check`), `djugular.api.check`, `Content-Type` / `Accept` negotiation, RFC 9457 Problem Details, Bearer tokens, cursor and offset pagination, `djugular.Cors`, `djugular.RateLimit`, `djugular.api.rate_limit`, `/openapi.json` (3.1), `/docs/` (Scalar in debug), and `blood run -- typescript`. [Streaming and WebSockets](#streaming-and-websockets) aren't built yet.
-
 Some of the people asking about Camp Redwater are programs. A view for them takes a struct and gives one back, and djugular handles the wire format, validation, errors, OpenAPI document and TypeScript client.
 
 ## Write one
@@ -249,7 +246,7 @@ See [Middleware](middleware.md#let-other-sites-in) for CORS details.
 
 ## Streaming and WebSockets
 
-Ordinary views run on djugular's 8-worker pool, which is built for short request/response work. Long-lived streams and sockets run off the worker pool on Blood's `http.SseHub` and `http.PipeLane`, so thousands of open tabs won't stall the site or hold database readers idle.
+Ordinary views run on djugular's 8-worker pool, which is built for short request/response work. Long-lived streams and sockets run off the worker pool on Blood's `http.SseHub`, `http.Outcome.Pull`, and `http.Outcome.Upgrade` / `http.Duplex`, so thousands of open tabs won't stall the site or hold database readers idle.
 
 ### Live updates with Server-Sent Events
 

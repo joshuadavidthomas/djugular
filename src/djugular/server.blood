@@ -10,7 +10,104 @@ priv const WAITING: u64 = 128
 /// Blood drops a bigger answer without a word, and its own limit is 16 MiB. The answer is in memory by then anyway.
 priv const BIGGEST_ANSWER: u64 = 2_000_000_000
 
-priv linear struct Work { job: http.OffloadJob<http.Outcome>, req: http.Request }
+/// Base route ID reserved for WebSocket upgrade routes (handled with `BodyPlan.Buffer` so `Outcome.Upgrade` works).
+priv const WS_ROUTE_BASE: u32 = 10000
+
+/// Max bytes pulled per `Exchange.pull` step for chunked NDJSON streams.
+priv const PULL_CHUNK_BYTES: u64 = 4096
+
+/// Dedicated WebSocket worker tasks spawned off the HTTP worker pool when `Sockets.paths()` is non-empty.
+priv const WS_WORKERS: u64 = 16
+
+priv linear struct Work { job: http.OffloadJob<http.Outcome>, conn: http.ConnId, req: http.Request }
+
+priv struct PullEntry {
+    flight_id: u64
+    conn_id: u64
+    body: str
+    offset: u64 = 0
+}
+priv struct PullState { next_flight: u64 = 1, entries: Vec<PullEntry> = [] }
+priv struct PullStore { inner: std.sync.Shared<std.sync.Mutex<PullState>> }
+
+priv fn PullStore.new() -> PullStore { PullStore { inner: std.sync.Shared.new_mutex(PullState {}) } }
+priv fn PullStore.release(move p: PullStore) { let PullStore { inner } = move p; std.sync.Shared.release_mutex(move inner) }
+priv fn PullStore.add(p: PullStore, conn_id: u64, body: str) -> http.FlightId {
+    let fid = std.sync.Shared.with_mutex<PullState, u64>(p.inner) { mut st =>
+        let id = st.next_flight
+        st.next_flight = id + 1
+        st.entries.push(PullEntry { flight_id: id, conn_id, body: body.clone() })
+        id
+    }
+    http.FlightId.new(fid)
+}
+priv fn PullStore.step(p: PullStore, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+    let target = flight.raw()
+    let (chunk, done) = std.sync.Shared.with_mutex<PullState, (str, bool)>(p.inner) { mut st =>
+        for i in 0..st.entries.len() {
+            if st.entries[i].flight_id == target {
+                let start = st.entries[i].offset
+                let total = st.entries[i].body.len()
+                if start >= total {
+                    st.entries = [e.clone() for e in st.entries if e.flight_id != target]
+                    return ("", true)
+                }
+                let end = if start + PULL_CHUNK_BYTES < total { start + PULL_CHUNK_BYTES } else { total }
+                // Prefer splitting on a newline boundary so NDJSON chunks emit whole records.
+                if end < total {
+                    let nl: Option<u64> = try st.entries[i].body[start..end].rfind("\n")
+                    if nl is .Some(pos) { end = start + pos + 1 }
+                }
+                let piece = st.entries[i].body[start..end].clone()
+                st.entries[i].offset = end
+                let finished = end >= total
+                if finished {
+                    st.entries = [e.clone() for e in st.entries if e.flight_id != target]
+                }
+                return (piece, finished)
+            }
+        }
+        ("", true)
+    }
+    if !chunk.is_empty() {
+        out.push_bytes(std.bytes.of_str(chunk))
+    }
+    if done { http.PullStep.Done } else { http.PullStep.More }
+}
+priv fn PullStore.drop_conn(p: PullStore, conn_id: u64) {
+    std.sync.Shared.with_mutex(p.inner) { mut st =>
+        st.entries = [e.clone() for e in st.entries if e.conn_id != conn_id]
+    }
+}
+
+priv struct PendingUpgrade { flight_id: u64, path: str, conn_id: u64 }
+priv struct UpgradeState { next_flight: u64 = 1, pending: Vec<PendingUpgrade> = [] }
+priv struct UpgradeStore { inner: std.sync.Shared<std.sync.Mutex<UpgradeState>> }
+
+priv fn UpgradeStore.new() -> UpgradeStore { UpgradeStore { inner: std.sync.Shared.new_mutex(UpgradeState {}) } }
+priv fn UpgradeStore.release(move u: UpgradeStore) { let UpgradeStore { inner } = move u; std.sync.Shared.release_mutex(move inner) }
+priv fn UpgradeStore.put(u: UpgradeStore, path: str, conn_id: u64) -> http.FlightId {
+    let fid = std.sync.Shared.with_mutex<UpgradeState, u64>(u.inner) { mut st =>
+        let id = st.next_flight
+        st.next_flight = id + 1
+        st.pending.push(PendingUpgrade { flight_id: id, path: path.clone(), conn_id })
+        id
+    }
+    http.FlightId.new(fid)
+}
+priv fn UpgradeStore.take(u: UpgradeStore, flight: http.FlightId) -> Option<(str, u64)> {
+    let target = flight.raw()
+    std.sync.Shared.with_mutex<UpgradeState, Option<(str, u64)>>(u.inner) { mut st =>
+        for item in st.pending {
+            if item.flight_id == target {
+                let found = (item.path.clone(), item.conn_id)
+                st.pending = [p.clone() for p in st.pending if p.flight_id != target]
+                return .Some(found)
+            }
+        }
+        .None
+    }
+}
 
 priv struct LaneState {
     closed: bool
@@ -123,11 +220,11 @@ priv fn hand_over(inner: LaneInner, id: u64, conn: http.ConnId, mut given: Optio
     }
     let .Some(job) = move got else { return .Some(busy) }
     let .Some(req) = std.mem.replace<Option<http.Request>>(mut given, .None) else { job.cancel(); return .Some(busy) }
-    match inner.waiting.try_send(Work { job, req }) {
+    match inner.waiting.try_send(Work { job, conn, req }) {
         .Ok(_) => .None
         .Err(e) => {
             let back = match move e { .Full { item } => move item, .Closed { item } => move item }
-            let Work { job, req } = move back
+            let Work { job, req, .. } = move back
             given = .Some(move req)
             job.cancel()
             .Some(busy)
@@ -135,33 +232,169 @@ priv fn hand_over(inner: LaneInner, id: u64, conn: http.ConnId, mut given: Optio
     }
 }
 
-/// Sends every request to a worker, which finds the view. So a page that isn't there doesn't hold up the network either.
-priv layer AllOfThem: http.Exchange {
+priv struct WsInbox { inner: std.sync.Shared<std.sync.Channel<djugular.api.AcceptedSocket>> }
+priv fn WsInbox.new(cap: u64) -> WsInbox { WsInbox { inner: std.sync.Shared.new(std.sync.Channel.new<djugular.api.AcceptedSocket>(cap)) } }
+priv fn WsInbox.push(inbox: WsInbox, move item: djugular.api.AcceptedSocket) needs { std.sys.Net } {
+    let holder: Option<djugular.api.AcceptedSocket> = .Some(move item)
+    std.sync.Shared.with(inbox.inner) { ch =>
+        let .Some(sock) = std.mem.replace<Option<djugular.api.AcceptedSocket>>(mut holder, .None) else { return }
+        match ch.try_send(move sock) {
+            .Ok(_) => ()
+            .Err(e) => {
+                let back = match move e { .Full { item } => move item, .Closed { item } => move item }
+                djugular.api.AcceptedSocket.close(move back)
+            }
+        }
+    }
+    match move holder {
+        .Some(sock) => djugular.api.AcceptedSocket.close(move sock)
+        .None => ()
+    }
+}
+priv fn WsInbox.next(inbox: WsInbox) -> Option<djugular.api.AcceptedSocket> from {} {
+    std.sync.Shared.with<std.sync.Channel<djugular.api.AcceptedSocket>, Option<djugular.api.AcceptedSocket>>(inbox.inner) { ch =>
+        try { Option.Some(ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Option.None }
+    }
+}
+priv fn WsInbox.close(inbox: WsInbox) { std.sync.Shared.with(inbox.inner) { ch => ch.close() } }
+priv fn WsInbox.release(move inbox: WsInbox) needs { std.sys.Net } {
+    let WsInbox { inner } = move inbox
+    std.sync.Shared.release_with(move inner, |move ch: std.sync.Channel<djugular.api.AcceptedSocket>| {
+        ch.close_drain(|move sock: djugular.api.AcceptedSocket| {
+            djugular.api.AcceptedSocket.close(move sock)
+        })
+    })
+}
+
+/// Sends ordinary requests to workers, while streaming SSE via `SseHub`, NDJSON via `Outcome.Pull`,
+/// and WebSocket routes via `Outcome.Upgrade` + `http.Duplex`.
+priv layer AllOfThem(pulls: PullStore, upgrades: UpgradeStore, ws_inbox: WsInbox): http.Exchange needs { djugular.api.Broker, djugular.api.Sockets, std.sys.Net } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let ws_paths = djugular.api.Sockets.paths()
+        for i in 0..ws_paths.len() {
+            b.add(http.Method.Get, ws_paths[i], WS_ROUTE_BASE + i.to_u32(), http.RoutePolicy { body_plan: .Buffer {} })?
+        }
         let id: u32 = 0
         for method in [http.Method.Get, .Head, .Post, .Put, .Delete, .Patch, .Options, .Connect, .Trace, .Query] {
             for path in ["/", "/*rest"] { b.add(method, path, id, http.RoutePolicy { body_plan: .Worker {} })?; id += 1 }
         }
     }
-    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(http.Response.status(503)) }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id >= WS_ROUTE_BASE {
+            let idx = (meta.route_id - WS_ROUTE_BASE).to_u64()
+            let ws_paths = djugular.api.Sockets.paths()
+            if idx < ws_paths.len() {
+                let path = ws_paths[idx].clone()
+                return match djugular.api.Sockets.handshake(path.clone(), req) {
+                    .Accepted { head } => {
+                        let flight = upgrades.put(path, meta.conn_id.raw())
+                        http.Outcome.Upgrade { head, flight }
+                    }
+                    .Rejected { response } => http.Outcome.Reply(response)
+                }
+            }
+        }
+        .Reply(http.Response.status(503))
+    }
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if head.headers.get(djugular.api.SSE_TOPIC_HEADER) is .Some(topic) {
+            let last_id = head.headers.get(djugular.api.SSE_LAST_ID_HEADER) ?? ""
+            head.headers.remove(djugular.api.SSE_TOPIC_HEADER)
+            head.headers.remove(djugular.api.SSE_LAST_ID_HEADER)
+            let _ = djugular.api.Broker.attach_sse(meta.conn_id, topic, last_id)
+        }
+    }
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        pulls.step(flight, mut out)
+    }
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let .Some((path, conn_id)) = upgrades.take(flight) else { return .Some(move detached) }
+        let duplex = http.Duplex.from_detached(move detached)
+        ws_inbox.push(djugular.api.AcceptedSocket.new(path, conn_id, move duplex))
+        .None
+    }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        pulls.drop_conn(meta.conn_id.raw())
+    }
 }
 
 priv fn next_one(waiting: std.sync.Channel<Work>) -> Option<Work> from {} { try { Option.Some(waiting.recv()?) } catch { std.sync.ChannelClosed { .. } => Option.None } }
 
+priv fn response_header(answer: http.Response, name: str) -> Option<str> {
+    let low = std.text.lower(name)
+    for line in answer.headers.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.lower(line[0..colon]) == low { return .Some(line[colon + 1..line.len()].trim()) }
+    }
+    .None
+}
+
+priv fn response_head_from(answer: http.Response, keep_sse_internal: bool) -> http.ResponseHead {
+    let headers = http.ClientHeaders.new()
+    if !answer.content_type.is_empty() {
+        let _: Option<()> = try headers.set("Content-Type", answer.content_type)
+    }
+    for line in answer.headers.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        let k = line[0..colon].trim()
+        let v = line[colon + 1..line.len()].trim()
+        let lk = std.text.lower(k)
+        if lk == std.text.lower(djugular.api.SSE_KEEPALIVE_HEADER) || lk == std.text.lower(djugular.api.NDJSON_PULL_HEADER) { continue }
+        if !keep_sse_internal && (lk == std.text.lower(djugular.api.SSE_TOPIC_HEADER) || lk == std.text.lower(djugular.api.SSE_LAST_ID_HEADER)) { continue }
+        let _: Option<()> = try headers.append(k, v)
+    }
+    http.ResponseHead { status: answer.status, headers }
+}
+
+priv fn answer_to_outcome(move answer: http.Response, conn: http.ConnId, pulls: PullStore) -> http.Outcome {
+    if answer.status == 200u16 && response_header(answer, djugular.api.SSE_TOPIC_HEADER).is_some() {
+        let keepalive_str = response_header(answer, djugular.api.SSE_KEEPALIVE_HEADER) ?? "15000"
+        let keepalive_opt: Option<u64> = try std.num.parse_u64(keepalive_str)
+        let keepalive_ms: u64 = keepalive_opt ?? 15000u64
+        let head = response_head_from(answer, true)
+        return http.Outcome.Sse { head, config: http.SseConfig { heartbeat_ms: keepalive_ms } }
+    }
+    if answer.status == 200u16 && response_header(answer, djugular.api.NDJSON_PULL_HEADER).is_some() {
+        let body = match answer.body {
+            .Text(t) => t.clone()
+            .Bytes(b) => std.text.from_utf8_lossy(b.clone())
+            _ => ""
+        }
+        let flight = pulls.add(conn.raw(), body)
+        let head = response_head_from(answer, false)
+        return http.Outcome.Pull { head, flight }
+    }
+    http.Outcome.Reply(answer)
+}
+
 /// Answers requests until the lane closes.
-priv fn work(lane: Lane, router: std.sync.Shared<http.Router>) needs { http.App } {
+priv fn work(lane: Lane, router: std.sync.Shared<http.Router>, pulls: PullStore) needs { http.App } {
     loop {
         let next = std.sync.Shared.with<LaneInner, Option<Work>>(lane.inner) { inner => next_one(inner.waiting) }
         let .Some(w) = move next else { break }
-        let Work { job, req } = move w
+        let Work { job, conn, req } = move w
         let answer = std.sync.Shared.with(router) { r => http.dispatch(r, mut req) }
+        let outcome = answer_to_outcome(move answer, conn, pulls)
         // Whoever asked may have left.
-        let _ = job.complete(http.Outcome.Reply(move answer))
+        let _ = job.complete(move outcome)
+    }
+}
+
+/// Drives upgraded WebSocket connections on dedicated tasks off the HTTP worker pool.
+priv fn ws_work(ws_inbox: WsInbox) needs { djugular.api.Sockets, std.sys.Net } {
+    loop {
+        let next = ws_inbox.next()
+        let .Some(sock) = move next else { break }
+        let (path, conn_id, duplex) = djugular.api.AcceptedSocket.into_parts(move sock)
+        match djugular.api.Sockets.serve(path, conn_id, move duplex) {
+            .Some(d) => http.Duplex.close(move d)
+            .None => ()
+        }
     }
 }
 
 /// Serves the site until the program is asked to stop. Then it finishes what it has.
-priv fn serve_with_workers(addr: u32, port: u16, workers: u64) needs { http.App, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+priv fn serve_with_workers(addr: u32, port: u16, workers: u64) needs { http.App, http.SseHub, djugular.api.Broker, djugular.api.Sockets, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _: Option<()> = try signals.close() }
     let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port })?
@@ -170,21 +403,38 @@ priv fn serve_with_workers(addr: u32, port: u16, workers: u64) needs { http.App,
 }
 
 /// `room` is how many requests can wait for a worker.
-priv fn serve_on(move server: http.BoundServer, signals: std.sys.SignalWatcher, workers: u64, room: u64) needs { http.App, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+pub fn serve_on(move server: http.BoundServer, signals: std.sys.SignalWatcher, workers: u64, room: u64) needs { http.App, http.SseHub, djugular.api.Broker, djugular.api.Sockets, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
     let router = std.sync.Shared.new(try { http.compile_app()? } catch { e => { server.close(); fail e } })
     defer std.sync.Shared.release(move router)
     let lane = Lane.new(workers + room)
     defer lane.release()
+    let pulls = PullStore.new()
+    defer pulls.release()
+    let upgrades = UpgradeStore.new()
+    defer upgrades.release()
+    let ws_inbox = WsInbox.new(128)
+    defer ws_inbox.release()
+    let wake_handle = server.handle()
+    djugular.api.Broker.bind_handle(wake_handle)
+    wake_handle.release()
+    let has_sockets = !djugular.api.Sockets.paths().is_empty()
     let failed: Option<std.sys.IoKind> = .None
     let clash: Option<http.RouteConflict> = .None
     scope {
         let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        for _ in 0..workers { all.push_linear(fork { work(lane, router) }) }
-        provide { Handing(lane), AllOfThem, http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+        for _ in 0..workers { all.push_linear(fork { work(lane, router, pulls) }) }
+        let ws_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        if has_sockets {
+            for _ in 0..WS_WORKERS { ws_tasks.push_linear(fork { ws_work(ws_inbox) }) }
+        }
+        provide { Handing(lane), AllOfThem(pulls, upgrades, ws_inbox), http.Ticker.None, http.PipeLane.None } {
             try { server.run_on_signals(signals)? } catch { std.sys.IoError { kind, .. } => failed = .Some(kind), e => clash = .Some(e) }
         }
+        djugular.api.Broker.unbind_handle()
+        ws_inbox.close()
         lane.close()
         for t in move all { std.tasks.Task.join_ok(move t) }
+        for t in move ws_tasks { std.tasks.Task.join_ok(move t) }
     }
     if failed is .Some(kind) { fail std.sys.io(kind, "serve") }
     if move clash is .Some(e) { fail e }

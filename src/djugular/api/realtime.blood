@@ -1,0 +1,373 @@
+namespace djugular.api
+
+// Real-time pub/sub Broker, typed SSE Topics (Last-Event-ID + keepalives), and finite NDJSON StreamWriter.
+
+priv const MAX_REPLAY_PER_TOPIC: u64 = 256
+pub const SSE_TOPIC_HEADER: str = "X-Djugular-Sse-Topic"
+pub const SSE_LAST_ID_HEADER: str = "X-Djugular-Sse-Last-Id"
+pub const SSE_KEEPALIVE_HEADER: str = "X-Djugular-Sse-Keepalive"
+pub const NDJSON_TYPE: str = "application/x-ndjson"
+pub const NDJSON_PULL_HEADER: str = "X-Djugular-Pull-Stream"
+
+/// Metadata for a registered SSE stream endpoint (for TypeScript codegen).
+@derive(Eq, Show)
+pub struct SseSpec {
+    pub name: str
+    pub path: str
+    pub event_schema: intake.SchemaSpec
+}
+
+/// Shareable real-time message broker bridging views, `http.SseHub`, and WebSocket rooms.
+pub shareable service Broker default NoBroker {
+    /// Publishes an event to `topic` (delivering to SSE subscribers and WebSocket rooms) and returns its event ID.
+    fn publish_event(topic: str, event: str, data: str) -> u64 fails { djugular.Error }
+    /// Returns buffered frames for `topic` with numeric ID strictly greater than `last_event_id`.
+    fn replay_since(topic: str, last_event_id: str) -> Vec<http.SseFrame>
+    /// Attaches a live reactor SSE connection to `topic` and replays missed events.
+    fn attach_sse(conn: http.ConnId, topic: str, last_event_id: str) -> bool
+    /// Binds a live `http.ServerHandle` so publishes wake the HTTP reactor immediately.
+    fn bind_handle(handle: http.ServerHandle)
+    /// Releases any bound `http.ServerHandle`.
+    fn unbind_handle()
+    /// Registers a WebSocket connection ID for direct sends and room broadcasts.
+    fn ws_register(conn_id: u64)
+    /// Removes a WebSocket connection ID from all rooms and drops its outbound queue.
+    fn ws_unregister(conn_id: u64)
+    /// Adds a WebSocket connection to a named broadcast room.
+    fn ws_join(conn_id: u64, room: str)
+    /// Removes a WebSocket connection from a named broadcast room.
+    fn ws_leave(conn_id: u64, room: str)
+    /// Queues a serialized text frame for one WebSocket connection.
+    fn ws_send(conn_id: u64, text: str) fails { djugular.Error }
+    /// Queues a serialized text frame for every WebSocket connection in `room`.
+    fn ws_broadcast(room: str, text: str) fails { djugular.Error }
+    /// Drains all queued outbound text frames for `conn_id`.
+    fn ws_drain(conn_id: u64) -> Vec<str>
+    /// Returns how many WebSocket connections are currently in `room`.
+    fn room_count(room: str) -> u64
+    /// True once the live server has started shutting down (so open WebSocket loops exit cleanly).
+    fn is_closing() -> bool
+}
+
+/// No-op default Broker for projects that don't use SSE or WebSockets.
+pub layer NoBroker: Broker {
+    fn publish_event(_topic: str, _event: str, _data: str) -> u64 fails { djugular.Error } { 0u64 }
+    fn replay_since(_topic: str, _last_event_id: str) -> Vec<http.SseFrame> { [] }
+    fn attach_sse(_conn: http.ConnId, _topic: str, _last_event_id: str) -> bool { false }
+    fn bind_handle(_handle: http.ServerHandle) {}
+    fn unbind_handle() {}
+    fn ws_register(_conn_id: u64) {}
+    fn ws_unregister(_conn_id: u64) {}
+    fn ws_join(_conn_id: u64, _room: str) {}
+    fn ws_leave(_conn_id: u64, _room: str) {}
+    fn ws_send(_conn_id: u64, _text: str) fails { djugular.Error } {}
+    fn ws_broadcast(_room: str, _text: str) fails { djugular.Error } {}
+    fn ws_drain(_conn_id: u64) -> Vec<str> { [] }
+    fn room_count(_room: str) -> u64 { 0u64 }
+    fn is_closing() -> bool { false }
+}
+
+priv struct StoredEvent { id: u64, frame: http.SseFrame }
+priv struct TopicHistory { topic: str, events: Vec<StoredEvent> = [] }
+priv struct WsQueue { conn_id: u64, rooms: Vec<str> = [], outbound: Vec<str> = [] }
+
+priv struct BrokerState {
+    next_id: u64 = 1
+    history: Vec<TopicHistory> = []
+    sockets: Vec<WsQueue> = []
+    handle: Option<http.ServerHandle> = .None
+    closing: bool = false
+}
+
+priv fn new_broker_state() -> std.sync.Shared<std.sync.Mutex<BrokerState>> {
+    std.sync.Shared.new_mutex(BrokerState {})
+}
+
+priv fn drop_broker_state(move st: std.sync.Shared<std.sync.Mutex<BrokerState>>) {
+    std.sync.Shared.release_mutex_with(move st, |move s: BrokerState| {
+        let BrokerState { handle, .. } = move s
+        match move handle {
+            .Some(h) => h.release()
+            .None => ()
+        }
+    })
+}
+
+priv fn wake_broker(st: std.sync.Shared<std.sync.Mutex<BrokerState>>) {
+    let copy = std.sync.Shared.with_mutex<BrokerState, Option<http.ServerHandle>>(st) { mut s =>
+        match s.handle {
+            .Some(h) => .Some(h.share())
+            .None => .None
+        }
+    }
+    match move copy {
+        .Some(h) => { h.wake(); h.release() }
+        .None => ()
+    }
+}
+
+priv fn broker_publish(st: std.sync.Shared<std.sync.Mutex<BrokerState>>, topic: str, event: str, data: str) -> u64 needs { http.SseHub } {
+    let (id, frame) = std.sync.Shared.with_mutex<BrokerState, (u64, http.SseFrame)>(st) { mut s =>
+        let seq = s.next_id
+        s.next_id = seq + 1
+        let f = http.SseFrame { event: event.clone(), id: "$seq", data: data.clone() }
+        // Record in bounded replay ring for Last-Event-ID resumption.
+        let found = false
+        for i in 0..s.history.len() {
+            if s.history[i].topic == topic {
+                s.history[i].events.push(StoredEvent { id: seq, frame: f.clone() })
+                if s.history[i].events.len() > MAX_REPLAY_PER_TOPIC {
+                    let keep = s.history[i].events[1..s.history[i].events.len()].to_vec()
+                    s.history[i].events = keep
+                }
+                found = true
+                break
+            }
+        }
+        if !found {
+            s.history.push(TopicHistory { topic: topic.clone(), events: [StoredEvent { id: seq, frame: f.clone() }] })
+        }
+        // Also fan out to any WebSocket connections subscribed to `topic` as a room.
+        for i in 0..s.sockets.len() {
+            if s.sockets[i].rooms.contains(topic) {
+                s.sockets[i].outbound.push(data.clone())
+            }
+        }
+        (seq, f)
+    }
+    let _ = http.SseHub.publish(topic, frame)
+    wake_broker(st)
+    id
+}
+
+priv fn broker_replay(st: std.sync.Shared<std.sync.Mutex<BrokerState>>, topic: str, last_event_id: str) -> Vec<http.SseFrame> {
+    let parsed: Option<u64> = try std.num.parse_u64(last_event_id.trim())
+    let .Some(after) = parsed else { return [] }
+    std.sync.Shared.with_mutex<BrokerState, Vec<http.SseFrame>>(st) { mut s =>
+        for h in s.history {
+            if h.topic == topic {
+                return [ev.frame.clone() for ev in h.events if ev.id > after]
+            }
+        }
+        []
+    }
+}
+
+priv fn broker_attach_sse(st: std.sync.Shared<std.sync.Mutex<BrokerState>>, conn: http.ConnId, topic: str, last_event_id: str) -> bool needs { http.SseHub } {
+    if !http.SseHub.subscribe(conn, topic) { return false }
+    if !last_event_id.trim().is_empty() {
+        for f in broker_replay(st, topic, last_event_id) {
+            let _ = http.SseHub.push_to(conn, f)
+        }
+    }
+    wake_broker(st)
+    true
+}
+
+priv fn broker_bind(st: std.sync.Shared<std.sync.Mutex<BrokerState>>, handle: http.ServerHandle) {
+    let old = std.sync.Shared.with_mutex<BrokerState, Option<http.ServerHandle>>(st) { mut s =>
+        s.closing = false
+        std.mem.replace<Option<http.ServerHandle>>(mut s.handle, .Some(handle.share()))
+    }
+    match move old {
+        .Some(h) => h.release()
+        .None => ()
+    }
+}
+
+priv fn broker_unbind(st: std.sync.Shared<std.sync.Mutex<BrokerState>>) {
+    let old = std.sync.Shared.with_mutex<BrokerState, Option<http.ServerHandle>>(st) { mut s =>
+        s.closing = true
+        std.mem.replace<Option<http.ServerHandle>>(mut s.handle, .None)
+    }
+    match move old {
+        .Some(h) => h.release()
+        .None => ()
+    }
+}
+
+priv fn broker_is_closing(st: std.sync.Shared<std.sync.Mutex<BrokerState>>) -> bool {
+    std.sync.Shared.with_mutex<BrokerState, bool>(st) { mut s => s.closing }
+}
+
+priv fn broker_ws_register(st: std.sync.Shared<std.sync.Mutex<BrokerState>>, conn_id: u64) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        for q in s.sockets { if q.conn_id == conn_id { return } }
+        s.sockets.push(WsQueue { conn_id })
+    }
+}
+
+priv fn broker_ws_unregister(st: std.sync.Shared<std.sync.Mutex<BrokerState>>, conn_id: u64) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        s.sockets = [q.clone() for q in s.sockets if q.conn_id != conn_id]
+    }
+}
+
+priv fn broker_ws_join(st: std.sync.Shared<std.sync.Mutex<BrokerState>>, conn_id: u64, room: str) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        for i in 0..s.sockets.len() {
+            if s.sockets[i].conn_id == conn_id {
+                if !s.sockets[i].rooms.contains(room) { s.sockets[i].rooms.push(room.clone()) }
+                return
+            }
+        }
+        s.sockets.push(WsQueue { conn_id, rooms: [room.clone()] })
+    }
+}
+
+priv fn broker_ws_leave(st: std.sync.Shared<std.sync.Mutex<BrokerState>>, conn_id: u64, room: str) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        for i in 0..s.sockets.len() {
+            if s.sockets[i].conn_id == conn_id {
+                s.sockets[i].rooms = [r.clone() for r in s.sockets[i].rooms if r != room]
+                return
+            }
+        }
+    }
+}
+
+priv fn broker_ws_send(st: std.sync.Shared<std.sync.Mutex<BrokerState>>, conn_id: u64, text: str) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        for i in 0..s.sockets.len() {
+            if s.sockets[i].conn_id == conn_id {
+                s.sockets[i].outbound.push(text.clone())
+                return
+            }
+        }
+    }
+}
+
+priv fn broker_ws_broadcast(st: std.sync.Shared<std.sync.Mutex<BrokerState>>, room: str, text: str) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        for i in 0..s.sockets.len() {
+            if s.sockets[i].rooms.contains(room) {
+                s.sockets[i].outbound.push(text.clone())
+            }
+        }
+    }
+}
+
+priv fn broker_ws_drain(st: std.sync.Shared<std.sync.Mutex<BrokerState>>, conn_id: u64) -> Vec<str> {
+    std.sync.Shared.with_mutex<BrokerState, Vec<str>>(st) { mut s =>
+        for i in 0..s.sockets.len() {
+            if s.sockets[i].conn_id == conn_id {
+                let msgs = s.sockets[i].outbound.clone()
+                s.sockets[i].outbound = []
+                return msgs
+            }
+        }
+        []
+    }
+}
+
+priv fn broker_room_count(st: std.sync.Shared<std.sync.Mutex<BrokerState>>, room: str) -> u64 {
+    std.sync.Shared.with_mutex<BrokerState, u64>(st) { mut s =>
+        let count: u64 = 0
+        for q in s.sockets { if q.rooms.contains(room) { count += 1 } }
+        count
+    }
+}
+
+/// Shareable in-memory [[Broker]] backed by Blood's `http.SseHub` and a bounded `Last-Event-ID` ring buffer.
+pub layer MemoryBroker(): Broker needs { http.SseHub } {
+    let state: std.sync.Shared<std.sync.Mutex<BrokerState>> = new_broker_state()
+    defer drop_broker_state(move state)
+    fn publish_event(topic: str, event: str, data: str) -> u64 fails { djugular.Error } { broker_publish(state, topic, event, data) }
+    fn replay_since(topic: str, last_event_id: str) -> Vec<http.SseFrame> { broker_replay(state, topic, last_event_id) }
+    fn attach_sse(conn: http.ConnId, topic: str, last_event_id: str) -> bool { broker_attach_sse(state, conn, topic, last_event_id) }
+    fn bind_handle(handle: http.ServerHandle) { broker_bind(state, handle) }
+    fn unbind_handle() { broker_unbind(state) }
+    fn ws_register(conn_id: u64) { broker_ws_register(state, conn_id) }
+    fn ws_unregister(conn_id: u64) { broker_ws_unregister(state, conn_id) }
+    fn ws_join(conn_id: u64, room: str) { broker_ws_join(state, conn_id, room) }
+    fn ws_leave(conn_id: u64, room: str) { broker_ws_leave(state, conn_id, room) }
+    fn ws_send(conn_id: u64, text: str) fails { djugular.Error } { broker_ws_send(state, conn_id, text) }
+    fn ws_broadcast(room: str, text: str) fails { djugular.Error } { broker_ws_broadcast(state, room, text) }
+    fn ws_drain(conn_id: u64) -> Vec<str> { broker_ws_drain(state, conn_id) }
+    fn room_count(room: str) -> u64 { broker_room_count(state, room) }
+    fn is_closing() -> bool { broker_is_closing(state) }
+}
+
+// ── Public typed SSE & Topic helpers ────────────────────────────────────────
+
+/// Typed pub/sub topic for Server-Sent Events and room broadcasts.
+pub struct Topic<T> { pub name: str }
+
+pub fn Topic.publish<T: intake.Schema>(t: Topic<T>, event: T) -> u64 needs { Broker } fails { djugular.Error } {
+    let data = intake.write_json<T>(event)
+    Broker.publish_event(t.name, "message", data)?
+}
+
+pub fn Topic.spec<T: intake.Schema>(t: Topic<T>, path: str) -> SseSpec {
+    SseSpec { name: t.name.clone(), path: path.clone(), event_schema: intake.schema_of<T>() }
+}
+
+/// Publishes a typed `intake.Schema` event to `topic` (SSE subscribers and WebSocket room members).
+pub fn publish<T: intake.Schema>(topic: str, event: T) needs { Broker } fails { djugular.Error } {
+    let _ = Broker.publish_event(topic, "message", intake.write_json<T>(event))?
+}
+
+/// Broadcasts a typed `intake.Schema` message to every WebSocket in `room`.
+pub fn broadcast<T: intake.Schema>(room: str, msg: T) needs { Broker } fails { djugular.Error } {
+    Broker.ws_broadcast(room, intake.write_json<T>(msg))?
+}
+
+/// Verifies `Origin` on browser-session streaming/WebSocket requests (same-origin or `csrf_trusted_origins`).
+pub fn check_stream_origin(origin: Option<str>, host: str, has_cookie: bool, proto: Option<str>) needs { djugular.Configuration } fails { djugular.Error } {
+    if !has_cookie { return }
+    let .Some(raw_origin) = origin else { return }
+    let low_origin = std.text.lower(raw_origin.trim())
+    let low_host = std.text.lower(host.trim())
+    let https = djugular.Configuration.https() || std.text.lower((proto ?? "").split(",")[0].trim()) == "https"
+    let ok = !low_host.is_empty() && (low_origin == "https://$low_host" || (!https && low_origin == "http://$low_host") || djugular.Configuration.csrf_trusts(low_origin))
+    if !ok {
+        fail djugular.Error.PermissionDenied
+    }
+}
+
+/// Subscribes the current request to SSE `topic`, handing the connection to Blood's `http.SseHub` reactor
+/// so no worker thread is held idle. Checks `Origin` when browser cookies are present and honors `Last-Event-ID`.
+pub fn sse_subscribe(topic: str, keepalive_ms: u64 = 15000) -> http.Response needs { djugular.Request, djugular.Configuration } fails { djugular.Error } {
+    let has_cookie = djugular.Request.header("Cookie").is_some()
+    check_stream_origin(djugular.Request.header("Origin"), djugular.Request.header("Host") ?? "", has_cookie, djugular.Request.header("X-Forwarded-Proto"))?
+    let last_id = djugular.Request.header("Last-Event-ID") ?? ""
+    http.Response.text(200, "")
+        .with_content_type("text/event-stream")
+        .with_header("Cache-Control", "no-cache")
+        .with_header("X-Accel-Buffering", "no")
+        .with_header(SSE_TOPIC_HEADER, topic)
+        .with_header(SSE_LAST_ID_HEADER, last_id)
+        .with_header(SSE_KEEPALIVE_HEADER, "$keepalive_ms")
+}
+
+// ── Finite NDJSON streaming (`StreamWriter<T>`) ─────────────────────────────
+
+/// Incremental line-by-line writer for finite `application/x-ndjson` streams.
+pub struct StreamWriter<T> {
+    priv chunks: Vec<str> = []
+    pub count: u64 = 0
+}
+
+pub fn StreamWriter.new<T>() -> StreamWriter<T> { StreamWriter<T> {} }
+
+pub fn StreamWriter.send<T: intake.Schema>(mut w: StreamWriter<T>, item: T) fails { djugular.Error } {
+    let line = intake.wire_to_ndjson_line(intake.Schema.encode_wire<T>(item))
+    w.chunks.push(line)
+    w.count = w.count + 1
+}
+
+pub fn StreamWriter.finish_body<T>(w: StreamWriter<T>) -> str {
+    let out = ""
+    for c in w.chunks { out.push(c) }
+    out
+}
+
+/// Streams typed `intake.Schema` records as `application/x-ndjson` (chunked on live servers via `Outcome.Pull`).
+@inline
+pub fn ndjson_stream<T: intake.Schema>(run: |mut StreamWriter<T>| -> () fails E) -> http.Response fails { djugular.Error, E } {
+    let writer = StreamWriter.new<T>()
+    run(mut writer)?
+    http.Response.text(200, writer.finish_body())
+        .with_content_type(NDJSON_TYPE)
+        .with_header(NDJSON_PULL_HEADER, "1")
+}
