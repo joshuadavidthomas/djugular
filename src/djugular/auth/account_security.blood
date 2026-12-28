@@ -29,6 +29,10 @@ pub enum AuthEvent {
     TwoFactorChanged { user_id: i64, action: str }
     SessionRevoked { user_id: i64, count: u64 }
     AccountDeleted { user_id: i64, username: str, email: str }
+    ImpersonationStarted { log_id: i64, actor_id: i64, target_id: i64, reason: str, read_only: bool }
+    ImpersonationStopped { log_id: i64, actor_id: i64 }
+    TokenCreated { user_id: i64, name: str, scopes: Vec<str> }
+    TokenRevoked { user_id: i64, token_id: i64 }
 }
 
 /// Projected session summary returned by `active_sessions(user)` (never exposes session keys or payloads).
@@ -50,6 +54,8 @@ pub service AccountHook default DefaultAccountHook {
     fn before_signup(req: SignupRequest) -> Option<(str, str)> fails { hemorm.Error }
     /// Runs inside the SAME `hemorm.atomic` transaction right after `User` (and optional `Passkey`) is created.
     fn after_signup(user: User, req: SignupRequest) fails { djugular.Error, hemorm.Error }
+    /// Return `.Some(reason)` to deny staff impersonation (default allows; e.g. check tenant or support ticket ID).
+    fn before_impersonate(_actor: User, _target: User, _reason: str) -> Option<str> fails { hemorm.Error } { .None }
     /// Return `.Some(reason)` to prevent self-service account deletion (or clean up app-owned rows).
     fn before_delete(user: User) -> Option<str> fails { hemorm.Error }
     /// Post-commit security/lifecycle notification (never rolls back or fails the request).
@@ -59,6 +65,7 @@ pub service AccountHook default DefaultAccountHook {
 pub layer DefaultAccountHook: AccountHook {
     fn before_signup(_req: SignupRequest) -> Option<(str, str)> fails { hemorm.Error } { .None }
     fn after_signup(_user: User, _req: SignupRequest) fails { djugular.Error, hemorm.Error } {}
+    fn before_impersonate(_actor: User, _target: User, _reason: str) -> Option<str> fails { hemorm.Error } { .None }
     fn before_delete(_user: User) -> Option<str> fails { hemorm.Error } { .None }
     fn on_event(_event: AuthEvent) {}
 }
@@ -186,6 +193,26 @@ pub fn check() needs { djugular.Configuration } fails { djugular.Error } {
     }
     if acc.signup == .Passkey && !djugular.Configuration.two_factor().allow_passkey_login {
         fail djugular.Error.Broken { message: "`Settings.account.signup` is `.Passkey`, but `Settings.two_factor.allow_passkey_login` is `false` — new passkey users would not be able to sign in." }
+    }
+    let tok = acc.tokens
+    if tok.enabled && !djugular.Configuration.has_app("api") {
+        fail djugular.Error.Broken { message: "`Settings.account.tokens.enabled` is true, but `djugular.api.app()` is not in `Settings.apps`." }
+    }
+    let seen_scopes: Vec<str> = []
+    for sp in tok.scopes {
+        if !djugular.api.valid_scope_key(sp.key) {
+            fail djugular.Error.Broken { message: "Invalid token scope key `${sp.key}` in `Settings.account.tokens.scopes`." }
+        }
+        if seen_scopes.contains(sp.key) {
+            fail djugular.Error.Broken { message: "Duplicate token scope key `${sp.key}` in `Settings.account.tokens.scopes`." }
+        }
+        seen_scopes.push(sp.key.clone())
+    }
+    if tok.max_lifetime_days > 0 && tok.default_lifetime_days > tok.max_lifetime_days {
+        fail djugular.Error.Broken { message: "`Settings.account.tokens.default_lifetime_days` (${tok.default_lifetime_days}) exceeds `max_lifetime_days` (${tok.max_lifetime_days})." }
+    }
+    if acc.impersonation.enabled && acc.impersonation.max_duration_secs == 0 {
+        fail djugular.Error.Broken { message: "`Settings.account.impersonation.max_duration_secs` must be greater than 0 when impersonation is enabled." }
     }
 }
 
@@ -474,6 +501,7 @@ pub fn revoke_session(u: User, session_id: i64) -> bool needs { hemorm.Db } fail
 }
 
 priv fn sessions_list_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    if is_bearer_request() || is_impersonating()? { fail djugular.Error.PermissionDenied }
     let u = login_required()?
     let base = mount_root_from_path("/sessions/")
     let current_cookie = djugular.Request.cookie("sessionid") ?? ""
@@ -486,6 +514,7 @@ priv fn sessions_list_view() -> http.Response needs { djugular.Web } fails { dju
 }
 
 priv fn session_revoke_view(id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    if is_bearer_request() || is_impersonating()? { fail djugular.Error.PermissionDenied }
     let u = login_required()?
     let base = mount_root_from_path("/sessions/revoke/$id/")
     if revoke_session(u.clone(), id)? {
@@ -498,6 +527,7 @@ priv fn session_revoke_view(id: i64) -> http.Response needs { djugular.Web } fai
 }
 
 priv fn sessions_revoke_others_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    if is_bearer_request() || is_impersonating()? { fail djugular.Error.PermissionDenied }
     let u = login_required()?
     let base = mount_root_from_path("/sessions/revoke_others/")
     let count = revoke_other_sessions_count(u.clone())?
@@ -1308,6 +1338,7 @@ fn account_security_templates() -> Vec<(str, str)> {
         ("registration/sessions.html", "<h1>Active sessions</h1>\n<ul>{% for s in sessions %}<li><strong>{{ s.device }}</strong>{% if s.is_current %} (Current device){% endif %}{% if s.ip_address %} &mdash; {{ s.ip_address }}{% endif %}{% if not s.is_current %} <form method=\"post\" action=\"{{ s.revoke_url }}\" style=\"display:inline\">{{ csrf_input }}<button>Sign out</button></form>{% endif %}</li>{% endfor %}</ul>\n<form method=\"post\" action=\"{{ revoke_others_url }}\">{{ csrf_input }}<button>Sign out all other devices</button></form>")
         ("registration/email_change.html", "<h1>Change email address</h1>\n<p>Current email: {{ current_email }}</p>\n<form method=\"post\">{{ csrf_input }}{{ form }}<button>Send confirmation link</button></form>")
         ("registration/delete_account.html", "<h1>Delete account</h1>\n<p>This permanently deletes <strong>{{ username }}</strong> and signs you out everywhere.</p>\n<form method=\"post\">{{ csrf_input }}{{ form }}<button>Delete my account</button></form>")
+        tokens_template()
     ]
 }
 

@@ -127,7 +127,11 @@ Josh committed to making `djugular.auth` a complete modern auth system (Pack #1:
 
 ## Next: Staff impersonation & Personal Access Tokens (Auth Pack #2)
 
-- [ ] Blind 2x2 A/B test + docs-first + build for staff impersonation (`morgue` hijack with persistent exit banner, immutable audit log, and `real_user()`) and scoped, expiring Personal Access Tokens (PATs) with self-service `/accounts/tokens/` management UI.
+Josh approved Auth Pack #2 after [a blind 2x2 A/B test](sources/2026-12-28-josh-auth-pack2.md). Design and notes in [Auth, social login and two-factor auth](parts/auth.md), [APIs](parts/api.md), [docs/auth.md](../docs/auth.md#impersonate-a-user-from-the-admin), and [docs/api.md](../docs/api.md#scoped-expiring-personal-access-tokens-pats).
+
+- [x] Blind 2x2 A/B test comparing Proposal A (String Scopes + Writable-Default Impersonation) vs Proposal B (Typed `@derive(djugular.api.Scopes)` + Read-Only-Default Impersonation + Hook), synthesizing Proposal B + all 7 critical security fixes into [docs/auth.md](../docs/auth.md) and [docs/api.md](../docs/api.md).
+- [x] `@derive(djugular.api.Scopes)` unit-enum derive (`ScopeSpec`, compile-time key/duplicate validation), `ApiToken` migration `0002_scoped_tokens` (`is_scoped`, `scopes`, `expires_at`, `last_used_ip`, `created_ip`), read-only `morgue` `ApiToken` admin with bulk "Revoke selected", `create_pat`/`create_pat_keys`, atomic conditional `rotate_token` preserving remaining expiry, `user_tokens`/`revoke_user_token`/`revoke_all_tokens`/`prune_expired_tokens`, fail-closed `djugular.api.login_required()` on scoped PATs, `require_scope`/`require_all_scopes`/`require_token_scope`/`has_scope`, strict Bearer `403` refusal on `/admin/*` and `/accounts/*`, and fresh-auth self-service `/accounts/tokens/` UI with security alert emails.
+- [x] Staff impersonation (`ImpersonationOptions`, `ImpersonationLog` migration `0006_impersonation`, `auth.impersonate_user` permission, non-superuser permission-superset guard, `AccountHook.before_impersonate` default method, `ModelAdmin.superuser_only`, read-only default with opt-in `allow_writes`, actor-owned session isolation with fresh 2FA preservation, central `impersonation_intercept` auto-termination, CSP-safe `auto_banner` injection on full HTML responses, `{{ impersonation }}` template context, `morgue` "View site as user" card + `/accounts/impersonate/stop/`, and `djugular.auth.check()` validation).
 
 ## The docs
 

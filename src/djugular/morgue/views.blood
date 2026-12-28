@@ -43,6 +43,8 @@ pub service Admin {
     fn user_password_view(app: str, model: str, id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
     @http.post(path: "/{app}/{model}/{id}/password/")
     fn user_password_post(app: str, model: str, id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.post(path: "/{app}/{model}/{id}/impersonate/")
+    fn impersonate_view(app: str, model: str, id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
 }
 
 /// Provides the admin views. Needs only `djugular.Web` (no mailer required).
@@ -67,6 +69,7 @@ pub layer AdminViews: Admin needs { djugular.Web } {
     fn history_view(app: str, model: str, id: i64) -> http.Response fails { djugular.Error, hemorm.Error } { history_page(app, model, id)? }
     fn user_password_view(app: str, model: str, id: i64) -> http.Response fails { djugular.Error, hemorm.Error } { user_password_get(app, model, id)? }
     fn user_password_post(app: str, model: str, id: i64) -> http.Response fails { djugular.Error, hemorm.Error } { user_password_submit(app, model, id)? }
+    fn impersonate_view(app: str, model: str, id: i64) -> http.Response fails { djugular.Error, hemorm.Error } { impersonate_post(app, model, id)? }
 }
 
 // ── Mount prefix, auth, permissions, HTML escaping ──────────────────────────
@@ -104,9 +107,15 @@ fn safe_next(next: str, fallback: str) -> str {
     }
 }
 
-/// Ensures an active staff member is logged in (and 2FA-verified when `admin_second_step: true`),
-/// or redirects to `<admin>/login/?next=...` (or `/accounts/two_factor/...`).
+/// Ensures an active staff member is logged in via a real browser session (never Bearer token or impersonation,
+/// and 2FA-verified when `admin_second_step: true`), or redirects to `<admin>/login/?next=...`.
 fn require_staff() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    if djugular.api.bearer_from_header(djugular.Request.header("Authorization")).is_some() {
+        fail djugular.Error.PermissionDenied
+    }
+    if djugular.auth.is_impersonating()? {
+        fail djugular.Error.PermissionDenied
+    }
     match djugular.auth.user()? {
         .Some(u) if u.is_active && u.is_staff => {
             if djugular.Configuration.admin_second_step() {
@@ -123,30 +132,30 @@ fn require_staff() -> djugular.auth.User needs { djugular.Web } fails { djugular
     }
 }
 
-fn can_view(u: djugular.auth.User, app: str, slug: str) -> bool needs { djugular.Request, hemorm.Db } fails { hemorm.Error } {
-    if app == "auth" && slug == "authlockout" && !u.is_superuser { return false }
+fn can_view(u: djugular.auth.User, app: str, slug: str) -> bool needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    if find_entry(app, slug) is .Some(e) && e.admin.superuser_only && !u.is_superuser { return false }
     djugular.auth.user_has_perm(u, "$app.view_$slug")? || djugular.auth.user_has_perm(u, "$app.change_$slug")?
 }
 fn can_add_entry(u: djugular.auth.User, e: Entry) -> bool needs { djugular.Request, hemorm.Db } fails { hemorm.Error } {
     if !e.admin.can_add { return false }
-    if (is_group_table(e.admin.model.table) || e.admin.model.table == "auth_authlockout") && !u.is_superuser { return false }
+    if (is_group_table(e.admin.model.table) || e.admin.superuser_only) && !u.is_superuser { return false }
     djugular.auth.user_has_perm(u, "${e.app}.add_${e.slug}")?
 }
 fn can_change_entry(u: djugular.auth.User, e: Entry) -> bool needs { djugular.Request, hemorm.Db } fails { hemorm.Error } {
     if !e.admin.can_change { return false }
-    if (is_group_table(e.admin.model.table) || e.admin.model.table == "auth_authlockout") && !u.is_superuser { return false }
+    if (is_group_table(e.admin.model.table) || e.admin.superuser_only) && !u.is_superuser { return false }
     djugular.auth.user_has_perm(u, "${e.app}.change_${e.slug}")?
 }
 fn can_run_actions(u: djugular.auth.User, e: Entry) -> bool needs { djugular.Request, hemorm.Db } fails { hemorm.Error } {
-    if (is_group_table(e.admin.model.table) || e.admin.model.table == "auth_authlockout") && !u.is_superuser { return false }
+    if (is_group_table(e.admin.model.table) || e.admin.superuser_only) && !u.is_superuser { return false }
     djugular.auth.user_has_perm(u, "${e.app}.change_${e.slug}")?
 }
 fn can_delete_entry(u: djugular.auth.User, e: Entry) -> bool needs { djugular.Request, hemorm.Db } fails { hemorm.Error } {
     if !e.admin.can_delete { return false }
-    if (is_group_table(e.admin.model.table) || e.admin.model.table == "auth_authlockout") && !u.is_superuser { return false }
+    if (is_group_table(e.admin.model.table) || e.admin.superuser_only) && !u.is_superuser { return false }
     djugular.auth.user_has_perm(u, "${e.app}.delete_${e.slug}")?
 }
-fn has_any_perm(u: djugular.auth.User, e: Entry) -> bool needs { djugular.Request, hemorm.Db } fails { hemorm.Error } {
+fn has_any_perm(u: djugular.auth.User, e: Entry) -> bool needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
     can_view(u, e.app, e.slug)? || can_add_entry(u, e)? || can_change_entry(u, e)? || can_delete_entry(u, e)?
 }
 
@@ -419,6 +428,38 @@ priv fn autocomplete_json() -> http.Response needs { djugular.Web } fails { djug
         results.push(AutoItem { id, text: hemorm.dynamic_row_label(m, r) })
     }
     djugular.json(AutoResp { results })
+}
+
+// ── Staff Impersonation from morgue ─────────────────────────────────────────
+
+priv fn impersonate_post(app_name: str, slug: str, id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let _ = require_staff()?
+    if app_name != "auth" || slug != "user" { fail djugular.Error.NotFound }
+    let .Some(target) = djugular.auth.User.objects().filter { u => u.id.eq(id) }.first()? else {
+        fail djugular.Error.NotFound
+    }
+    let post = djugular.Request.post()
+    let reason = (post_last(post, "reason") ?? "").trim()
+    let allow_writes = post_last(post, "allow_writes") == .Some("on") || post_last(post, "allow_writes") == .Some("1")
+    let root = admin_root()
+    let return_to = "$root/auth/user/$id/change/"
+    let err_msg = ""
+    let started: Option<djugular.auth.ImpersonationLog> = try {
+        .Some(djugular.auth.start_impersonation(target, "$reason", allow_writes, return_to)?)
+    } catch {
+        djugular.Error.Broken { message } => { err_msg = message; .None }
+        e => fail e
+    }
+    match started {
+        .Some(_) => {
+            let dest = safe_next(post_last(post, "next") ?? "", djugular.Configuration.login_redirect_url())
+            djugular.redirect(if dest.is_empty() { "/" } else { dest })
+        }
+        .None => {
+            djugular.messages.error(err_msg)?
+            djugular.redirect(return_to)
+        }
+    }
 }
 
 // ── Request / query helpers ─────────────────────────────────────────────────

@@ -51,6 +51,7 @@ Mount `djugular.auth.Accounts` at `/accounts`, as [the tutorial](tutorial.md#put
 | `registration/two_factor_verify.html` | `form`, `next`, `has_totp`, `has_passkey`, and `passkey_begin_url` |
 | `registration/two_factor_reauth.html` | `form`, `next`, `has_second_step`, `has_password`, `has_passkey`, `can_email_reauth`, and `passkey_begin_url` |
 | `registration/sessions.html` | `sessions` (`SessionInfo`: `id`, `is_current`, `device`, `ip_address`, `created_at`, `last_seen_at`, `revoke_url`) |
+| `registration/tokens.html` | `tokens` (`TokenInfo`), `scopes`, `created_token` (shown once), `default_lifetime_days`, and `max_lifetime_days` |
 | `registration/email_change.html` | `form` and `current_email` |
 | `registration/delete_account.html` | `form` and `username` |
 | `registration/logged_out.html` | |
@@ -312,7 +313,7 @@ fn account_settings() -> djugular.Settings {
 - **Brute-force lockout (`Settings.account.lockout`):** Built-in database lockout is enabled by default for password login, `/admin/login/`, password reset, signup, and magic-link requests, using progressive per-account cooldowns (counting unknown usernames identically and never blocking WebAuthn passkeys). Set `trust_proxy_headers: true` behind a reverse proxy (or use `client.from_ip(...)` in tests) to also enforce per-IP flood caps. Inspect or clear lockouts with `djugular.auth.is_locked_out(username, ip)?`, `djugular.auth.unlock_user(username)?`, `djugular.auth.unlock_ip(ip)?`, `morgue`'s superuser-only `AuthLockout` view, or `blood run -- unlock --user <name> | --ip <ip> | --all`.
 - **Active sessions (`/accounts/sessions/`):** `Session` stores indexed `user_id`, `ip_address`, `user_agent`, `created_at`, and throttled `last_seen_at` (updated at most once per `session_touch_secs`, without extending expiry). Users can view active devices, revoke one session (`POST /accounts/sessions/revoke/{id}/`), or sign out all other devices (`POST /accounts/sessions/revoke_others/`). In code, `djugular.auth.active_sessions(user)? -> Vec<djugular.auth.SessionInfo>` returns projected summaries without exposing session keys or payloads, and `djugular.auth.revoke_session(user, id)? -> bool` revokes one.
 - **Verified email change (`/accounts/email/change/`) and account deletion (`/accounts/delete/`):** Both require `fresh_auth_required(300)`. Email change reuses `change_email` and `/accounts/confirm_email/{token}/` (rejecting addresses already confirmed on another account, alerting the old address, and invalidating open magic-link tokens once confirmed). Account deletion requires typing the username, refuses deleting the last active superuser, deletes all sessions and credentials, and logs out.
-- **Security alert emails and `AccountHook`:** When `Accounts` is mounted and `security_alerts: true` (the default), djugular sends post-commit, non-fatal `capillary` alerts (`email/security_alert.txt` / `_subject.txt`) on password change/reset, email change, 2FA changes, and account deletion. Provide a `djugular.auth.AccountHook` layer to enforce invite codes, provision app profiles atomically on signup, block/clean up deletes, or capture structured `AuthEvent` audit logs (passwords and CSRF tokens are stripped from `req.extra`):
+- **Security alert emails and `AccountHook`:** When `Accounts` is mounted and `security_alerts: true` (the default), djugular sends post-commit, non-fatal `capillary` alerts (`email/security_alert.txt` / `_subject.txt`) on password change/reset, email change, 2FA changes, token creation/rotation, and account deletion. Provide a `djugular.auth.AccountHook` layer to enforce invite codes, provision app profiles atomically on signup, authorize impersonation (`before_impersonate`), block/clean up deletes, or capture structured `AuthEvent` audit logs (passwords and CSRF tokens are stripped from `req.extra`):
 
 ```blood
 pub layer CampAccountHook: djugular.auth.AccountHook needs { hemorm.Db } {
@@ -323,10 +324,43 @@ pub layer CampAccountHook: djugular.auth.AccountHook needs { hemorm.Db } {
     fn after_signup(user: djugular.auth.User, _req: djugular.auth.SignupRequest) fails { djugular.Error, hemorm.Error } {
         let _ = user
     }
+    fn before_impersonate(_actor: djugular.auth.User, _target: djugular.auth.User, reason: str) -> Option<str> fails { hemorm.Error } {
+        if reason.starts_with("TICKET-") { .None } else { .Some("Enter a support ticket starting with TICKET-.") }
+    }
     fn before_delete(_user: djugular.auth.User) -> Option<str> fails { hemorm.Error } { .None }
     fn on_event(_event: djugular.auth.AuthEvent) {}
 }
 ```
+
+## View the site as another user (staff impersonation)
+
+Support staff can inspect the site as a user from [morgue](morgue.md) (`POST /admin/auth/user/{id}/impersonate/`) or via `djugular.auth.start_impersonation(target, reason)?` when opted in through `Settings.account.impersonation`:
+
+```blood
+fn impersonation_settings() -> djugular.Settings {
+    djugular.Settings {
+        account: djugular.AccountOptions {
+            impersonation: djugular.ImpersonationOptions {
+                enabled: true
+                require_superuser: true
+                require_second_step: true
+                require_reason: true
+                read_only: true
+                max_duration_secs: 900
+            }
+        }
+        ..settings()
+    }
+}
+```
+
+How impersonation stays safe:
+
+- **Authorization & non-escalation:** Only superusers may impersonate by default (set `require_superuser: false` to allow active staff with the `auth.impersonate_user` permission, who still cannot impersonate staff, superusers, or any user holding permissions the actor lacks). Nobody can impersonate a superuser, an inactive user, or themselves, and impersonations cannot be nested.
+- **Read-only by default:** With `read_only: true` (the default), mutating HTTP requests (`POST`, `PUT`, `PATCH`, `DELETE`) return `403` except `POST /accounts/impersonate/stop/` and `POST /accounts/logout/`. Set `allow_writes: true` to offer an explicit per-session "Allow writes" opt-in recorded on `ImpersonationLog`.
+- **Blocked sensitive actions:** Even when writes are allowed, `/admin/*` and sensitive account routes (`/accounts/password_change/`, `/email/change/`, `/two_factor/*`, `/connections/*`, `/tokens/*`, `/sessions/*`, `/delete/`) return `403`, and `fresh_auth_required()` / `second_step_required()` fail closed with `403`.
+- **Identity & audit trail:** `djugular.auth.user()` returns the impersonated user so views and row-level `hemorm.Db` layers see their exact perspective; `djugular.auth.real_user()` returns the staff actor; `djugular.auth.is_impersonating()` reports whether impersonation is active. Every request re-checks the actor's active status, password hash, permission, and deadline (auto-terminating if expired or revoked). Starting and stopping write an immutable `ImpersonationLog` row (read-only, superuser-only in `morgue`).
+- **Exit banner & template context:** Templates receive `impersonation` (`active`, `actor_username`, `target_username`, `read_only`, `stop_url`), and `auto_banner: true` (default) injects a CSP-safe top banner with a CSRF-protected Stop button into full HTML responses (skipping Inertia, htmx, JSON, and redirects). Stopping (`POST /accounts/impersonate/stop/` or `djugular.auth.stop_impersonation()?`) clears target session state, restores the actor's session with a rotated key (without refreshing freshness), and stamps `ImpersonationLog.ended_at`.
 
 ## Make a user
 

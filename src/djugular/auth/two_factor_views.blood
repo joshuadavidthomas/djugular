@@ -142,6 +142,9 @@ pub fn auth_required(policy: AuthPolicy) -> User needs { djugular.Web } fails { 
             fail djugular.Error.PermissionDenied
         }
     }
+    if is_impersonating()? && (policy.second_step || policy.max_age_secs.is_some()) {
+        fail djugular.Error.PermissionDenied
+    }
     let u = login_required()?
     let now_secs = djugular.Configuration.now().ns / 1_000_000_000
     let has_2fa = u.has_second_step()?
@@ -169,10 +172,10 @@ pub fn auth_required(policy: AuthPolicy) -> User needs { djugular.Web } fails { 
     u
 }
 
-/// True for queries targeting `djugular.auth`'s internal tables (and table-existence introspection),
+/// True for queries targeting `djugular.auth`'s internal tables, `api_apitoken`, and table-existence introspection,
 /// useful for passing auth queries through a row-level `hemorm.Db` layer before login completes.
 pub fn is_auth_query(q: hemorm.Query) -> bool {
-    q.table.is_empty() || q.table.starts_with("auth_")
+    q.table.is_empty() || q.table.starts_with("auth_") || q.table == "api_apitoken"
 }
 
 /// Single shared login completion entry point used by password login, social login, and `morgue` admin login.
@@ -280,6 +283,7 @@ pub fn reset_two_factor(u: User) needs { hemorm.Db } fails { hemorm.Error } {
                 }
             }
         }
+        let _ = djugular.api.revoke_all_tokens(u.clone())?
     })?
 }
 
@@ -321,7 +325,7 @@ priv fn guard_factor_change() -> User needs { djugular.Web } fails { djugular.Er
 }
 
 priv fn factor_change_allowed_json() -> Option<User> needs { djugular.Web } fails { hemorm.Error } {
-    if is_bearer_request() { return .None }
+    if is_bearer_request() || is_impersonating()? { return .None }
     let .Some(u) = user()? else { return .None }
     let now_secs = djugular.Configuration.now().ns / 1_000_000_000
     if u.has_second_step()? {
@@ -472,6 +476,7 @@ priv fn cleanup_recovery_if_no_devices(u: User) needs { hemorm.Db } fails { hemo
 // ── Views ───────────────────────────────────────────────────────────────────
 
 priv fn two_factor_overview_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    if is_bearer_request() || is_impersonating()? { fail djugular.Error.PermissionDenied }
     let u = login_required()?
     let base = mount_root_from_path("/two_factor/")
     let totps = TotpDevice.objects().filter { d => d.user.eq(u.key()).and(d.confirmed.eq(true)) }.all()?
@@ -688,6 +693,7 @@ priv fn make_passkey_item(p: Passkey, base: str) -> PasskeyItem {
 }
 
 priv fn two_factor_reauth_get_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    if is_bearer_request() || is_impersonating()? { fail djugular.Error.PermissionDenied }
     let u = login_required()?
     let base = mount_root_from_path("/two_factor/reauth/")
     let has_2fa = u.has_second_step()?
@@ -707,6 +713,7 @@ priv fn two_factor_reauth_get_view() -> http.Response needs { djugular.Web } fai
 }
 
 priv fn two_factor_reauth_post_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    if is_bearer_request() || is_impersonating()? { fail djugular.Error.PermissionDenied }
     let u = login_required()?
     let base = mount_root_from_path("/two_factor/reauth/")
     let next = next_page()
@@ -765,6 +772,7 @@ priv fn two_factor_reauth_post_view() -> http.Response needs { djugular.Web } fa
 }
 
 priv fn two_factor_passkey_rename_view(passkey_id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    if is_bearer_request() || is_impersonating()? { fail djugular.Error.PermissionDenied }
     let u = login_required()?
     let base = mount_root_from_path("/two_factor/passkey/rename/$passkey_id/")
     let raw_name = (djugular.last_of(djugular.Request.post(), "name") ?? "").trim()

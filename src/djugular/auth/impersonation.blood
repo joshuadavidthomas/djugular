@@ -1,0 +1,557 @@
+namespace djugular.auth
+
+// Staff impersonation ("view site as user") with immutable `ImpersonationLog`, read-only default,
+// actor-owned session isolation, automatic CSP-safe exit banner, and self-service `/accounts/tokens/` PAT UI.
+
+priv const SESS_IMP_TARGET_ID: str = "_auth_imp_target_id"
+priv const SESS_IMP_ACTOR_HASH: str = "_auth_imp_actor_hash"
+priv const SESS_IMP_ACTOR_2FA_AT: str = "_auth_imp_actor_2fa_at"
+priv const SESS_IMP_ACTOR_FRESH_AT: str = "_auth_imp_actor_fresh_at"
+priv const SESS_IMP_LOG_ID: str = "_auth_imp_log_id"
+priv const SESS_IMP_EXPIRES_AT: str = "_auth_imp_expires_at"
+priv const SESS_IMP_READ_ONLY: str = "_auth_imp_read_only"
+priv const SESS_IMP_RETURN_TO: str = "_auth_imp_return_to"
+
+priv struct ActiveImpersonation {
+    pub actor: User
+    pub target: User
+    pub log_id: i64
+    pub read_only: bool
+    pub return_to: str
+}
+
+priv enum ImpResolution {
+    None
+    Active { state: ActiveImpersonation }
+    Terminated
+}
+
+// ── Impersonation authorization & state machine ─────────────────────────────
+
+priv fn actor_may_impersonate_target(actor: User, target: User) -> Option<str> needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let opts = djugular.Configuration.account().impersonation
+    if !opts.enabled { return .Some("Staff impersonation is disabled.") }
+    if !actor.is_active { return .Some("Your account is inactive.") }
+    if actor.id == target.id { return .Some("You cannot impersonate yourself.") }
+    if !target.is_active { return .Some("Cannot impersonate an inactive user.") }
+    if target.is_superuser { return .Some("Superusers cannot be impersonated.") }
+
+    if actor.is_superuser { return .None }
+    if opts.require_superuser {
+        return .Some("Only superusers may impersonate other users.")
+    }
+    if !actor.is_staff || !actor.has_perm("auth.impersonate_user")? {
+        return .Some("You do not have permission to impersonate users.")
+    }
+    if target.is_staff {
+        return .Some("Only superusers may impersonate staff accounts.")
+    }
+    // Non-superuser privilege-escalation guard: actor must hold every permission the target holds.
+    let target_perms = hemorm.raw_rows(
+        "SELECT DISTINCT p.app, p.codename FROM auth_permission p WHERE p.id IN (SELECT up.permission_id FROM auth_user_permissions up WHERE up.user_id = ?) OR p.id IN (SELECT gp.permission_id FROM auth_group_permissions gp JOIN auth_user_groups ug ON ug.group_id = gp.group_id WHERE ug.user_id = ?)",
+        [hemorm.value(target.id), hemorm.value(target.id)],
+    )?
+    for row in target_perms {
+        if row.len() >= 2 {
+            let app = hemorm.Column.from_val<str>(row[0])?
+            let code = hemorm.Column.from_val<str>(row[1])?
+            if !actor.has_perm("$app.$code")? {
+                return .Some("You cannot impersonate a user who holds permissions you do not have.")
+            }
+        }
+    }
+    .None
+}
+
+priv fn stamp_impersonation_ended(log_id: i64) needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    if log_id <= 0 || !hemorm.table_names()?.contains("auth_impersonationlog") { return }
+    let now = djugular.Configuration.now()
+    let _ = ImpersonationLog.objects()
+        .filter { l => l.id.eq(log_id).and(l.ended_at.is_null()) }
+        .update { l => [l.ended_at.set(.Some(now))] }?
+}
+
+priv fn clear_impersonation_keys() needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    for k in [SESS_IMP_TARGET_ID, SESS_IMP_ACTOR_HASH, SESS_IMP_ACTOR_2FA_AT, SESS_IMP_ACTOR_FRESH_AT, SESS_IMP_LOG_ID, SESS_IMP_EXPIRES_AT, SESS_IMP_READ_ONLY, SESS_IMP_RETURN_TO] {
+        djugular.session.delete(k)?
+    }
+}
+
+/// Resolves and re-validates active impersonation on the current request.
+/// Automatically terminates and stamps `ended_at` if expired, disabled, or actor/target became ineligible.
+priv fn resolve_impersonation() -> ImpResolution needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    if is_bearer_request() { return .None }
+    if djugular.Request.cookie("sessionid").is_none() { return .None }
+    let raw_target = djugular.session.get(SESS_IMP_TARGET_ID)? ?? return .None
+    if raw_target.is_empty() { return .None }
+
+    let log_id = session_i64(SESS_IMP_LOG_ID)? ?? 0
+    let exp_secs = session_i64(SESS_IMP_EXPIRES_AT)? ?? 0
+    let now_secs = djugular.Configuration.now().ns / 1_000_000_000
+    let actor_hash = djugular.session.get(SESS_IMP_ACTOR_HASH)? ?? ""
+    let ro_raw = djugular.session.get(SESS_IMP_READ_ONLY)? ?? "true"
+    let return_to = djugular.session.get(SESS_IMP_RETURN_TO)? ?? "/admin/"
+
+    let actor_opt = from_session(djugular.session.get(USER)?, djugular.session.get(HASH)?)?
+    let target_id_opt: Option<i64> = try std.num.parse_i64(raw_target)
+    let target_opt: Option<User> = match target_id_opt {
+        .Some(tid) => User.objects().filter { u => u.id.eq(tid).and(u.is_active.eq(true)) }.first()?
+        .None => .None
+    }
+
+    let valid = match (actor_opt.clone(), target_opt.clone()) {
+        (.Some(actor), .Some(target)) => {
+            now_secs <= exp_secs
+                && std.crypto.ct_eq(actor_hash, session_hash(actor))
+                && actor_may_impersonate_target(actor, target)?.is_none()
+        }
+        _ => false
+    }
+
+    if !valid {
+        stamp_impersonation_ended(log_id)?
+        clear_impersonation_keys()?
+        if actor_opt.is_none() {
+            djugular.session.flush()?
+        }
+        let v = djugular.Request.visit()
+        v.user_known = false
+        v.user = .None
+        v.perms_known = false
+        v.perms = []
+        djugular.Request.keep(v)
+        return .Terminated
+    }
+
+    match (actor_opt, target_opt) {
+        (.Some(actor), .Some(target)) => .Active {
+            state: ActiveImpersonation {
+                actor
+                target
+                log_id
+                read_only: ro_raw != "false"
+                return_to
+            }
+        }
+        _ => .Terminated
+    }
+}
+
+/// Used by `user()` to return the impersonated target user while `Session.user_id` remains the actor.
+fn impersonated_target_user() -> Option<User> needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    match resolve_impersonation()? {
+        .Active { state } => .Some(state.target)
+        _ => .None
+    }
+}
+
+/// Returns the actual signed-in staff actor while impersonating, or the normal `user()` otherwise.
+pub fn real_user() -> Option<User> needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    if is_bearer_request() { return user()? }
+    match resolve_impersonation()? {
+        .Active { state } => .Some(state.actor)
+        _ => user()?
+    }
+}
+
+/// Whether the current browser session is actively impersonating another user (always `false` for Bearer tokens).
+pub fn is_impersonating() -> bool needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    if is_bearer_request() { return false }
+    resolve_impersonation()? is .Active { .. }
+}
+
+/// Starts an audited impersonation session viewing the site as `target`.
+/// Checks authorization, fresh 2FA (when configured), `AccountHook.before_impersonate`, rotates the session key,
+/// isolates target state from the actor's session, and records an immutable `ImpersonationLog`.
+pub fn start_impersonation(target: User, reason: str, allow_writes: bool = false, return_to: str = "/admin/") -> ImpersonationLog needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    if is_bearer_request() { fail djugular.Error.PermissionDenied }
+    if is_impersonating()? { fail djugular.Error.PermissionDenied }
+
+    let opts = djugular.Configuration.account().impersonation
+    if !opts.enabled { fail djugular.Error.NotFound }
+
+    let actor = if opts.require_second_step {
+        auth_required(AuthPolicy { second_step: true, max_age_secs: .Some(300) })?
+    } else {
+        fresh_auth_required(300)?
+    }
+
+    if actor_may_impersonate_target(actor.clone(), target.clone())? is .Some(_why) {
+        fail djugular.Error.PermissionDenied
+    }
+
+    let clean_reason = reason.trim()
+    if opts.require_reason && clean_reason.is_empty() {
+        fail djugular.Error.Broken { message: "A reason is required to impersonate a user." }
+    }
+    if AccountHook.before_impersonate(actor.clone(), target.clone(), "$clean_reason")? is .Some(why) {
+        fail djugular.Error.Broken { message: why }
+    }
+
+    let eff_read_only = if opts.read_only {
+        !(opts.allow_writes && allow_writes)
+    } else {
+        false
+    }
+
+    // Preserve actor's original timestamps (NEVER refresh freshness on stop!)
+    let saved_2fa_at = djugular.session.get(SESS_2FA_AT)? ?? ""
+    let saved_fresh_at = djugular.session.get(SESS_FRESH_AT)? ?? ""
+    let now = djugular.Configuration.now()
+    let max_dur = if opts.max_duration_secs > 0 { opts.max_duration_secs.to_i64() } else { 3600 }
+    let exp_secs = (now.ns / 1_000_000_000) + max_dur
+    let ip = djugular.auth_client_ip()
+
+    let log = ImpersonationLog.create(ImpersonationLog {
+        actor: .Some(actor.key())
+        target: .Some(target.key())
+        actor_username: actor.username.clone()
+        target_username: target.username.clone()
+        reason: truncate_str("$clean_reason", 255)
+        read_only: eff_read_only
+        ip_address: ip
+        started_at: now
+    })?
+
+    // Isolate target session state cleanly: flush existing data, re-seed ONLY actor identity + impersonation envelope, rotate session key & CSRF.
+    djugular.session.flush()?
+    djugular.session.set(USER, "${actor.id}")?
+    djugular.session.set(HASH, session_hash(actor))?
+    djugular.session.set(SESS_IMP_TARGET_ID, "${target.id}")?
+    djugular.session.set(SESS_IMP_ACTOR_HASH, session_hash(actor))?
+    if !saved_2fa_at.is_empty() { djugular.session.set(SESS_IMP_ACTOR_2FA_AT, saved_2fa_at)? }
+    if !saved_fresh_at.is_empty() { djugular.session.set(SESS_IMP_ACTOR_FRESH_AT, saved_fresh_at)? }
+    djugular.session.set(SESS_IMP_LOG_ID, "${log.id}")?
+    djugular.session.set(SESS_IMP_EXPIRES_AT, "$exp_secs")?
+    djugular.session.set(SESS_IMP_READ_ONLY, if eff_read_only { "true" } else { "false" })?
+    let safe_ret = own_address(.Some(return_to.clone()))
+    djugular.session.set(SESS_IMP_RETURN_TO, if safe_ret.is_empty() { "/admin/" } else { safe_ret })?
+
+    let v = djugular.Request.visit()
+    v.renew = true
+    v.user_known = true
+    v.user = .Some(target.clone())
+    v.perms_known = false
+    v.perms = []
+    djugular.Request.keep(v)
+    let _ = djugular.Request.csrf(djugular.Configuration.new_secret())
+
+    emit_auth_event(.ImpersonationStarted {
+        log_id: log.id
+        actor_id: actor.id
+        target_id: target.id
+        reason: log.reason.clone()
+        read_only: eff_read_only
+    })
+    log
+}
+
+/// Ends the active impersonation session, stamps `ImpersonationLog.ended_at`, clears target session data,
+/// and restores the actor's authenticated session with a rotated key (preserving original freshness timestamps).
+pub fn stop_impersonation() -> Option<User> needs { djugular.Request, hemorm.Db, djugular.Configuration, AccountHook } fails { hemorm.Error } {
+    if is_bearer_request() { return .None }
+    let log_id = session_i64(SESS_IMP_LOG_ID)? ?? 0
+    let saved_2fa_at = djugular.session.get(SESS_IMP_ACTOR_2FA_AT)? ?? ""
+    let saved_fresh_at = djugular.session.get(SESS_IMP_ACTOR_FRESH_AT)? ?? ""
+    let actor_opt = from_session(djugular.session.get(USER)?, djugular.session.get(HASH)?)?
+    let had_imp = djugular.session.get(SESS_IMP_TARGET_ID)?.is_some()
+    if !had_imp { return .None }
+
+    stamp_impersonation_ended(log_id)?
+    // Flush target session state completely before restoring actor!
+    djugular.session.flush()?
+
+    if actor_opt is .Some(actor) {
+        djugular.session.set(USER, "${actor.id}")?
+        djugular.session.set(HASH, session_hash(actor))?
+        if !saved_2fa_at.is_empty() {
+            djugular.session.set(SESS_2FA_AT, saved_2fa_at)?
+            djugular.session.set(SESS_2FA_METHOD, "restored")?
+        }
+        if !saved_fresh_at.is_empty() {
+            djugular.session.set(SESS_FRESH_AT, saved_fresh_at)?
+        }
+        let v = djugular.Request.visit()
+        v.renew = true
+        v.user_known = true
+        v.user = .Some(actor.clone())
+        v.perms_known = false
+        v.perms = []
+        djugular.Request.keep(v)
+        let _ = djugular.Request.csrf(djugular.Configuration.new_secret())
+        emit_auth_event(.ImpersonationStopped { log_id, actor_id: actor.id })
+        return .Some(actor)
+    }
+    .None
+}
+
+// ── Central intercept & HTML exit banner injection ──────────────────────────
+
+/// Called from `djugular.intercept` BEFORE views run:
+/// - Auto-terminates expired/revoked impersonations cleanly without running the view
+/// - Enforces `read_only` blocking on mutating HTTP requests (except `/impersonate/stop/` and `/logout/`)
+pub fn impersonation_intercept(req: http.Request) -> Option<http.Response> needs { djugular.Request, hemorm.Db, djugular.Configuration, AccountHook } {
+    if !djugular.Configuration.account().impersonation.enabled { return .None }
+    if is_bearer_request() { return .None }
+    let res = try { resolve_impersonation()? } catch { _ => return .None }
+    match res {
+        .None => .None
+        .Terminated => .Some(http.Response.text(403, "Impersonation session ended or expired."))
+        .Active { state } => {
+            let path = djugular.Request.path()
+            let method = req.method()
+            let is_safe = method is .Get | .Head | .Options
+            if state.read_only && !is_safe {
+                let is_exit = path.ends_with("/impersonate/stop/") || path.ends_with("/logout/")
+                if !is_exit {
+                    return .Some(http.Response.text(403, "Impersonation session is read-only."))
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Template context value exposed as `{{ impersonation }}` in every rendered page.
+@derive(templatelet.Context)
+struct ImpersonationTplCtx {
+    pub active: bool
+    pub actor_username: str
+    pub target_username: str
+    pub read_only: bool
+    pub stop_url: str
+}
+
+pub fn impersonation_value() -> templatelet.Value needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let base = accounts_base()
+    if !djugular.Configuration.account().impersonation.enabled {
+        return templatelet.Context.to_value(ImpersonationTplCtx {
+            active: false
+            actor_username: ""
+            target_username: ""
+            read_only: true
+            stop_url: "$base/impersonate/stop/"
+        })
+    }
+    match resolve_impersonation()? {
+        .Active { state } => templatelet.Context.to_value(ImpersonationTplCtx {
+            active: true
+            actor_username: state.actor.username.clone()
+            target_username: state.target.username.clone()
+            read_only: state.read_only
+            stop_url: "$base/impersonate/stop/"
+        })
+        _ => templatelet.Context.to_value(ImpersonationTplCtx {
+            active: false
+            actor_username: ""
+            target_username: ""
+            read_only: true
+            stop_url: "$base/impersonate/stop/"
+        })
+    }
+}
+
+priv fn html_esc(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#x27;")
+}
+
+/// Injects a CSP-safe top exit banner into full `text/html` 200 responses while impersonating
+/// (skips Inertia XHR, htmx partials, JSON, redirects, and non-HTML responses).
+pub fn inject_impersonation_banner(move res: http.Response, _req: http.Request) -> http.Response needs { djugular.Web } {
+    let opts = djugular.Configuration.account().impersonation
+    if !opts.enabled || !opts.auto_banner { return res }
+    if res.status != 200u16 { return res }
+    if djugular.Request.header("X-Inertia") == .Some("true") || djugular.Request.header("HX-Request") == .Some("true") { return res }
+    let ct = std.text.lower(res.header("Content-Type") ?? "")
+    if !ct.starts_with("text/html") { return res }
+    let resolved = try { resolve_impersonation()? } catch { _ => return res }
+    let state = match resolved {
+        .Active { state } => state
+        _ => return res
+    }
+
+    let base = accounts_base()
+    let csrf = djugular.csrf_input()
+    let mode_tag = if state.read_only { " [read-only]" } else { "" }
+    let banner = "<div id=\"djugular-impersonation-banner\" style=\"position:sticky;top:0;z-index:99999;background:#7f1d1d;color:#fff;padding:.5rem 1rem;font:14px/1.4 system-ui,sans-serif;display:flex;align-items:center;justify-content:space-between;gap:1rem\"><span>Viewing as <strong>${html_esc(state.target.username)}</strong> (signed in as ${html_esc(state.actor.username)})$mode_tag</span><form method=\"post\" action=\"$base/impersonate/stop/\" style=\"margin:0\">$csrf<button type=\"submit\" style=\"background:#fff;color:#7f1d1d;border:0;padding:.25rem .75rem;font:inherit;font-weight:600;cursor:pointer;border-radius:3px\">Stop impersonating</button></form></div>"
+
+    let body_str = std.text.from_utf8_lossy(res.body.as_bytes().to_vec())
+    let low = std.text.lower(body_str)
+    let body_pos: Option<u64> = try low.find("<body")
+    let injected = match body_pos {
+        .Some(pos) => {
+            let rest = low[pos..low.len()].clone()
+            let gt_pos: Option<u64> = try rest.find(">")
+            match gt_pos {
+                .Some(gt) => {
+                    let split_at = pos + gt + 1
+                    "${body_str[0..split_at]}$banner${body_str[split_at..body_str.len()]}"
+                }
+                .None => "$banner$body_str"
+            }
+        }
+        .None => "$banner$body_str"
+    }
+    let out = http.Response.bytes(res.status, std.bytes.of_str(injected))
+    // Preserve headers (except Content-Length which http recalculates)
+    for line in res.headers.split("\r\n") {
+        if line.is_empty() { continue }
+        let colon_pos: Option<u64> = try line.find(":")
+        if colon_pos is .Some(c) {
+            let name = line[0..c].trim()
+            let val = line[c + 1..line.len()].trim()
+            if std.text.lower("$name") != "content-length" {
+                out = out.with_added_header("$name", "$val")
+            }
+        }
+    }
+    out
+}
+
+priv fn impersonate_stop_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let return_to = djugular.session.get(SESS_IMP_RETURN_TO)? ?? "/admin/"
+    let safe_ret = own_address(.Some(return_to))
+    let _ = stop_impersonation()?
+    private(djugular.redirect(if safe_ret.is_empty() { "/admin/" } else { safe_ret }))
+}
+
+// ── Self-Service Personal Access Tokens (`/accounts/tokens/`) ───────────────
+
+@derive(templatelet.Context)
+struct TokensPage {
+    tokens: Vec<djugular.api.TokenInfo>
+    scopes: Vec<djugular.api.ScopeSpec>
+    created_token: str
+    error_message: str
+    default_lifetime_days: i64
+    max_lifetime_days: i64
+    create_url: str
+}
+
+priv fn ensure_tokens_page_available() needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    if is_bearer_request() || is_impersonating()? { fail djugular.Error.PermissionDenied }
+    if !djugular.Configuration.account().tokens.enabled || !djugular.Configuration.has_app("api") {
+        fail djugular.Error.NotFound
+    }
+}
+
+priv fn render_tokens_page(u: User, base: str, created_token: str, err: str) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let opts = djugular.Configuration.account().tokens
+    let list = djugular.api.user_tokens(u, base)?
+    private(djugular.render("registration/tokens.html", TokensPage {
+        tokens: list
+        scopes: opts.scopes
+        created_token: created_token.clone()
+        error_message: err.clone()
+        default_lifetime_days: opts.default_lifetime_days.to_i64()
+        max_lifetime_days: opts.max_lifetime_days.to_i64()
+        create_url: "$base/tokens/"
+    })?)
+}
+
+priv fn tokens_list_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    ensure_tokens_page_available()?
+    let u = login_required()?
+    let base = mount_root_from_path("/tokens/")
+    render_tokens_page(u, base, "", "")?
+}
+
+priv fn tokens_create_view(with_mail: bool) -> http.Response needs { djugular.Web, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
+    ensure_tokens_page_available()?
+    let u = fresh_auth_required(300)?
+    let base = mount_root_from_path("/tokens/")
+    let post = djugular.Request.post()
+    let name = (djugular.last_of(post, "name") ?? "").trim()
+    let selected: Vec<str> = []
+    for p in post {
+        if p.0 == "scopes" {
+            let s = p.1.trim()
+            if !s.is_empty() { selected.push("$s") }
+        }
+    }
+    let days_raw = (djugular.last_of(post, "expires_in_days") ?? "").trim()
+    let days_opt: Option<u64> = if days_raw.is_empty() {
+        .None
+    } else {
+        let parsed: Option<u64> = try std.num.parse_u64("$days_raw")
+        match parsed {
+            .Some(d) => .Some(d)
+            .None => return render_tokens_page(u, base, "", "Enter a valid number of days for expiry.")?
+        }
+    }
+
+    let err_msg = ""
+    let raw_tok: Option<str> = try {
+        .Some(djugular.api.create_pat_keys(u.clone(), "$name", selected.clone(), days_opt, djugular.auth_client_ip())?)
+    } catch {
+        djugular.Error.Broken { message } => { err_msg = message; .None }
+        _ => { err_msg = "Could not create token."; .None }
+    }
+    match raw_tok {
+        .Some(secret) => {
+            let ev = AuthEvent.TokenCreated { user_id: u.id, name: "$name", scopes: selected }
+            if with_mail {
+                notify_security_alert(u.clone(), "Personal access token created", "A new personal access token ($name) was created on your account.", ev)
+            } else {
+                emit_auth_event(ev)
+            }
+            render_tokens_page(u, base, secret, "")?
+        }
+        .None => render_tokens_page(u, base, "", err_msg)?
+    }
+}
+
+priv fn tokens_create_nomail_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    provide { djugular.capillary.Memory } {
+        tokens_create_view(false)?
+    }
+}
+
+priv fn tokens_rotate_view(id: i64, with_mail: bool) -> http.Response needs { djugular.Web, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
+    ensure_tokens_page_available()?
+    let u = fresh_auth_required(300)?
+    let base = mount_root_from_path("/tokens/rotate/$id/")
+    let err_msg = ""
+    let raw_tok: Option<str> = try {
+        .Some(djugular.api.rotate_token(u.clone(), id)?)
+    } catch {
+        djugular.Error.Broken { message } => { err_msg = message; .None }
+        djugular.Error.NotFound => { err_msg = "Token not found."; .None }
+        _ => { err_msg = "Could not rotate token."; .None }
+    }
+    match raw_tok {
+        .Some(secret) => {
+            let ev = AuthEvent.TokenCreated { user_id: u.id, name: "rotated#$id", scopes: [] }
+            if with_mail {
+                notify_security_alert(u.clone(), "Personal access token rotated", "A personal access token on your account was rotated.", ev)
+            } else {
+                emit_auth_event(ev)
+            }
+            render_tokens_page(u, base, secret, "")?
+        }
+        .None => render_tokens_page(u, base, "", err_msg)?
+    }
+}
+
+priv fn tokens_rotate_nomail_view(id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    provide { djugular.capillary.Memory } {
+        tokens_rotate_view(id, false)?
+    }
+}
+
+priv fn tokens_revoke_view(id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    ensure_tokens_page_available()?
+    let u = login_required()?
+    let base = mount_root_from_path("/tokens/revoke/$id/")
+    if djugular.api.revoke_user_token(u.clone(), id)? {
+        emit_auth_event(.TokenRevoked { user_id: u.id, token_id: id })
+        djugular.messages.success("Revoked personal access token.")?
+    } else {
+        djugular.messages.error("Token not found.")?
+    }
+    private(djugular.redirect("$base/tokens/"))
+}
+
+fn tokens_template() -> (str, str) {
+    ("registration/tokens.html", "<h1>Personal access tokens</h1>\n{% if error_message %}<ul class=\"errorlist\"><li>{{ error_message }}</li></ul>{% endif %}\n{% if created_token %}<div><h2>Copy your new token now</h2><p>It will not be shown again:</p><pre><code>{{ created_token }}</code></pre></div>{% endif %}\n<h2>Create a new token</h2>\n<form method=\"post\" action=\"{{ create_url }}\">{{ csrf_input }}<label>Name <input type=\"text\" name=\"name\" maxlength=\"120\" required></label><label>Expires in (days{% if max_lifetime_days > 0 %}, max {{ max_lifetime_days }}{% endif %}) <input type=\"number\" name=\"expires_in_days\" value=\"{{ default_lifetime_days }}\" min=\"1\"{% if max_lifetime_days > 0 %} max=\"{{ max_lifetime_days }}\"{% endif %}></label><fieldset><legend>Scopes</legend>{% for s in scopes %}<label style=\"font-weight:400\"><input type=\"checkbox\" name=\"scopes\" value=\"{{ s.key }}\" style=\"width:auto\"> <code>{{ s.key }}</code>{% if s.description %} &mdash; {{ s.description }}{% endif %}</label>{% endfor %}</fieldset><button>Create token</button></form>\n<h2>Existing tokens</h2>\n{% if tokens %}<ul>{% for t in tokens %}<li><strong>{{ t.name }}</strong> (<code>{{ t.prefix }}...</code>) [{% for sc in t.scopes %}{{ sc }} {% endfor %}]{% if t.revoked %} &mdash; Revoked{% elif t.is_expired %} &mdash; Expired{% else %} <form method=\"post\" action=\"{{ t.rotate_url }}\" style=\"display:inline\">{{ csrf_input }}<button>Rotate</button></form> <form method=\"post\" action=\"{{ t.revoke_url }}\" style=\"display:inline\">{{ csrf_input }}<button>Revoke</button></form>{% endif %}</li>{% endfor %}</ul>{% else %}<p>No personal access tokens yet.</p>{% endif %}")
+}

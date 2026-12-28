@@ -209,17 +209,60 @@ With `debug` on, `detail` says what happened. An address that no view matches is
 | Your own pages | The session they already have. Mutating requests still need [a CSRF token](middleware.md#csrf) |
 | Another program | A token in an `Authorization: Bearer` header. No CSRF token needed |
 
-Make a token for a user:
+Bearer tokens are strictly for API routes—`/admin/*` and browser `/accounts/*` pages refuse `Authorization: Bearer` with `403`.
+
+### Scoped, expiring Personal Access Tokens (PATs)
+
+Declare your API's scopes as a unit enum with `@derive(djugular.api.Scopes)` (checked for duplicate and valid keys at compile time) and register them in `Settings.account.tokens`:
 
 ```blood
-fn new_token(user: djugular.auth.User) -> str needs { djugular.Web } fails { hemorm.Error } {
-    djugular.api.create_token(user, "the canoe tracker")?
+@derive(Copy, Eq, Show, djugular.api.Scopes)
+pub enum Scope {
+    @djugular.api.Scopes(key: "incidents:read", description: "Read incident reports")
+    IncidentsRead
+    @djugular.api.Scopes(key: "incidents:write", description: "File and edit incident reports")
+    IncidentsWrite
+}
+
+fn token_settings() -> djugular.Settings {
+    djugular.Settings {
+        account: djugular.AccountOptions {
+            tokens: djugular.TokenOptions {
+                enabled: true
+                scopes: Scope.specs()
+                max_per_user: 10
+                max_lifetime_days: 90
+                default_lifetime_days: 30
+            }
+        }
+        ..settings()
+    }
 }
 ```
 
-That's the only time the raw token is shown. The database stores a hash, and staff can revoke it in [the admin](morgue.md) or with `djugular.api.revoke_token`.
+Issue a scoped, expiring PAT in code (passing a slice of enum variants) or let users create, rotate, and revoke their own PATs from `/accounts/tokens/` (fresh-auth gated, showing the raw `dj_...` secret once):
 
-[Permissions](auth.md#permissions) work the same way for both session and Bearer users. To require authentication for an entire mounted API before any request body is parsed, check `djugular.api.login_required()` inside the mount handler in `Urls` or in `visitors`.
+```blood
+fn new_pat(user: djugular.auth.User) -> str needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    djugular.api.create_pat(user, "the canoe tracker", [Scope.IncidentsRead, Scope.IncidentsWrite])?
+}
+```
+
+Enforce scopes inside API views—scoped tokens fail closed (`403` RFC 9457 Problem Details with `WWW-Authenticate: Bearer error="insufficient_scope"`) on missing scopes and on unscoped `login_required()` endpoints:
+
+```blood
+fn write_incident_user() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    djugular.api.require_scope(Scope.IncidentsWrite)?
+}
+```
+
+- `djugular.api.require_scope(Scope.X)?` accepts browser sessions and Bearer tokens that hold `Scope.X`; use `djugular.api.require_token_scope(Scope.X)?` to require a Bearer token (rejecting browser sessions), or `djugular.api.require_all_scopes([Scope.A, Scope.B])?`.
+- `djugular.api.has_scope(Scope.X)?` returns whether the current request has `Scope.X` (`true` for browser sessions, checked against granted scopes for Bearer tokens).
+- `djugular.api.rotate_token(user, token_id)?` atomically revokes the existing unrevoked token and mints a replacement preserving its name, scopes, and remaining expiry.
+- `djugular.api.user_tokens(user)? -> Vec<TokenInfo>` lists projected token summaries without hashes; `revoke_user_token(user, id)?`, `revoke_all_tokens(user)?`, and `prune_expired_tokens()?` manage lifecycle. Resetting a password or running `reset2fa` revokes all PATs automatically.
+- The legacy unscoped `djugular.api.create_token(user, name)?` remains available for internal scripts, and is rejected on `require_scope(...)` endpoints unless `Settings.account.tokens.allow_unscoped_legacy: true`. In [morgue](morgue.md), `ApiToken` is read-only with a bulk **Revoke selected** action.
+
+[Permissions](auth.md#permissions) work the same way for both session and Bearer users. To require authentication for an entire mounted API before any request body is parsed, check `djugular.api.login_required()` or `djugular.api.require_scope(...)` inside the mount handler in `Urls` or in `visitors`.
 
 ## CORS and rate limiting
 
