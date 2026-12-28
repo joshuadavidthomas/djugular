@@ -88,4 +88,5 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **Audit log and scheduled rollouts in tourniquet:** recording who toggled a flag and optional start/expiry timestamps on `FlagRule`. → [tourniquet](parts/tourniquet.md#open)
 - **Explicit deny lists in tourniquet:** per-user or per-entity exclusions alongside allowlists. → [tourniquet](parts/tourniquet.md#open)
 - **A command that fills a site with specimens.** → [specimens](parts/specimens.md#open)
-- **OAuth token refresh and provider-side revocation:** automatic refresh and calling provider revocation endpoints on disconnect for `store_tokens(true)` accounts. → [Auth and social login](parts/auth.md#open)
+- **OAuth token refresh and provider-side revocation:** automatic refresh and calling provider revocation endpoints on disconnect for `store_tokens(true)` accounts. → [Auth, social login and two-factor auth](parts/auth.md#open)
+- **2FA security alert emails and WebAuthn attestation:** sending email alerts via `capillary` when 2FA devices or recovery codes change, and optional WebAuthn attestation statement verification beyond `"none"` / self-attestation. → [Auth, social login and two-factor auth](parts/auth.md#open)
