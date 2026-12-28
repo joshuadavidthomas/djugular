@@ -101,4 +101,3 @@ Layers ask things of hemorm:
 - **Lookup style:** typed columns, or something that reads more like Django's `title__contains`? Proposed in the docs: typed columns with Django's lookup names, `Post.objects().filter { p => p.title.icontains("x") }`.
 - **Lazy relations:** is an unloaded relation an error, or does asking for it run a query? Proposed in the docs: `post.author.get()?` runs a query unless `select_related` loaded the row, and a template that reads an unloaded one fails.
 - **Where the shared value type lives:** in templatelet, which hemorm would then depend on, or in a small package of its own? The stubs do the first.
-- **Dates and decimals:** the docs have no field for a date without a time, a time alone, a decimal, JSON or a UUID. Django has them all. What are they in Blood?

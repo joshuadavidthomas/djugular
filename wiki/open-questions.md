@@ -41,7 +41,6 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **Lookup style:** typed columns, or closer to `title__contains`. Proposed: typed columns with Django's names. → [hemorm](parts/hemorm.md#open)
 - **Lazy relations:** an error, or a query. Proposed: a query you ask for. → [hemorm](parts/hemorm.md#open)
 - **Where the shared value type lives:** in templatelet, or a package of its own. → [hemorm](parts/hemorm.md#open)
-- **Dates and decimals:** field types the docs don't have. → [hemorm](parts/hemorm.md#open)
 
 ## bloodbank
 
@@ -51,7 +50,6 @@ Everything unanswered across the project, and every contradiction, by area, with
 
 ## bloodline
 
-- **Two servers that migrate at once.** → [bloodline](parts/bloodline.md#open)
 - **Reversing:** both ways, or only forward. Built both ways. → [bloodline](parts/bloodline.md#open)
 - **What a migration file is:** Blood, SQL or data. Built as Blood. → [bloodline](parts/bloodline.md#open)
 - **Listing the models:** by hand, or by a tool. Built by hand. → [bloodline](parts/bloodline.md#open)

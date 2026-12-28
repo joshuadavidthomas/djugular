@@ -14,7 +14,9 @@ Built, and [the docs](../../docs/bloodline.md) describe it. It's in [src/bloodli
 - **Checked against Django 6.1.4:** [31 saved autodetector scenarios](../../src/bloodline/cases/README.md) run in `blood test` (`src/bloodline/django_cases_tests.blood`), comparing autodetected operations and cross-app dependencies against Django 6.1.4 and executing every scenario forward and back to `zero` on SQLite. Five scenarios intentionally emit equivalent or simpler operation sequences (cycle-breaker choice on circular FKs, deleting child before parent directly, in-place `RenameField` constraint updates, and skipping non-schema default-only edits) while reaching the exact same schema.
 - **An app that's for others to install says so,** with `installed: true`, and `makemigrations` in their projects stops instead of writing for it. djugular's own users app does.
 
-Not built: squashing, `--fake-initial`, a lock against two servers migrating at once, and more than one `unique_together` on a model, which hemorm doesn't have either. A default, a label or a list of choices that changes doesn't make a migration.
+- **Migration lock:** `migrate` and `migrate_all` take an exclusive lock (`pg_try_advisory_lock` on PostgreSQL, atomic `CREATE TABLE "djugular_migration_lock"` / `DROP TABLE IF EXISTS` on SQLite so no lock table remains in `sqlite_schema`), with `migrate --force-unlock` to clear a stale lock after a crash.
+
+Not built: squashing, `--fake-initial`, and more than one `unique_together` on a model, which hemorm doesn't have either. A default, a label or a list of choices that changes doesn't make a migration.
 
 ## In Django
 
@@ -32,7 +34,6 @@ Both [Laravel for Rust](../raw/2026-12-22-laravel-rust.md#migrations) and [Arter
 
 ## Open
 
-- **Two servers that migrate at once:** each could apply the same migration. PostgreSQL has locks for this. Django doesn't use one either.
 - **Reversing:** support it as Django does, or only go forward as Blood and both ports do? Built both ways.
 - **What a migration file is:** Blood code, SQL, or a data file the tool reads? Built as a Blood file holding a list of Django's operations, with `RunSql` and no `RunPython`.
 - **Listing the models:** by hand, or by a tool that reads the source? Built by hand, in `djugular.App`.
