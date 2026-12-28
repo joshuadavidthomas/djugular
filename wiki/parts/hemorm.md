@@ -14,6 +14,7 @@ Built, and [the docs](../../docs/hemorm.md) describe it. It's in [src/hemorm/](.
 - **A time that sets itself** has the row's own value until the query runs, so a layer can read a new row whose time is required.
 - **A row in a template is more than a map.** It prints as its `display`, equals another row by table and id, and leaves out fields marked `secret`, such as a password's hash. templatelet has a kind of value for it.
 - **Deleting is the database's job,** through `ON DELETE`. Django finds the rows itself. It's faster, but a layer doesn't see what goes along.
+- **Checked against Django 6.1.4:** [135 saved query cases](../../src/hemorm/cases/README.md) run in `blood test` (`src/hemorm/django_cases_tests.blood`), covering lookups, LIKE wildcards, `exclude` with `NULL`s, 1-hop and 2-hop FK filters/excludes, M2M filters/excludes, slicing, sliced aggregates, `values_list`, `with_count`, and `F()` updates. 133 match Django verbatim; 2 (`contains` and `startswith` on SQLite) intentionally stay case-sensitive via `INSTR`/`SUBSTR` to match PostgreSQL instead of SQLite's case-insensitive `LIKE`.
 - **Speed,** on an M-series Mac in a release build: about 8 µs to insert a row in memory, 60 µs in a file, 12 µs to get one by its id from a file, and 0.3 ms for 1,000 rows with their authors. Moving to `sql` added a few microseconds to each query.
 
 Not built: dates without times, decimals, JSON and UUIDs, more than one set of `unique_together`, and lookups across two foreign keys in `select_related`.

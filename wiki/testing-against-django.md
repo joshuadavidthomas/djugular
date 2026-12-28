@@ -12,11 +12,15 @@ templatelet has [512 cases as JSON](../src/templatelet/cases/README.md), and `bl
 
 intake has [two more files](../src/intake/cases/README.md), made by running Django 6.1.4's forms outside the project: the HTML of one form in six states, and Django's answer to 224 values.
 
+hemorm has [135 saved query cases](../src/hemorm/cases/README.md) from Django 6.1.4 against SQLite (`src/hemorm/django_cases_tests.blood`): lookups, SQLite wildcard escaping (`%`, `_`, `\`), `exclude` and `~Q` with `NULL`s, 1-hop and 2-hop cross-relation FK filters/excludes, M2M chaining/excludes/distinct, ordering, slicing, `first`/`last`/`count`/`exists`, full/nullable/empty/sliced aggregates, `values_list`, reverse-FK `with_count` annotations, and `F()` updates. Two cases (`contains_lower_b`, `startswith_bell`) differ on purpose because hemorm keeps `contains` and `startswith` case-sensitive on SQLite (matching PostgreSQL), whereas Django's SQLite backend uses case-insensitive `LIKE`.
+
+bloodline has [31 saved autodetector scenarios](../src/bloodline/cases/README.md) from Django 6.1.4's `MigrationAutodetector` (`src/bloodline/django_cases_tests.blood`): FK creation/deletion ordering, self-referential and circular FKs, field/model renames (including M2M targets and `unique_together` fields), column/table/constraint/index/on_delete/target alterations, M2M add/remove/retarget, cross-app dependencies, and default-only edits. Each scenario also runs forward on SQLite, verifies the resulting schema matches fresh `create_tables` (and that populated M2M rows survive target model rename), checks that zero leftover changes remain, and rolls back cleanly to `zero`. Five scenarios differ on purpose in operation shape while reaching the same schema: cycle-breaker choice on circular FK create/delete, deleting child before parent directly instead of dropping the FK first, updating `unique_together` field names in-place inside `RenameField`, and skipping non-schema default-only changes.
+
 ## After the move to Jinja
 
 Templates [are Jinja now](sources/2026-12-23-josh-jinja.md), so most of the 1,399 cases saved before tested a language djugular doesn't have. They're gone, along with the ones from [Django Rusty Templates (Agentic)](other-ports.md#django-rusty-templates-agentic). [MiniJinja's](raw/2026-12-23-jinja-and-minijinja.md#tests) took their place, as [Josh agreed](sources/2026-12-23-josh-template-api.md). They're Apache-2.0, and [the license](../src/templatelet/cases/LICENSE-minijinja) is beside them.
 
-Testing against real Django still holds for the ORM and migrations, which don't have saved cases yet.
+Testing against real Django now covers templates (198 Django filter cases alongside 212 MiniJinja and 102 Jinja cases), forms (224 validation values + 6 form states), the ORM (135 query cases), and migrations (31 autodetector scenarios).
 
 ## How it works
 

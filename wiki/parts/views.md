@@ -23,7 +23,7 @@ Not built: other sites' logins, a second step, and the remaining commands (`chec
 - **`csrf_input` is worked out only when a template uses it,** through templatelet's `variable`. `user` and `messages` can come the same way, so a page that doesn't show them won't query.
 - **A session lives in the request and is saved once,** by `djugular.finish`, as in Django. The request's layer keeps it, with the user, so a page looks both up once at most, and a page that asks for neither runs no query.
 - **The database holds a hash of each session's key,** where Django holds the key. Reading the table doesn't let anybody in.
-- **Passwords use Django's format and its Argon2,** so a hash can move between the two. Ours cost 46 MiB and one pass, one of [OWASP's settings](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html), about 14 ms. Django's cost 56 ms here. That was chosen when everybody waited for each login, which [they don't now](#several-requests-at-once).
+- **Passwords use Django's format and its Argon2,** so a hash can move between the two. Ours cost 19 MiB and 2 passes (`m=19456, t=2, p=1`), one of [OWASP's minimum recommendations](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html), keeping 8 concurrent logins around ~152 MiB peak instead of ~370 MiB at the earlier 46 MiB / 1-pass setting. Verification caps stored hashes at 256 MiB (above Django's 100 MiB default), and existing hashes with older parameters rehash transparently on login.
 - **`debug` pages say what happened and list the site's URLs.** They don't show the source or what the page did before.
 
 ## Several requests at once
