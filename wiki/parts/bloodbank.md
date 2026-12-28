@@ -1,6 +1,6 @@
 # bloodbank
 
-The name for backups. An agent proposed it, and [Josh picked it](../sources/2026-12-24-josh-bloodbank.md): you make deposits, and a restore is a transfusion. As with [morgue](morgue.md), only the package has the name. Its commands are `backups` and `restore`.
+The name for backups. An agent proposed it, and [Josh picked it](../sources/2026-12-24-josh-bloodbank.md): you make deposits, and a restore is a transfusion. Its commands are `backups` and `transfusion` (with `restore` kept as an alias; [source](../sources/2026-12-28-josh-naming.md)).
 
 Josh [agreed](../sources/2026-12-23-josh-backups.md) to build in what [Litestream](https://litestream.io) does, in Blood, once the server can do more than one thing at a time.
 
@@ -20,7 +20,7 @@ All of [the page](../../docs/bloodbank.md) works. The code is in `src/djugular/b
 - **If the storage is away and the log passes 256 MB,** bloodbank lets go of it, and makes a full copy once the storage is back.
 - **Full copies go in pieces of 8 MB,** at the start and once a day. Changes are merged by the clock: every half minute, five minutes and hour.
 - **`hemorm.hold_writes`** keeps every other write out while its block runs.
-- **`restore --at` and `backups` use UTC,** because `time_zone` isn't built.
+- **`transfusion --at` (alias `restore --at`) and `backups` use UTC,** because `time_zone` isn't built.
 
 ## Open
 

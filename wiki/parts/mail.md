@@ -1,8 +1,8 @@
-# Mail
+# capillary (Mail & Coroner)
 
-Django's `core.mail`, and the two account pages that need it: resetting a password and confirming an address. The docs are [Email](../../docs/email.md) and [Users](../../docs/auth.md#forgotten-passwords).
+Django's `core.mail`, error reporting (`djugular.Coroner`), and the two account pages that need mail: resetting a password and confirming an address. Renamed from `djugular.mail` / `djugular.Reports` to `djugular.capillary` / `djugular.Coroner` ([source](../sources/2026-12-28-josh-naming.md)). The docs are [Email](../../docs/capillary.md) and [Users](../../docs/auth.md#forgotten-passwords).
 
-All of it works. The code is in `src/djugular/mail/`, and the account pages are in `src/djugular/auth/`.
+All of it works. The code is in `src/djugular/capillary/` (and `src/djugular/coroner.blood`), and the account pages are in `src/djugular/auth/`.
 
 ## What the reviews changed
 
@@ -33,7 +33,7 @@ Not followed:
 - **`runserver` does the rounds itself,** once a second, as it does [bloodbank's](bloodbank.md) copying. When it stops, mail goes first, so the last copy has what mail changed.
 - **The derive that makes `visitors.Server` sees whether `visitors` needs a `Mailer`,** and only then gives the server something to send with. A site without mail needs nothing. `sendtestemail` goes the same way, because `manage()` can't ask every site for a mailer.
 - **Two programs can share a database,** such as while a new version takes over. Each takes a message for 10 minutes before it sends it. If it stops in the middle, another sends it after that.
-- **A message that waits is in `mail_waiting` as JSON, whole.** One that's been given up on stays there, and nothing deletes it.
+- **A message that waits is in `capillary_waiting` as JSON, whole.** One that's been given up on stays there, and nothing deletes it.
 - **A letter with a link waits without the link.** The row says who it's for, and the link is made as it's sent, so no link is in the database or its backups. The row stays for an hour, to count them.
 - **A forgotten password waits as the address that was typed,** and `runserver` looks for the account. Every request then costs the same.
 - **The link's token goes into the session,** and the visitor to an address without it, as in Django. Reports write the view's address in place of a path with a `{token}`. With `debug` on, the terminal still shows the path.

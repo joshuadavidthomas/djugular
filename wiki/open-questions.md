@@ -5,7 +5,6 @@ Everything unanswered across the project, and every contradiction, by area, with
 ## The port
 
 - **The API in the drafted docs:** Josh [agreed to the main choices](sources/2026-12-23-josh-whole-framework.md#what-josh-decided) and hasn't reviewed the rest. → [Roadmap](roadmap.md)
-- **Names for the rest:** proposed: only one that describes the job, and nothing for security. → [What djugular is](what-djugular-is.md#open)
 - **Another bloodline:** another Blood project has the name. Proposed: keep ours. → [What djugular is](what-djugular-is.md#open)
 - **The user model:** fixed, or one a project can replace. Proposed in the docs: fixed. → [What djugular is](what-djugular-is.md#open)
 - **Unaudited cryptography:** ship logins with a warning, or wait. Built with a warning, in the docs and the README. → [What djugular is](what-djugular-is.md#open)
@@ -18,8 +17,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 
 - **The order of [the packages](packages.md#first),** and which the first version has. Proposed: `.env` files, static files and CORS in the first. → [Packages](packages.md#open)
 - **In the box, or beside it.** Proposed: in the box, except the CMS and payments. → [Packages](packages.md#open)
-- **Whether feature flags are djugular's job or Blood's.** Proposed: djugular's. → [Packages](packages.md#open)
-- **Names:** `corpus` for the CMS and `tourniquet` for flags are proposals, and APIs have none. → [Packages](packages.md#open)
+- **Whether feature flags are djugular's job or Blood's.** Proposed: djugular's (`tourniquet`). → [Packages](packages.md#open)
 
 ## APIs
 

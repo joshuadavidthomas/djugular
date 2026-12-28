@@ -47,27 +47,32 @@ djugular is MIT. Anything copied or adapted from Django, such as a template save
 
 ## Parts
 
-Josh named the first three ([Josh, 2026-12-23](raw/2026-12-23-josh-porting-django.md#josh)). Josh said what bloodline is, and agreed to a proposal that calls templatelet the template language, which was Django's then and [is Jinja now](sources/2026-12-23-josh-jinja.md). hemorm's meaning is read from its name. An agent proposed intake, as in the form you fill in at a hospital, and [Josh agreed](sources/2026-12-23-josh-dark-and-intake.md). morgue, drip, vitals and specimens came from [Josh asking for more names](sources/2026-12-23-josh-more-names.md), and bloodbank from [an agent's proposal](sources/2026-12-24-josh-bloodbank.md).
+Josh named the first three ([Josh, 2026-12-23](raw/2026-12-23-josh-porting-django.md#josh)). Josh said what bloodline is, and agreed to a proposal that calls templatelet the template language, which was Django's then and [is Jinja now](sources/2026-12-23-josh-jinja.md). hemorm's meaning is read from its name. An agent proposed intake, as in the form you fill in at a hospital, and [Josh agreed](sources/2026-12-23-josh-dark-and-intake.md). morgue, drip, vitals and specimens came from [Josh asking for more names](sources/2026-12-23-josh-more-names.md), bloodbank from [an agent's proposal](sources/2026-12-24-josh-bloodbank.md), and pulse, capillary, Coroner, tourniquet, ribosome, bloodbank's `transfusion`, bloodhound, corpus and forensics were [settled together](sources/2026-12-28-josh-naming.md).
 
-| Part | Django counterpart |
+| Part | Django / ecosystem counterpart |
 |---|---|
 | [hemorm](parts/hemorm.md) | The ORM (`django.db.models`) |
-| [templatelet](parts/templatelet.md) | The template engine (`django.template`) |
+| [templatelet](parts/templatelet.md) | The template engine (`django.template`, in Jinja) |
 | [bloodline](parts/bloodline.md) | Migrations (`django.db.migrations`) |
-| [intake](parts/intake.md) | Forms (`django.forms`) |
+| [intake](parts/intake.md) | Forms and schemas (`django.forms`, `msgspec`) |
 | [morgue](parts/morgue.md) | The admin (`django.contrib.admin`) |
-| [drip](../docs/drip.md) | Background tasks (`django.tasks`) |
-| [bloodbank](parts/bloodbank.md) | None: backups for SQLite |
-| [vitals](parts/vitals.md) | None: a debug toolbar |
-| [specimens](parts/specimens.md) | None: made-up rows for tests |
+| [drip](parts/drip.md) | Background tasks and cron (`django.tasks`) |
+| [bloodbank](parts/bloodbank.md) | SQLite backups (`transfusion` to restore) |
+| [vitals](parts/vitals.md) | Server-side debug toolbar, profiler and query budgets |
+| [pulse](../docs/pulse.md) | Real-time SSE, NDJSON streams and WebSockets |
+| [capillary](parts/mail.md) | Email and outbound delivery (`django.core.mail`) |
+| `Coroner` | Error reporting (`ADMINS` / 500 hooks, paired with `autopsy`) |
+| [specimens](parts/specimens.md) | Made-up rows for tests |
+| [tourniquet](../docs/tourniquet.md) | Feature flags (`django-waffle`) |
+| [ribosome](../docs/ribosome.md) | Translation (`django.utils.translation`) |
+| `bloodhound`, `corpus`, `forensics` | Reserved for future search, CMS, and row history |
 
 Wherever a name comes up in the docs, the plain word comes with it, as in "hemorm, the ORM". That's why a name doesn't have to be something people would search for.
 
-The docs cover the rest of Django under plain names: [views](parts/views.md), users and permissions, middleware, email, caching, uploads, translation, feeds, and the commands. Signals became [layers around the database](parts/hemorm.md#what-replaces-inheritance). The docs leave out class-based views, `RunPython`, MySQL, Oracle, GeoDjango and a few small `contrib` apps, [each with a reason](../docs/README.md#not-included) or because few sites use them.
+The rest stays plain on purpose ([source](sources/2026-12-28-josh-naming.md)): [views](parts/views.md), middleware, REST [APIs](parts/api.md), security (`auth`, `env`), external protocol/tool names (`inertia`, `vite`), `cache`, `storage`/`files`, and `feeds`. Signals became [layers around the database](parts/hemorm.md#what-replaces-inheritance). The docs leave out class-based views, `RunPython`, MySQL, Oracle, GeoDjango and a few small `contrib` apps, [each with a reason](../docs/README.md#not-included) or because few sites use them.
 
 ## Open
 
-- **Names for the rest:** proposed: a part gets one only if the name describes its job, and anything to do with security stays plain. `clot` for the cache fails that, because a clot is what goes wrong. Still ideas: `exsanguinate` for `flush`, `transfusion` for `loaddata`, "next of kin" for the `admins` setting, and releases named after blood types.
 - **Another bloodline:** a [Blood program](https://github.com/evalexpr/bloodline) that replays Git history has the same name. Proposed: keep ours.
 - **The user model:** the docs have one fixed `djugular.auth.User`, with anything more in a model of your own. Django lets a project replace it, and starting without that is hard to undo.
 - **Unaudited cryptography:** logins, sessions and CSRF [rest on it](blood.md#before-relying-on-it). They're built, with a warning in the docs and the README. Is that enough?

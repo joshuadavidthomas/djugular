@@ -11,6 +11,6 @@
 
 ## What Josh suggested
 
-- **Something for feature flags,** though they "feel like a blood thing". An agent read that as a job for the language, and drafted [flags](../../docs/flags.md) on its enums. [Packages](../packages.md#open)
+- **Something for feature flags,** though they "feel like a blood thing". An agent read that as a job for the language, and drafted [tourniquet](../../docs/tourniquet.md) on its enums. [Packages](../packages.md#open)
 
 Josh didn't answer the question about where checking lives.
