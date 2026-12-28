@@ -1,0 +1,298 @@
+namespace djugular.tourniquet
+
+@derive(Eq, Show, Flags)
+pub enum CampFlag {
+    @Flags(description: "Open the lake after dark", expose: true)
+    NightSwimming
+    /// Uses doc comment as description fallback.
+    @Flags(default_on: true)
+    NewBunkMatcher
+    @Flags(key: "cabin.radio", description: "Two-way radio alerts, by cabin")
+    CabinRadio
+    @Flags(expose: true)
+    BoathouseMap
+}
+
+@derive(Eq, Show, Flags)
+pub enum ClashingFlag {
+    @Flags(key: "night_swimming")
+    DuplicateNight
+}
+
+fn test_settings(apps: Vec<djugular.App>, secret: str = "test-secret-key-at-least-fifty-characters-long-12345") -> djugular.Settings {
+    djugular.Settings {
+        apps: apps.clone()
+        urls: FlagSite.urls()
+        secret_key: secret.clone()
+        debug: true
+    }
+}
+
+fn migrate_tourniquet() needs { hemorm.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bloodline.Error, hemorm.Error, sql.Error } {
+    let apps = [djugular.auth.app(), app(Flags.specs<CampFlag>())]
+    let m_apps = [bloodline.App { name: a.name.clone(), models: a.models.clone(), migrations: a.migrations.clone(), installed: a.installed } for a in apps]
+    bloodline.command("migrate", [], m_apps)?
+}
+
+test "Flags derive generates snake_case keys, explicit keys, doc fallback, default_on, and expose" {
+    let specs = Flags.specs<CampFlag>()
+    assert specs.len() == 4
+    assert specs[0].key == "night_swimming" && specs[0].description == "Open the lake after dark" && !specs[0].default_on && specs[0].expose
+    assert specs[1].key == "new_bunk_matcher" && specs[1].description == "Uses doc comment as description fallback." && specs[1].default_on && !specs[1].expose
+    assert specs[2].key == "cabin.radio" && !specs[2].default_on && !specs[2].expose
+    assert specs[3].key == "boathouse_map" && specs[3].expose
+    assert Flags.spec_of(CampFlag.CabinRadio).key == "cabin.radio"
+}
+
+test "Rules layer enforces kill-switch precedence, modes, defaults, and targeting without a DB" {
+    let r = rules()
+        .on(CampFlag.NightSwimming)
+        .kill(CampFlag.NewBunkMatcher)
+        .staff(CampFlag.BoathouseMap)
+        .allow_user(CampFlag.CabinRadio, 7)
+        .allow_group(CampFlag.CabinRadio, 99)
+
+    provide { Rules(r) } {
+        let anon = Context.anonymous("visitor-1")
+        let staff_ctx = Context { user_id: .Some(1), is_active: true, is_staff: true, subject_key: "user:1" }
+        let inactive_staff = Context { user_id: .Some(2), is_active: false, is_staff: true, is_superuser: true, group_ids: [99], subject_key: "user:2" }
+        let allowed_user = Context { user_id: .Some(7), is_active: true, subject_key: "user:7" }
+        let allowed_group = Context { user_id: .Some(8), is_active: true, group_ids: [99], subject_key: "user:8" }
+
+        // ForceOn
+        let d_swim = decide(CampFlag.NightSwimming, anon)?
+        assert d_swim.enabled && d_swim.reason == .ForceOn
+
+        // Kill-switch beats default_on: true!
+        let d_bunk = decide(CampFlag.NewBunkMatcher, staff_ctx)?
+        assert !d_bunk.enabled && d_bunk.reason == .Killed
+
+        // Staff targeting respects is_active
+        assert decide(CampFlag.BoathouseMap, staff_ctx)? == Decision { enabled: true, reason: .Staff }
+        assert !is_on_for(CampFlag.BoathouseMap, anon)?
+        assert !is_on_for(CampFlag.BoathouseMap, inactive_staff)?
+
+        // User and group allowlists respect is_active
+        assert decide(CampFlag.CabinRadio, allowed_user)? == Decision { enabled: true, reason: .User }
+        assert decide(CampFlag.CabinRadio, allowed_group)? == Decision { enabled: true, reason: .Group }
+        assert !is_on_for(CampFlag.CabinRadio, inactive_staff)?
+
+        // active_exposed_for returns ONLY active expose: true keys (never internal or off keys)
+        assert active_exposed_for<CampFlag>(anon)? == ["night_swimming"]
+        assert active_exposed_for<CampFlag>(staff_ctx)? == ["night_swimming", "boathouse_map"]
+    }
+}
+
+test "percentage rollout is deterministic, strictly monotonic (0% -> 10% -> 25% -> 50% -> 100%), and secret_key-independent" {
+    let c10: Vec<i64> = []
+    let c25: Vec<i64> = []
+    let c50: Vec<i64> = []
+
+    provide { Rules(rules().percent(CampFlag.CabinRadio, 0)) } {
+        for id in 1..201 { assert !is_on_for(CampFlag.CabinRadio, Context.entity("cabin", id.to_i64()))? }
+    }
+    provide { Rules(rules().percent(CampFlag.CabinRadio, 100)) } {
+        for id in 1..201 { assert is_on_for(CampFlag.CabinRadio, Context.entity("cabin", id.to_i64()))? }
+    }
+    provide { Rules(rules().percent(CampFlag.CabinRadio, 10)) } {
+        for id in 1..401 { if is_on_for(CampFlag.CabinRadio, Context.entity("cabin", id.to_i64()))? { c10.push(id.to_i64()) } }
+    }
+    provide { Rules(rules().percent(CampFlag.CabinRadio, 25)) } {
+        for id in 1..401 { if is_on_for(CampFlag.CabinRadio, Context.entity("cabin", id.to_i64()))? { c25.push(id.to_i64()) } }
+    }
+    provide { Rules(rules().percent(CampFlag.CabinRadio, 50)) } {
+        for id in 1..401 { if is_on_for(CampFlag.CabinRadio, Context.entity("cabin", id.to_i64()))? { c50.push(id.to_i64()) } }
+    }
+
+    assert c10.len() > 15 && c10.len() < 75
+    assert c25.len() > c10.len() && c50.len() > c25.len()
+    for id in c10 { assert c25.contains(id) }
+    for id in c25 { assert c50.contains(id) }
+
+    // Determinism across repeated runs
+    let c25_again: Vec<i64> = []
+    provide { Rules(rules().percent(CampFlag.CabinRadio, 25)) } {
+        for id in 1..401 { if is_on_for(CampFlag.CabinRadio, Context.entity("cabin", id.to_i64()))? { c25_again.push(id.to_i64()) } }
+    }
+    assert c25 == c25_again
+}
+
+test "Disabled fails loudly and startup check rejects missing Database or duplicate keys" {
+    provide { djugular.Host } {
+        let res = try is_on_for(CampFlag.NightSwimming, Context.key("k"))
+        assert res is .Err(_)
+
+        // Installing tourniquet.app without Database fails check()
+        let s1 = test_settings([djugular.auth.app(), app(CampFlag.specs())])
+        provide { djugular.Config(s1) } {
+            let chk = try check()
+            assert chk is .Err(_)
+        }
+
+        // Duplicate keys across apps fail check() even when Database/AllOff is provided
+        let combined = Flags.specs<CampFlag>()
+        for f in Flags.specs<ClashingFlag>() { combined.push(f.clone()) }
+        let s2 = test_settings([djugular.auth.app(), app(combined)])
+        provide { djugular.Config(s2), AllOff } {
+            let dup = try check()
+            assert dup is .Err(_)
+        }
+
+        // Valid config + configured layer passes check()
+        let s3 = test_settings([djugular.auth.app(), app(CampFlag.specs())])
+        provide { djugular.Config(s3), AllOn } {
+            check()?
+        }
+    }
+}
+
+test "Database layer, bloodline migration, user/group M2M targeting, CLI commands, and secret_key rotation" {
+    provide { djugular.Host } {
+        provide { std.sys.Stdio.Capture, hemorm.Memory } {
+            migrate_tourniquet()?
+            let s = test_settings([djugular.auth.app(), app(Flags.specs<CampFlag>())])
+
+            provide { djugular.Config(s), Database } {
+                // Missing DB rows fall back to compile-time defaults
+                let anon = Context.anonymous("a1")
+                assert !is_on_for(CampFlag.NightSwimming, anon)?
+                assert is_on_for(CampFlag.NewBunkMatcher, anon)?
+
+                // `sync` creates mode="default" rows and NEVER flips default_on: true!
+                command(["sync"])?
+                assert FlagRule.objects().count()? == 4
+                assert !is_on_for(CampFlag.NightSwimming, anon)?
+                assert is_on_for(CampFlag.NewBunkMatcher, anon)?
+
+                // Emergency kill overrides default_on: true immediately
+                command(["new_bunk_matcher", "kill"])?
+                assert decide(CampFlag.NewBunkMatcher, anon)? == Decision { enabled: false, reason: .Killed }
+
+                // `on` and `percent` refuse while killed!
+                assert (try command(["new_bunk_matcher", "on"])) is .Err(_)
+                assert (try command(["new_bunk_matcher", "percent", "50"])) is .Err(_)
+
+                // `unkill` restores prior mode ("default" -> true)
+                command(["new_bunk_matcher", "unkill"])?
+                assert decide(CampFlag.NewBunkMatcher, anon)? == Decision { enabled: true, reason: .Default }
+
+                // Unknown key exits with error
+                assert (try command(["no_such_flag", "kill"])) is .Err(_)
+
+                // User and Group M2M targeting with Context.user (no HTTP Request!)
+                let grp = djugular.auth.Group.create(djugular.auth.Group { name: "lifeguards" })?
+                let robin = djugular.auth.User.create(djugular.auth.User { username: "robin", is_active: true })?
+                let casey = djugular.auth.User.create(djugular.auth.User { username: "casey", is_active: true })?
+                let ghost = djugular.auth.User.create(djugular.auth.User { username: "ghost", is_active: false, is_staff: true })?
+                casey.groups.add(grp.clone())?
+
+                let rule = FlagRule.objects().filter { r => r.key.eq("night_swimming") }.get()?
+                rule.mode = "targeted"
+                rule.save()?
+                rule.users.add(robin.clone())?
+                rule.groups.add(grp.clone())?
+
+                assert decide(CampFlag.NightSwimming, Context.user(robin.clone())?)? == Decision { enabled: true, reason: .User }
+                assert decide(CampFlag.NightSwimming, Context.user(casey.clone())?)? == Decision { enabled: true, reason: .Group }
+                assert !is_on_for(CampFlag.NightSwimming, Context.user(ghost)?)?
+
+                // CLI `percent` + secret_key rotation invariance
+                command(["cabin.radio", "percent", "35"])?
+                let cohort_a: Vec<i64> = []
+                for id in 1..101 { if is_on_for(CampFlag.CabinRadio, Context.entity("cabin", id.to_i64()))? { cohort_a.push(id.to_i64()) } }
+
+                let rotated = test_settings([djugular.auth.app(), app(Flags.specs<CampFlag>())], "completely-different-rotated-secret-key-9999999999")
+                provide { djugular.Config(rotated) } {
+                    let cohort_b: Vec<i64> = []
+                    for id in 1..101 { if is_on_for(CampFlag.CabinRadio, Context.entity("cabin", id.to_i64()))? { cohort_b.push(id.to_i64()) } }
+                    assert cohort_a == cohort_b
+                }
+
+                // Orphaned DB row shows up in `status`
+                let _ = FlagRule.create(FlagRule { key: "old_deleted_flag", mode: "on" })?
+                command(["status"])?
+            }
+        }
+    }
+}
+
+test "DatabaseWith TTL caches rules and refreshes after expiry" {
+    provide { djugular.Host } {
+        provide { std.sys.Stdio.Capture, hemorm.Memory } {
+            migrate_tourniquet()?
+            let s = test_settings([djugular.auth.app(), app(Flags.specs<CampFlag>())])
+            provide { djugular.Config(s.clone()), DatabaseWith(Options { cache_ttl_secs: 60 }) } {
+                let anon = Context.anonymous("c1")
+                assert !is_on_for(CampFlag.NightSwimming, anon)?
+                // Update DB behind cache: still cached false within TTL
+                command(["night_swimming", "on"])?
+                assert !is_on_for(CampFlag.NightSwimming, anon)?
+            }
+            // Fresh Database (ttl=0) sees the DB update immediately
+            provide { djugular.Config(s), Database } {
+                assert is_on_for(CampFlag.NightSwimming, Context.anonymous("c1"))?
+            }
+        }
+    }
+}
+
+@derive(djugular.Views)
+pub service FlagSite {
+    @http.get(path: "/lake/")
+    fn lake() -> http.Response fails { djugular.Error, hemorm.Error }
+    @http.get(path: "/exposed/")
+    fn exposed_route() -> http.Response fails { djugular.Error, hemorm.Error }
+}
+
+pub layer FlagSiteViews: FlagSite needs { djugular.Web } {
+    fn lake() -> http.Response fails { djugular.Error, hemorm.Error } {
+        require(CampFlag.NightSwimming)?
+        http.Response.text(200, "lake open")
+    }
+    fn exposed_route() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let active = active_exposed<CampFlag>()?
+        http.Response.text(200, std.text.join(active, ","))
+    }
+}
+
+@derive(djugular.Serve)
+fn flag_visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    provide { FlagSiteViews, FlagSite.App } { http.App.handle(mut req) }
+}
+
+test "HTTP require returns 404 when off, 200 when on, exposed filters internal flags, and vitals observes evaluations" {
+    let s = djugular.Settings {
+        apps: [djugular.auth.app(), app(Flags.specs<CampFlag>())]
+        urls: FlagSite.urls()
+        secret_key: "test-secret-key-at-least-fifty-characters-long-12345"
+        debug: true
+    }
+    provide { djugular.Host } {
+        provide { hemorm.Memory, djugular.Config(s.clone()), templatelet.Memory([]), Rules(rules().on(CampFlag.NightSwimming)), flag_visitors.Server, djugular.vitals.Monitor(.{}) } {
+            let c = djugular.testing.client()
+            let ok = c.get("/lake/")
+            assert ok.status == 200 && std.text.from_utf8_lossy(ok.body.as_bytes().to_vec()) == "lake open"
+
+            let exp = c.get("/exposed/")
+            assert exp.status == 200 && std.text.from_utf8_lossy(exp.body.as_bytes().to_vec()) == "night_swimming"
+
+            // vitals ObserveSwitches recorded tourniquet notes
+            let hist = djugular.vitals.history()
+            assert !hist.is_empty()
+            let saw_note = false
+            for rec in hist {
+                for n in rec.profile.notes {
+                    if n.category == "tourniquet" && n.detail.contains("night_swimming") { saw_note = true }
+                }
+            }
+            assert saw_note
+        }
+
+        provide { hemorm.Memory, djugular.Config(s), templatelet.Memory([]), AllOff, flag_visitors.Server } {
+            let c = djugular.testing.client()
+            assert c.get("/lake/").status == 404
+            let exp = c.get("/exposed/")
+            assert exp.status == 200 && std.text.from_utf8_lossy(exp.body.as_bytes().to_vec()) == ""
+        }
+    }
+}

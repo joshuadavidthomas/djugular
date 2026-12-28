@@ -1,0 +1,119 @@
+namespace djugular.tourniquet
+
+// `@derive(djugular.tourniquet.Flags)` — derives `Flags` (`specs()` and `spec_of(value)`) on a unit enum.
+
+@budget(max_steps: 4000000)
+pub fn derive_flags(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { flags_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn flag_refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn to_snake(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let ch = name.byte(i)
+        let is_upper = ch >= 65u8 && ch <= 90u8
+        if is_upper {
+            if i > 0 {
+                let prev = name.byte(i - 1)
+                let prev_lower = prev >= 97u8 && prev <= 122u8
+                let prev_digit = prev >= 48u8 && prev <= 57u8
+                if prev_lower || prev_digit { out.push("_") }
+            }
+            out.push(std.text.lower(name[i..i + 1]))
+        } else {
+            out.push(name[i..i + 1])
+        }
+    }
+    out
+}
+
+priv fn valid_flag_key(k: str) -> bool {
+    if k.is_empty() || k.len() > 100 { return false }
+    for i in 0..k.len() {
+        let b = k.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn flags_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let variants = match info.shape {
+        .Enum { variants, .. } => variants.clone()
+        _ => fail flag_refuse("", "derive `djugular.tourniquet.Flags` on a unit enum")
+    }
+    if variants.is_empty() {
+        fail flag_refuse("", "a `djugular.tourniquet.Flags` enum needs at least one variant")
+    }
+
+    let spec_def = std.meta.declared_use(s, "djugular.tourniquet.FlagSpec")?
+    let b = std.meta.builder(s)
+    let me = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let val_param = std.meta.param(mut b, 0)
+
+    let seen_keys: Vec<str> = []
+    let spec_exprs: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+
+    for v in variants {
+        if !v.fields.is_empty() {
+            fail flag_refuse(v.name, "feature flag variants cannot hold fields")
+        }
+        let explicit_key = std.meta.attr_str(v.attrs, "key", "")?
+        let key = if explicit_key.is_empty() { to_snake(v.name) } else { explicit_key }
+        if !valid_flag_key(key) {
+            fail flag_refuse(v.name, "invalid flag key `$key`; use lowercase letters, digits, `_`, `-`, or `.` (1-100 chars)")
+        }
+        if seen_keys.contains(key) {
+            fail flag_refuse(v.name, "duplicate flag key `$key` in `${info.name}`")
+        }
+        seen_keys.push(key.clone())
+
+        let explicit_desc = std.meta.attr_str(v.attrs, "description", "")?
+        let desc = if explicit_desc.is_empty() { v.doc.trim() } else { explicit_desc }
+        let default_on = std.meta.attr_bool(v.attrs, "default_on")?
+        let expose = std.meta.attr_bool(v.attrs, "expose")?
+        let vname = v.name
+
+        let spec_lit = quote {
+            $(spec_def) {
+                key: $key
+                variant: $vname
+                description: $desc
+                default_on: $default_on
+                expose: $expose
+            }
+        }
+        spec_exprs.push(spec_lit)
+
+        let arm_lit = quote {
+            $(spec_def) {
+                key: $key
+                variant: $vname
+                description: $desc
+                default_on: $default_on
+                expose: $expose
+            }
+        }
+        let pat = std.meta.variant_bind_pat(mut b, s.target, vname, "", [])
+        arms.push(std.meta.arm(mut b, pat, arm_lit))
+    }
+
+    let specs_body = quote { [..$spec_exprs] }
+    let spec_of_body = std.meta.match_expr(mut b, val_param, arms)
+
+    let item = std.meta.Item.Impl {
+        trait_def: s.trait_def
+        self_type: me
+        fns: [
+            std.meta.ImplFn { name: "specs", overflow: .Default, body: specs_body }
+            std.meta.ImplFn { name: "spec_of", overflow: .Default, body: spec_of_body }
+        ]
+    }
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items: [item] }
+}

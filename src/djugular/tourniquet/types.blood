@@ -1,0 +1,323 @@
+namespace djugular.tourniquet
+
+// Core types, evaluation context, deterministic SHA-256 bucketing, rule builder, and Switches service.
+
+/// Attributes accepted by `@djugular.tourniquet.Flags(...)` on each unit enum variant.
+pub struct FlagAttrs {
+    pub key: str = ""
+    pub description: str = ""
+    pub default_on: bool = false
+    pub expose: bool = false
+}
+
+/// Compile-time metadata for one feature flag variant.
+@derive(Eq, Show)
+pub struct FlagSpec {
+    pub key: str
+    pub variant: str
+    pub description: str = ""
+    pub default_on: bool = false
+    pub expose: bool = false
+}
+
+/// Derived on a unit enum via `@derive(djugular.tourniquet.Flags)`.
+@deriver(
+    derive_flags,
+    attrs: FlagAttrs,
+    outputs: ["default"],
+    uses: [
+        FlagSpec,
+        std.Vec,
+    ],
+)
+pub trait Flags {
+    fn specs() -> Vec<FlagSpec>
+    fn spec_of(value: Self) -> FlagSpec
+}
+
+/// Who or what a feature flag is being evaluated for.
+@derive(Eq, Show)
+pub struct Context {
+    pub user_id: Option<i64> = .None
+    pub is_active: bool = false
+    pub is_staff: bool = false
+    pub is_superuser: bool = false
+    pub group_ids: Vec<i64> = []
+    pub subject_key: str = ""
+}
+
+/// Builds a context for an arbitrary domain entity (e.g. `Context.entity("cabin", cabin.id)`).
+pub fn Context.entity(kind: str, id: i64) -> Context {
+    Context { subject_key: "$kind:$id" }
+}
+
+/// Builds a context for an arbitrary string subject key.
+pub fn Context.key(subject_key: str) -> Context {
+    Context { subject_key: subject_key.clone() }
+}
+
+/// Builds an anonymous visitor context from a stable visitor identifier.
+pub fn Context.anonymous(anon_id: str) -> Context {
+    Context { subject_key: if anon_id.is_empty() { "" } else { "anon:$anon_id" } }
+}
+
+/// Builds a context for a `djugular.auth.User` with no HTTP request needed (for `drip` jobs & CLI).
+/// Uses the exact same `user:<id>` subject key as HTTP views.
+pub fn Context.user(user: djugular.auth.User) -> Context needs { hemorm.Db } fails { djugular.Error } {
+    let gids: Vec<i64> = if user.id > 0 && user.is_active {
+        let rows = try {
+            hemorm.raw_rows("SELECT group_id FROM auth_user_groups WHERE user_id = ?", [hemorm.value(user.id)])?
+        } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+        let out: Vec<i64> = []
+        for r in rows {
+            if !r.is_empty() {
+                if r[0] is .Int { value } { out.push(value) }
+            }
+        }
+        out
+    } else {
+        []
+    }
+    Context {
+        user_id: if user.id > 0 { .Some(user.id) } else { .None }
+        is_active: user.is_active
+        is_staff: user.is_active && user.is_staff
+        is_superuser: user.is_active && user.is_superuser
+        group_ids: gids
+        subject_key: if user.id > 0 { "user:${user.id}" } else { "" }
+    }
+}
+
+/// Why a flag resolved to `true` or `false`.
+@derive(Eq, Show)
+pub enum Reason {
+    Killed
+    ForceOn
+    ForceOff
+    Everyone
+    Staff
+    Superuser
+    Authenticated
+    User
+    Group
+    Percent
+    Default
+    Override
+    Unmatched
+}
+
+/// Result of evaluating a feature flag.
+@derive(Eq, Show)
+pub struct Decision {
+    pub enabled: bool
+    pub reason: Reason
+}
+
+/// Normalized rule record shared by both `Database` and the in-memory `Rules` test layer.
+@derive(Eq, Show)
+pub struct RuleData {
+    pub key: str
+    /// `"default"`, `"on"`, `"off"`, or `"targeted"`.
+    pub mode: str = "default"
+    pub killed: bool = false
+    pub everyone: bool = false
+    pub staff: bool = false
+    pub superusers: bool = false
+    pub authenticated: bool = false
+    pub percent: i32 = 0
+    pub salt: str = "tourniquet-v1"
+    pub user_ids: Vec<i64> = []
+    pub group_ids: Vec<i64> = []
+}
+
+/// Options for `DatabaseWith(opts)`.
+pub struct Options {
+    /// Seconds to cache flag rules in memory (`0` = fresh read on every evaluation so `kill` is instant).
+    pub cache_ttl_secs: u64 = 0
+}
+
+/// Non-generic feature-flag evaluation service.
+pub service Switches default Disabled {
+    fn is_configured() -> bool
+    fn evaluate_flag(spec: FlagSpec, ctx: Context) -> Decision fails { djugular.Error }
+    fn evaluate_exposed(specs: Vec<FlagSpec>, ctx: Context) -> Vec<str> fails { djugular.Error }
+}
+
+/// Deterministic, monotonic bucket in `0..10000` derived from SHA-256 of `(salt, flag_key, subject_key)`.
+/// Raising `percent` from 10 to 25 strictly expands the cohort and never drops existing subjects.
+pub fn bucket_10000(salt: str, flag_key: str, subject_key: str) -> u64 {
+    let raw = "$salt\u{0}$flag_key\u{0}$subject_key"
+    let digest = std.crypto.sha256(std.bytes.of_str(raw).view_of())
+    let b0: u64 = digest[0].to_u64()
+    let b1: u64 = digest[1].to_u64()
+    let b2: u64 = digest[2].to_u64()
+    let b3: u64 = digest[3].to_u64()
+    let n: u64 = (b0 << 24u64) | (b1 << 16u64) | (b2 << 8u64) | b3
+    n % 10000u64
+}
+
+/// Pure shared evaluator used identically by `Database`, `DatabaseWith`, and in-memory `Rules`.
+pub fn evaluate(spec: FlagSpec, rule_opt: Option<RuleData>, ctx: Context) -> Decision {
+    let .Some(rule) = rule_opt else {
+        return Decision { enabled: spec.default_on, reason: .Default }
+    }
+    // 1. Emergency tourniquet kill-switch ALWAYS wins.
+    if rule.killed {
+        return Decision { enabled: false, reason: .Killed }
+    }
+    // 2. Explicit mode dispatch.
+    if rule.mode == "default" {
+        return Decision { enabled: spec.default_on, reason: .Default }
+    }
+    if rule.mode == "on" {
+        return Decision { enabled: true, reason: .ForceOn }
+    }
+    if rule.mode == "off" {
+        return Decision { enabled: false, reason: .ForceOff }
+    }
+    // 3. Targeted evaluation (`mode == "targeted"`).
+    if rule.everyone {
+        return Decision { enabled: true, reason: .Everyone }
+    }
+    if ctx.is_active {
+        if rule.superusers && ctx.is_superuser {
+            return Decision { enabled: true, reason: .Superuser }
+        }
+        if rule.staff && ctx.is_staff {
+            return Decision { enabled: true, reason: .Staff }
+        }
+        if rule.authenticated && ctx.user_id.is_some() {
+            return Decision { enabled: true, reason: .Authenticated }
+        }
+        if ctx.user_id is .Some(uid) {
+            if rule.user_ids.contains(uid) {
+                return Decision { enabled: true, reason: .User }
+            }
+        }
+        for gid in ctx.group_ids {
+            if rule.group_ids.contains(gid) {
+                return Decision { enabled: true, reason: .Group }
+            }
+        }
+    }
+    if rule.percent >= 100 {
+        return Decision { enabled: true, reason: .Percent }
+    }
+    if rule.percent > 0 && !ctx.subject_key.is_empty() {
+        let salt = if rule.salt.is_empty() { "tourniquet-v1" } else { rule.salt.clone() }
+        let threshold: u64 = rule.percent.to_u64() * 100u64
+        if bucket_10000(salt, spec.key, ctx.subject_key) < threshold {
+            return Decision { enabled: true, reason: .Percent }
+        }
+    }
+    Decision { enabled: false, reason: .Unmatched }
+}
+
+/// Builder for deterministic in-memory rules in tests (`djugular.tourniquet.Rules(rules()...)`).
+pub struct RuleSet {
+    pub items: Vec<RuleData> = []
+    pub default_salt: str = "tourniquet-test"
+}
+
+/// Starts an empty `RuleSet` for `djugular.tourniquet.Rules(...)`.
+pub fn rules() -> RuleSet { RuleSet {} }
+
+priv fn upsert_rule(mut set: RuleSet, key: str) -> u64 {
+    for i in 0..set.items.len() {
+        if set.items[i].key == key { return i }
+    }
+    set.items.push(RuleData { key: key.clone(), salt: set.default_salt.clone() })
+    set.items.len() - 1
+}
+
+pub fn RuleSet.with_seed(move set: RuleSet, seed: str) -> RuleSet {
+    set.default_salt = seed.clone()
+    for i in 0..set.items.len() { set.items[i].salt = seed.clone() }
+    set
+}
+
+pub fn RuleSet.on<F: Flags>(move set: RuleSet, flag: F) -> RuleSet {
+    let idx = upsert_rule(mut set, Flags.spec_of(flag).key)
+    set.items[idx].mode = "on"
+    set
+}
+
+pub fn RuleSet.off<F: Flags>(move set: RuleSet, flag: F) -> RuleSet {
+    let idx = upsert_rule(mut set, Flags.spec_of(flag).key)
+    set.items[idx].mode = "off"
+    set
+}
+
+pub fn RuleSet.kill<F: Flags>(move set: RuleSet, flag: F) -> RuleSet {
+    let idx = upsert_rule(mut set, Flags.spec_of(flag).key)
+    set.items[idx].killed = true
+    set
+}
+
+pub fn RuleSet.unkill<F: Flags>(move set: RuleSet, flag: F) -> RuleSet {
+    let idx = upsert_rule(mut set, Flags.spec_of(flag).key)
+    set.items[idx].killed = false
+    set
+}
+
+pub fn RuleSet.default_mode<F: Flags>(move set: RuleSet, flag: F) -> RuleSet {
+    let idx = upsert_rule(mut set, Flags.spec_of(flag).key)
+    set.items[idx].mode = "default"
+    set
+}
+
+pub fn RuleSet.everyone<F: Flags>(move set: RuleSet, flag: F) -> RuleSet {
+    let idx = upsert_rule(mut set, Flags.spec_of(flag).key)
+    set.items[idx].mode = "targeted"
+    set.items[idx].everyone = true
+    set
+}
+
+pub fn RuleSet.staff<F: Flags>(move set: RuleSet, flag: F) -> RuleSet {
+    let idx = upsert_rule(mut set, Flags.spec_of(flag).key)
+    set.items[idx].mode = "targeted"
+    set.items[idx].staff = true
+    set
+}
+
+pub fn RuleSet.superusers<F: Flags>(move set: RuleSet, flag: F) -> RuleSet {
+    let idx = upsert_rule(mut set, Flags.spec_of(flag).key)
+    set.items[idx].mode = "targeted"
+    set.items[idx].superusers = true
+    set
+}
+
+pub fn RuleSet.authenticated<F: Flags>(move set: RuleSet, flag: F) -> RuleSet {
+    let idx = upsert_rule(mut set, Flags.spec_of(flag).key)
+    set.items[idx].mode = "targeted"
+    set.items[idx].authenticated = true
+    set
+}
+
+pub fn RuleSet.percent<F: Flags>(move set: RuleSet, flag: F, pct: i32) -> RuleSet {
+    let idx = upsert_rule(mut set, Flags.spec_of(flag).key)
+    set.items[idx].mode = "targeted"
+    let clamped = if pct < 0 { 0 } else if pct > 100 { 100 } else { pct }
+    set.items[idx].percent = clamped
+    set
+}
+
+pub fn RuleSet.allow_user<F: Flags>(move set: RuleSet, flag: F, user_id: i64) -> RuleSet {
+    let idx = upsert_rule(mut set, Flags.spec_of(flag).key)
+    set.items[idx].mode = "targeted"
+    if !set.items[idx].user_ids.contains(user_id) { set.items[idx].user_ids.push(user_id) }
+    set
+}
+
+pub fn RuleSet.allow_group<F: Flags>(move set: RuleSet, flag: F, group_id: i64) -> RuleSet {
+    let idx = upsert_rule(mut set, Flags.spec_of(flag).key)
+    set.items[idx].mode = "targeted"
+    if !set.items[idx].group_ids.contains(group_id) { set.items[idx].group_ids.push(group_id) }
+    set
+}
+
+pub fn RuleSet.with_salt<F: Flags>(move set: RuleSet, flag: F, salt: str) -> RuleSet {
+    let idx = upsert_rule(mut set, Flags.spec_of(flag).key)
+    set.items[idx].salt = salt.clone()
+    set
+}

@@ -85,6 +85,14 @@ Josh requested a clean shared object-storage service abstraction (rather than co
 - [x] Byte-safe RFC 7578 `multipart/form-data` parser wired into `djugular.Request` (`Settings.max_upload_bytes` / `max_upload_files`, runs before CSRF so multipart forms work with `csrfmiddlewaretoken`), strict magic-byte MIME sniffer (JPEG/PNG/WebP/GIF/AVIF/PDF/MP4 brand check/WebM DocType check; catches SVG/HTML spoofing), and `Request.file()`/`Request.files()`.
 - [x] `@derive(djugular.files.Policy)` compile-time validated upload policies, typed `djugular.files.Error`, validate-before-write (`check`/`check_opt`), transactional `Stage` (`defer s.cleanup()`, `s.save`, `s.commit`), one-step `receive`/`receive_opt`, two-step verified direct uploads (`begin_upload` → `finish_upload` with `head` + `get_range` sniffing and `pending/` promotion), named multi-store `Stores` (refusing `.Private` on public stores), `Dir`/`DirWith`/`S3`/`Memory`/`FromStore`/fail-closed `Disabled`, safe `/media/*` + HMAC-signed `/__files/signed/*` & `PUT /__files/upload/*`, `file_url(...)` template helper, `morgue` file upload inputs, and removal of the `djugular.files` stub.
 
+## Next: tourniquet (feature flags)
+
+Josh picked feature flags (`tourniquet`) next, after [a blind 2x2 A/B test](sources/2026-12-28-josh-tourniquet.md). Design and notes in [tourniquet](parts/tourniquet.md) and [docs/tourniquet.md](../docs/tourniquet.md).
+
+- [x] Blind 2x2 A/B test comparing Proposal A (Typed Enum-First) vs Proposal B (Per-Flag Structs + Multivariate + Explicit `Context`), synthesizing Proposal A's unit enum + Proposal B's unified `Context`/`Decision` + all unanimous safety/Blood 0.0.21 fixes into [docs/tourniquet.md](../docs/tourniquet.md).
+- [x] `@derive(djugular.tourniquet.Flags)` unit enum derive (`key`, `description`/doc fallback, `default_on`, `expose`, duplicate-key validation), `FlagRule` model + `bloodline` initial migration + `morgue` admin with bulk Kill/Unkill actions, and `djugular.tourniquet.app(specs)`.
+- [x] Fail-closed `Disabled` default on `djugular.Host`/`djugular.Web` (refused at startup via `djugular.tourniquet.check()` when `tourniquet.app(...)` is installed without `Database`/`DatabaseWith`), `mode` (`default`/`on`/`off`/`targeted`) separated from independent emergency `killed` cut-off, SHA-256 monotonic per-flag-salt percentage bucketing (immune to `secret_key` rotation), active-only `active_exposed<F>()`, `vitals` `ObserveSwitches` notes, deterministic in-memory `Rules(rules()...)` test layer, `blood run -- tourniquet` CLI (`status`, `sync`, `kill`, `unkill`, `on`, `off`, `default`, `percent`, `staff`), and removal of the `djugular.tourniquet` stub.
+
 ## The docs
 
 Josh wants the API right in the README and docs before any code ([source](sources/2026-12-23-josh-docs-first.md)).

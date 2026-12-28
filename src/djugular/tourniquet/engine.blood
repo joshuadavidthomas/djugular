@@ -1,0 +1,419 @@
+namespace djugular.tourniquet
+
+// Runtime layers (`Disabled`, `AllOn`, `AllOff`, `Rules`, `Database`, `DatabaseWith`),
+// public evaluation functions, startup checks, and `blood run -- tourniquet` CLI.
+
+// ── Layers ──────────────────────────────────────────────────────────────────
+
+/// Default layer on `djugular.Host`. Fails loudly if flags are evaluated without providing `Database` or `Rules`.
+pub layer Disabled: Switches {
+    fn is_configured() -> bool { false }
+    fn evaluate_flag(spec: FlagSpec, _ctx: Context) -> Decision fails { djugular.Error } {
+        fail djugular.Error.Broken { message: "djugular.tourniquet is not configured (tried to check `${spec.key}`). Provide `djugular.tourniquet.Database` in `main`, or `djugular.tourniquet.Rules(...)` in a test." }
+    }
+    fn evaluate_exposed(_specs: Vec<FlagSpec>, _ctx: Context) -> Vec<str> fails { djugular.Error } {
+        fail djugular.Error.Broken { message: "djugular.tourniquet is not configured. Provide `djugular.tourniquet.Database` in `main`, or `djugular.tourniquet.Rules(...)` in a test." }
+    }
+}
+
+/// Test layer: every flag evaluates to `true` (`.Override`).
+pub layer AllOn: Switches {
+    fn is_configured() -> bool { true }
+    fn evaluate_flag(_spec: FlagSpec, _ctx: Context) -> Decision fails { djugular.Error } {
+        Decision { enabled: true, reason: .Override }
+    }
+    fn evaluate_exposed(specs: Vec<FlagSpec>, _ctx: Context) -> Vec<str> fails { djugular.Error } {
+        let out: Vec<str> = []
+        for s in specs { if s.expose { out.push(s.key.clone()) } }
+        out
+    }
+}
+
+/// Test layer: every flag evaluates to `false` (`.Override`).
+pub layer AllOff: Switches {
+    fn is_configured() -> bool { true }
+    fn evaluate_flag(_spec: FlagSpec, _ctx: Context) -> Decision fails { djugular.Error } {
+        Decision { enabled: false, reason: .Override }
+    }
+    fn evaluate_exposed(_specs: Vec<FlagSpec>, _ctx: Context) -> Vec<str> fails { djugular.Error } { [] }
+}
+
+/// Deterministic in-memory test layer running the exact same targeting evaluator as `Database`.
+pub layer Rules(move set: RuleSet): Switches {
+    fn is_configured() -> bool { true }
+    fn evaluate_flag(spec: FlagSpec, ctx: Context) -> Decision fails { djugular.Error } {
+        evaluate(spec, find_rule(set.items, spec.key), ctx)
+    }
+    fn evaluate_exposed(specs: Vec<FlagSpec>, ctx: Context) -> Vec<str> fails { djugular.Error } {
+        let out: Vec<str> = []
+        for s in specs {
+            if !s.expose { continue }
+            if evaluate(s, find_rule(set.items, s.key), ctx).enabled { out.push(s.key.clone()) }
+        }
+        out
+    }
+}
+
+priv struct CacheState {
+    loaded_at_ns: i64 = 0
+    rules: Vec<RuleData> = []
+    loaded: bool = false
+}
+
+priv fn new_cache() -> std.sync.Shared<std.sync.Mutex<CacheState>> {
+    std.sync.Shared.new_mutex(CacheState {})
+}
+priv fn drop_cache(move c: std.sync.Shared<std.sync.Mutex<CacheState>>) {
+    std.sync.Shared.release_mutex(move c)
+}
+
+/// Production database-backed layer with instant reads (`cache_ttl_secs: 0`) so emergency `kill` is immediate.
+pub layer Database: Switches needs { hemorm.Db, std.sys.Clock } {
+    fn is_configured() -> bool { true }
+    fn evaluate_flag(spec: FlagSpec, ctx: Context) -> Decision fails { djugular.Error } {
+        let rule = load_one_db(spec.key)?
+        evaluate(spec, rule, ctx)
+    }
+    fn evaluate_exposed(specs: Vec<FlagSpec>, ctx: Context) -> Vec<str> fails { djugular.Error } {
+        let all = load_all_db()?
+        let out: Vec<str> = []
+        for s in specs {
+            if !s.expose { continue }
+            if evaluate(s, find_rule(all, s.key), ctx).enabled { out.push(s.key.clone()) }
+        }
+        out
+    }
+}
+
+/// Production database-backed layer with optional in-memory TTL caching (`Options { cache_ttl_secs: 5 }`).
+pub layer DatabaseWith(opts: Options): Switches needs { hemorm.Db, std.sys.Clock } {
+    let cache: std.sync.Shared<std.sync.Mutex<CacheState>> = new_cache()
+    defer drop_cache(move cache)
+    fn is_configured() -> bool { true }
+    fn evaluate_flag(spec: FlagSpec, ctx: Context) -> Decision fails { djugular.Error } {
+        let ttl_ns: i64 = opts.cache_ttl_secs.to_i64() * 1_000_000_000
+        if ttl_ns <= 0 {
+            return evaluate(spec, load_one_db(spec.key)?, ctx)
+        }
+        let all = cached_all_db(cache, ttl_ns)?
+        evaluate(spec, find_rule(all, spec.key), ctx)
+    }
+    fn evaluate_exposed(specs: Vec<FlagSpec>, ctx: Context) -> Vec<str> fails { djugular.Error } {
+        let ttl_ns: i64 = opts.cache_ttl_secs.to_i64() * 1_000_000_000
+        let all = if ttl_ns <= 0 { load_all_db()? } else { cached_all_db(cache, ttl_ns)? }
+        let out: Vec<str> = []
+        for s in specs {
+            if !s.expose { continue }
+            if evaluate(s, find_rule(all, s.key), ctx).enabled { out.push(s.key.clone()) }
+        }
+        out
+    }
+}
+
+priv fn find_rule(all: Vec<RuleData>, key: str) -> Option<RuleData> {
+    for r in all {
+        if r.key == key { return .Some(r.clone()) }
+    }
+    .None
+}
+
+priv fn cached_all_db(cache: std.sync.Shared<std.sync.Mutex<CacheState>>, ttl_ns: i64) -> Vec<RuleData> needs { hemorm.Db, std.sys.Clock } fails { djugular.Error } {
+    let now = std.sys.Clock.now().to_i64()
+    let hit: Option<Vec<RuleData>> = std.sync.Shared.with_mutex(cache) { st =>
+        if st.loaded && now - st.loaded_at_ns < ttl_ns { .Some(st.rules.clone()) } else { .None }
+    }
+    if hit is .Some(rules) { return rules }
+    let fresh = load_all_db()?
+    std.sync.Shared.with_mutex(cache) { mut st =>
+        st.loaded = true
+        st.loaded_at_ns = now
+        st.rules = fresh.clone()
+    }
+    fresh
+}
+
+priv fn load_one_db(key: str) -> Option<RuleData> needs { hemorm.Db } fails { djugular.Error } {
+    let found = try {
+        FlagRule.objects().filter { r => r.key.eq(key.clone()) }.first()?
+    } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+    let .Some(row) = found else { return .None }
+    .Some(hydrate_rule(row)?)
+}
+
+priv fn load_all_db() -> Vec<RuleData> needs { hemorm.Db } fails { djugular.Error } {
+    let rows = try { FlagRule.objects().all()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+    if rows.is_empty() { return [] }
+    // Batch-load M2M allowlists in 2 queries total regardless of how many flags exist.
+    let u_rows = try { hemorm.raw_rows("SELECT flagrule_id, user_id FROM tourniquet_flagrule_users", [])? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+    let g_rows = try { hemorm.raw_rows("SELECT flagrule_id, group_id FROM tourniquet_flagrule_groups", [])? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+    let out: Vec<RuleData> = []
+    for row in rows {
+        let uids: Vec<i64> = []
+        for ur in u_rows {
+            if ur.len() >= 2 {
+                if ur[0] is .Int { value: fid } {
+                    if ur[1] is .Int { value: uid } {
+                        if fid == row.id { uids.push(uid) }
+                    }
+                }
+            }
+        }
+        let gids: Vec<i64> = []
+        for gr in g_rows {
+            if gr.len() >= 2 {
+                if gr[0] is .Int { value: fid } {
+                    if gr[1] is .Int { value: gid } {
+                        if fid == row.id { gids.push(gid) }
+                    }
+                }
+            }
+        }
+        out.push(rule_from_row(row, uids, gids))
+    }
+    out
+}
+
+priv fn hydrate_rule(row: FlagRule) -> RuleData needs { hemorm.Db } fails { djugular.Error } {
+    let uids: Vec<i64> = []
+    let gids: Vec<i64> = []
+    // Only query M2M tables when targeted mode can actually consult them.
+    if !row.killed && row.mode == "targeted" && !row.everyone {
+        let u_rows = try { hemorm.raw_rows("SELECT user_id FROM tourniquet_flagrule_users WHERE flagrule_id = ?", [hemorm.value(row.id)])? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+        for r in u_rows { if !r.is_empty() { if r[0] is .Int { value } { uids.push(value) } } }
+        let g_rows = try { hemorm.raw_rows("SELECT group_id FROM tourniquet_flagrule_groups WHERE flagrule_id = ?", [hemorm.value(row.id)])? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+        for r in g_rows { if !r.is_empty() { if r[0] is .Int { value } { gids.push(value) } } }
+    }
+    rule_from_row(row, uids, gids)
+}
+
+priv fn rule_from_row(row: FlagRule, user_ids: Vec<i64>, group_ids: Vec<i64>) -> RuleData {
+    RuleData {
+        key: row.key.clone()
+        mode: row.mode.clone()
+        killed: row.killed
+        everyone: row.everyone
+        staff: row.staff
+        superusers: row.superusers
+        authenticated: row.authenticated
+        percent: row.percent
+        salt: row.salt.clone()
+        user_ids: user_ids.clone()
+        group_ids: group_ids.clone()
+    }
+}
+
+// ── Public evaluation API ───────────────────────────────────────────────────
+
+/// Captures the current HTTP visitor's evaluation context (logged-in user + groups, or anonymous key).
+/// Never mutates cookies on GET requests.
+pub fn from_request() -> Context needs { djugular.Web } fails { djugular.Error } {
+    let maybe_user = try { djugular.auth.user()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+    if maybe_user is .Some(u) {
+        return Context.user(u)?
+    }
+    // Anonymous stickiness: prefer existing session cookie, then CSRF cookie, then peer IP.
+    let sid = djugular.Request.cookie("sessionid") ?? ""
+    if !sid.is_empty() { return Context.anonymous(sid) }
+    let csrf = djugular.Request.cookie("csrftoken") ?? ""
+    if !csrf.is_empty() { return Context.anonymous(csrf) }
+    let peer = djugular.Request.header("X-Forwarded-For") ?? (djugular.Request.header("X-Real-IP") ?? "")
+    Context.anonymous(peer)
+}
+
+/// Evaluates `flag` for the current HTTP visitor.
+pub fn is_on<F: Flags>(flag: F) -> bool needs { Switches, djugular.Web } fails { djugular.Error } {
+    let ctx = from_request()?
+    Switches.evaluate_flag(Flags.spec_of(flag), ctx)?.enabled
+}
+
+/// Requires `flag` to be on for the current HTTP visitor, failing with `djugular.Error.NotFound` (404) otherwise.
+pub fn require<F: Flags>(flag: F) needs { Switches, djugular.Web } fails { djugular.Error } {
+    if !is_on(flag)? { fail djugular.Error.NotFound }
+}
+
+/// Evaluates `flag` for an explicit `Context` (works in views, `drip` jobs, and CLI with no HTTP request).
+pub fn is_on_for<F: Flags>(flag: F, ctx: Context) -> bool needs { Switches } fails { djugular.Error } {
+    Switches.evaluate_flag(Flags.spec_of(flag), ctx)?.enabled
+}
+
+/// Evaluates `flag` for an explicit `Context` and returns both the boolean result and the `Reason`.
+pub fn decide<F: Flags>(flag: F, ctx: Context) -> Decision needs { Switches } fails { djugular.Error } {
+    Switches.evaluate_flag(Flags.spec_of(flag), ctx)?
+}
+
+/// Returns ONLY the keys of `expose: true` variants on `F` that are currently active for this visitor.
+/// Never leaks internal or off/unreleased flag names.
+pub fn active_exposed<F: Flags>() -> Vec<str> needs { Switches, djugular.Web } fails { djugular.Error } {
+    let ctx = from_request()?
+    Switches.evaluate_exposed(Flags.specs<F>(), ctx)?
+}
+
+/// Returns ONLY the keys of `expose: true` variants on `F` that are active for `ctx`.
+pub fn active_exposed_for<F: Flags>(ctx: Context) -> Vec<str> needs { Switches } fails { djugular.Error } {
+    Switches.evaluate_exposed(Flags.specs<F>(), ctx)?
+}
+
+// ── Startup check ───────────────────────────────────────────────────────────
+
+/// Validates registered flags at startup: rejects duplicate keys across apps and refuses to start
+/// when `djugular.tourniquet.app(...)` is installed without a configured `Switches` layer.
+pub fn check() needs { djugular.Configuration, Switches } fails { djugular.Error } {
+    let specs = djugular.Configuration.flags()
+    let seen: Vec<str> = []
+    for s in specs {
+        if seen.contains(s.key) {
+            fail djugular.Error.Broken { message: "duplicate tourniquet flag key `${s.key}` registered in `settings.apps`" }
+        }
+        seen.push(s.key.clone())
+    }
+    if djugular.Configuration.has_app("tourniquet") && !Switches.is_configured() {
+        fail djugular.Error.Broken { message: "`djugular.tourniquet.app(...)` is in `settings.apps`, but `main` does not provide `djugular.tourniquet.Database` (or `DatabaseWith(...)`)." }
+    }
+}
+
+// ── CLI (`blood run -- tourniquet ...`) ─────────────────────────────────────
+
+priv const USAGE: str = "Usage:\n  tourniquet status\n  tourniquet sync\n  tourniquet <flag> status | kill | unkill | on | off | default | percent <0-100> | staff <on|off>"
+
+priv fn find_spec(specs: Vec<FlagSpec>, key: str) -> Option<FlagSpec> {
+    for s in specs { if s.key == key { return .Some(s.clone()) } }
+    .None
+}
+
+priv fn ensure_row(key: str) -> FlagRule needs { hemorm.Db } fails { djugular.Error } {
+    let existing = try { FlagRule.objects().filter { r => r.key.eq(key.clone()) }.first()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+    if existing is .Some(row) { return row }
+    try { FlagRule.create(FlagRule { key: key.clone(), mode: "default" })? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+}
+
+priv fn format_status_line(spec: Option<FlagSpec>, row: Option<FlagRule>) -> str {
+    let key = match (spec, row) {
+        (.Some(s), _) => s.key.clone()
+        (.None, .Some(r)) => "${r.key} (orphaned)"
+        (.None, .None) => ""
+    }
+    let def = match spec { .Some(s) => if s.default_on { "on" } else { "off" }, .None => "-" }
+    match row {
+        .None => "$key  mode=default (no row; default=$def)"
+        .Some(r) => {
+            let kill_tag = if r.killed { " [KILLED]" } else { "" }
+            let extra = if r.mode == "targeted" {
+                " everyone=${r.everyone} staff=${r.staff} superusers=${r.superusers} auth=${r.authenticated} percent=${r.percent}%"
+            } else { "" }
+            "$key  mode=${r.mode}$kill_tag$extra (default=$def)"
+        }
+    }
+}
+
+/// Runs `blood run -- tourniquet ...`.
+pub fn command(words: Vec<str>) needs { hemorm.Db, djugular.Configuration, std.sys.Stdio } fails { djugular.Error } {
+    let specs = djugular.Configuration.flags()
+    if words.is_empty() || words[0] == "help" || words[0] == "--help" {
+        std.sys.Stdio.eprintln(USAGE)
+        return
+    }
+    if words[0] == "status" {
+        let rows = try { FlagRule.objects().all()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+        let shown: Vec<str> = []
+        for s in specs {
+            let found: Option<FlagRule> = .None
+            for r in rows { if r.key == s.key { found = .Some(r.clone()) } }
+            std.sys.Stdio.eprintln(format_status_line(.Some(s.clone()), found))
+            shown.push(s.key.clone())
+        }
+        for r in rows {
+            if !shown.contains(r.key) {
+                std.sys.Stdio.eprintln(format_status_line(.None, .Some(r.clone())))
+            }
+        }
+        if specs.is_empty() && rows.is_empty() {
+            std.sys.Stdio.eprintln("No flags registered.")
+        }
+        return
+    }
+    if words[0] == "sync" {
+        let created: u64 = 0
+        for s in specs {
+            let existing = try { FlagRule.objects().filter { r => r.key.eq(s.key.clone()) }.first()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+            if existing is .None {
+                let _ = try { FlagRule.create(FlagRule { key: s.key.clone(), mode: "default" })? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+                created += 1
+            }
+        }
+        std.sys.Stdio.eprintln("Synced ${specs.len()} flag(s) ($created created with mode=default).")
+        return
+    }
+
+    let key = words[0].clone()
+    let spec = find_spec(specs, key)
+    if spec is .None {
+        fail djugular.Error.Broken { message: "unknown flag `$key`. Run `tourniquet status` to see registered flags." }
+    }
+    if words.len() < 2 {
+        fail djugular.Error.Broken { message: "missing action for `$key`.\n$USAGE" }
+    }
+    let action = words[1].clone()
+    if action == "status" {
+        let existing = try { FlagRule.objects().filter { r => r.key.eq(key.clone()) }.first()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+        std.sys.Stdio.eprintln(format_status_line(spec, existing))
+        return
+    }
+
+    let row = ensure_row(key)?
+    match action {
+        "kill" => {
+            row.killed = true
+            try { row.save()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+            std.sys.Stdio.eprintln("$key: KILLED (overrides all rules and defaults).")
+        }
+        "unkill" => {
+            row.killed = false
+            try { row.save()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+            std.sys.Stdio.eprintln("$key: kill-switch lifted (mode=${row.mode}).")
+        }
+        "on" => {
+            if row.killed {
+                fail djugular.Error.Broken { message: "`$key` is KILLED. Run `tourniquet $key unkill` before turning it on." }
+            }
+            row.mode = "on"
+            try { row.save()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+            std.sys.Stdio.eprintln("$key: mode=on.")
+        }
+        "off" => {
+            row.mode = "off"
+            try { row.save()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+            std.sys.Stdio.eprintln("$key: mode=off.")
+        }
+        "default" => {
+            row.mode = "default"
+            try { row.save()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+            std.sys.Stdio.eprintln("$key: mode=default.")
+        }
+        "percent" => {
+            if row.killed {
+                fail djugular.Error.Broken { message: "`$key` is KILLED. Run `tourniquet $key unkill` before setting percent." }
+            }
+            if words.len() < 3 { fail djugular.Error.Broken { message: "`percent` needs a number from 0 to 100." } }
+            let parsed: Option<i64> = try std.num.parse_i64(words[2])
+            let .Some(n) = parsed else { fail djugular.Error.Broken { message: "`${words[2]}` is not a whole number from 0 to 100." } }
+            if n < 0 || n > 100 { fail djugular.Error.Broken { message: "percent must be between 0 and 100 (got $n)." } }
+            row.mode = "targeted"
+            row.percent = n.to_i32()
+            try { row.save()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+            std.sys.Stdio.eprintln("$key: mode=targeted, percent=$n%.")
+        }
+        "staff" => {
+            if row.killed {
+                fail djugular.Error.Broken { message: "`$key` is KILLED. Run `tourniquet $key unkill` before changing targeting." }
+            }
+            let enable = if words.len() < 3 || words[2] == "on" || words[2] == "true" { true }
+                else if words[2] == "off" || words[2] == "false" { false }
+                else { fail djugular.Error.Broken { message: "`staff` expects `on` or `off` (got `${words[2]}`)." } }
+            row.mode = "targeted"
+            row.staff = enable
+            try { row.save()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+            std.sys.Stdio.eprintln("$key: mode=targeted, staff=$enable.")
+        }
+        _ => fail djugular.Error.Broken { message: "unknown action `$action` for `$key`.\n$USAGE" }
+    }
+}

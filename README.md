@@ -139,11 +139,11 @@ Then open <http://127.0.0.1:8000/camp/>, and log in to file an incident. Don't u
 - **[Caching](docs/cache.md)**: typed `@derive(djugular.cache.Key)`, atomic `Counters`, `Memory`, `Database`, `RespStore` (Valkey/Redis/Dragonfly), `Memcached`, `CloudflareKv`, `{% cache %}` and HTTP `page()`.
 - **[Uploaded files and storage](docs/files.md)**: shared `djugular.storage` (`Local`, `S3`/R2, `Memory`), byte-safe multipart uploads, `@derive(djugular.files.Policy)`, staged cleanup and two-step direct uploads.
 - **[capillary](docs/capillary.md)**, email and error reporting (`djugular.Coroner`): transactional SMTP/console/memory delivery with background outbox.
+- **[tourniquet](docs/tourniquet.md)**, feature flags: `@derive(djugular.tourniquet.Flags)` unit enums, emergency kill-switch, user/group/staff/percentage rollouts, `morgue` admin, `vitals` notes, CLI, and deterministic `Rules(...)` test layer.
 
 ### Planned
 
 - **[specimens](docs/specimens.md)**, sample rows for your tests.
-- **[tourniquet](docs/tourniquet.md)**, feature flags: enum-checked switches and rollouts.
 - **[Social login and two-factor auth](docs/auth.md#log-in-with-another-site)** (OAuth2/OIDC providers and second step).
 - **[ribosome](docs/ribosome.md)**, translation (`gettext`, `ngettext` and `{% trans %}`).
 - **[Feeds and sitemaps](docs/feeds.md)** (RSS, Atom and XML sitemaps).

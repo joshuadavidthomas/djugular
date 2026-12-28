@@ -131,10 +131,10 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 | `check`, `check --deploy` | Looks for mistakes, and for settings that aren't safe in public |
 | `collectstatic` | Export hashed and compressed static files to `static_root` for nginx, Caddy or a bucket. See [static files](#static-files) |
 | `build` | Regenerate TypeScript types, run `vite build` (and `--ssr` if enabled), and export static files |
-| `backups`, `restore` | See [backups](bloodbank.md) |
+| `backups`, `transfusion` | See [backups](bloodbank.md) (`restore` works as an alias for `transfusion`) |
 | `dumpdata`, `loaddata`, `flush` | Save rows as JSON, load them, or delete them all |
 | `runworker` | Runs [background tasks](drip.md), and queues the ones on a schedule |
-| `flag` | Turns [a feature flag](tourniquet.md) on or off |
+| `tourniquet` | Controls [feature flags](tourniquet.md) (`status`, `sync`, `kill`, `unkill`, `on`, `off`, `percent`, `staff`) |
 | `clearsessions` | Removes old sessions |
 | `typescript` | Writes `frontend/djugular.ts` with [API clients](api.md#typescript-client), [Inertia page types](inertia.md#typescript), and typed route helpers (`--check` fails if stale) |
 | `makemessages`, `compilemessages` | See [translation](ribosome.md) |

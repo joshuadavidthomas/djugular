@@ -1,65 +1,160 @@
 # Feature flags
 
-> [!WARNING]
-> tourniquet isn't built yet. This page describes the plan.
+tourniquet is feature flags: cut off a broken feature immediately in an emergency, or roll one out gradually by user, group, staff, or deterministic percentage without a deploy.
 
-tourniquet is feature flags: cut off a feature in an emergency or roll it out gradually while your site is running. Open the lake to a few counselors, see how many come back, and close it again without a deploy.
+## Define your flags
 
-## Add a flag
-
-Flags are an enum:
+Flags are a unit enum deriving `djugular.tourniquet.Flags`. Deleting a variant breaks every callsite at compile time, so you can't leave a dead flag behind:
 
 ```blood
-@derive(Eq, Show, hemorm.Choices)
-pub enum Flag { NightSwimming, BuddySystem }
+@derive(Eq, Show, djugular.tourniquet.Flags)
+pub enum Flag {
+    @djugular.tourniquet.Flags(description: "Open the lake after dark", expose: true)
+    NightSwimming
+    @djugular.tourniquet.Flags(description: "New bunk matching algorithm", default_on: true)
+    NewBunkMatcher
+    @djugular.tourniquet.Flags(description: "Two-way radio alerts, rolled out by cabin")
+    CabinRadio
+}
+```
 
-pub fn night_swim() -> http.Response needs { djugular.Web, djugular.tourniquet.Switches } fails { djugular.Error, hemorm.Error } {
-    if !djugular.tourniquet.is_on(Flag.NightSwimming)? { fail djugular.Error.NotFound }
+| Attribute | Default | Meaning |
+|---|---|---|
+| `key` | snake_case variant name | Stable database key (e.g. `"night_swimming"`). Set explicitly before renaming a variant |
+| `description` | Variant doc comment | Shown in `morgue` and `tourniquet status` |
+| `default_on` | `false` | Value when no DB row exists or the row's mode is `"default"` |
+| `expose` | `false` | Opt-in allowlist for `active_exposed<Flag>()`. Internal flags are never exposed to templates or Inertia |
+
+## Set it up
+
+1. Register your flag specs in `apps` via `djugular.tourniquet.app(Flag.specs())` (concatenate specs if multiple apps define their own flag enums; duplicate keys are rejected at startup).
+2. Run `makemigrations` / `migrate` (tourniquet ships its own initial migration for `tourniquet_flagrule` and a `morgue` admin panel).
+3. Provide `djugular.tourniquet.Database` (or `djugular.tourniquet.DatabaseWith(.{ cache_ttl_secs: 5 })`) in `main`:
+
+```blood
+pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
+    provide {
+        djugular.Config(settings())
+        djugular.Workers
+        sql.sqlite.Open("camp.db", readers: 4)
+        hemorm.Sql
+        templatelet.Dir("templates")
+        djugular.tourniquet.Database
+        visitors.Server
+    } {
+        djugular.manage()?
+    }
+}
+```
+
+If `djugular.tourniquet.app(...)` is in `settings.apps` and `main` forgets `Database` / `DatabaseWith(...)`, `djugular.manage()` refuses to start instead of silently turning flags off.
+
+## Check flags in views, jobs, and entities
+
+### In a view
+
+`is_on` and `require` read the current visitor from `djugular.Web` (logged-in user, or anonymous sticky key):
+
+```blood
+pub fn night_swim() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    djugular.tourniquet.require(Flag.NightSwimming)?
     http.Response.text(200, "Stay where the lifeguard can see you.")
 }
 ```
 
-Add `djugular.tourniquet.app<Flag>()` to `apps`, and provide `djugular.tourniquet.Database` in `main`. Every flag starts off.
+`require` fails with `djugular.Error.NotFound` (404) when the flag is off.
 
-When you're done with one, delete it from the enum. Each place that still asks about it stops compiling, so you can't leave one behind.
+### For an entity (cabins, teams, workspaces)
 
-## Turn it on
-
-The admin lists your flags, and each can be on for:
-
-| | |
-|---|---|
-| Nobody | How it starts |
-| Everybody | |
-| Staff | People with `is_staff` |
-| Some people | The users and groups you pick |
-| A share of visitors | Say 10%. A visitor who has it keeps it, and going to 20% adds people without swapping anybody |
-
-`blood run -- flag NightSwimming off` does the same without the admin, for when something is wrong and you're in a hurry. The next request sees the change.
-
-> [!IMPORTANT]
-> A flag isn't a permission. To keep people away from something for good, use [permissions](auth.md#permissions).
-
-## In a template
-
-A template can't ask, because templates never run queries. Ask in the view, and put the answer in the page's struct.
-
-## In a test
-
-Provide the flags that are on, and the rest are off:
+Use `djugular.tourniquet.Context.entity(kind, id)` to bucket rollouts deterministically by any domain object instead of the visitor:
 
 ```blood
-test "the lake can be opened" {
-    provide {
-        djugular.Host
-        djugular.Config(settings())
-        hemorm.Memory
-        templatelet.Dir("templates")
-        djugular.Request.Of(djugular.testing.get("/lake/"))
-        djugular.tourniquet.On(["NightSwimming"])
-    } {
-        assert djugular.tourniquet.is_on(Flag.NightSwimming)?
-        assert !djugular.tourniquet.is_on(Flag.BuddySystem)?
+fn radio_enabled(cabin_id: i64) -> bool needs { djugular.tourniquet.Switches } fails { djugular.Error } {
+    let ctx = djugular.tourniquet.Context.entity("cabin", cabin_id)
+    djugular.tourniquet.is_on_for(Flag.CabinRadio, ctx)?
+}
+```
+
+### In a background job or command (no HTTP request)
+
+`Context.user(user)?` loads the user's groups and evaluates with the exact same `user:<id>` subject key as HTTP views, with no `djugular.Request` needed. Inactive users (`is_active == false`) never receive `authenticated`, `staff`, or `superusers` grants:
+
+```blood
+fn headcount_uses_new_matcher(user: djugular.auth.User) -> bool needs { hemorm.Db, djugular.tourniquet.Switches } fails { djugular.Error } {
+    let ctx = djugular.tourniquet.Context.user(user)?
+    djugular.tourniquet.is_on_for(Flag.NewBunkMatcher, ctx)?
+}
+```
+
+Use `djugular.tourniquet.decide(Flag.NightSwimming, ctx)?` when you also want the `Reason` (`.Killed`, `.ForceOn`, `.Everyone`, `.Staff`, `.Superuser`, `.Authenticated`, `.User`, `.Group`, `.Percent`, `.Default`, `.Override`). When `djugular.vitals` is recording, every evaluation logs a note with the flag key and reason.
+
+## Evaluation order and the kill-switch
+
+Each `FlagRule` row stores an explicit `mode` (`"default"`, `"on"`, `"off"`, `"targeted"`) and an independent emergency `killed: bool`:
+
+1. **`killed == true`** → **always `false`**, overriding `mode`, `everyone`, `staff`, `superusers`, `authenticated`, `users`, `groups`, `percent`, and `default_on`. Only `unkill` clears a kill.
+2. **No DB row, or `mode == "default"`** → returns the variant's compile-time `default_on` (`sync` creates `"default"` rows so it never flips behavior).
+3. **`mode == "on"`** → `true`. **`mode == "off"`** → `false`.
+4. **`mode == "targeted"`** → `true` if `everyone`, or active `staff`/`superusers`/`authenticated`, or user/group allowlist matches, or deterministic SHA-256 hash of `(salt, flag_key, subject_key)` in `0..10000` is `< percent * 100`. Otherwise `false`.
+
+Because percentage rollouts hash against each flag's own `salt` (not `Settings.secret_key`), rotating `secret_key` never reshuffles rollouts, and raising `percent` from 10 to 25 never drops existing buckets. With `Database` (default `cache_ttl_secs: 0`), `kill` takes effect immediately; with `DatabaseWith(.{ cache_ttl_secs: N })`, propagation is bounded by `N` seconds.
+
+> [!IMPORTANT]
+> A feature flag is not a permission. To keep people away from something for good, use [permissions](auth.md#permissions).
+
+## Templates and Inertia
+
+Templates never run queries. Call `active_exposed<Flag>()?` in the view and pass the resulting `Vec<str>` into your template context or Inertia page props. It returns **only** the keys of variants marked `expose: true` that evaluated to `true`, so off/unreleased flag names and internal flags never leave the server:
+
+```blood
+@derive(templatelet.Context)
+struct LakeMenu { active_flags: Vec<str> }
+
+pub fn lake_menu() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let active_flags = djugular.tourniquet.active_exposed<Flag>()?
+    djugular.render("camp/menu.html", LakeMenu { active_flags })?
+}
+```
+
+## Control flags from the admin or CLI
+
+`morgue` lists every `FlagRule` with bulk **Kill selected flags** and **Unkill selected flags** actions. From the terminal:
+
+```sh
+blood run -- tourniquet status                        # show all registered (and orphaned) flags
+blood run -- tourniquet sync                          # create mode="default" rows for new flags
+blood run -- tourniquet night_swimming kill           # emergency cut-off (overrides everything)
+blood run -- tourniquet night_swimming unkill         # lift the kill-switch
+blood run -- tourniquet night_swimming on             # mode="on" (refuses if killed)
+blood run -- tourniquet night_swimming off            # mode="off"
+blood run -- tourniquet night_swimming default        # mode="default" (compile-time default_on)
+blood run -- tourniquet cabin_radio percent 25        # mode="targeted", 25% rollout
+blood run -- tourniquet night_swimming staff on       # mode="targeted", staff=true
+```
+
+Unknown flag keys exit nonzero so a typo during an incident never silently succeeds.
+
+## In tests
+
+Use `djugular.tourniquet.Rules(...)` to run the exact same production evaluator in memory with zero database setup—including kill precedence, staff targeting, and monotonic percentage rollouts—or `AllOn` / `AllOff`:
+
+```blood
+test "the lake can be opened and killed" {
+    let r = djugular.tourniquet.rules()
+        .on(Flag.NightSwimming)
+        .kill(Flag.NewBunkMatcher)
+        .percent(Flag.CabinRadio, 25)
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(settings())
+            hemorm.Memory
+            templatelet.Dir("templates")
+            djugular.Request.Of(djugular.testing.get("/lake/"))
+            djugular.tourniquet.Rules(r)
+        } {
+            assert djugular.tourniquet.is_on(Flag.NightSwimming)?
+            assert !djugular.tourniquet.is_on(Flag.NewBunkMatcher)?
+        }
     }
 }
 ```
