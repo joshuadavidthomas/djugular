@@ -3,8 +3,8 @@
 `djugular.deploy` pairs a [`django-simple-deploy`](https://django-simple-deploy.readthedocs.io/)-style plugin engine with production runtime primitives so you can go from a local Camp Redwater checkout to a live server without hand-writing boilerplate or locking into one host.
 
 - **Pre-boot CLI:** `djugular.deploy.manage(manifest)` runs before `read_env()` and before opening a database, so `deploy list`, `deploy doctor`, `deploy init`, and `deploy diff` work on a laptop with no production database or secrets loaded.
-- **Stacked `Platforms` plugins:** built-in adapters (`vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`) and custom third-party plugins are Blood layers on `djugular.deploy.Platforms`. Each plugin declares pure read-only probes and returns a declarative `DeployPlan`; one core engine handles git checks, 3-way SHA-256 managed-file reconciliation, stdin-only secret delivery, log redaction, and health verification.
-- **Shared runtime primitives:** exact-match `/healthz` and `/readyz` endpoints with composable `djugular.health.Readiness` layers, pre-open fail-closed `djugular.bloodbank.restore_if_missing`, and supervised single-binary `runserver --with-worker`.
+- **Stacked `Platforms` plugins:** built-in adapters (`vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`) and custom third-party plugins are Blood layers on `djugular.deploy.Platforms`. Each plugin declares pure read-only probes and returns a declarative `DeployPlan`; one core engine handles git checks, 3-way SHA-256 managed-file reconciliation, stdin-only secret delivery, log redaction, and health verification.
+- **Shared runtime primitives:** exact-match `/healthz` and `/readyz` endpoints with composable `djugular.health.Readiness` layers, pre-open fail-closed `djugular.bloodbank.restore_if_missing`, supervised single-binary `runserver --with-worker`, build-time `deploy embed` asset bundling, and `djugular.lambda.serve()` for AWS Lambda custom runtimes.
 
 ## Describe your deployment (`Manifest`)
 
@@ -74,6 +74,7 @@ blood run -- deploy env push fly --env-file .env.prod
 blood run -- deploy up fly --dry-run
 blood run -- deploy up fly
 blood run -- deploy verify fly
+blood run -- deploy embed --templates src/camp/templates --out src/camp/embedded_assets.blood
 ```
 
 - **`deploy list`**: lists every registered platform (built-ins plus custom layers) with its tier and summary.
@@ -83,6 +84,7 @@ blood run -- deploy verify fly
 - **`deploy env push <target> [--env-file .env.prod]`**: pushes secret values listed in `required_secrets` straight to the target's secret store over **stdin** (never in CLI arguments and never logged).
 - **`deploy up <target>`**: runs `init`, executes the plan's build/migrate/deploy steps in order, logs sanitized output to `.djugular/deploy.log`, and verifies the live `/readyz` endpoint.
 - **`deploy verify <target> [--url https://...]`**: checks the deployed readiness endpoint.
+- **`deploy embed [--templates dir] [--static dir] [--locale dir] [--out path] [--namespace ns]`**: generates a Blood source module containing `templatelet.Memory(...)` templates, raw static bytes, and `.po` translation catalogs so serverless and container images can run with zero runtime disk reads.
 
 ### Safe file ownership (3-way SHA-256 reconciliation)
 
@@ -104,8 +106,10 @@ Paths are checked against traversal (`..`, absolute paths, or backslashes are re
 | `fly` | `Container` | `Dockerfile`, `.dockerignore`, `fly.toml` (`release_command` migrations, persistent SQLite volume, `/readyz` HTTP check, `fly secrets import` stdin secret push) |
 | `kamal` | `Container` | `Dockerfile`, `.dockerignore`, `config/deploy.yml` (proxy `/readyz` healthcheck, persistent volume), `.kamal/secrets` template |
 | `cloudflare-containers` | `Container` | `Dockerfile`, `.dockerignore`, `wrangler.jsonc`, `worker/index.ts` Container router (full native Linux binary on Cloudflare's edge with zero Wasm constraints) |
+| `lambda` | `Serverless` | `deploy/Dockerfile.lambda` (compiles `bootstrap` for `provided.al2023`), `template.yaml` (AWS SAM Function URL / HTTP API v2), `aws ssm put-parameter` stdin secret push |
+| `cloud-run` | `Serverless` | `Dockerfile`, `.dockerignore`, `service.yaml` (Knative/Cloud Run service with `/healthz` startup probe and `/readyz` readiness probe), `gcloud secrets versions add --data-file=-` stdin secret push |
 
-Targets reject incompatible topologies up front during `doctor`/`init` (for example, `vps` requires `--domain`, and `cloudflare-containers` warns when SQLite is configured without `bloodbank` backups).
+Targets reject incompatible topologies up front during `doctor`/`init` (for example, `vps` requires `--domain`, `lambda` refuses native `.Sqlite` and in-process `with_worker: true`, and `cloudflare-containers` / `cloud-run` warn when SQLite is configured without `bloodbank` backups).
 
 ## Health checks (`/healthz` and `/readyz`)
 
@@ -178,6 +182,50 @@ For standalone CLI restores in entrypoint scripts, `transfusion` also accepts `-
 
 ```sh
 blood run -- transfusion /data/camp.db --if-missing
+```
+
+## AWS Lambda (`djugular.lambda`)
+
+For Tier 3 native serverless, compile a Lambda entrypoint binary named `bootstrap` and call `djugular.lambda.serve()` instead of `runserver`:
+
+```blood
+pub fn lambda_main() needs { djugular.Host, djugular.Workers, djugular.Website } fails { djugular.Error } {
+    djugular.lambda.serve()?
+}
+```
+
+`djugular.lambda.serve()` reads `AWS_LAMBDA_RUNTIME_API`, polls `/2018-06-01/runtime/invocation/next`, translates each API Gateway HTTP API v2 / Lambda Function URL JSON event into a full `djugular.Website` request, and posts the JSON response to `/invocation/{id}/response` (or `/invocation/{id}/error` on failure):
+
+- **Paths & queries:** preserves `rawPath` and `rawQueryString` (including repeated query parameters), and strips API Gateway stage prefixes when `requestContext.stage` is non-`$default`.
+- **Headers & cookies:** joins the incoming `cookies` array into `Cookie`, normalizes `X-Forwarded-Proto` / `Host`, and splits outgoing `Set-Cookie` headers back into the Lambda `cookies: [...]` array so multiple cookies survive API Gateway.
+- **Binary bodies:** decodes `isBase64Encoded: true` request bodies and base64-encodes binary responses (`image/*`, `application/octet-stream`, `font/*`, `application/pdf`, `application/zip`, gzip/br, etc.) automatically.
+- **Offline testing:** call `djugular.lambda.handle_event(event_json)` directly inside `provide { ... }` in any unit test with zero AWS credentials or network calls.
+- **Serverless rules:** `lambda` refuses native SQLite and in-process `drip` workers (use PostgreSQL / Turso / NeonHttp and run migrations as a separate release step, never on cold start).
+
+## Build-time asset embedding (`deploy embed`)
+
+Generate a self-contained Blood module from your templates, collected static files, and compiled translations so Lambda bundles or minimal scratch containers need no runtime filesystem:
+
+```sh
+blood run -- deploy embed \
+  --templates src/camp/templates \
+  --static src/camp/staticfiles \
+  --locale locale \
+  --namespace camp.assets \
+  --out src/camp/embedded_assets.blood
+```
+
+In tests or build scripts, `djugular.deploy.render_embedded_module(ns, templates, static_files, catalogs)` produces the exact same deterministic Blood source in memory:
+
+```blood
+fn build_embedded_source() -> str {
+    djugular.deploy.render_embedded_module(
+        "camp.assets",
+        [("home.html", "<h1>Camp Redwater</h1>")],
+        [("app.css", "text/css", std.bytes.of_str("body{}"))],
+        [("es", "msgid \"Hi\"\nmsgstr \"Hola\"\n")],
+    )
+}
 ```
 
 ## Writing a custom platform plugin

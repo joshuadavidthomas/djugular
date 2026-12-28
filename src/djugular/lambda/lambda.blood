@@ -1,0 +1,380 @@
+namespace djugular.lambda
+
+// AWS Lambda custom runtime (`provided.al2023`) and API Gateway HTTP API v2 / Lambda Function URL event bridge.
+// Supports binary base64 bodies, multi-value Set-Cookie arrays, incoming cookies arrays, stage prefix stripping,
+// warm-invocation compiled router reuse, and offline unit testing via `handle_event`.
+
+priv const MAX_EVENT_BYTES: u64 = 10_485_760
+
+priv struct ParsedEvent {
+    method: http.Method
+    target: str
+    headers: Vec<(str, str)>
+    body: Vec<u8>
+}
+
+/// Dispatches a single AWS API Gateway HTTP API v2 / Lambda Function URL JSON event against `djugular.Website`
+/// and returns the Lambda JSON response payload. Usable offline in tests with no AWS credentials or network.
+pub fn handle_event(event_json: str) -> str needs { djugular.Website } fails { djugular.Error } {
+    provide { djugular.Serving } {
+        let router = http.compile_app() catch { e => fail djugular.Error.Broken { message: "lambda: route conflict: ${std.text.show(e)}" } }
+        handle_with_router(router, event_json)?
+    }
+}
+
+/// Runs the AWS Lambda custom runtime loop against `AWS_LAMBDA_RUNTIME_API`.
+/// Compiles the HTTP router once on cold start and reuses it across warm invocations.
+pub fn serve() needs { djugular.Website, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { djugular.Error } {
+    let api = std.sys.Env.var("AWS_LAMBDA_RUNTIME_API") ?? fail djugular.Error.Broken { message: "AWS_LAMBDA_RUNTIME_API is not set. Run `djugular.lambda.serve()` inside AWS Lambda (or use `handle_event` in tests)." }
+    let base_url = "http://$api/2018-06-01/runtime"
+    let client_cfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+
+    provide { djugular.Serving, http.DnsLookup, http.Client.Reactor(client_cfg) } {
+        let router = http.compile_app() catch { e => {
+            let msg = "route conflict: ${std.text.show(e)}"
+            post_runtime_error("$base_url/init/error", "InitError", msg)
+            fail djugular.Error.Broken { message: "lambda: $msg" }
+        } }
+        let running = true
+        while running {
+            let next_req = http.ClientRequest {
+                method: .Get
+                url: "$base_url/invocation/next"
+                body: .Empty
+                timeout: http.ClientTimeout { connect_ms: 5_000, headers_ms: 0, total_ms: 0, idle_ms: 0 }
+                max_response_bytes: MAX_EVENT_BYTES
+            }
+            let next_resp = http.Client.execute(next_req) catch { e => fail djugular.Error.Broken { message: "lambda: failed polling /invocation/next: ${std.text.show(e)}" } }
+            let req_id = client_header(next_resp, "lambda-runtime-aws-request-id") ?? ""
+            if req_id.is_empty() {
+                fail djugular.Error.Broken { message: "lambda: /invocation/next response missing Lambda-Runtime-Aws-Request-Id header" }
+            }
+            let event_text = std.text.from_utf8_lossy(next_resp.body.view_of().to_vec())
+            let handled: Result<str, djugular.Error> = try handle_with_router(router, event_text)
+            match handled {
+                .Ok(payload) => {
+                    let post_req = http.ClientRequest {
+                        method: .Post
+                        url: "$base_url/invocation/$req_id/response"
+                        body: .Json { data: payload }
+                        timeout: http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 30_000, idle_ms: 10_000 }
+                        max_response_bytes: 65536
+                    }
+                    let _: Option<http.ClientResponse> = try http.Client.execute(post_req)
+                }
+                .Err(err) => {
+                    let msg = match err {
+                        .Broken { message } => message
+                        _ => "unhandled lambda error"
+                    }
+                    post_runtime_error("$base_url/invocation/$req_id/error", "HandlerError", msg)
+                }
+            }
+        }
+    }
+}
+
+priv fn post_runtime_error(url: str, err_type: str, err_msg: str) needs { http.Client } {
+    let body = "{\"errorType\":${std.json.encode(err_type)},\"errorMessage\":${std.json.encode(err_msg)}}"
+    let req = http.ClientRequest {
+        method: .Post
+        url: url.clone()
+        body: .Json { data: body }
+        timeout: http.ClientTimeout { connect_ms: 5_000, headers_ms: 5_000, total_ms: 10_000, idle_ms: 5_000 }
+        max_response_bytes: 65536
+    }
+    let _: Option<http.ClientResponse> = try http.Client.execute(req)
+}
+
+priv fn client_header(resp: http.ClientResponse, want_lower: str) -> Option<str> {
+    for h in resp.headers.entries {
+        if std.text.lower(h.name) == want_lower { return .Some(std.text.from_utf8_lossy(h.value.clone())) }
+    }
+    .None
+}
+
+priv fn handle_with_router(router: http.Router, event_json: str) -> str needs { http.App } fails { djugular.Error } {
+    let ev = parse_event(event_json)?
+    let is_head = ev.method is .Head
+    let resp = dispatch_raw(router, ev)
+    encode_v2_response(resp, is_head)
+}
+
+priv fn dispatch_raw(router: http.Router, ev: ParsedEvent) -> http.Response needs { http.App } {
+    let mname = http.method_name(ev.method)
+    let rx = std.bytes.Bytes.with_capacity(mname.len() + ev.target.len() + ev.body.len() + 256u64)
+    rx.push_str(mname)
+    rx.push_byte(' ')
+    rx.push_str(ev.target)
+    rx.push_str(" HTTP/1.1\r\n")
+    let has_host = false
+    let has_cl = false
+    let has_proto = false
+    for h in ev.headers {
+        let low = std.text.lower(h.0)
+        if low == "host" { has_host = true }
+        if low == "content-length" || low == "transfer-encoding" { has_cl = true }
+        if low == "x-forwarded-proto" { has_proto = true }
+        rx.push_str(sanitize_hdr(h.0))
+        rx.push_str(": ")
+        rx.push_str(sanitize_hdr(h.1))
+        rx.push_str("\r\n")
+    }
+    if !has_host { rx.push_str("Host: localhost\r\n") }
+    if !has_proto { rx.push_str("X-Forwarded-Proto: https\r\n") }
+    if !ev.body.is_empty() && !has_cl {
+        rx.push_str("Content-Length: ")
+        rx.push_u64(ev.body.len())
+        rx.push_str("\r\n")
+    }
+    rx.push_str("\r\n")
+    if !ev.body.is_empty() {
+        rx.push_bytes(ev.body.view_of())
+    }
+    let scan: u64 = 0u64
+    let parsed = http.next_request(rx.view_of(), mut scan, rx.len())
+    match parsed {
+        http.Parsed.Whole { req: wire } => {
+            let req = http.Request.from_wire(wire, move rx)
+            http.dispatch(router, mut req)
+        }
+        http.Parsed.Refused { status, .. } => http.Response.text(status, "")
+        http.Parsed.More => http.Response.text(400u16, "")
+    }
+}
+
+priv fn sanitize_hdr(s: str) -> str {
+    s.replace("\r", "").replace("\n", "")
+}
+
+priv fn parse_event(event_json: str) -> ParsedEvent fails { djugular.Error } {
+    let doc = std.json.Value.parse(event_json) catch {
+        _ => fail djugular.Error.Broken { message: "lambda: invalid JSON event payload" }
+    }
+
+    // Method: v2 `requestContext.http.method` or v1 `httpMethod`
+    let method_str = match obj_field(doc, "requestContext") {
+        .Some(rc) => match obj_field(rc, "http") {
+            .Some(h) => str_field(h, "method") ?? (str_field(doc, "httpMethod") ?? "GET")
+            .None => str_field(doc, "httpMethod") ?? "GET"
+        }
+        .None => str_field(doc, "httpMethod") ?? "GET"
+    }
+    let method = parse_method(method_str)
+
+    // Path: v2 `rawPath` or v1 `path`, stripping non-$default API Gateway stage prefix
+    let raw_path = str_field(doc, "rawPath") ?? (str_field(doc, "path") ?? "/")
+    let stage = match obj_field(doc, "requestContext") {
+        .Some(rc) => str_field(rc, "stage") ?? ""
+        .None => ""
+    }
+    let clean_path = strip_stage(raw_path, stage)
+
+    // Query string: v2 `rawQueryString` (preserves repeated params) or v1 `queryStringParameters`
+    let raw_qs = str_field(doc, "rawQueryString") ?? ""
+    let target = if raw_qs.is_empty() { clean_path } else { "$clean_path?$raw_qs" }
+
+    // Headers
+    let headers: Vec<(str, str)> = []
+    let has_cookie = false
+    let has_host = false
+    if obj_field(doc, "headers") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if values[i] is .Str { value } {
+                let low = std.text.lower(keys[i])
+                if low == "cookie" { has_cookie = true }
+                if low == "host" { has_host = true }
+                headers.push((keys[i].clone(), value.clone()))
+            }
+        }
+    }
+
+    // API Gateway v2 `cookies: ["a=1", "b=2"]` array -> Cookie header
+    if obj_field(doc, "cookies") is .Some(.List { items }) {
+        let parts: Vec<str> = []
+        for i in 0..items.len() {
+            if items[i] is .Str { value } && !value.is_empty() { parts.push(value.clone()) }
+        }
+        if !parts.is_empty() {
+            let joined = std.text.join(parts, "; ")
+            if !has_cookie {
+                headers.push(("Cookie", joined))
+            } else {
+                for i in 0..headers.len() {
+                    if std.text.lower(headers[i].0) == "cookie" {
+                        headers[i] = (headers[i].0.clone(), "${headers[i].1}; $joined")
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback Host from `requestContext.domainName`
+    if !has_host {
+        if obj_field(doc, "requestContext") is .Some(rc) {
+            if str_field(rc, "domainName") is .Some(dn) && !dn.is_empty() {
+                headers.push(("Host", dn))
+            }
+        }
+    }
+
+    // Body + isBase64Encoded
+    let is_b64 = bool_field(doc, "isBase64Encoded") ?? false
+    let body_raw = str_field(doc, "body") ?? ""
+    let body: Vec<u8> = if body_raw.is_empty() {
+        []
+    } else if is_b64 {
+        decode_base64_std(body_raw)?
+    } else {
+        std.bytes.of_str(body_raw)
+    }
+
+    ParsedEvent { method, target, headers, body }
+}
+
+priv fn strip_stage(path: str, stage: str) -> str {
+    if stage.is_empty() || stage == "$$default" {
+        return if path.is_empty() { "/" } else { path.clone() }
+    }
+    let prefix = "/$stage"
+    if path == prefix { return "/" }
+    if path.starts_with("$prefix/") {
+        return path[prefix.len()..path.len()].clone()
+    }
+    if path.is_empty() { "/" } else { path.clone() }
+}
+
+priv fn encode_v2_response(res: http.Response, is_head: bool) -> str {
+    let cookies: Vec<str> = []
+    let hdr_keys: Vec<str> = []
+    let hdr_vals: Vec<str> = []
+    let has_ct = false
+    let content_encoding = ""
+
+    for raw_line in res.headers.split("\r\n") {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let colon: Option<u64> = try line.find(":")
+        let .Some(pos) = colon else { continue }
+        let h_name = line[0..pos].trim()
+        let h_val = line[pos + 1..line.len()].trim()
+        let low = std.text.lower(h_name)
+        if low == "set-cookie" {
+            cookies.push(h_val.clone())
+            continue
+        }
+        if low == "content-type" { has_ct = true }
+        if low == "content-encoding" { content_encoding = std.text.lower(h_val) }
+        // Comma-join duplicate non-Set-Cookie headers per RFC 9110
+        let found = false
+        for i in 0..hdr_keys.len() {
+            if std.text.lower(hdr_keys[i]) == low {
+                hdr_vals[i] = "${hdr_vals[i]}, $h_val"
+                found = true
+                break
+            }
+        }
+        if !found {
+            hdr_keys.push(h_name)
+            hdr_vals.push(h_val)
+        }
+    }
+    if !has_ct && !res.content_type.is_empty() {
+        hdr_keys.push("content-type")
+        hdr_vals.push(res.content_type.clone())
+    }
+
+    let ct = res.content_type.clone()
+    for i in 0..hdr_keys.len() {
+        if std.text.lower(hdr_keys[i]) == "content-type" { ct = hdr_vals[i].clone(); break }
+    }
+
+    let raw_bytes = if is_head { Vec.new<u8>() } else { res.body.as_bytes().to_vec() }
+    let binary = is_binary_response(ct, content_encoding, raw_bytes)
+    let body_str = if raw_bytes.is_empty() {
+        ""
+    } else if binary {
+        std.enc.base64_str(raw_bytes.view_of(), .Standard)
+    } else {
+        std.text.from_utf8_lossy(raw_bytes)
+    }
+
+    // Build compact RFC 8259 JSON payload matching API Gateway HTTP API v2 / Lambda Function URL spec
+    let hdr_pairs: Vec<str> = []
+    for i in 0..hdr_keys.len() {
+        hdr_pairs.push("${std.json.encode(hdr_keys[i])}:${std.json.encode(hdr_vals[i])}")
+    }
+    let cookie_items = [std.json.encode(c) for c in cookies]
+    let b64_str = if binary { "true" } else { "false" }
+    "{\"statusCode\":${res.status},\"headers\":{${std.text.join(hdr_pairs, ",")}},\"cookies\":[${std.text.join(cookie_items, ",")}],\"body\":${std.json.encode(body_str)},\"isBase64Encoded\":$b64_str}"
+}
+
+priv fn is_binary_response(content_type: str, content_encoding: str, bytes: Vec<u8>) -> bool {
+    if bytes.is_empty() { return false }
+    if !content_encoding.is_empty() && content_encoding != "identity" { return true }
+    let low_ct = std.text.lower(content_type.split(";")[0].trim())
+    if !low_ct.is_empty() {
+        let is_text = low_ct.starts_with("text/")
+            || low_ct == "application/json"
+            || low_ct == "application/problem+json"
+            || low_ct == "application/javascript"
+            || low_ct == "application/xml"
+            || low_ct == "application/xhtml+xml"
+            || low_ct == "application/rss+xml"
+            || low_ct == "application/atom+xml"
+            || low_ct == "application/feed+json"
+            || low_ct == "application/x-www-form-urlencoded"
+            || low_ct == "image/svg+xml"
+            || low_ct.ends_with("+json")
+            || low_ct.ends_with("+xml")
+        if !is_text { return true }
+    }
+    let utf: Option<str> = try std.text.from_utf8(bytes.clone())
+    utf.is_none()
+}
+
+priv fn decode_base64_std(text: str) -> Vec<u8> fails { djugular.Error } {
+    let clean = text.trim()
+    if clean.is_empty() { return [] }
+    let out = Vec.filled<u8>((clean.len() / 4 + 1) * 3, 0u8)
+    let n = std.enc.base64_decode_into(clean, .Standard, mut out) ?? fail djugular.Error.Broken { message: "lambda: invalid base64 request body" }
+    out.truncate(n)
+    out
+}
+
+priv fn parse_method(m: str) -> http.Method {
+    match std.text.upper(m.trim()) {
+        "GET" => .Get
+        "POST" => .Post
+        "PUT" => .Put
+        "PATCH" => .Patch
+        "DELETE" => .Delete
+        "HEAD" => .Head
+        "OPTIONS" => .Options
+        _ => .Get
+    }
+}
+
+priv fn obj_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key { return .Some(values[i].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn str_field(v: std.json.Value, key: str) -> Option<str> {
+    match obj_field(v, key) {
+        .Some(.Str { value }) => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    match obj_field(v, key) {
+        .Some(.Bool { value }) => .Some(value)
+        _ => .None
+    }
+}

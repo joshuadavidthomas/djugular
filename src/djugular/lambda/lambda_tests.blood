@@ -1,0 +1,113 @@
+namespace djugular.lambda
+
+@derive(djugular.Views)
+service LambdaCamp {
+    @http.get(path: "/echo/")
+    fn echo() -> http.Response fails { djugular.Error }
+
+    @http.post(path: "/bin/")
+    fn bin_roundtrip() -> http.Response fails { djugular.Error }
+}
+
+layer LambdaCampViews: LambdaCamp needs { djugular.Web } {
+    fn echo() -> http.Response fails { djugular.Error } {
+        let tags = std.text.join(djugular.Request.get_all("tag"), ",")
+        let cookie = djugular.Request.header("Cookie") ?? ""
+        let proto = djugular.Request.header("X-Forwarded-Proto") ?? ""
+        http.Response.text(200, "tags=$tags|cookie=$cookie|proto=$proto")
+            .with_added_header("Set-Cookie", "a=1; Path=/; HttpOnly")
+            .with_added_header("Set-Cookie", "b=2; Path=/; Secure")
+    }
+
+    fn bin_roundtrip() -> http.Response fails { djugular.Error } {
+        let raw = djugular.Request.incoming().body_bytes
+        http.Response.bytes(200, raw.clone()).with_content_type("image/png")
+    }
+}
+
+@derive(djugular.Serve)
+fn lambda_visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    provide { LambdaCampViews, LambdaCamp.App } { http.App.handle(mut req) }
+}
+
+fn lambda_settings() -> djugular.Settings {
+    djugular.Settings {
+        apps: []
+        urls: LambdaCamp.urls()
+        secret_key: "a-very-long-lambda-test-secret-key-01234567890123456789"
+        allowed_hosts: ["camp.example.com"]
+        csrf_exempt: ["/bin/"]
+        https: true
+        ssl_redirect: true
+    }
+}
+
+test "lambda handle_event strips stage prefix, preserves repeated queries and cookies, and splits Set-Cookie" {
+    provide {
+        std.sys.Host
+        hemorm.Memory
+        djugular.Config(lambda_settings())
+        templatelet.Memory([])
+        djugular.NoShared
+        djugular.PrintCoroner
+        djugular.cache.Disabled
+        djugular.files.Disabled
+        djugular.tourniquet.Disabled
+        djugular.auth.NoSocial
+        djugular.auth.DefaultSocialHook
+        djugular.auth.DefaultAccountHook
+        djugular.ribosome.Disabled
+        djugular.health.Healthy
+        lambda_visitors.Server
+    } {
+        let event = "{\"version\":\"2.0\",\"rawPath\":\"/prod/echo/\",\"rawQueryString\":\"tag=lake&tag=cabin\",\"cookies\":[\"session=abc\",\"lang=es\"],\"headers\":{\"host\":\"camp.example.com\"},\"requestContext\":{\"stage\":\"prod\",\"domainName\":\"camp.example.com\",\"http\":{\"method\":\"GET\"}},\"isBase64Encoded\":false}"
+        let resp_json = handle_event(event)?
+        let parsed = std.json.Value.parse(resp_json) catch { _ => { assert false; return } }
+        assert resp_json.contains("\"statusCode\":200")
+        assert resp_json.contains("tags=lake,cabin|cookie=session=abc; lang=es|proto=https")
+        assert resp_json.contains("\"isBase64Encoded\":false")
+        // Multi-value Set-Cookie must be emitted in `cookies` array, not squashed in `headers`
+        assert resp_json.contains("\"cookies\":[")
+        assert resp_json.contains("a=1; Path=/; HttpOnly")
+        assert resp_json.contains("b=2; Path=/; Secure")
+
+        // HEAD returns empty body
+        let head_event = "{\"version\":\"2.0\",\"rawPath\":\"/healthz\",\"rawQueryString\":\"\",\"headers\":{\"host\":\"10.0.0.1\"},\"requestContext\":{\"stage\":\"$$default\",\"http\":{\"method\":\"HEAD\"}},\"isBase64Encoded\":false}"
+        let head_resp = handle_event(head_event)?
+        assert head_resp.contains("\"statusCode\":200")
+        assert head_resp.contains("\"body\":\"\"")
+
+        // Invalid JSON fails cleanly
+        let bad: Result<str, djugular.Error> = try handle_event("not-json")
+        assert bad is .Err(_)
+        let _ = parsed
+    }
+}
+
+test "lambda handle_event decodes base64 binary requests and encodes binary responses" {
+    provide {
+        std.sys.Host
+        hemorm.Memory
+        djugular.Config(lambda_settings())
+        templatelet.Memory([])
+        djugular.NoShared
+        djugular.PrintCoroner
+        djugular.cache.Disabled
+        djugular.files.Disabled
+        djugular.tourniquet.Disabled
+        djugular.auth.NoSocial
+        djugular.auth.DefaultSocialHook
+        djugular.auth.DefaultAccountHook
+        djugular.ribosome.Disabled
+        djugular.health.Healthy
+        lambda_visitors.Server
+    } {
+        let png_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x00u8, 0xffu8]
+        let b64 = std.enc.base64_str(png_bytes.view_of(), .Standard)
+        let event = "{\"version\":\"2.0\",\"rawPath\":\"/bin/\",\"rawQueryString\":\"\",\"headers\":{\"host\":\"camp.example.com\",\"content-type\":\"application/octet-stream\"},\"requestContext\":{\"stage\":\"$$default\",\"http\":{\"method\":\"POST\"}},\"body\":\"$b64\",\"isBase64Encoded\":true}"
+        let resp_json = handle_event(event)?
+        assert resp_json.contains("\"statusCode\":200")
+        assert resp_json.contains("\"isBase64Encoded\":true")
+        assert resp_json.contains("\"body\":\"$b64\"")
+    }
+}
