@@ -63,7 +63,7 @@ Josh named the first three ([Josh, 2026-12-23](raw/2026-12-23-josh-porting-djang
 | [capillary](parts/mail.md) | Email and outbound delivery (`django.core.mail`) |
 | `Coroner` | Error reporting (`ADMINS` / 500 hooks, paired with `autopsy`) |
 | [specimens](parts/specimens.md) | Made-up rows for tests |
-| [tourniquet](../docs/tourniquet.md) | Feature flags (`django-waffle`) |
+| [tourniquet](parts/tourniquet.md) | Feature flags (`django-waffle`, `plain.flags`) |
 | [ribosome](../docs/ribosome.md) | Translation (`django.utils.translation`) |
 | `bloodhound`, `corpus`, `forensics` | Reserved for future search, CMS, and row history |
 

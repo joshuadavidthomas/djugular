@@ -17,7 +17,6 @@ Everything unanswered across the project, and every contradiction, by area, with
 
 - **The order of [the packages](packages.md#first),** and which the first version has. Proposed: `.env` files, static files and CORS in the first. → [Packages](packages.md#open)
 - **In the box, or beside it.** Proposed: in the box, except the CMS and payments. → [Packages](packages.md#open)
-- **Whether feature flags are djugular's job or Blood's.** Proposed: djugular's (`tourniquet`). → [Packages](packages.md#open)
 
 ## APIs
 
@@ -86,5 +85,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **Connection pooling for `RespStore` and `Memcached`:** whether to add a bounded idle connection pool (and optional Sentinel/Cluster routing for `RespStore`) for high-throughput workloads. → [Caching](parts/cache.md#open)
 - **Scheduled orphan/pending sweeper:** whether to ship a built-in `drip` sweep job for abandoned `pending/` direct uploads and crash-orphaned objects. → [Uploaded files and storage](parts/files.md#open)
 - **Typed `File<P>` model column and `intake.Form` file fields:** whether to add a `hemorm.Column`-backed `djugular.files.File<P>` type and declarative `intake.Form` file fields alongside `check<P>`/`stage()`. → [Uploaded files and storage](parts/files.md#open)
+- **Audit log and scheduled rollouts in tourniquet:** recording who toggled a flag and optional start/expiry timestamps on `FlagRule`. → [tourniquet](parts/tourniquet.md#open)
+- **Explicit deny lists in tourniquet:** per-user or per-entity exclusions alongside allowlists. → [tourniquet](parts/tourniquet.md#open)
 - **Which number a blank foreign key's specimen gets.** → [specimens](parts/specimens.md#open)
 - **A command that fills a site with specimens.** → [specimens](parts/specimens.md#open)

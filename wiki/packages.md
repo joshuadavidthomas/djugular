@@ -19,6 +19,7 @@ By something in djugular's docs, or by Blood:
 | Celery, django-tasks, django-celery-beat | [drip](parts/drip.md) (queues, retries, and cron schedules) |
 | django-redis, django-valkey, django-memcached | [Caching](parts/cache.md) (`@derive(djugular.cache.Key)`, `Memory`, `Database`, `RespStore`, `Memcached`, `CloudflareKv`, `Disabled`) |
 | django-storages | [Uploaded files and storage](parts/files.md) (`djugular.storage` `ObjectStore` + `djugular.files` `Stores`, `Dir`, `S3`, `Memory`, `@derive(djugular.files.Policy)`) |
+| django-waffle, plain.flags | [tourniquet](parts/tourniquet.md) (`@derive(djugular.tourniquet.Flags)`, emergency kill-switch, user/group/staff/percentage rollouts, `morgue` admin, `vitals` notes, CLI, and `Rules(...)` test layer) |
 | django-environ, python-dotenv, dj-database-url, Varlock | [Environment and secrets](parts/env.md) (`@derive(djugular.Env)`, `djugular.Secret`, Varlock `@env-spec`, and Secret Guard) |
 | django-csp | [`csp` in the settings](../docs/middleware.md#content-security-policy), as in Django since 6.0 |
 | django-template-partials | [Any block](parts/templatelet.md#direction), rendered by itself |
@@ -33,7 +34,7 @@ Things most sites need, that djugular has no answer for. Josh [agreed to these](
 |---|---|---|---|
 | **[APIs](../docs/api.md)** | djangorestframework, django-ninja, django-bolt, drf-spectacular, django-filter | The favorite package in both surveys. 73% build APIs with REST framework and 17% with Ninja | Medium to large. Format-agnostic codecs (JSON, MsgPack, CBOR, NDJSON), tokens, pagination, OpenAPI 3.1 + Scalar, TypeScript client, SSE and WebSockets. See [APIs](parts/api.md) |
 | **[Serialization and checking](../docs/api.md#formats)** | msgspec, pydantic, and REST framework's serializers | APIs stand on it, and webhooks and other services' answers need it too | Medium. [More below](#serialization-and-checking) |
-| **[tourniquet](../docs/tourniquet.md)** (feature flags) | django-waffle | Plain has them. An enum fits: delete a flag, and the code that still asks about it stops compiling | Small. A table, a page in the admin, and a hash to pick a share of visitors |
+| **[tourniquet](parts/tourniquet.md)** (feature flags) | django-waffle | Built in [tourniquet](parts/tourniquet.md) (`@derive(djugular.tourniquet.Flags)`, kill-switch, targeting, CLI) | Built |
 | **[CORS](../docs/middleware.md#let-other-sites-in)** | django-cors-headers | First, at 52%, when people were asked what belongs in Django | Small. A few settings, and Blood's `http` does the rest |
 | **[Serving static files](../docs/project.md#static-files)** | whitenoise | 28% wanted it in Django, and 31% use it in production | Small to medium: hashed names, compressed copies and long caching |
 | **[Social login](../docs/auth.md#log-in-with-another-site), email confirmation and two-factor** | django-allauth, django-otp | Second favorite in 2026 | Large, and it adds to [cryptography nobody has audited](blood.md#before-relying-on-it) |
@@ -106,4 +107,3 @@ Every package named under "First" is BSD, MIT or [in the public domain](raw/2026
 
 - **In what order,** and which the first version has. Proposed: `.env` files, static files and CORS in the first, because a site is awkward without them. Then checking and APIs, then flags, schedules and htmx.
 - **In the box, or beside it:** part of djugular, or packages of their own that djugular's makers keep up, as Plain does. Proposed: all of it in the box, except the CMS and payments, which not every site wants.
-- **Are flags for djugular or for Blood?** Josh said they "feel like a blood thing". Blood could drop the code for a flag that's off when it compiles. Turning one on for 10% of visitors needs users, a database and an admin, so the draft puts that in djugular (`tourniquet`).
