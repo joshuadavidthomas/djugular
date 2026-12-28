@@ -17,4 +17,4 @@ The [Roadmap](roadmap.md) tracks what to build next. Everything else holds decis
 
 ## Areas
 
-- [Parts](parts/README.md): hemorm, templatelet, bloodline and intake, one page each, then bloodbank, views, mail, APIs, Inertia, drip, morgue, vitals and specimens.
+- [Parts](parts/README.md): hemorm, templatelet, bloodline and intake, one page each, then bloodbank, views, environment and secrets, mail, APIs, Inertia, drip, morgue, vitals and specimens.

@@ -18,7 +18,7 @@ By something in djugular's docs, or by Blood:
 | factory_boy, model-bakery | [specimens](parts/specimens.md) |
 | Celery, django-tasks, django-celery-beat | [drip](parts/drip.md) (queues, retries, and cron schedules) |
 | django-redis | [`djugular.cache.Redis`](../docs/cache.md) |
-| django-environ, python-dotenv, dj-database-url | [`djugular.Env` and `.env` files](../docs/project.md#settings-from-the-environment), on Blood's [`config`](raw/2026-12-23-blood-for-packages.md) |
+| django-environ, python-dotenv, dj-database-url, Varlock | [Environment and secrets](parts/env.md) (`@derive(djugular.Env)`, `djugular.Secret`, Varlock `@env-spec`, and Secret Guard) |
 | django-csp | [`csp` in the settings](../docs/middleware.md#content-security-policy), as in Django since 6.0 |
 | django-template-partials | [Any block](parts/templatelet.md#direction), rendered by itself |
 | pytest-django | `blood test`, with [`djugular.testing`](../docs/testing.md) |

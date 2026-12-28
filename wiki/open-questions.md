@@ -84,5 +84,6 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **Global admin template self-extension:** `admin/base_site.html` and per-model overrides extend built-ins today; self-extending the same filename waits on templatelet. → [morgue](parts/morgue.md#open)
 - **Daylight saving time for IANA time zones in drip:** `Settings.time_zone` uses fixed offsets today rather than full tzdb DST rules. → [drip](parts/drip.md#open)
 - **Read-only `EXPLAIN` execution in `/__vitals/{id}`:** `Options.explain_slow` is reserved; wiring on-demand read-only `EXPLAIN` (never `EXPLAIN ANALYZE`) for slow/N+1 queries. → [vitals](parts/vitals.md#open)
+- **Streaming response scanning in Secret Guard:** whether SSE/NDJSON/WebSocket streams should stay opt-in (with chunk-overlap buffering and connection abort) or share the default guard. → [Environment and secrets](parts/env.md#open)
 - **Which number a blank foreign key's specimen gets.** → [specimens](parts/specimens.md#open)
 - **A command that fills a site with specimens.** → [specimens](parts/specimens.md#open)

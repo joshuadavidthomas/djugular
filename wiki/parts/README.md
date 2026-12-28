@@ -7,6 +7,7 @@ The parts of djugular, and the piece of Django each one ports. Inertia, bloodban
 - [bloodline](bloodline.md): migrations.
 - [bloodbank](bloodbank.md): backups, in Litestream's format.
 - [Views](views.md): URLs, the request, middleware and sessions.
+- [Environment and secrets](env.md): typed `.env`, Varlock `@env-spec`, `djugular.Secret`, and runtime Secret Guard.
 - [Mail](mail.md): email, forgotten passwords and confirming an address.
 - [intake](intake.md): forms and format-agnostic schemas (`intake.Schema`).
 - [APIs](api.md): format-agnostic REST, OpenAPI 3.1, SSE, WebSockets, and generated TypeScript clients.
