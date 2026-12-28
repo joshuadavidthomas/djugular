@@ -90,3 +90,5 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **WebAuthn attestation statement verification:** verifying enterprise hardware attestation statements beyond `"none"` / self-attestation. → [Auth, social login and two-factor auth](parts/auth.md#open)
 - **Raw TCP peer IP on `http.Request`:** Blood 0.0.21's `http.Request` does not expose peer socket addresses yet, so per-IP flood caps apply behind trusted proxies (`trust_proxy_headers: true`) or `Client.from_ip`. → [Auth, social login and two-factor auth](parts/auth.md#open)
 - **Identity Provider & enterprise SSO (Pack #3, deferred):** OAuth2/OIDC Provider and SAML 2.0 SP are left open for later. → [Auth, social login and two-factor auth](parts/auth.md#open)
+- **CLDR locale formatting in ribosome:** locale-aware number, currency, percentage, and timezone-aware date/time formatting tables (deferred from v1). → [ribosome](parts/ribosome.md#open)
+- **URL-prefix routing and `hreflang` in ribosome:** optional `/es/...` language-prefixed routes alongside cookie + `Accept-Language` negotiation. → [ribosome](parts/ribosome.md#open)

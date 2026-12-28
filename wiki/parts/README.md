@@ -20,3 +20,4 @@ The parts of djugular, and the piece of Django each one ports. Inertia, bloodban
 - [morgue](morgue.md): the admin, what it needs, and what it can't do in Blood.
 - [vitals](vitals.md): a debug toolbar.
 - [specimens](specimens.md): made-up rows for tests.
+- [ribosome](ribosome.md): translation (`@derive(djugular.ribosome.Messages)`, explicit `Locale`, pure-Blood `.po`/`.mo` compiler and plural evaluator, `{% trans %}`, and `makemessages`/`compilemessages`).

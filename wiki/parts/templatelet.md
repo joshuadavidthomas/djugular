@@ -4,9 +4,9 @@ Josh named it and agreed to build it first ([source](../sources/2026-12-23-josh-
 
 ## In the framework today
 
-Built, and [the docs](../../docs/templatelet.md) describe it, apart from what needs parts of djugular that aren't built: `vite_asset`, `{% cache %}`, `{% trans %}` and `_()`. It's in [src/templatelet/](../../src/templatelet), and [512 saved cases](../testing-against-django.md#in-the-framework-today) check it.
+Built, and [the docs](../../docs/templatelet.md) describe it, including `vite_asset`, `{% cache %}` (with automatic language isolation), `{% trans %}` / `{% pluralize %}`, and `_()` / `gettext` / `ngettext` / `pgettext` / `npgettext`. It's in [src/templatelet/](../../src/templatelet), and [512 saved cases](../testing-against-django.md#in-the-framework-today) check it.
 
-- **All of Jinja's tags, tests, filters and functions,** apart from `{% trans %}` and what MiniJinja leaves out. `random`, `cycler`, `joiner` and `lipsum` are built in too, though MiniJinja keeps them in a separate package, `minijinja-contrib`. Its `randrange`, `now` and date filters aren't Jinja's, so they're left out. MiniJinja's `bool`, `chain`, `lines`, `split` and `zip` are there too, and 12 filters from Django.
+- **All of Jinja's tags, tests, filters and functions,** including `{% trans %}` and `{% cache %}`, apart from what MiniJinja leaves out. `random`, `cycler`, `joiner` and `lipsum` are built in too, though MiniJinja keeps them in a separate package, `minijinja-contrib`. Its `randrange`, `now` and date filters aren't Jinja's, so they're left out. MiniJinja's `bool`, `chain`, `lines`, `split` and `zip` are there too, and 12 filters from Django.
 - **Templates are read once** and shared between renders, unless `debug` is on.
 - **A runaway template is an error.** Templates that include themselves, macros that call themselves and huge ranges stop with one, and don't take the program down.
 

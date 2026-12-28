@@ -64,7 +64,7 @@ Josh named the first three ([Josh, 2026-12-23](raw/2026-12-23-josh-porting-djang
 | `Coroner` | Error reporting (`ADMINS` / 500 hooks, paired with `autopsy`) |
 | [specimens](parts/specimens.md) | Made-up rows for tests |
 | [tourniquet](parts/tourniquet.md) | Feature flags (`django-waffle`, `plain.flags`) |
-| [ribosome](../docs/ribosome.md) | Translation (`django.utils.translation`) |
+| [ribosome](parts/ribosome.md) | Translation (`django.utils.translation`) |
 | `bloodhound`, `corpus`, `forensics` | Reserved for future search, CMS, and row history |
 
 Wherever a name comes up in the docs, the plain word comes with it, as in "hemorm, the ORM". That's why a name doesn't have to be something people would search for.
