@@ -18,6 +18,7 @@ By something in djugular's docs, or by Blood:
 | factory_boy, model-bakery | [specimens](parts/specimens.md) |
 | Celery, django-tasks, django-celery-beat | [drip](parts/drip.md) (queues, retries, and cron schedules) |
 | django-redis, django-valkey, django-memcached | [Caching](parts/cache.md) (`@derive(djugular.cache.Key)`, `Memory`, `Database`, `RespStore`, `Memcached`, `CloudflareKv`, `Disabled`) |
+| django-storages | [Uploaded files and storage](parts/files.md) (`djugular.storage` `ObjectStore` + `djugular.files` `Stores`, `Dir`, `S3`, `Memory`, `@derive(djugular.files.Policy)`) |
 | django-environ, python-dotenv, dj-database-url, Varlock | [Environment and secrets](parts/env.md) (`@derive(djugular.Env)`, `djugular.Secret`, Varlock `@env-spec`, and Secret Guard) |
 | django-csp | [`csp` in the settings](../docs/middleware.md#content-security-policy), as in Django since 6.0 |
 | django-template-partials | [Any block](parts/templatelet.md#direction), rendered by itself |
@@ -36,7 +37,7 @@ Things most sites need, that djugular has no answer for. Josh [agreed to these](
 | **[CORS](../docs/middleware.md#let-other-sites-in)** | django-cors-headers | First, at 52%, when people were asked what belongs in Django | Small. A few settings, and Blood's `http` does the rest |
 | **[Serving static files](../docs/project.md#static-files)** | whitenoise | 28% wanted it in Django, and 31% use it in production | Small to medium: hashed names, compressed copies and long caching |
 | **[Social login](../docs/auth.md#log-in-with-another-site), email confirmation and two-factor** | django-allauth, django-otp | Second favorite in 2026 | Large, and it adds to [cryptography nobody has audited](blood.md#before-relying-on-it) |
-| **[Cloud storage](../docs/files.md#keep-them-in-the-cloud)** | django-storages | 32% serve static files from cloud storage and a CDN | Medium. Blood has no S3 client, so djugular writes one |
+| **[Cloud storage](../docs/files.md#configure-stores)** | django-storages | 32% serve static files from cloud storage and a CDN | Built in [Uploaded files and storage](parts/files.md) (`djugular.storage` + `djugular.files`) |
 | **[Tasks on a schedule](../docs/drip.md#run-jobs-on-a-schedule)** | django-celery-beat | Most sites end up with something to run every night | Small, on top of drip. Blood's `schedule` reads cron expressions |
 | **[Inertia](../docs/inertia.md), and [Vite](../docs/project.md#build-scripts-and-styles-with-vite)** | dj-inertiajs, django-vite | [Josh wants it](sources/2026-12-23-josh-inertia.md), as in Laravel's Rust and Go frameworks, and [wrote the Django one](sources/2026-12-23-josh-dj-inertiajs.md) | Medium. [Artery has the protocol in Blood](parts/inertia.md#in-other-ports). Vite, SSR and the types are ours to write |
 | **[htmx](../docs/views.md#answer-htmx)** | django-htmx | From 5% to 34% of people in five years | Small, once templatelet can render one block |

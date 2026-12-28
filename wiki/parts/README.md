@@ -9,6 +9,7 @@ The parts of djugular, and the piece of Django each one ports. Inertia, bloodban
 - [Views](views.md): URLs, the request, middleware and sessions.
 - [Environment and secrets](env.md): typed `.env`, Varlock `@env-spec`, `djugular.Secret`, and runtime Secret Guard.
 - [Caching](cache.md): typed `@derive(djugular.cache.Key)`, atomic `Counters`, six vendor-neutral backends (`Memory`, `Database`, `RespStore`, `Memcached`, `CloudflareKv`, `Disabled`), `{% cache %}`, and HTTP `page()`.
+- [Uploaded files and storage](files.md): shared `djugular.storage` (`ObjectStore`, `Local`, `S3`, `Memory`), `@derive(djugular.files.Policy)`, byte-safe multipart parsing, staged cleanup, named stores, and two-step verified direct uploads.
 - [Mail](mail.md): email, forgotten passwords and confirming an address.
 - [intake](intake.md): forms and format-agnostic schemas (`intake.Schema`).
 - [APIs](api.md): format-agnostic REST, OpenAPI 3.1, SSE, WebSockets, and generated TypeScript clients.
