@@ -1,7 +1,7 @@
 # Users, sessions and permissions
 
 > [!CAUTION]
-> Passwords are hashed with Blood's Argon2, and sessions are signed with its other cryptography. Blood says nobody has audited either, and not to use them in production. Don't ask real people for a password yet. Nothing slows down somebody who keeps guessing either.
+> Passwords are hashed with Blood's Argon2, and sessions are signed with its other cryptography. Blood says nobody has audited either, and not to use them in production. Don't ask real people for a password yet.
 
 ## Set it up
 
@@ -41,12 +41,18 @@ Mount `djugular.auth.Accounts` at `/accounts`, as [the tutorial](tutorial.md#put
 
 | Template | Gets |
 |---|---|
-| `registration/login.html` | `form`, `next`, `can_reset`, and `providers`: configured social providers (`name`, `label`, `start_url`) |
+| `registration/login.html` | `form`, `next`, `can_reset`, `allow_signup`, `allow_magic_link`, `allow_passkey_login`, and `providers`: configured social providers (`name`, `label`, `start_url`) |
+| `registration/signup.html` | `form`, `next`, `allow_password_signup`, `allow_passkey_signup`, and `providers` |
+| `registration/magic_login.html` | `form`, `sent`, and `mode` |
+| `registration/magic_verify.html` | `form`, `has_link_token`, `account_label`, and `next` |
 | `registration/connections.html` | `accounts`, `connectable`, `has_password`, and `can_disconnect` |
-| `registration/two_factor.html` | `totp_devices`, `passkeys`, `recovery_remaining`, and `setup_url` |
+| `registration/two_factor.html` | `totp_devices`, `passkeys` (with synced badge, `last_used_at`, and rename URL), `recovery_remaining`, and `setup_url` |
 | `registration/two_factor_setup.html` | `otpauth_uri`, `qr_svg`, `secret_display`, `form`, and `recovery_codes` (shown once after confirmation) |
 | `registration/two_factor_verify.html` | `form`, `next`, `has_totp`, `has_passkey`, and `passkey_begin_url` |
-| `registration/two_factor_reauth.html` | `form`, `next`, `has_second_step`, `has_password`, `has_passkey`, and `passkey_begin_url` |
+| `registration/two_factor_reauth.html` | `form`, `next`, `has_second_step`, `has_password`, `has_passkey`, `can_email_reauth`, and `passkey_begin_url` |
+| `registration/sessions.html` | `sessions` (`SessionInfo`: `id`, `is_current`, `device`, `ip_address`, `created_at`, `last_seen_at`, `revoke_url`) |
+| `registration/email_change.html` | `form` and `current_email` |
+| `registration/delete_account.html` | `form` and `username` |
 | `registration/logged_out.html` | |
 | `registration/password_change_form.html` | `form` (or a set-password form without `old_password` for social-only accounts) |
 | `registration/password_change_done.html` | |
@@ -266,7 +272,7 @@ How the factors work:
 
 - **Two-phase login:** When a user with `user.has_second_step()` signs in with a password or [another site](#log-in-with-another-site), djugular rotates the session into a short-lived pending state (`user()` stays `.None`) and redirects to `/accounts/two_factor/verify/`. Completing the second step re-checks `is_active` and the password hash, rotates the session key, and records `_auth_2fa_at` and `_auth_fresh_at`.
 - **TOTP authenticator apps (`TotpDevice`):** RFC 6238 HMAC-SHA1 (6 digits, 30s step, ±1 skew), atomic replay prevention (`last_used_step`), per-user short + daily rate limits (5 / 5m and 25 / 24h), AES-256-GCM + HKDF encryption at rest (with `Settings.secret_key_fallbacks` rotation support), and an offline pure-Blood inline SVG QR code.
-- **Passkeys (`Passkey`):** WebAuthn Level 2 registration and assertion (`ES256`, `EdDSA`, `RS256`, purpose-bound single-use challenges, `origin`, `rpIdHash`, `UP`/`UV`, and atomic `sign_count` clone detection supporting synced `0/0` passkeys) with a CSP-safe static script (`/static/auth/passkeys.js`). When `allow_passkey_login: true` (the default), discoverable passkeys with `UV=true` also sign in directly from `/accounts/login/` and satisfy `second_step_required()`.
+- **Passkeys (`Passkey`):** WebAuthn Level 2 registration and assertion (`ES256`, `EdDSA`, `RS256`, purpose-bound single-use challenges, `origin`, `rpIdHash`, `UP`/`UV`, and atomic `sign_count` clone detection supporting synced `0/0` passkeys) with a CSP-safe static script (`/static/auth/passkeys.js`). When `allow_passkey_login: true` (the default), both `/accounts/login/` and `/admin/login/` support browser Conditional UI (`autocomplete="username webauthn"` using stateless HMAC-signed challenges so anonymous page loads never write DB sessions or break multiple open tabs) and a "Sign in with a passkey" button that satisfies `second_step_required()`. Users can rename passkeys (`POST /accounts/two_factor/passkey/rename/{id}/`) and see synced/device-bound badges and `last_used_at` on `/accounts/two_factor/`.
 - **Recovery codes (`RecoveryCode`):** Ten 80-bit Crockford Base32 codes (`XXXX-XXXX-XXXX-XXXX`, normalizing `O → 0` and `I`/`L → 1`), stored as keyed HMAC-SHA256 and spent atomically. Deleting a user's last confirmed 2FA device wipes all remaining recovery codes in the same transaction.
 - **Guarded factor changes & lockout recovery:** Enrolling, adding, deleting, or regenerating factors requires fresh authentication (and fresh 2FA if a device already exists) and invalidates the user's other sessions. `TotpDevice` and `Passkey` are read-only in `morgue`; to rescue a locked-out user (or sole superuser), run `blood run -- reset2fa <username>`.
 
@@ -275,6 +281,52 @@ How the factors work:
 - `djugular.auth.totp_code_at(secret_b32, unix_secs)? -> str` generates deterministic RFC 6238 TOTP codes.
 - `djugular.auth.FakeAuthenticator.new(rp_id, origin)` acts as an offline P-256 WebAuthn authenticator (`create(options_json)`, `get(options_json)`, with configurable `uv`, `origin`, `sign_count`, and `counts`).
 - `client.login(user)?` logs in **without** 2FA verified (so `second_step_required()` redirects); `client.login_2fa(user)?` logs in **with** 2FA and fresh auth verified.
+
+## Sign up, passwordless email, lockout, and account lifecycle
+
+Configure self-service signup, passkey-first signup, passwordless magic links / 6-digit email codes, brute-force lockout, active session tracking, and account lifecycle through `Settings.account`:
+
+```blood
+fn account_settings() -> djugular.Settings {
+    djugular.Settings {
+        account: djugular.AccountOptions {
+            signup: .PasswordAndPasskey
+            email_login: .LinkAndCode
+            allow_email_change: true
+            allow_account_delete: true
+            security_alerts: true
+            lockout: djugular.LockoutOptions {
+                max_attempts: 5
+                window_secs: 900
+                cooloff_secs: 900
+                backoff_factor: 2
+            }
+        }
+        ..settings()
+    }
+}
+```
+
+- **Self-service and passkey-first signup (`/accounts/signup/`):** `SignupMode` is `.Closed` (default), `.Password`, `.Passkey`, or `.PasswordAndPasskey`. Passkey signup (`POST /accounts/signup/passkey/begin/` → `/finish/`) generates a random 16-byte WebAuthn `user_handle`, creates zero rows if the user cancels, and on `/finish/` atomically creates the passwordless `User`, `Passkey`, and ten single-use recovery codes.
+- **Magic links and 6-digit email codes (`/accounts/magic/`):** `EmailLoginMode` is `.Disabled` (default), `.LinkOnly`, `.CodeOnly`, or `.LinkAndCode`. Only an unambiguous, single active account whose `confirmed_email` matches gets an email; unknown, unconfirmed, or shared addresses see the same "Check your email" page. Opening the link (`GET /accounts/magic/verify/?token=...`) redirects to a clean URL and displays the account name on a CSRF-protected `POST` confirmation button so email link-scanners never consume it and login CSRF is blocked. The 6-digit code is stored as a keyed HMAC-SHA256 bound to the requesting browser (max 5 attempts). Completing email login always goes through `begin_login`, so 2FA-enabled users still pass their second step. Passwordless users without 2FA can also reauthenticate via email code on `/accounts/two_factor/reauth/`.
+- **Brute-force lockout (`Settings.account.lockout`):** Built-in database lockout is enabled by default for password login, `/admin/login/`, password reset, signup, and magic-link requests, using progressive per-account cooldowns (counting unknown usernames identically and never blocking WebAuthn passkeys). Set `trust_proxy_headers: true` behind a reverse proxy (or use `client.from_ip(...)` in tests) to also enforce per-IP flood caps. Inspect or clear lockouts with `djugular.auth.is_locked_out(username, ip)?`, `djugular.auth.unlock_user(username)?`, `djugular.auth.unlock_ip(ip)?`, `morgue`'s superuser-only `AuthLockout` view, or `blood run -- unlock --user <name> | --ip <ip> | --all`.
+- **Active sessions (`/accounts/sessions/`):** `Session` stores indexed `user_id`, `ip_address`, `user_agent`, `created_at`, and throttled `last_seen_at` (updated at most once per `session_touch_secs`, without extending expiry). Users can view active devices, revoke one session (`POST /accounts/sessions/revoke/{id}/`), or sign out all other devices (`POST /accounts/sessions/revoke_others/`). In code, `djugular.auth.active_sessions(user)? -> Vec<djugular.auth.SessionInfo>` returns projected summaries without exposing session keys or payloads, and `djugular.auth.revoke_session(user, id)? -> bool` revokes one.
+- **Verified email change (`/accounts/email/change/`) and account deletion (`/accounts/delete/`):** Both require `fresh_auth_required(300)`. Email change reuses `change_email` and `/accounts/confirm_email/{token}/` (rejecting addresses already confirmed on another account, alerting the old address, and invalidating open magic-link tokens once confirmed). Account deletion requires typing the username, refuses deleting the last active superuser, deletes all sessions and credentials, and logs out.
+- **Security alert emails and `AccountHook`:** When `Accounts` is mounted and `security_alerts: true` (the default), djugular sends post-commit, non-fatal `capillary` alerts (`email/security_alert.txt` / `_subject.txt`) on password change/reset, email change, 2FA changes, and account deletion. Provide a `djugular.auth.AccountHook` layer to enforce invite codes, provision app profiles atomically on signup, block/clean up deletes, or capture structured `AuthEvent` audit logs (passwords and CSRF tokens are stripped from `req.extra`):
+
+```blood
+pub layer CampAccountHook: djugular.auth.AccountHook needs { hemorm.Db } {
+    fn before_signup(req: djugular.auth.SignupRequest) -> Option<(str, str)> fails { hemorm.Error } {
+        let _ = req
+        .None
+    }
+    fn after_signup(user: djugular.auth.User, _req: djugular.auth.SignupRequest) fails { djugular.Error, hemorm.Error } {
+        let _ = user
+    }
+    fn before_delete(_user: djugular.auth.User) -> Option<str> fails { hemorm.Error } { .None }
+    fn on_event(_event: djugular.auth.AuthEvent) {}
+}
+```
 
 ## Make a user
 

@@ -62,7 +62,7 @@ pub struct ReauthForm {
 struct TotpDeviceItem { id: i64, name: str, delete_url: str }
 
 @derive(templatelet.Context)
-struct PasskeyItem { id: i64, name: str, delete_url: str }
+struct PasskeyItem { id: i64, name: str, is_synced: bool, last_used_at: str, rename_url: str, delete_url: str }
 
 @derive(templatelet.Context)
 struct TwoFactorOverviewPage {
@@ -103,6 +103,8 @@ struct TwoFactorReauthPage {
     has_second_step: bool
     has_password: bool
     has_passkey: bool
+    can_email_reauth: bool
+    reauth_email_url: str
     passkey_begin_url: str
     passkey_finish_url: str
 }
@@ -204,7 +206,7 @@ pub fn begin_login(u: User, next: str, status: u16 = 302) -> http.Response needs
 }
 
 /// Completes a 2FA-verified login, rotating the session key and stamping `_auth_2fa_at` and `_auth_fresh_at`.
-priv fn complete_2fa_login(u: User, method: str) needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+fn complete_2fa_login(u: User, method: str) needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
     djugular.session.delete(SESS_PENDING_2FA)?
     login(u)?
     let now_secs = djugular.Configuration.now().ns / 1_000_000_000
@@ -230,18 +232,31 @@ priv fn session_belongs_to(data: str, user_id: i64) -> bool {
     false
 }
 
-/// Invalidates all OTHER database sessions belonging to `u` (called when 2FA factors are added/removed).
-pub fn revoke_other_sessions(u: User) needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
-    if !hemorm.table_names()?.contains("auth_session") { return }
+/// Invalidates all OTHER database sessions belonging to `u` (indexed `user_id` + pre-migration fallback) and returns count deleted.
+fn revoke_other_sessions_count(u: User) -> u64 needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    if !hemorm.table_names()?.contains("auth_session") { return 0 }
     let current_cookie = djugular.Request.cookie("sessionid") ?? ""
     let current_hash = if current_cookie.is_empty() { "" } else { djugular.hashed_key(current_cookie) }
-    let all_sessions = Session.objects().all()?
-    for s in all_sessions {
+    let count: u64 = 0
+    if current_hash.is_empty() {
+        count += Session.objects().filter { s => s.user_id.eq(u.id) }.delete()?
+    } else {
+        count += Session.objects().filter { s => s.user_id.eq(u.id).and(s.key.eq(current_hash).not()) }.delete()?
+    }
+    // Also clean any pending-2FA or pre-migration sessions without `user_id` set
+    let unowned = Session.objects().filter { s => s.user_id.is_null() }.all()?
+    for s in unowned {
         if !current_hash.is_empty() && s.key == current_hash { continue }
         if session_belongs_to(s.data, u.id) {
-            let _ = Session.objects().filter { row => row.id.eq(s.id) }.delete()?
+            count += Session.objects().filter { row => row.id.eq(s.id) }.delete()?
         }
     }
+    count
+}
+
+/// Invalidates all OTHER database sessions belonging to `u` (called when 2FA factors are added/removed).
+pub fn revoke_other_sessions(u: User) needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let _ = revoke_other_sessions_count(u)?
 }
 
 /// Removes all TOTP devices, passkeys, recovery codes, and active sessions for `u` (lockout recovery).
@@ -257,7 +272,9 @@ pub fn reset_two_factor(u: User) needs { hemorm.Db } fails { hemorm.Error } {
             let _ = RecoveryCode.objects().filter { c => c.user.eq(u.key()) }.delete()?
         }
         if hemorm.table_names()?.contains("auth_session") {
-            for s in Session.objects().all()? {
+            let _ = Session.objects().filter { s => s.user_id.eq(u.id) }.delete()?
+            let unowned = Session.objects().filter { s => s.user_id.is_null() }.all()?
+            for s in unowned {
                 if session_belongs_to(s.data, u.id) {
                     let _ = Session.objects().filter { row => row.id.eq(s.id) }.delete()?
                 }
@@ -277,7 +294,7 @@ priv fn session_i64(key: str) -> Option<i64> needs { djugular.Request, hemorm.Db
     try std.num.parse_i64(raw)
 }
 
-priv fn accounts_base() -> str needs { djugular.Configuration } {
+fn accounts_base() -> str needs { djugular.Configuration } {
     let lu = djugular.Configuration.login_url()
     if lu.ends_with("/login/") && lu.len() > 7 { return lu[0..lu.len() - 7].clone() }
     "/accounts"
@@ -320,7 +337,7 @@ priv fn factor_change_allowed_json() -> Option<User> needs { djugular.Web } fail
     }
 }
 
-priv fn two_factor_rp_id() -> str needs { djugular.Configuration } {
+fn two_factor_rp_id() -> str needs { djugular.Configuration } {
     let opts = djugular.Configuration.two_factor()
     if !opts.rp_id.trim().is_empty() { return opts.rp_id.trim() }
     let site = djugular.Configuration.site_url()
@@ -331,13 +348,13 @@ priv fn two_factor_rp_id() -> str needs { djugular.Configuration } {
     djugular.Configuration.a_host()
 }
 
-priv fn two_factor_issuer() -> str needs { djugular.Configuration } {
+fn two_factor_issuer() -> str needs { djugular.Configuration } {
     let opts = djugular.Configuration.two_factor()
     if !opts.issuer.trim().is_empty() { return opts.issuer.trim() }
     two_factor_rp_id()
 }
 
-priv fn two_factor_origins() -> Vec<str> needs { djugular.Configuration } {
+fn two_factor_origins() -> Vec<str> needs { djugular.Configuration } {
     let opts = djugular.Configuration.two_factor()
     if !opts.origins.is_empty() { return opts.origins.clone() }
     let site = djugular.Configuration.site_url()
@@ -433,7 +450,7 @@ priv fn ensure_initial_recovery_codes(u: User) -> Vec<str> needs { hemorm.Db, dj
 }
 
 /// Atomically replaces all recovery codes for `u` with 10 fresh 80-bit Crockford Base32 codes.
-priv fn replace_recovery_codes(u: User) -> Vec<str> needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+fn replace_recovery_codes(u: User) -> Vec<str> needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
     let raw_codes = generate_recovery_codes(10)
     hemorm.atomic(|| {
         let _ = RecoveryCode.objects().filter { c => c.user.eq(u.key()) }.delete()?
@@ -462,7 +479,7 @@ priv fn two_factor_overview_view() -> http.Response needs { djugular.Web } fails
     let rem = RecoveryCode.objects().filter { c => c.user.eq(u.key()).and(c.used_at.is_null()) }.count()?
 
     let totp_items = [TotpDeviceItem { id: d.id, name: d.name.clone(), delete_url: "$base/two_factor/totp/delete/${d.id}/" } for d in totps]
-    let pk_items = [PasskeyItem { id: p.id, name: p.name.clone(), delete_url: "$base/two_factor/passkey/delete/${p.id}/" } for p in pks]
+    let pk_items = [make_passkey_item(p, base) for p in pks]
 
     private(djugular.render("registration/two_factor.html", TwoFactorOverviewPage {
         totp_devices: totp_items
@@ -655,17 +672,35 @@ priv fn two_factor_verify_post_view() -> http.Response needs { djugular.Web } fa
     })?)
 }
 
+priv fn make_passkey_item(p: Passkey, base: str) -> PasskeyItem {
+    let last_str = match p.last_used_at {
+        .Some(ts) => "${ts.ns / 1_000_000_000}"
+        .None => "Never"
+    }
+    PasskeyItem {
+        id: p.id
+        name: p.name.clone()
+        is_synced: p.backup_eligible || p.backup_state
+        last_used_at: last_str
+        rename_url: "$base/two_factor/passkey/rename/${p.id}/"
+        delete_url: "$base/two_factor/passkey/delete/${p.id}/"
+    }
+}
+
 priv fn two_factor_reauth_get_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
     let u = login_required()?
     let base = mount_root_from_path("/two_factor/reauth/")
     let has_2fa = u.has_second_step()?
     let has_passkey = Passkey.objects().filter { p => p.user.eq(u.key()) }.exists()?
+    let can_email_reauth = !has_2fa && !u.has_usable_password() && u.has_confirmed_email() && has_url_named("reauth_email_send")
     private(djugular.render("registration/two_factor_reauth.html", TwoFactorReauthPage {
         form: ReauthForm.blank()
         next: own_address(djugular.Request.get("next"))
         has_second_step: has_2fa
         has_password: u.has_usable_password()
         has_passkey
+        can_email_reauth
+        reauth_email_url: "$base/two_factor/reauth/email/"
         passkey_begin_url: "$base/two_factor/passkey/verify/begin/?mode=reauth"
         passkey_finish_url: "$base/two_factor/passkey/verify/finish/"
     })?)
@@ -677,6 +712,7 @@ priv fn two_factor_reauth_post_view() -> http.Response needs { djugular.Web } fa
     let next = next_page()
     let has_2fa = u.has_second_step()?
     let has_passkey = Passkey.objects().filter { p => p.user.eq(u.key()) }.exists()?
+    let can_email_reauth = !has_2fa && !u.has_usable_password() && u.has_confirmed_email() && has_url_named("reauth_email_send")
     let form = ReauthForm.bind(djugular.Request.post())
 
     if form.clean() is .Some(data) {
@@ -687,6 +723,7 @@ priv fn two_factor_reauth_post_view() -> http.Response needs { djugular.Web } fa
                 form.add_error("", "Too many verification attempts. Wait a few minutes or use a passkey.")
                 let resp = djugular.render("registration/two_factor_reauth.html", TwoFactorReauthPage {
                     form, next, has_second_step: true, has_password: u.has_usable_password(), has_passkey,
+                    can_email_reauth: false, reauth_email_url: "$base/two_factor/reauth/email/",
                     passkey_begin_url: "$base/two_factor/passkey/verify/begin/?mode=reauth"
                     passkey_finish_url: "$base/two_factor/passkey/verify/finish/"
                 })?
@@ -700,21 +737,49 @@ priv fn two_factor_reauth_post_view() -> http.Response needs { djugular.Web } fa
                 return private(http.Response.status(303).with_header("Location", dest))
             }
             form.add_error("code", "Enter a valid current authenticator or recovery code.")
-        } else {
-            if u.has_usable_password() && u.check_password(data.password ?? "") {
+        } else if u.has_usable_password() {
+            if u.check_password(data.password ?? "") {
                 djugular.session.set(SESS_FRESH_AT, "$now_secs")?
                 let dest = if !next.is_empty() { next } else { "$base/two_factor/" }
                 return private(http.Response.status(303).with_header("Location", dest))
             }
             form.add_error("password", "Enter your current password.")
+        } else if can_email_reauth {
+            if verify_email_reauth_code(u.clone(), data.code ?? "")? {
+                djugular.session.set(SESS_FRESH_AT, "$now_secs")?
+                let dest = if !next.is_empty() { next } else { "$base/two_factor/" }
+                return private(http.Response.status(303).with_header("Location", dest))
+            }
+            form.add_error("code", "Enter a valid 6-digit confirmation code from your email.")
+        } else {
+            form.add_error("", "No reauthentication method is available on this account.")
         }
     }
 
     private(djugular.render("registration/two_factor_reauth.html", TwoFactorReauthPage {
         form, next, has_second_step: has_2fa, has_password: u.has_usable_password(), has_passkey,
+        can_email_reauth, reauth_email_url: "$base/two_factor/reauth/email/",
         passkey_begin_url: "$base/two_factor/passkey/verify/begin/?mode=reauth"
         passkey_finish_url: "$base/two_factor/passkey/verify/finish/"
     })?)
+}
+
+priv fn two_factor_passkey_rename_view(passkey_id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let u = login_required()?
+    let base = mount_root_from_path("/two_factor/passkey/rename/$passkey_id/")
+    let raw_name = (djugular.last_of(djugular.Request.post(), "name") ?? "").trim()
+    if raw_name.is_empty() {
+        djugular.messages.error("Passkey name cannot be empty.")?
+    } else {
+        let clean_name = truncate_str("$raw_name", 100)
+        let updated = Passkey.objects().filter { p => p.id.eq(passkey_id).and(p.user.eq(u.key())) }.update { p => [p.name.set(clean_name)] }?
+        if updated > 0 {
+            djugular.messages.success("Renamed passkey.")?
+        } else {
+            djugular.messages.error("Passkey not found.")?
+        }
+    }
+    private(djugular.redirect("$base/two_factor/"))
 }
 
 priv fn two_factor_totp_delete_view(device_id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
@@ -731,6 +796,7 @@ priv fn two_factor_totp_delete_view(device_id: i64) -> http.Response needs { dju
             djugular.session.delete(SESS_2FA_AT)?
             djugular.session.delete(SESS_2FA_METHOD)?
         }
+        emit_auth_event(.TwoFactorChanged { user_id: u.id, action: "totp_removed" })
         djugular.messages.success("Removed authenticator device.")?
     } else {
         djugular.messages.error("Authenticator device not found.")?
@@ -752,6 +818,7 @@ priv fn two_factor_passkey_delete_view(passkey_id: i64) -> http.Response needs {
             djugular.session.delete(SESS_2FA_AT)?
             djugular.session.delete(SESS_2FA_METHOD)?
         }
+        emit_auth_event(.TwoFactorChanged { user_id: u.id, action: "passkey_removed" })
         djugular.messages.success("Removed passkey.")?
     } else {
         djugular.messages.error("Passkey not found.")?
@@ -767,11 +834,12 @@ priv fn two_factor_recovery_regenerate_view() -> http.Response needs { djugular.
         return private(djugular.redirect("$base/two_factor/"))
     }
     let codes = replace_recovery_codes(u.clone())?
+    emit_auth_event(.TwoFactorChanged { user_id: u.id, action: "recovery_regenerated" })
     let totps = TotpDevice.objects().filter { d => d.user.eq(u.key()).and(d.confirmed.eq(true)) }.all()?
     let pks = Passkey.objects().filter { p => p.user.eq(u.key()) }.all()?
     private(djugular.render("registration/two_factor.html", TwoFactorOverviewPage {
         totp_devices: [TotpDeviceItem { id: d.id, name: d.name.clone(), delete_url: "$base/two_factor/totp/delete/${d.id}/" } for d in totps]
-        passkeys: [PasskeyItem { id: p.id, name: p.name.clone(), delete_url: "$base/two_factor/passkey/delete/${p.id}/" } for p in pks]
+        passkeys: [make_passkey_item(p, base) for p in pks]
         recovery_remaining: 10
         setup_url: "$base/two_factor/setup/"
         regenerate_url: "$base/two_factor/recovery/regenerate/"
@@ -784,22 +852,22 @@ priv fn two_factor_recovery_regenerate_view() -> http.Response needs { djugular.
 // ── WebAuthn Passkey JSON Endpoints ─────────────────────────────────────────
 
 @derive(std.Json)
-priv struct RegRp { pub id: str, pub name: str }
+struct RegRp { pub id: str, pub name: str }
 
 @derive(std.Json)
-priv struct RegUser { pub id: str, pub name: str, pub displayName: str }
+struct RegUser { pub id: str, pub name: str, pub displayName: str }
 
 @derive(std.Json)
-priv struct RegAlgParam { pub r#type: str, pub alg: i64 }
+struct RegAlgParam { pub r#type: str, pub alg: i64 }
 
 @derive(std.Json)
-priv struct RegCredDesc { pub r#type: str, pub id: str }
+struct RegCredDesc { pub r#type: str, pub id: str }
 
 @derive(std.Json)
-priv struct RegAuthSel { pub residentKey: str, pub userVerification: str }
+struct RegAuthSel { pub residentKey: str, pub userVerification: str }
 
 @derive(std.Json)
-priv struct RegOptionsResp {
+struct RegOptionsResp {
     pub challenge: str
     pub rp: RegRp
     pub user: RegUser
@@ -811,29 +879,75 @@ priv struct RegOptionsResp {
 }
 
 @derive(std.Json)
-priv struct AuthOptionsResp {
+struct AuthOptionsResp {
     pub challenge: str
     pub rpId: str
     pub allowCredentials: Vec<RegCredDesc>
     pub userVerification: str
     pub timeout: u64
+    pub challenge_token: str = ""
 }
 
 @derive(std.Json)
-priv struct PasskeyRegResult { pub ok: bool, pub id: i64, pub recovery_codes: Vec<str>, pub redirect: str }
+struct PasskeyRegResult { pub ok: bool, pub id: i64, pub recovery_codes: Vec<str>, pub redirect: str }
 
 @derive(std.Json)
-priv struct PasskeyAuthResult { pub ok: bool, pub redirect: str }
+struct PasskeyAuthResult { pub ok: bool, pub redirect: str }
 
 @derive(std.Json)
-priv struct JsonErrResp { pub error: str }
+struct JsonErrResp { pub error: str }
 
-priv fn json_err(status: u16, msg: str) -> http.Response {
+fn json_err(status: u16, msg: str) -> http.Response {
     private(http.Response.text(status, std.json.encode(JsonErrResp { error: msg.clone() })).with_content_type("application/json"))
 }
 
-priv fn json_ok_body(body: str) -> http.Response {
+fn json_ok_body(body: str) -> http.Response {
     private(http.Response.text(200, body.clone()).with_content_type("application/json"))
+}
+
+@derive(std.Json)
+priv struct StatelessChallenge {
+    pub challenge: str
+    pub purpose: str
+    pub next: str
+    pub nonce: str
+    pub expires_at: i64
+}
+
+priv fn make_stateless_challenge_token(challenge: str, next: str, expires_at: i64) -> str needs { djugular.Configuration } {
+    let sc = StatelessChallenge {
+        challenge: challenge.clone()
+        purpose: "passwordless_login"
+        next: next.clone()
+        nonce: djugular.Configuration.new_secret()
+        expires_at
+    }
+    let payload_b64 = b64url_encode(std.bytes.of_str(std.json.encode(sc)))
+    let sig = djugular.Configuration.signed("wa-stateless", payload_b64)
+    "$payload_b64.$sig"
+}
+
+priv fn take_stateless_challenge_token(token: str) -> Option<WebAuthnChallenge> needs { djugular.Configuration } {
+    let dot = token.find(".") ?? return .None
+    let payload_b64 = token[0..dot].clone()
+    let sig = token[dot + 1..token.len()].clone()
+    if !std.crypto.ct_eq(sig, djugular.Configuration.signed("wa-stateless", payload_b64)) { return .None }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(payload_b64), .UrlNoPad) ?? return .None
+    let json_s = std.text.from_utf8(raw) ?? return .None
+    let parsed: Option<StatelessChallenge> = try std.json.decode<StatelessChallenge>(json_s)
+    let .Some(sc) = parsed else { return .None }
+    let now_secs = djugular.Configuration.now().ns / 1_000_000_000
+    if now_secs > sc.expires_at || sc.purpose != "passwordless_login" { return .None }
+    // Single-use replay guard via in-memory limiter slot (zero DB writes!)
+    let (fresh_use, _) = djugular.Configuration.rate_limit_take("wa-nonce:${sc.nonce}", 1, (WEBAUTHN_CHAL_TTL_SECS + 60).to_u64())
+    if !fresh_use { return .None }
+    .Some(WebAuthnChallenge {
+        challenge: sc.challenge
+        purpose: sc.purpose
+        user_id: 0
+        next: sc.next
+        expires_at: sc.expires_at
+    })
 }
 
 priv fn save_webauthn_challenge(move ch: WebAuthnChallenge) needs { djugular.Web } fails { hemorm.Error } {
@@ -940,7 +1054,8 @@ priv fn passkey_register_finish_view() -> http.Response needs { djugular.Web } f
     djugular.session.set(SESS_2FA_AT, "$now_secs")?
     djugular.session.set(SESS_2FA_METHOD, "passkey")?
     djugular.session.set(SESS_FRESH_AT, "$now_secs")?
-    revoke_other_sessions(u)?
+    revoke_other_sessions(u.clone())?
+    emit_auth_event(.TwoFactorChanged { user_id: u.id, action: "passkey_added" })
 
     let base = mount_root_from_path("/two_factor/passkey/register/finish/")
     json_ok_body(std.json.encode(PasskeyRegResult {
@@ -1003,25 +1118,36 @@ priv fn passkey_verify_begin_view() -> http.Response needs { djugular.Web } fail
     if !djugular.Configuration.two_factor().allow_passkey_login {
         return json_err(403, "Passwordless passkey sign-in is disabled.")
     }
-    save_webauthn_challenge(WebAuthnChallenge {
-        challenge: challenge.clone()
-        purpose: "passwordless_login"
-        user_id: 0
-        next: body_next
-        expires_at: now_secs + WEBAUTHN_CHAL_TTL_SECS
-    })?
+    let exp = now_secs + WEBAUTHN_CHAL_TTL_SECS
+    let chal_tok = make_stateless_challenge_token(challenge.clone(), body_next.clone(), exp)
+    // Conditional UI (`?mode=conditional`) is strictly stateless (zero DB session writes on anonymous login page loads, multi-tab safe).
+    if mode_q != "conditional" {
+        save_webauthn_challenge(WebAuthnChallenge {
+            challenge: challenge.clone()
+            purpose: "passwordless_login"
+            user_id: 0
+            next: body_next
+            expires_at: exp
+        })?
+    }
     json_ok_body(std.json.encode(AuthOptionsResp {
-        challenge, rpId: rp_id, allowCredentials: [], userVerification: "required", timeout: 60_000
+        challenge, rpId: rp_id, allowCredentials: [], userVerification: "required", timeout: 60_000, challenge_token: chal_tok
     }))
 }
 
 priv fn passkey_verify_finish_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
-    let .Some(ch) = take_webauthn_challenge()? else {
-        return json_err(400, "Missing or expired passkey challenge.")
-    }
     let raw_body = djugular.Request.raw_body()
     let parsed: Option<std.json.Value> = try std.json.Value.parse(raw_body)
     let .Some(doc) = parsed else { return json_err(400, "Invalid JSON payload.") }
+    let chal_tok = (json_str_field(doc, "challenge_token") ?? "").trim()
+    let ch_opt = if !chal_tok.is_empty() {
+        take_stateless_challenge_token("$chal_tok")
+    } else {
+        take_webauthn_challenge()?
+    }
+    let .Some(ch) = ch_opt else {
+        return json_err(400, "Missing or expired passkey challenge.")
+    }
     let cred_id = json_str_field(doc, "id") ?? ""
     let user_handle = json_str_field(doc, "userHandle") ?? ""
     let cd_b64 = json_str_field(doc, "clientDataJSON") ?? ""
@@ -1049,8 +1175,15 @@ priv fn passkey_verify_finish_view() -> http.Response needs { djugular.Web } fai
         if !djugular.Configuration.two_factor().allow_passkey_login {
             return json_err(403, "Passwordless passkey sign-in is disabled.")
         }
+        if !may_log_in(owner) {
+            return json_err(403, "Confirm your email address before signing in.")
+        }
         if !user_handle.is_empty() {
-            let expected_handle = b64url_encode(std.bytes.of_str("user:${owner.id}"))
+            let expected_handle = if !pk.user_handle.is_empty() {
+                pk.user_handle.clone()
+            } else {
+                b64url_encode(std.bytes.of_str("user:${owner.id}"))
+            }
             if !std.crypto.ct_eq(user_handle, expected_handle) {
                 return json_err(400, "Passkey userHandle does not match credential owner.")
             }
@@ -1097,7 +1230,7 @@ priv fn passkey_verify_finish_view() -> http.Response needs { djugular.Web } fai
     json_ok_body(std.json.encode(PasskeyAuthResult { ok: true, redirect: dest }))
 }
 
-priv fn webauthn_err_msg(e: WebAuthnError) -> str {
+fn webauthn_err_msg(e: WebAuthnError) -> str {
     match e {
         .InvalidData { message } => message.clone()
         .OriginMismatch { message } => message.clone()

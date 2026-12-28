@@ -117,6 +117,18 @@ Josh picked two-factor auth next, after [a blind 2x2 A/B test](sources/2026-12-2
 - [x] Added `TotpDevice`, `Passkey`, and `RecoveryCode` models + `0004_two_factor` migration + read-only `morgue` registrations + `User.has_second_step()` + `TwoFactorOptions` / `Settings.admin_second_step` / `Settings.secret_key_fallbacks`, and deleted the remaining `djugular.auth` stubs.
 - [x] Built RFC 6238 TOTP (`totp_code_at`, atomic `last_step` replay prevention, HKDF + AES-256-GCM secret encryption with `secret_key_fallbacks` rotation), pure-Blood ISO/IEC 18004 QR Code SVG generator (Versions 2–10), 80-bit Crockford Base32 single-use recovery codes, strict RFC 8949 CBOR + WebAuthn L2 (`ES256`/`EdDSA`/`RS256`, purpose-bound single-use challenges, `sign_count` clone detection with synced `0/0` support, discoverable login, CSP-safe `/static/auth/passkeys.js`), unified `begin_login` across password/social/admin logins, `second_step_required()` / `fresh_auth_required()` / `auth_required(AuthPolicy)` (Bearer `403` fail-closed), `admin_second_step`, `reset2fa` CLI, `Client.login_2fa`, and offline `FakeAuthenticator`.
 
+## Next: Account security, passkey-first UX & passwordless (Auth Pack #1)
+
+Josh committed to making `djugular.auth` a complete modern auth system (Pack #1: user-facing security & passwordless, followed by Pack #2: staff impersonation & scoped Personal Access Tokens; leaving Identity Provider / SAML open for later), starting with [a blind 2x2 A/B test](sources/2026-12-28-josh-auth-pack1.md). Design and notes in [Auth, social login and two-factor auth](parts/auth.md) and [docs/auth.md](../docs/auth.md#sign-up-passwordless-email-lockout-and-account-lifecycle).
+
+- [x] Blind 2x2 A/B test comparing Proposal A (Settings-First, Batteries-Included Defaults) vs Proposal B (Composable Services & Typed Policy), synthesizing `Settings.account` (`AccountOptions`, `SignupMode`, `EmailLoginMode`, `LockoutOptions`) + zero-`needs` `AccountHook` + all 8 security and Blood 0.0.21 fixes into [docs/auth.md](../docs/auth.md).
+- [x] Added `Session` device columns (`user_id`, `ip_address`, `user_agent`, `created_at`, throttled `last_seen_at`), `Passkey.user_handle`, `EmailChallenge`, and `AuthLockout` models + `0005_account_security` migration + superuser-only `morgue` `AuthLockout` admin with bulk "Unlock selected" action.
+- [x] Built passkey-first signup (random 16-byte `user_handle`, zero orphan users on cancel, automatic 10 recovery codes), stateless HMAC-signed Conditional UI (`autocomplete="username webauthn"`, `?mode=conditional`, zero anonymous DB session writes, multi-tab safe) on `/accounts/login/` and `/admin/login/`, passkey rename & synced/last-used display, anti-scanner magic links & browser-bound keyed-HMAC 6-digit email OTP (preserving 2FA + email reauth for passwordless users), progressive brute-force lockout (passkey-immune, optional IP flood cap, `unlock_user`/`unlock_ip` + `blood run -- unlock`), projected `SessionInfo` active sessions UI, post-commit non-fatal security alert emails, verified `/accounts/email/change/`, fresh-auth `/accounts/delete/` (protecting last active superuser), and `djugular.auth.check()`.
+
+## Next: Staff impersonation & Personal Access Tokens (Auth Pack #2)
+
+- [ ] Blind 2x2 A/B test + docs-first + build for staff impersonation (`morgue` hijack with persistent exit banner, immutable audit log, and `real_user()`) and scoped, expiring Personal Access Tokens (PATs) with self-service `/accounts/tokens/` management UI.
+
 ## The docs
 
 Josh wants the API right in the README and docs before any code ([source](sources/2026-12-23-josh-docs-first.md)).

@@ -124,25 +124,26 @@ fn require_staff() -> djugular.auth.User needs { djugular.Web } fails { djugular
 }
 
 fn can_view(u: djugular.auth.User, app: str, slug: str) -> bool needs { djugular.Request, hemorm.Db } fails { hemorm.Error } {
+    if app == "auth" && slug == "authlockout" && !u.is_superuser { return false }
     djugular.auth.user_has_perm(u, "$app.view_$slug")? || djugular.auth.user_has_perm(u, "$app.change_$slug")?
 }
 fn can_add_entry(u: djugular.auth.User, e: Entry) -> bool needs { djugular.Request, hemorm.Db } fails { hemorm.Error } {
     if !e.admin.can_add { return false }
-    if is_group_table(e.admin.model.table) && !u.is_superuser { return false }
+    if (is_group_table(e.admin.model.table) || e.admin.model.table == "auth_authlockout") && !u.is_superuser { return false }
     djugular.auth.user_has_perm(u, "${e.app}.add_${e.slug}")?
 }
 fn can_change_entry(u: djugular.auth.User, e: Entry) -> bool needs { djugular.Request, hemorm.Db } fails { hemorm.Error } {
     if !e.admin.can_change { return false }
-    if is_group_table(e.admin.model.table) && !u.is_superuser { return false }
+    if (is_group_table(e.admin.model.table) || e.admin.model.table == "auth_authlockout") && !u.is_superuser { return false }
     djugular.auth.user_has_perm(u, "${e.app}.change_${e.slug}")?
 }
 fn can_run_actions(u: djugular.auth.User, e: Entry) -> bool needs { djugular.Request, hemorm.Db } fails { hemorm.Error } {
-    if is_group_table(e.admin.model.table) && !u.is_superuser { return false }
+    if (is_group_table(e.admin.model.table) || e.admin.model.table == "auth_authlockout") && !u.is_superuser { return false }
     djugular.auth.user_has_perm(u, "${e.app}.change_${e.slug}")?
 }
 fn can_delete_entry(u: djugular.auth.User, e: Entry) -> bool needs { djugular.Request, hemorm.Db } fails { hemorm.Error } {
     if !e.admin.can_delete { return false }
-    if is_group_table(e.admin.model.table) && !u.is_superuser { return false }
+    if (is_group_table(e.admin.model.table) || e.admin.model.table == "auth_authlockout") && !u.is_superuser { return false }
     djugular.auth.user_has_perm(u, "${e.app}.delete_${e.slug}")?
 }
 fn has_any_perm(u: djugular.auth.User, e: Entry) -> bool needs { djugular.Request, hemorm.Db } fails { hemorm.Error } {
@@ -157,13 +158,19 @@ fn model_templates(app: str, slug: str, name: str) -> Vec<str> {
 // ── Login, logout, password change ──────────────────────────────────────────
 
 @derive(templatelet.Context)
-struct AdminLoginCtx { admin_root: str, title: str, form: intake.Bound<djugular.auth.LoginForm>, next: str, not_staff_message: str }
+struct AdminLoginCtx { admin_root: str, title: str, form: intake.Bound<djugular.auth.LoginForm>, next: str, not_staff_message: str, allow_passkey_login: bool, passkey_begin_url: str, passkey_finish_url: str }
 
 @derive(templatelet.Context)
 struct AdminPlainCtx { admin_root: str, title: str }
 
 @derive(templatelet.Context)
 struct AdminPasswordCtx { admin_root: str, title: str, form: intake.Bound<djugular.auth.PasswordForm> }
+
+priv fn accounts_mount_base() -> str needs { djugular.Configuration } {
+    let lu = djugular.Configuration.login_url()
+    if lu.ends_with("/login/") && lu.len() > 7 { return lu[0..lu.len() - 7].clone() }
+    "/accounts"
+}
 
 priv fn login_get() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
     let root = admin_root()
@@ -173,23 +180,61 @@ priv fn login_get() -> http.Response needs { djugular.Web } fails { djugular.Err
         if u.is_active && u.is_staff { return djugular.redirect(next) }
         not_staff = "You are authenticated as ${u.username}, but are not authorized to access this page. Would you like to login to a different account?"
     }
-    djugular.render("admin/login.html", AdminLoginCtx { admin_root: root, title: "Log in", form: djugular.auth.LoginForm.blank(), next, not_staff_message: not_staff })?
+    let acc_base = accounts_mount_base()
+    let allow_pk = djugular.Configuration.two_factor().allow_passkey_login
+    djugular.render("admin/login.html", AdminLoginCtx {
+        admin_root: root, title: "Log in", form: djugular.auth.LoginForm.blank(), next, not_staff_message: not_staff,
+        allow_passkey_login: allow_pk,
+        passkey_begin_url: "$acc_base/two_factor/passkey/verify/begin/",
+        passkey_finish_url: "$acc_base/two_factor/passkey/verify/finish/"
+    })?
 }
 
 priv fn login_post() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
     let root = admin_root()
     let post = djugular.Request.post()
     let next = safe_next(post_last(post, "next") ?? djugular.Request.get("next") ?? "", "$root/")
-    let form = djugular.auth.LoginForm.bind(post)
+    let form = djugular.auth.LoginForm.bind(post.clone())
+    let acc_base = accounts_mount_base()
+    let allow_pk = djugular.Configuration.two_factor().allow_passkey_login
+    let typed_user = post_last(post, "username") ?? ""
+    if djugular.auth.check_lockout("login", typed_user)? is .Some(wait) {
+        form.add_error("", "Too many failed login attempts. Please wait and try again.")
+        let r = djugular.render("admin/login.html", AdminLoginCtx {
+            admin_root: root, title: "Log in", form, next, not_staff_message: "",
+            allow_passkey_login: allow_pk,
+            passkey_begin_url: "$acc_base/two_factor/passkey/verify/begin/",
+            passkey_finish_url: "$acc_base/two_factor/passkey/verify/finish/"
+        })?
+        return http.Response.bytes(429, r.body.as_bytes().to_vec()).with_content_type("text/html; charset=utf-8").with_header("Retry-After", "$wait")
+    }
     if form.clean() is .Some(data) {
         match djugular.auth.authenticate(data.username, data.password)? {
             .Some(u) if u.is_staff => {
+                djugular.auth.clear_auth_failures("login", data.username)?
                 return djugular.auth.begin_login(u, next)?
             }
-            _ => form.add_error("", "Please enter the correct username and password for a staff account. Note that both fields may be case-sensitive.")
+            _ => {
+                if djugular.auth.record_auth_failure("login", data.username)? is .Some(wait) {
+                    form.add_error("", "Too many failed login attempts. Please wait and try again.")
+                    let r = djugular.render("admin/login.html", AdminLoginCtx {
+                        admin_root: root, title: "Log in", form, next, not_staff_message: "",
+                        allow_passkey_login: allow_pk,
+                        passkey_begin_url: "$acc_base/two_factor/passkey/verify/begin/",
+                        passkey_finish_url: "$acc_base/two_factor/passkey/verify/finish/"
+                    })?
+                    return http.Response.bytes(429, r.body.as_bytes().to_vec()).with_content_type("text/html; charset=utf-8").with_header("Retry-After", "$wait")
+                }
+                form.add_error("", "Please enter the correct username and password for a staff account. Note that both fields may be case-sensitive.")
+            }
         }
     }
-    djugular.render("admin/login.html", AdminLoginCtx { admin_root: root, title: "Log in", form, next, not_staff_message: "" })?
+    djugular.render("admin/login.html", AdminLoginCtx {
+        admin_root: root, title: "Log in", form, next, not_staff_message: "",
+        allow_passkey_login: allow_pk,
+        passkey_begin_url: "$acc_base/two_factor/passkey/verify/begin/",
+        passkey_finish_url: "$acc_base/two_factor/passkey/verify/finish/"
+    })?
 }
 
 priv fn logout_post() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {

@@ -1,0 +1,449 @@
+namespace djugular.auth
+
+// End-to-end tests for Auth Pack #1:
+// - Passkey-first signup (zero orphan users on cancel, random user_handle, 10 recovery codes), AccountHook invite codes,
+//   passkey rename + badges, stateless Conditional UI (`?mode=conditional`, zero anonymous DB sessions), `/admin/login/` passkeys
+// - Magic links & browser-bound keyed-HMAC 6-digit email OTP (scanner GET safety, account name confirmation, 2FA preservation, email reauth)
+// - Progressive brute-force lockout (password + admin + IP flood cap, passkey immunity, unlock_user/unlock_ip)
+// - Active sessions dashboard (indexed user_id, UA parsing, revoke one / revoke others) & post-commit security alert emails
+// - Verified email change, last-superuser deletion guard, fresh-auth account deletion, and startup `check()`
+
+@derive(djugular.Views)
+service SecSite {
+    @http.mount(path: "/accounts")
+    fn accounts(mut r: http.At<Accounts.Routes>) -> http.Response
+    @http.mount(path: "/admin")
+    fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
+}
+
+layer SecUrls: SecSite needs { djugular.Web, djugular.capillary.Mailer } {
+    fn accounts(mut r: http.At<Accounts.Routes>) -> http.Response { provide { AccountsViews } { Accounts.handle(mut r) } }
+    fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response { provide { djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) } }
+}
+
+@derive(djugular.Serve)
+fn sec_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.capillary.Mailer } {
+    provide { SecUrls, SecSite.App } { http.App.handle(mut req) }
+}
+
+fn sec_settings(signup: djugular.SignupMode = .PasswordAndPasskey, email_login: djugular.EmailLoginMode = .LinkAndCode, max_attempts: u64 = 5, ip_limit: u64 = 25) -> djugular.Settings {
+    djugular.Settings {
+        apps: [app(), djugular.morgue.app(), djugular.capillary.app()]
+        urls: SecSite.urls()
+        secret_key: "sec-test-secret-key-at-least-fifty-characters-long-1234567890"
+        debug: true
+        allowed_hosts: ["localhost"]
+        site_url: "http://localhost:8000"
+        login_redirect_url: "/accounts/sessions/"
+        two_factor: djugular.TwoFactorOptions {
+            issuer: "Camp Redwater"
+            rp_id: "localhost"
+            origins: ["http://localhost:8000"]
+            allow_passkey_login: true
+        }
+        account: djugular.AccountOptions {
+            signup
+            email_login
+            allow_email_change: true
+            allow_account_delete: true
+            security_alerts: true
+            lockout: djugular.LockoutOptions {
+                enabled: true
+                max_attempts
+                window_secs: 900
+                cooloff_secs: 900
+                backoff_factor: 2
+                ip_flood_limit: ip_limit
+                max_email_requests_per_hour: 10
+            }
+        }
+    }
+}
+
+layer InviteHook: AccountHook {
+    fn before_signup(req: SignupRequest) -> Option<(str, str)> fails { hemorm.Error } {
+        // Verify passwords and CSRF tokens are NEVER leaked in `req.extra`!
+        for p in req.extra {
+            if std.text.lower(p.0).contains("password") || p.0 == "csrfmiddlewaretoken" {
+                return .Some(("", "SECRET LEAKED"))
+            }
+        }
+        for p in req.extra {
+            if p.0 == "invite_code" && p.1 == "REDWATER" { return .None }
+        }
+        .Some(("", "Valid invite code required."))
+    }
+    fn after_signup(_user: User, _req: SignupRequest) fails { djugular.Error, hemorm.Error } {}
+    fn before_delete(_user: User) -> Option<str> fails { hemorm.Error } { .None }
+    fn on_event(_event: AuthEvent) {}
+}
+
+fn sec_extract_link(body: str) -> str {
+    for line in body.split("\n") {
+        let t = line.trim()
+        if t.starts_with("Link: http://localhost:8000") {
+            let rest = t[27..t.len()].clone()
+            return rest
+        }
+        if t.starts_with("http://localhost:8000") {
+            let rest = t[21..t.len()].clone()
+            return rest
+        }
+    }
+    ""
+}
+
+fn sec_extract_code(body: str) -> str {
+    for line in body.split("\n") {
+        let t = line.trim()
+        if t.starts_with("Code: ") {
+            let rest = t[6..t.len()].clone()
+            return rest
+        }
+    }
+    ""
+}
+
+test "passkey-first signup, zero orphans on cancel, InviteHook, rename, stateless Conditional UI, and admin login" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(sec_settings())
+            hemorm.Memory
+            templatelet.Memory([])
+            djugular.capillary.Memory
+            InviteHook
+            sec_visitors.Server
+        } {
+            djugular.testing.create_tables()?
+            let key = FakeAuthenticator.new("localhost", "http://localhost:8000")
+            let c = djugular.testing.client()
+
+            // 1. InviteHook rejects signup without valid invite_code (both password and passkey)
+            let bad_pk = c.post_json("/accounts/signup/passkey/begin/", "{\"username\":\"robin\",\"email\":\"robin@camp.example\",\"invite_code\":\"WRONG\"}")
+            assert bad_pk.status == 400 && said(bad_pk).contains("invite code")
+            let bad_pw = c.post("/accounts/signup/", [("username", "robin"), ("email", "robin@camp.example"), ("password1", "lake house 9"), ("password2", "lake house 9"), ("invite_code", "WRONG")])
+            assert bad_pw.status == 200 && said(bad_pw).contains("invite code")
+            assert User.objects().count()? == 0
+
+            // 2. Cancelled passkey signup leaves ZERO orphan users or passkeys!
+            let cancel_begin = c.post_json("/accounts/signup/passkey/begin/", "{\"username\":\"robin\",\"email\":\"robin@camp.example\",\"invite_code\":\"REDWATER\"}")
+            assert cancel_begin.status == 200
+            assert User.objects().count()? == 0 && Passkey.objects().count()? == 0
+
+            // 3. Complete passkey-first signup -> creates passwordless User + Passkey (with random user_handle) + 10 recovery codes!
+            let opts = said(c.post_json("/accounts/signup/passkey/begin/", "{\"username\":\"robin\",\"email\":\"robin@camp.example\",\"invite_code\":\"REDWATER\"}"))
+            let reg_payload = key.create(opts, "Camp MacBook")
+            let fin = c.post_json("/accounts/signup/passkey/finish/", reg_payload)
+            assert fin.status == 200 && said(fin).contains("\"ok\":true")
+            assert User.objects().count()? == 1 && Passkey.objects().count()? == 1 && RecoveryCode.objects().count()? == 10
+            let robin = User.objects().filter { u => u.username.eq("robin") }.get()?
+            assert !robin.has_usable_password() && robin.has_second_step()?
+            let pk = Passkey.objects().filter { p => p.user.eq(robin.key()) }.get()?
+            assert !pk.user_handle.is_empty() && pk.name == "Camp MacBook"
+
+            // 4. Rename passkey & verify overview shows renamed passkey + badge + last_used_at
+            let ren = c.post("/accounts/two_factor/passkey/rename/${pk.id}/", [("name", "Cabin Key")])
+            assert ren.status == 302
+            let overview = said(c.get("/accounts/two_factor/"))
+            assert overview.contains("Cabin Key") && overview.contains("Hardware key")
+
+            // 5. Stateless Conditional UI (`?mode=conditional`) creates ZERO DB session rows on anonymous page loads & works across multiple tabs!
+            robin.is_staff = true
+            robin.is_superuser = true
+            robin.save()?
+            let sessions_before = Session.objects().count()?
+            let tab1 = djugular.testing.client()
+            let tab2 = djugular.testing.client()
+            let admin_page = said(tab1.get("/admin/login/"))
+            assert admin_page.contains("autocomplete=\"username webauthn\"") && admin_page.contains("Sign in with a passkey")
+            let cond1 = said(tab1.post_json("/accounts/two_factor/passkey/verify/begin/?mode=conditional", "{\"next\":\"/admin/\"}"))
+            let cond2 = said(tab2.post_json("/accounts/two_factor/passkey/verify/begin/?mode=conditional", "{\"next\":\"/admin/\"}"))
+            assert cond1.contains("\"challenge_token\":") && cond2.contains("\"challenge_token\":")
+            assert Session.objects().count()? == sessions_before
+
+            // Tab 1 completes passkey login to /admin/ (with random user_handle!), and replaying the exact same payload is rejected!
+            let assert1 = key.get(cond1)
+            let ok_adm = tab1.post_json("/accounts/two_factor/passkey/verify/finish/", assert1.clone())
+            assert ok_adm.status == 200 && said(ok_adm).contains("/admin/")
+            assert tab1.get("/admin/").status == 200
+            let replay_adm = tab1.post_json("/accounts/two_factor/passkey/verify/finish/", assert1)
+            assert replay_adm.status == 400
+        }
+    }
+}
+
+test "magic links and browser-bound 6-digit email OTP: scanner GET safety, 2FA preservation, and email reauth" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(sec_settings())
+            hemorm.Memory
+            templatelet.Memory([])
+            djugular.capillary.Memory
+            sec_visitors.Server
+        } {
+            djugular.testing.create_tables()?
+            // Unconfirmed user & shared-email users must NOT receive magic links (anti-enumeration)
+            let unconf = create_user("unconf", "unconf@camp.example", "lake house 9")?
+            let _ = unconf
+            let dup1 = create_user("dup1", "shared@camp.example", "lake house 9")?
+            dup1.confirmed_email = "shared@camp.example"; dup1.save()?
+            let dup2 = create_user("dup2", "shared@camp.example", "lake house 9")?
+            dup2.confirmed_email = "shared@camp.example"; dup2.save()?
+
+            let june = create_user("june", "june@camp.example", "")?
+            june.confirmed_email = "june@camp.example"
+            june.save()?
+
+            let c = djugular.testing.client()
+            let _ = c.post("/accounts/magic/", [("email", "nobody@camp.example")])
+            let _ = c.post("/accounts/magic/", [("email", "unconf@camp.example")])
+            let _ = c.post("/accounts/magic/", [("email", "shared@camp.example")])
+            assert djugular.capillary.outbox().is_empty()
+
+            // Request magic link for unambiguous confirmed user `june`
+            let req = c.post("/accounts/magic/", [("email", "june@camp.example")])
+            assert req.status == 200 && said(req).contains("Check your email")
+            let sent = djugular.capillary.outbox()
+            assert sent.len() == 1
+            let link = sec_extract_link(sent[0].body)
+            let code = sec_extract_code(sent[0].body)
+            assert link.starts_with("/accounts/magic/verify/?token=") && code.len() == 6
+
+            // Corporate link-scanner GET does NOT consume the token and redirects to clean URL!
+            let scanner = djugular.testing.client()
+            let scan_r = scanner.get(link.clone())
+            assert scan_r.status == 302 && to(scan_r) == "/accounts/magic/verify/"
+            let scan_page = said(scanner.get("/accounts/magic/verify/"))
+            assert scan_page.contains("june")
+
+            // Real user opens link -> sees confirmation naming `june` -> POSTs to complete login!
+            let open_r = c.get(link.clone())
+            assert open_r.status == 302 && to(open_r) == "/accounts/magic/verify/"
+            let confirm_page = said(c.get("/accounts/magic/verify/"))
+            assert confirm_page.contains("june")
+            let done_r = c.post("/accounts/magic/verify/", [])
+            assert done_r.status == 302 && to(done_r) == "/accounts/sessions/"
+            assert c.get("/accounts/sessions/").status == 200
+
+            // Reusing the spent link fails
+            let _ = scanner.post("/accounts/magic/verify/", [])
+            assert scanner.get("/accounts/sessions/").status == 302
+
+            // Browser-bound 6-digit code: another browser without `djugular_magic` cookie is rejected, requesting browser succeeds!
+            let c2 = djugular.testing.client()
+            let _ = c2.post("/accounts/magic/", [("email", "june@camp.example")])
+            let sent2 = djugular.capillary.outbox()
+            let code2 = sec_extract_code(sent2[sent2.len() - 1].body)
+            let thief = djugular.testing.client()
+            let steal_r = thief.post("/accounts/magic/verify/", [("code", code2.clone())])
+            assert steal_r.status == 200 && thief.get("/accounts/sessions/").status == 302
+            let ok_code = c2.post("/accounts/magic/verify/", [("code", code2)])
+            assert ok_code.status == 302 && c2.get("/accounts/sessions/").status == 200
+
+            // Email reauth for passwordless user without 2FA (`june` has no password and no 2FA!)
+            let send_re = c2.post("/accounts/two_factor/reauth/email/", [("next", "/accounts/delete/")])
+            assert send_re.status == 302
+            let sent3 = djugular.capillary.outbox()
+            let re_code = sec_extract_code(sent3[sent3.len() - 1].body)
+            assert re_code.len() == 6
+            let re_ok = c2.post("/accounts/two_factor/reauth/", [("code", re_code), ("next", "/accounts/delete/")])
+            assert re_ok.status == 303 && to(re_ok) == "/accounts/delete/"
+
+            // 2FA preservation: user with TOTP signing in via magic link STILL gets prompted for 2FA!
+            let secret = totp_generate_secret()
+            let enc = encrypt_totp_secret(june.id, "Phone", secret)?
+            let _ = TotpDevice.create(TotpDevice { user: june.key(), name: "Phone", encrypted_secret: enc, confirmed: true, last_used_step: -1, created_at: djugular.Configuration.now() })?
+            let c3 = djugular.testing.client()
+            let _ = c3.post("/accounts/magic/", [("email", "june@camp.example")])
+            let sent4 = djugular.capillary.outbox()
+            let code4 = sec_extract_code(sent4[sent4.len() - 1].body)
+            let pending_r = c3.post("/accounts/magic/verify/", [("code", code4)])
+            assert pending_r.status == 302 && to(pending_r) == "/accounts/two_factor/verify/"
+            assert c3.get("/accounts/sessions/").status == 302
+        }
+    }
+}
+
+test "progressive brute-force lockout, passkey immunity, IP flood cap, and unlock helpers" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(sec_settings(.Closed, .Disabled, 3, 6))
+            hemorm.Memory
+            templatelet.Memory([])
+            djugular.capillary.Memory
+            sec_visitors.Server
+        } {
+            djugular.testing.create_tables()?
+            let ripley = create_user("ripley", "ripley@camp.example", "correct horse")?
+            ripley.is_staff = true
+            ripley.save()?
+
+            // Register a passkey for ripley so we can verify passkeys are NEVER blocked by password lockout!
+            let key = FakeAuthenticator.new("localhost", "http://localhost:8000")
+            let setup_c = djugular.testing.client()
+            setup_c.login(ripley.clone())?
+            let reg_opts = said(setup_c.post_json("/accounts/two_factor/passkey/register/begin/", "{}"))
+            let reg_fin = setup_c.post_json("/accounts/two_factor/passkey/register/finish/", key.create(reg_opts, "YubiKey"))
+            assert reg_fin.status == 200
+
+            // 3 bad password attempts lock out `"ripley"` with 429 + Retry-After
+            let attacker = djugular.testing.client().from_ip("203.0.113.50")
+            assert attacker.post("/accounts/login/", [("username", "ripley"), ("password", "bad1")]).status == 200
+            assert attacker.post("/accounts/login/", [("username", "ripley"), ("password", "bad2")]).status == 200
+            let locked = attacker.post("/accounts/login/", [("username", "ripley"), ("password", "bad3")])
+            assert locked.status == 429 && locked.header("Retry-After").is_some()
+            assert is_locked_out("ripley")?
+
+            // Even with the right password, login is blocked while locked out — AND admin login is blocked too!
+            assert attacker.post("/accounts/login/", [("username", "ripley"), ("password", "correct horse")]).status == 429
+            assert attacker.post("/admin/login/", [("username", "ripley"), ("password", "correct horse")]).status == 429
+
+            // Passkey immunity: Ripley can STILL sign in with their passkey while password-locked!
+            let pk_c = djugular.testing.client()
+            let auth_opts = said(pk_c.post_json("/accounts/two_factor/passkey/verify/begin/?mode=conditional", "{\"next\":\"/accounts/sessions/\"}"))
+            let pk_res = pk_c.post_json("/accounts/two_factor/passkey/verify/finish/", key.get(auth_opts))
+            assert pk_res.status == 200 && pk_c.get("/accounts/sessions/").status == 200
+
+            // `unlock_user` clears the lockout so password login works again
+            assert unlock_user("ripley")? >= 1
+            assert !is_locked_out("ripley")?
+            let ok_c = djugular.testing.client()
+            let ok_pw = ok_c.post("/accounts/login/", [("username", "ripley"), ("password", "correct horse")])
+            assert ok_pw.status == 302 && to(ok_pw) == "/accounts/two_factor/verify/"
+
+            // IP flood cap across different unknown usernames -> 429, cleared by `unlock_ip`
+            let flooder = djugular.testing.client().from_ip("203.0.113.99")
+            for i in 0..5 {
+                let _ = flooder.post("/accounts/login/", [("username", "ghost$i"), ("password", "nope")])
+            }
+            let ip_locked = flooder.post("/accounts/login/", [("username", "ghost5"), ("password", "nope")])
+            assert ip_locked.status == 429
+            assert is_locked_out("", "203.0.113.99")?
+            assert unlock_ip("203.0.113.99")? >= 1
+            assert !is_locked_out("", "203.0.113.99")?
+        }
+    }
+}
+
+test "active sessions UI, projected SessionInfo, revoke one and revoke others, and security alert emails" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(sec_settings())
+            hemorm.Memory
+            templatelet.Memory([])
+            djugular.capillary.Memory
+            sec_visitors.Server
+        } {
+            djugular.testing.create_tables()?
+            let robin = create_user("robin", "robin@camp.example", "correct horse")?
+
+            let laptop = djugular.testing.client()
+            let _ = laptop.post("/accounts/login/", [("username", "robin"), ("password", "correct horse")])
+            let office = djugular.testing.client()
+            let _ = office.post("/accounts/login/", [("username", "robin"), ("password", "correct horse")])
+
+            let list = active_sessions(robin.clone())?
+            assert list.len() == 2
+            let page = said(office.get("/accounts/sessions/"))
+            assert page.contains("Current device")
+
+            // Revoke laptop's session from office
+            let laptop_id = list[1].id
+            let rev = office.post("/accounts/sessions/revoke/$laptop_id/", [])
+            assert rev.status == 302
+            assert active_sessions(robin.clone())?.len() == 1
+            assert laptop.get("/accounts/sessions/").status == 302
+            assert office.get("/accounts/sessions/").status == 200
+
+            // Re-open 2 more devices, then revoke all others in one click
+            let phone = djugular.testing.client()
+            let _ = phone.post("/accounts/login/", [("username", "robin"), ("password", "correct horse")])
+            assert active_sessions(robin.clone())?.len() == 2
+            let rev_all = office.post("/accounts/sessions/revoke_others/", [])
+            assert rev_all.status == 302
+            assert active_sessions(robin.clone())?.len() == 1
+            assert phone.get("/accounts/sessions/").status == 302
+
+            // Password change triggers post-commit security alert email via capillary
+            let before_mail = djugular.capillary.outbox().len()
+            let chg = office.post("/accounts/password_change/", [
+                ("old_password", "correct horse")
+                ("new_password1", "cabin by the lake 9")
+                ("new_password2", "cabin by the lake 9")
+            ])
+            assert chg.status == 302
+            let after_mail = djugular.capillary.outbox()
+            assert after_mail.len() == before_mail + 1
+            assert after_mail[after_mail.len() - 1].subject.contains("Password changed")
+        }
+    }
+}
+
+test "verified email change, duplicate rejection, last-superuser protection, account deletion, and startup check" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(sec_settings())
+            hemorm.Memory
+            templatelet.Memory([])
+            djugular.capillary.Memory
+            sec_visitors.Server
+        } {
+            djugular.testing.create_tables()?
+            let boss = create_user("boss", "boss@camp.example", "correct horse")?
+            boss.is_superuser = true; boss.is_staff = true; boss.confirmed_email = "boss@camp.example"; boss.save()?
+            let camper = create_user("camper", "old@camp.example", "correct horse")?
+            camper.confirmed_email = "old@camp.example"; camper.save()?
+
+            // 1. Last active superuser CANNOT delete themselves!
+            let bc = djugular.testing.client()
+            bc.login(boss.clone())?
+            let del_boss = bc.post("/accounts/delete/", [("username", "boss")])
+            assert del_boss.status == 200 && said(del_boss).contains("last active superuser")
+            assert User.objects().filter { u => u.id.eq(boss.id) }.exists()?
+
+            // 2. Email change rejects already-confirmed address on another user
+            let cc = djugular.testing.client()
+            cc.login(camper.clone())?
+            let dup_mail = cc.post("/accounts/email/change/", [("email", "boss@camp.example")])
+            assert dup_mail.status == 200 && said(dup_mail).contains("already in use")
+
+            // 3. Valid email change sends confirmation to new address + alert to old address (delivered via capillary.rounds)
+            let ok_req = cc.post("/accounts/email/change/", [("email", "new@camp.example")])
+            assert ok_req.status == 302
+            djugular.testing.deliver_mail()?
+            let mail = djugular.capillary.outbox()
+            assert mail.len() == 2
+            let confirm_link = ""
+            for m in mail {
+                if m.to.contains("new@camp.example") { confirm_link = sec_extract_link(m.body) }
+            }
+            assert confirm_link.starts_with("/accounts/confirm_email/")
+            let conf_post = cc.post(confirm_link, [])
+            assert conf_post.status == 302
+            let updated = User.objects().filter { u => u.id.eq(camper.id) }.get()?
+            assert updated.email == "new@camp.example" && updated.confirmed_email == "new@camp.example"
+
+            // 4. Fresh-auth account deletion removes User + all Sessions and sends AccountDeleted security alert
+            let del_bad = cc.post("/accounts/delete/", [("username", "wrong")])
+            assert del_bad.status == 200 && User.objects().filter { u => u.id.eq(camper.id) }.exists()?
+            let mail_before_del = djugular.capillary.outbox().len()
+            let del_ok = cc.post("/accounts/delete/", [("username", "camper")])
+            assert del_ok.status == 302 && to(del_ok) == "/"
+            assert !User.objects().filter { u => u.id.eq(camper.id) }.exists()?
+            assert Session.objects().filter { s => s.user_id.eq(camper.id) }.count()? == 0
+            assert cc.get("/accounts/sessions/").status == 302
+            let mail_after_del = djugular.capillary.outbox()
+            assert mail_after_del.len() == mail_before_del + 1
+            assert mail_after_del[mail_after_del.len() - 1].subject.contains("Account deleted")
+
+            // 5. Startup `check()` passes for valid settings, fails for `.Passkey` signup with `allow_passkey_login: false`
+            check()?
+            let bad_s = sec_settings(.Passkey, .Disabled)
+            bad_s.two_factor.allow_passkey_login = false
+            provide { djugular.Config(bad_s) } {
+                let res: Result<(), djugular.Error> = try check()
+                assert res is .Err(_)
+            }
+        }
+    }
+}

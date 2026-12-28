@@ -440,6 +440,7 @@ priv struct FakeAuthPayload {
     pub clientDataJSON: str
     pub authenticatorData: str
     pub signature: str
+    pub challenge_token: str = ""
 }
 
 /// Deterministic software P-256 WebAuthn authenticator for offline tests.
@@ -536,6 +537,7 @@ pub fn FakeAuthenticator.create(mut a: FakeAuthenticator, options_json: str, nam
 pub fn FakeAuthenticator.get(mut a: FakeAuthenticator, options_json: str) -> str {
     let parsed: Option<std.json.Value> = try std.json.Value.parse(options_json)
     let chal = match parsed { .Some(doc) => json_str_field(doc, "challenge") ?? "", .None => "" }
+    let chal_tok = match parsed { .Some(doc) => json_str_field(doc, "challenge_token") ?? "", .None => "" }
     if a.counts { a.sign_count += 1u32 }
 
     let cd_json = "{\"type\":\"webauthn.get\",\"challenge\":\"$chal\",\"origin\":\"${a.origin}\"}"
@@ -562,6 +564,7 @@ pub fn FakeAuthenticator.get(mut a: FakeAuthenticator, options_json: str) -> str
         clientDataJSON: cd_b64
         authenticatorData: b64url_encode(auth_data)
         signature: b64url_encode(sig_der)
+        challenge_token: chal_tok
     })
 }
 
@@ -623,32 +626,80 @@ priv const PASSKEYS_JS: str = r#"// djugular.auth WebAuthn passkeys helper (CSP-
     if (res.redirect) window.location.assign(res.redirect);
     else window.location.reload();
   }
-  async function verifyPasskey(btn) {
-    var beginUrl = btn.getAttribute("data-passkey-verify-begin");
-    var finishUrl = btn.getAttribute("data-passkey-verify-finish");
+  var conditionalAbort = null;
+  async function verifyPasskey(btn, conditional) {
+    var beginUrl = btn.getAttribute("data-passkey-verify-begin") || btn.getAttribute("data-begin-url");
+    var finishUrl = btn.getAttribute("data-passkey-verify-finish") || btn.getAttribute("data-finish-url");
     var nextInput = document.querySelector("input[name='next']");
-    var opts = await postJson(beginUrl, { next: nextInput ? nextInput.value : "" });
+    var nextVal = (btn.getAttribute("data-next") || (nextInput ? nextInput.value : ""));
+    if (!conditional && conditionalAbort) { try { conditionalAbort.abort(); } catch (_) {} conditionalAbort = null; }
+    var url = conditional ? (beginUrl + (beginUrl.indexOf("?") >= 0 ? "&" : "?") + "mode=conditional") : beginUrl;
+    var opts = await postJson(url, { next: nextVal });
+    var chalToken = opts.challenge_token || "";
+    delete opts.challenge_token;
     opts.challenge = b64uToBuf(opts.challenge);
     if (opts.allowCredentials) {
       opts.allowCredentials = opts.allowCredentials.map(function (c) {
         return { type: c.type, id: b64uToBuf(c.id) };
       });
     }
-    var cred = await navigator.credentials.get({ publicKey: opts });
+    var req = { publicKey: opts };
+    if (conditional) {
+      conditionalAbort = new AbortController();
+      req.mediation = "conditional";
+      req.signal = conditionalAbort.signal;
+    }
+    var cred = await navigator.credentials.get(req);
     var res = await postJson(finishUrl, {
       id: bufToB64u(cred.rawId),
       userHandle: cred.response.userHandle ? bufToB64u(cred.response.userHandle) : "",
       clientDataJSON: bufToB64u(cred.response.clientDataJSON),
       authenticatorData: bufToB64u(cred.response.authenticatorData),
-      signature: bufToB64u(cred.response.signature)
+      signature: bufToB64u(cred.response.signature),
+      challenge_token: chalToken
     });
+    window.location.assign(res.redirect || "/");
+  }
+  async function signupPasskey(box) {
+    var beginUrl = box.getAttribute("data-begin-url");
+    var finishUrl = box.getAttribute("data-finish-url");
+    var uname = (box.querySelector("input[name='pk_username']") || {}).value || "";
+    var email = (box.querySelector("input[name='pk_email']") || {}).value || "";
+    var status = box.querySelector("[data-passkey-status]");
+    var opts = await postJson(beginUrl, { username: uname, email: email, next: box.getAttribute("data-next") || "" });
+    opts.challenge = b64uToBuf(opts.challenge);
+    opts.user.id = b64uToBuf(opts.user.id);
+    var cred = await navigator.credentials.create({ publicKey: opts });
+    var res = await postJson(finishUrl, {
+      name: "Passkey",
+      id: bufToB64u(cred.rawId),
+      clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+      attestationObject: bufToB64u(cred.response.attestationObject)
+    });
+    if (status && res.recovery_codes && res.recovery_codes.length) {
+      status.textContent = "Save your recovery codes: " + res.recovery_codes.join(", ");
+    }
     window.location.assign(res.redirect || "/");
   }
   document.addEventListener("click", function (ev) {
     var reg = ev.target.closest && ev.target.closest("[data-passkey-register-begin]");
     if (reg) { ev.preventDefault(); registerPasskey(reg).catch(function (e) { alert(e.message); }); return; }
     var ver = ev.target.closest && ev.target.closest("[data-passkey-verify-begin]");
-    if (ver) { ev.preventDefault(); verifyPasskey(ver).catch(function (e) { alert(e.message); }); }
+    if (ver) { ev.preventDefault(); verifyPasskey(ver, false).catch(function (e) { alert(e.message); }); return; }
+    var sup = ev.target.closest && ev.target.closest("[data-passkey-signup-btn]");
+    if (sup) {
+      ev.preventDefault();
+      var box = sup.closest("[data-passkey-signup]");
+      if (box) signupPasskey(box).catch(function (e) { alert(e.message); });
+    }
+  });
+  document.addEventListener("DOMContentLoaded", function () {
+    var cond = document.querySelector("[data-passkey-conditional]");
+    if (cond && window.PublicKeyCredential && PublicKeyCredential.isConditionalMediationAvailable) {
+      PublicKeyCredential.isConditionalMediationAvailable().then(function (ok) {
+        if (ok) verifyPasskey(cond, true).catch(function () {});
+      });
+    }
   });
 })();
 "#

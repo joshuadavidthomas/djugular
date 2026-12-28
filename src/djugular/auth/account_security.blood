@@ -1,0 +1,1321 @@
+namespace djugular.auth
+
+// Account security, passkey-first signup, passwordless email login (magic link + 6-digit OTP),
+// brute-force lockout, indexed active sessions, security alert emails, verified email change,
+// fresh-auth account deletion, and `AccountHook`.
+
+// ── Public types & AccountHook service ──────────────────────────────────────
+
+/// Request payload passed to `AccountHook.before_signup` and `after_signup`.
+/// Password fields and CSRF tokens are stripped from `extra` automatically.
+pub struct SignupRequest {
+    pub username: str
+    pub email: str
+    /// `"password"` or `"passkey"`.
+    pub method: str
+    /// Non-secret extra fields submitted with the signup request (for invite codes, cabin names, etc.).
+    pub extra: Vec<(str, str)> = []
+}
+
+/// Structured security/lifecycle event emitted post-commit via `AccountHook.on_event`.
+pub enum AuthEvent {
+    SignedUp { user_id: i64, method: str }
+    LoginFailed { username: str, ip: str, locked: bool }
+    LockedOut { scope: str, key: str, retry_after_secs: u64 }
+    PasswordChanged { user_id: i64 }
+    PasswordReset { user_id: i64 }
+    EmailChangeRequested { user_id: i64, old_email: str, new_email: str }
+    EmailChanged { user_id: i64, old_email: str, new_email: str }
+    TwoFactorChanged { user_id: i64, action: str }
+    SessionRevoked { user_id: i64, count: u64 }
+    AccountDeleted { user_id: i64, username: str, email: str }
+}
+
+/// Projected session summary returned by `active_sessions(user)` (never exposes session keys or payloads).
+@derive(templatelet.Context)
+pub struct SessionInfo {
+    pub id: i64
+    pub is_current: bool
+    pub device: str
+    pub ip_address: str
+    pub created_at: str
+    pub last_seen_at: str
+    pub revoke_url: str
+}
+
+/// Extension hook for signup validation/provisioning, deletion guards, and post-commit audit events.
+/// Follows the same pattern as `SocialHook`, with a zero-`needs` no-op default on `djugular.Host` and `djugular.Web`.
+pub service AccountHook default DefaultAccountHook {
+    /// Return `.Some((field_name, error_message))` to reject a signup (use `""` for a form-level error).
+    fn before_signup(req: SignupRequest) -> Option<(str, str)> fails { hemorm.Error }
+    /// Runs inside the SAME `hemorm.atomic` transaction right after `User` (and optional `Passkey`) is created.
+    fn after_signup(user: User, req: SignupRequest) fails { djugular.Error, hemorm.Error }
+    /// Return `.Some(reason)` to prevent self-service account deletion (or clean up app-owned rows).
+    fn before_delete(user: User) -> Option<str> fails { hemorm.Error }
+    /// Post-commit security/lifecycle notification (never rolls back or fails the request).
+    fn on_event(event: AuthEvent)
+}
+
+pub layer DefaultAccountHook: AccountHook {
+    fn before_signup(_req: SignupRequest) -> Option<(str, str)> fails { hemorm.Error } { .None }
+    fn after_signup(_user: User, _req: SignupRequest) fails { djugular.Error, hemorm.Error } {}
+    fn before_delete(_user: User) -> Option<str> fails { hemorm.Error } { .None }
+    fn on_event(_event: AuthEvent) {}
+}
+
+// ── Constants & Forms ───────────────────────────────────────────────────────
+
+priv const SESS_PASSKEY_SIGNUP: str = "_auth_pk_signup"
+priv const SESS_MAGIC_TOKEN: str = "_auth_magic_tok"
+priv const MAGIC_COOKIE: str = "djugular_magic"
+priv const PASSKEY_SIGNUP_TTL_SECS: i64 = 300
+priv const MAX_EMAIL_OTP_ATTEMPTS: i64 = 5
+
+@derive(intake.Form)
+pub struct SignupForm {
+    @intake.Form(max_length: 150) username: str
+    @intake.Form(kind: .Email, max_length: 254, label: "Email address") email: Option<str> = .None
+    @intake.Form(widget: .Password, label: "Password") password1: str
+    @intake.Form(widget: .Password, label: "Password again") password2: str
+}
+
+@derive(intake.Form)
+pub struct MagicLoginForm {
+    @intake.Form(kind: .Email, max_length: 254, label: "Email address") email: str
+}
+
+@derive(intake.Form)
+pub struct MagicVerifyForm {
+    @intake.Form(max_length: 32, label: "6-digit code") code: Option<str> = .None
+}
+
+@derive(intake.Form)
+pub struct EmailChangeForm {
+    @intake.Form(kind: .Email, max_length: 254, label: "New email address") email: str
+}
+
+@derive(intake.Form)
+pub struct DeleteAccountForm {
+    @intake.Form(max_length: 150, label: "Confirm your username") username: str
+}
+
+@derive(templatelet.Context)
+struct SignupPage {
+    form: intake.Bound<SignupForm>
+    next: str
+    allow_password_signup: bool
+    allow_passkey_signup: bool
+    passkey_signup_begin_url: str
+    passkey_signup_finish_url: str
+    providers: Vec<ProviderInfo>
+}
+
+@derive(templatelet.Context)
+struct MagicLoginPage {
+    form: intake.Bound<MagicLoginForm>
+    sent: bool
+    mode: str
+    next: str
+    verify_url: str
+}
+
+@derive(templatelet.Context)
+struct MagicVerifyPage {
+    form: intake.Bound<MagicVerifyForm>
+    has_link_token: bool
+    allow_code: bool
+    account_label: str
+    next: str
+}
+
+@derive(templatelet.Context)
+struct SessionsPage {
+    sessions: Vec<SessionInfo>
+    revoke_others_url: str
+}
+
+@derive(templatelet.Context)
+struct EmailChangePage {
+    form: intake.Bound<EmailChangeForm>
+    current_email: str
+}
+
+@derive(templatelet.Context)
+struct DeleteAccountPage {
+    form: intake.Bound<DeleteAccountForm>
+    username: str
+}
+
+@derive(std.Json)
+priv struct ExtraField { pub key: str, pub val: str }
+
+@derive(std.Json)
+priv struct PendingPasskeySignup {
+    pub challenge: str
+    pub user_handle: str
+    pub username: str
+    pub email: str
+    pub extra: Vec<ExtraField>
+    pub next: str
+    pub expires_at: i64
+}
+
+@derive(templatelet.Context)
+struct MagicMailCtx {
+    user: templatelet.Value
+    link: str
+    code: str
+    ttl_minutes: i64
+}
+
+@derive(templatelet.Context)
+struct SecurityAlertMailCtx {
+    user: templatelet.Value
+    action: str
+    detail: str
+}
+
+// ── Startup validation ──────────────────────────────────────────────────────
+
+/// Checks `Settings.account` consistency at startup (called from `manage()` on `runserver`).
+pub fn check() needs { djugular.Configuration } fails { djugular.Error } {
+    let acc = djugular.Configuration.account()
+    let has_magic_route = has_url_named("magic_login")
+    if acc.email_login != .Disabled && !has_magic_route {
+        fail djugular.Error.Broken { message: "`Settings.account.email_login` is enabled, but `djugular.auth.Accounts` is not mounted (magic links require `Accounts` + `Mailer`, not `Logins`)." }
+    }
+    if acc.signup == .Passkey && !djugular.Configuration.two_factor().allow_passkey_login {
+        fail djugular.Error.Broken { message: "`Settings.account.signup` is `.Passkey`, but `Settings.two_factor.allow_passkey_login` is `false` — new passkey users would not be able to sign in." }
+    }
+}
+
+priv fn has_url_named(name: str) -> bool needs { djugular.Configuration } {
+    for u in djugular.Configuration.urls() {
+        if u.2 == name || u.2.ends_with(":$name") { return true }
+    }
+    false
+}
+
+// ── Brute-force lockout ─────────────────────────────────────────────────────
+
+priv fn norm_key(raw: str) -> str { std.text.lower(raw.trim()) }
+
+priv fn lockout_retry_secs(scope: str, key: str) -> Option<u64> needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    if key.is_empty() || !hemorm.table_names()?.contains("auth_authlockout") { return .None }
+    let .Some(row) = AuthLockout.objects().filter { l => l.scope.eq(scope).and(l.key.eq(key)) }.first()? else { return .None }
+    let now_secs = djugular.Configuration.now().ns / 1_000_000_000
+    if row.locked_until is .Some(until) {
+        let until_secs = until.ns / 1_000_000_000
+        if until_secs > now_secs {
+            return .Some((until_secs - now_secs).to_u64())
+        }
+    }
+    .None
+}
+
+/// Checks whether a login/signup/reset attempt is currently locked out (account + optional IP flood cap).
+/// Returns `.Some(retry_after_secs)` when locked, `.None` when allowed.
+pub fn check_lockout(scope: str, account_key: str) -> Option<u64> needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let opts = djugular.Configuration.account().lockout
+    if !opts.enabled { return .None }
+    let ip = djugular.auth_client_ip()
+    if !ip.is_empty() {
+        if lockout_retry_secs("ip", norm_key(ip))? is .Some(wait) { return .Some(wait) }
+    }
+    let ak = norm_key(account_key)
+    if !ak.is_empty() {
+        if lockout_retry_secs(scope, ak)? is .Some(wait) { return .Some(wait) }
+    }
+    .None
+}
+
+priv fn bump_lockout_row(scope: str, key: str, max_attempts: u64, window_secs: u64, cooloff_secs: u64, backoff_factor: u64) -> Option<u64> needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    if key.is_empty() || max_attempts == 0 || !hemorm.table_names()?.contains("auth_authlockout") { return .None }
+    let now = djugular.Configuration.now()
+    let now_secs = now.ns / 1_000_000_000
+    let existing = AuthLockout.objects().filter { l => l.scope.eq(scope).and(l.key.eq(key)) }.first()?
+    let (failures, lock_count, win_start) = match existing {
+        .Some(row) => {
+            if row.locked_until is .Some(until) {
+                let until_secs = until.ns / 1_000_000_000
+                if until_secs > now_secs { return .Some((until_secs - now_secs).to_u64()) }
+            }
+            let ws = row.window_started_at.ns / 1_000_000_000
+            if now_secs - ws > window_secs.to_i64() {
+                (1i64, row.lockout_count, now)
+            } else {
+                (row.failures + 1, row.lockout_count, row.window_started_at)
+            }
+        }
+        .None => (1i64, 0i64, now)
+    }
+
+    let locked_until: Option<std.time.Timestamp> = .None
+    let next_lock_count = lock_count
+    let retry_secs: Option<u64> = .None
+    if failures >= max_attempts.to_i64() {
+        next_lock_count = lock_count + 1
+        let factor = if backoff_factor == 0 { 1u64 } else { backoff_factor }
+        let mult: u64 = 1
+        let exp = if next_lock_count > 1 { (next_lock_count - 1).to_u64() } else { 0 }
+        let capped_exp = if exp > 6 { 6 } else { exp }
+        for _ in 0..capped_exp {
+            if mult > 86_400 { break }
+            mult = mult * factor
+        }
+        let dur = cooloff_secs * mult
+        let capped_dur = if dur > 86_400 { 86_400 } else if dur == 0 { 60 } else { dur }
+        locked_until = .Some(std.time.Timestamp { ns: now.ns + capped_dur.to_i64() * 1_000_000_000 })
+        retry_secs = .Some(capped_dur)
+    }
+
+    match existing {
+        .Some(row) => {
+            let rid = row.id
+            let _ = AuthLockout.objects().filter { l => l.id.eq(rid) }.update { l => [
+                l.failures.set(if retry_secs.is_some() { 0 } else { failures })
+                l.lockout_count.set(next_lock_count)
+                l.window_started_at.set(win_start)
+                l.locked_until.set(locked_until)
+                l.updated_at.set(now)
+            ] }?
+        }
+        .None => {
+            let _: Option<AuthLockout> = try AuthLockout.create(AuthLockout {
+                scope: scope.clone()
+                key: key.clone()
+                failures: if retry_secs.is_some() { 0 } else { failures }
+                lockout_count: next_lock_count
+                window_started_at: win_start
+                locked_until
+                updated_at: now
+            })
+        }
+    }
+    retry_secs
+}
+
+/// Records a failed attempt for `(scope, account_key)` (and IP flood cap if known).
+/// Returns `.Some(retry_after_secs)` if this failure triggered a lockout.
+pub fn record_auth_failure(scope: str, account_key: str) -> Option<u64> needs { djugular.Request, hemorm.Db, djugular.Configuration, AccountHook } fails { hemorm.Error } {
+    let opts = djugular.Configuration.account().lockout
+    if !opts.enabled { return .None }
+    let ak = norm_key(account_key)
+    let ip = djugular.auth_client_ip()
+    let acct_wait = bump_lockout_row(scope, ak, opts.max_attempts, opts.window_secs, opts.cooloff_secs, opts.backoff_factor)?
+    let ip_wait: Option<u64> = if !ip.is_empty() && opts.ip_flood_limit > 0 {
+        bump_lockout_row("ip", norm_key(ip), opts.ip_flood_limit, opts.window_secs, opts.cooloff_secs, opts.backoff_factor)?
+    } else {
+        .None
+    }
+    let locked_wait = match (acct_wait, ip_wait) {
+        (.Some(a), .Some(b)) => .Some(if a > b { a } else { b })
+        (.Some(a), .None) => .Some(a)
+        (.None, .Some(b)) => .Some(b)
+        (.None, .None) => .None
+    }
+    AccountHook.on_event(.LoginFailed { username: ak.clone(), ip: ip.clone(), locked: locked_wait.is_some() })
+    if locked_wait is .Some(wait) {
+        AccountHook.on_event(.LockedOut { scope: scope.clone(), key: ak, retry_after_secs: wait })
+    }
+    locked_wait
+}
+
+/// Clears accumulated failures for `(scope, account_key)` after a successful authentication.
+pub fn clear_auth_failures(scope: str, account_key: str) needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    if !djugular.Configuration.account().lockout.enabled { return }
+    let ak = norm_key(account_key)
+    if ak.is_empty() || !hemorm.table_names()?.contains("auth_authlockout") { return }
+    let _ = AuthLockout.objects().filter { l => l.scope.eq(scope).and(l.key.eq(ak)) }.delete()?
+}
+
+/// Checks hourly email request cap for magic links / email resets. Returns `true` if allowed.
+priv fn consume_email_budget(email: str) -> bool needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let opts = djugular.Configuration.account().lockout
+    if !opts.enabled || opts.max_email_requests_per_hour == 0 { return true }
+    let key = norm_key(email)
+    if lockout_retry_secs("email", key)?.is_some() { return false }
+    let wait = bump_lockout_row("email", key, opts.max_email_requests_per_hour + 1, 3600, 3600, 1)?
+    wait.is_none()
+}
+
+/// Whether `username` (or optional `ip`) is currently locked out of password login.
+pub fn is_locked_out(username: str, ip: str = "") -> bool needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    if !djugular.Configuration.account().lockout.enabled { return false }
+    if !ip.trim().is_empty() && lockout_retry_secs("ip", norm_key(ip))?.is_some() { return true }
+    if !username.trim().is_empty() && lockout_retry_secs("login", norm_key(username))?.is_some() { return true }
+    false
+}
+
+/// Removes all lockout entries for `username` across login and email scopes. Returns rows cleared.
+pub fn unlock_user(username: str) -> u64 needs { hemorm.Db } fails { hemorm.Error } {
+    let key = norm_key(username)
+    if key.is_empty() || !hemorm.table_names()?.contains("auth_authlockout") { return 0 }
+    AuthLockout.objects().filter { l => l.key.eq(key).and(l.scope.eq("ip").not()) }.delete()?
+}
+
+/// Removes IP-level flood lockouts for `ip`. Returns rows cleared.
+pub fn unlock_ip(ip: str) -> u64 needs { hemorm.Db } fails { hemorm.Error } {
+    let key = norm_key(ip)
+    if key.is_empty() || !hemorm.table_names()?.contains("auth_authlockout") { return 0 }
+    AuthLockout.objects().filter { l => l.scope.eq("ip").and(l.key.eq(key)) }.delete()?
+}
+
+/// Removes every lockout entry in `AuthLockout`. Returns rows cleared.
+pub fn unlock_all_lockouts() -> u64 needs { hemorm.Db } fails { hemorm.Error } {
+    if !hemorm.table_names()?.contains("auth_authlockout") { return 0 }
+    AuthLockout.objects().filter { l => l.id.gt(0) }.delete()?
+}
+
+// ── Security Alert Emails & Events ──────────────────────────────────────────
+
+/// Emits `event` to `AccountHook.on_event` (post-commit, non-fatal).
+fn emit_auth_event(event: AuthEvent) needs { AccountHook } {
+    AccountHook.on_event(event)
+}
+
+/// Sends a post-commit, non-fatal `capillary` security alert email (when `security_alerts: true`)
+/// and notifies `AccountHook.on_event`. Never fails or rolls back the caller.
+fn notify_security_alert(user: User, action: str, detail: str, event: AuthEvent) needs { templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer, AccountHook } {
+    AccountHook.on_event(event)
+    if !djugular.Configuration.account().security_alerts { return }
+    let to = user.email.trim()
+    if to.is_empty() { return }
+    let ctx = templatelet.Context.to_value(SecurityAlertMailCtx {
+        user: user_value(.Some(user.clone()))
+        action: action.clone()
+        detail: detail.clone()
+    })
+    let _: Option<()> = try {
+        let m = djugular.capillary.filled("email/security_alert", ctx)?
+        m.to = ["$to"]
+        djugular.capillary.send(m)?
+    }
+}
+
+/// Sends a security alert directly to an explicit email address (e.g. post-deletion or old email address).
+fn notify_security_alert_to(username: str, to_email: str, action: str, detail: str, event: AuthEvent) needs { templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer, AccountHook } {
+    AccountHook.on_event(event)
+    if !djugular.Configuration.account().security_alerts { return }
+    let to = to_email.trim()
+    if to.is_empty() { return }
+    let dummy = User { username: username.clone(), email: "$to" }
+    let ctx = templatelet.Context.to_value(SecurityAlertMailCtx {
+        user: user_value(.Some(dummy))
+        action: action.clone()
+        detail: detail.clone()
+    })
+    let _: Option<()> = try {
+        let m = djugular.capillary.filled("email/security_alert", ctx)?
+        m.to = ["$to"]
+        djugular.capillary.send(m)?
+    }
+}
+
+// ── Active Sessions ─────────────────────────────────────────────────────────
+
+/// Parses a short human-readable browser/OS label from a `User-Agent` header.
+fn parse_device_ua(ua: str) -> str {
+    let low = std.text.lower(ua)
+    if low.trim().is_empty() { return "Unknown device" }
+    let browser = if low.contains("edg/") { "Edge" }
+        else if low.contains("firefox/") { "Firefox" }
+        else if low.contains("chrome/") && !low.contains("chromium") { "Chrome" }
+        else if low.contains("safari/") && !low.contains("chrome") { "Safari" }
+        else if low.contains("curl/") { "curl" }
+        else { "Browser" }
+    let os = if low.contains("iphone") || low.contains("ipad") { "iOS" }
+        else if low.contains("android") { "Android" }
+        else if low.contains("mac os x") || low.contains("macintosh") { "macOS" }
+        else if low.contains("windows") { "Windows" }
+        else if low.contains("linux") { "Linux" }
+        else { "" }
+    if os.is_empty() { browser } else { "$browser on $os" }
+}
+
+priv fn fmt_ts_opt(ts: Option<std.time.Timestamp>) -> str {
+    match ts {
+        .Some(t) => "${t.ns / 1_000_000_000}"
+        .None => ""
+    }
+}
+
+/// Returns projected active (unexpired) sessions belonging to `u` (never exposes session keys or data).
+pub fn active_sessions(u: User) -> Vec<SessionInfo> needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    active_sessions_with_current(u, "", "/accounts")?
+}
+
+priv fn active_sessions_with_current(u: User, current_hash: str, base: str) -> Vec<SessionInfo> needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    if !hemorm.table_names()?.contains("auth_session") { return [] }
+    let now = djugular.Configuration.now()
+    let rows = Session.objects()
+        .filter { s => s.user_id.eq(u.id).and(s.expires_at.gt(now)) }
+        .order_by { s => [s.id.desc()] }
+        .all()?
+    [
+        SessionInfo {
+            id: s.id
+            is_current: !current_hash.is_empty() && s.key == current_hash
+            device: parse_device_ua(s.user_agent)
+            ip_address: s.ip_address.clone()
+            created_at: fmt_ts_opt(s.created_at)
+            last_seen_at: fmt_ts_opt(s.last_seen_at)
+            revoke_url: "$base/sessions/revoke/${s.id}/"
+        }
+        for s in rows
+    ]
+}
+
+/// Revokes a single session owned by `u`. Returns `true` if a matching session was deleted.
+pub fn revoke_session(u: User, session_id: i64) -> bool needs { hemorm.Db } fails { hemorm.Error } {
+    if !hemorm.table_names()?.contains("auth_session") { return false }
+    let deleted = Session.objects().filter { s => s.id.eq(session_id).and(s.user_id.eq(u.id)) }.delete()?
+    deleted > 0
+}
+
+priv fn sessions_list_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let u = login_required()?
+    let base = mount_root_from_path("/sessions/")
+    let current_cookie = djugular.Request.cookie("sessionid") ?? ""
+    let current_hash = if current_cookie.is_empty() { "" } else { djugular.hashed_key(current_cookie) }
+    let items = active_sessions_with_current(u, current_hash, base)?
+    private(djugular.render("registration/sessions.html", SessionsPage {
+        sessions: items
+        revoke_others_url: "$base/sessions/revoke_others/"
+    })?)
+}
+
+priv fn session_revoke_view(id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let u = login_required()?
+    let base = mount_root_from_path("/sessions/revoke/$id/")
+    if revoke_session(u.clone(), id)? {
+        emit_auth_event(.SessionRevoked { user_id: u.id, count: 1 })
+        djugular.messages.success("Signed out that device.")?
+    } else {
+        djugular.messages.error("Session not found.")?
+    }
+    private(djugular.redirect("$base/sessions/"))
+}
+
+priv fn sessions_revoke_others_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let u = login_required()?
+    let base = mount_root_from_path("/sessions/revoke_others/")
+    let count = revoke_other_sessions_count(u.clone())?
+    emit_auth_event(.SessionRevoked { user_id: u.id, count })
+    djugular.messages.success("Signed out all other devices.")?
+    private(djugular.redirect("$base/sessions/"))
+}
+
+// ── Self-Service & Passkey-First Signup ─────────────────────────────────────
+
+priv fn signup_allows_password() -> bool needs { djugular.Configuration } {
+    let m = djugular.Configuration.account().signup
+    m == .Password || m == .PasswordAndPasskey
+}
+
+priv fn signup_allows_passkey() -> bool needs { djugular.Configuration } {
+    let m = djugular.Configuration.account().signup
+    m == .Passkey || m == .PasswordAndPasskey
+}
+
+/// Strips password fields and CSRF token from POST pairs before handing `extra` to `AccountHook`.
+priv fn safe_extra_pairs(pairs: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in pairs {
+        let low = std.text.lower(p.0)
+        if low == "csrfmiddlewaretoken" || low == "username" || low == "email" || low == "next" || low.contains("password") {
+            continue
+        }
+        out.push((p.0.clone(), p.1.clone()))
+    }
+    out
+}
+
+priv fn signup_get_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let allow_pw = signup_allows_password()
+    let allow_pk = signup_allows_passkey()
+    if !allow_pw && !allow_pk { fail djugular.Error.NotFound }
+    if user()?.is_some() { return private(djugular.redirect(djugular.Configuration.login_redirect_url())) }
+    let base = mount_root_from_path("/signup/")
+    let next = own_address(djugular.Request.get("next"))
+    private(djugular.render("registration/signup.html", SignupPage {
+        form: SignupForm.blank()
+        next
+        allow_password_signup: allow_pw
+        allow_passkey_signup: allow_pk
+        passkey_signup_begin_url: "$base/signup/passkey/begin/"
+        passkey_signup_finish_url: "$base/signup/passkey/finish/"
+        providers: configured_provider_infos(base)
+    })?)
+}
+
+priv fn signup_post_view(with_mail: bool) -> http.Response needs { djugular.Web, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
+    let allow_pw = signup_allows_password()
+    let allow_pk = signup_allows_passkey()
+    if !allow_pw { fail djugular.Error.NotFound }
+    if user()?.is_some() { return private(djugular.redirect(djugular.Configuration.login_redirect_url())) }
+    let base = mount_root_from_path("/signup/")
+    let post = djugular.Request.post()
+    let next = next_page()
+    let form = SignupForm.bind(post.clone())
+
+    if check_lockout("signup", djugular.last_of(post, "username") ?? "")? is .Some(wait) {
+        form.add_error("", "Too many signup attempts. Try again later.")
+        let r = djugular.render("registration/signup.html", SignupPage {
+            form, next, allow_password_signup: allow_pw, allow_passkey_signup: allow_pk,
+            passkey_signup_begin_url: "$base/signup/passkey/begin/", passkey_signup_finish_url: "$base/signup/passkey/finish/",
+            providers: configured_provider_infos(base)
+        })?
+        return private(http.Response.bytes(429, r.body.as_bytes().to_vec()).with_content_type("text/html; charset=utf-8").with_header("Retry-After", "$wait"))
+    }
+
+    if form.clean() is .Some(data) {
+        let uname = data.username.trim()
+        let email = tidy_email(data.email ?? "")
+        let ok = true
+        if !is_username(uname) {
+            form.add_error("username", "Usernames may only contain letters, digits, and @/./+/-/_ (up to 150 characters).")
+            ok = false
+        }
+        if djugular.Configuration.confirm_email() && email.is_empty() {
+            form.add_error("email", "An email address is required.")
+            ok = false
+        }
+        if data.password1 != data.password2 {
+            form.add_error("password2", "The two password fields didn’t match.")
+            ok = false
+        }
+        if ok {
+            let probe = User { username: "$uname", email: email.clone() }
+            for w in password_problems(data.password1, probe) {
+                form.add_error("password2", w)
+                ok = false
+            }
+        }
+        let req_hook = SignupRequest { username: "$uname", email: email.clone(), method: "password", extra: safe_extra_pairs(post) }
+        if ok {
+            if AccountHook.before_signup(req_hook.clone())? is .Some((fld, msg)) {
+                form.add_error(fld, msg)
+                ok = false
+            }
+        }
+        if ok {
+            let name_taken = User.objects().filter { u => u.username.eq("$uname") }.exists()?
+            if name_taken {
+                form.add_error("username", "That username is already taken.")
+                ok = false
+            }
+        }
+        if ok && !email.is_empty() {
+            let mail_taken = User.objects().filter { u => u.confirmed_email.iexact(email) }.exists()?
+            if mail_taken {
+                form.add_error("email", "An account with that email address already exists.")
+                ok = false
+            }
+        }
+        if ok {
+            let signup_err = ""
+            let created_u: Option<User> = try {
+                let u = hemorm.atomic(|| {
+                    let u = create_user("$uname", email.clone(), data.password1)?
+                    AccountHook.after_signup(u.clone(), req_hook.clone())?
+                    u
+                })?
+                .Some(u)
+            } catch {
+                djugular.Error.Broken { message } => { signup_err = message; .None }
+                djugular.Error.PermissionDenied => { signup_err = "Sign-up was declined."; .None }
+                _ => { signup_err = "Could not complete sign-up. Please try again."; .None }
+            }
+            match created_u {
+                .Some(u) => {
+                    clear_auth_failures("signup", "$uname")?
+                    emit_auth_event(.SignedUp { user_id: u.id, method: "password" })
+                    if with_mail && djugular.Configuration.confirm_email() && !u.email.is_empty() {
+                        send_confirmation(u)?
+                        djugular.messages.info("Check your email to confirm your address before signing in.")?
+                        return private(djugular.redirect(djugular.Configuration.login_url()))
+                    }
+                    login(u)?
+                    let dest = if next.is_empty() { djugular.Configuration.login_redirect_url() } else { next }
+                    return private(djugular.redirect(dest))
+                }
+                .None => {
+                    form.add_error("", signup_err)
+                }
+            }
+        } else {
+            let _ = record_auth_failure("signup", "$uname")?
+        }
+    }
+
+    private(djugular.render("registration/signup.html", SignupPage {
+        form, next, allow_password_signup: allow_pw, allow_passkey_signup: allow_pk,
+        passkey_signup_begin_url: "$base/signup/passkey/begin/", passkey_signup_finish_url: "$base/signup/passkey/finish/",
+        providers: configured_provider_infos(base)
+    })?)
+}
+
+/// No-mail signup handler for `Logins` (only works when `confirm_email: false`).
+priv fn signup_post_nomail_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    if djugular.Configuration.confirm_email() {
+        fail djugular.Error.Broken { message: "Signup with `confirm_email: true` requires `djugular.auth.Accounts` (with `Mailer`)." }
+    }
+    provide { djugular.capillary.Memory } {
+        signup_post_view(false)?
+    }
+}
+
+priv fn json_extra_pairs(doc: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            let low = std.text.lower(k)
+            if low == "username" || low == "email" || low == "name" || low == "next" || low == "csrfmiddlewaretoken" || low.contains("password") {
+                continue
+            }
+            if values[i] is .Str { value } { out.push((k, value.clone())) }
+        }
+    }
+    out
+}
+
+priv fn passkey_signup_begin_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    if !signup_allows_passkey() { return json_err(404, "Passkey sign-up is disabled.") }
+    if user()?.is_some() { return json_err(400, "Already signed in.") }
+    let raw_body = djugular.Request.raw_body()
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(raw_body)
+    let .Some(doc) = parsed else { return json_err(400, "Invalid JSON payload.") }
+    let uname = (json_str_field(doc, "username") ?? "").trim()
+    let email = tidy_email(json_str_field(doc, "email") ?? "")
+    let next = own_address(json_str_field(doc, "next"))
+
+    if check_lockout("signup", "$uname")?.is_some() {
+        return json_err(429, "Too many sign-up attempts. Please try again later.")
+    }
+    if !is_username("$uname") {
+        return json_err(400, "Usernames may only contain letters, digits, and @/./+/-/_ (up to 150 characters).")
+    }
+    if !email.is_empty() && (!intake.is_email(email) || email.len() > 254) {
+        return json_err(400, "Enter a valid email address.")
+    }
+    if djugular.Configuration.confirm_email() && email.is_empty() {
+        return json_err(400, "An email address is required.")
+    }
+    let extra = json_extra_pairs(doc)
+    let req_hook = SignupRequest { username: "$uname", email: email.clone(), method: "passkey", extra: extra.clone() }
+    if AccountHook.before_signup(req_hook)? is .Some((_, msg)) {
+        let _ = record_auth_failure("signup", "$uname")?
+        return json_err(400, msg)
+    }
+    let name_taken = User.objects().filter { u => u.username.eq("$uname") }.exists()?
+    if name_taken { return json_err(400, "That username is already taken.") }
+    if !email.is_empty() {
+        let mail_taken = User.objects().filter { u => u.confirmed_email.iexact(email) }.exists()?
+        if mail_taken { return json_err(400, "An account with that email address already exists.") }
+    }
+
+    // Generate a random 16-byte WebAuthn user_handle BEFORE any User row is created (zero orphan users on cancel!).
+    let handle_hash = std.crypto.sha256("wa-handle:${djugular.Configuration.new_secret()}:${djugular.Configuration.now().ns}:$uname")
+    let handle_16: Vec<u8> = [handle_hash[i] for i in 0..16]
+    let user_handle = b64url_encode(handle_16)
+    let challenge = b64url_encode(std.crypto.sha256("wa-pk-signup:${djugular.Configuration.new_secret()}:${djugular.Configuration.now().ns}"))
+    let now_secs = djugular.Configuration.now().ns / 1_000_000_000
+
+    djugular.session.set(SESS_PASSKEY_SIGNUP, std.json.encode(PendingPasskeySignup {
+        challenge: challenge.clone()
+        user_handle: user_handle.clone()
+        username: "$uname"
+        email: email.clone()
+        extra: [ExtraField { key: p.0.clone(), val: p.1.clone() } for p in extra]
+        next
+        expires_at: now_secs + PASSKEY_SIGNUP_TTL_SECS
+    }))?
+
+    let rp_id = two_factor_rp_id()
+    let opts = djugular.Configuration.two_factor()
+    let rp_name = if !opts.rp_name.trim().is_empty() { opts.rp_name.trim() } else { two_factor_issuer() }
+
+    json_ok_body(std.json.encode(RegOptionsResp {
+        challenge
+        rp: RegRp { id: rp_id, name: rp_name }
+        user: RegUser { id: user_handle, name: "$uname", displayName: "$uname" }
+        pubKeyCredParams: [
+            RegAlgParam { r#type: "public-key", alg: COSE_ALG_ES256 }
+            RegAlgParam { r#type: "public-key", alg: COSE_ALG_EDDSA }
+            RegAlgParam { r#type: "public-key", alg: COSE_ALG_RS256 }
+        ]
+        excludeCredentials: []
+        authenticatorSelection: RegAuthSel { residentKey: "required", userVerification: "required" }
+        attestation: "none"
+        timeout: 60_000
+    }))
+}
+
+priv fn passkey_signup_finish_view(with_mail: bool) -> http.Response needs { djugular.Web, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
+    if !signup_allows_passkey() { return json_err(404, "Passkey sign-up is disabled.") }
+    let raw_pending = djugular.session.get(SESS_PASSKEY_SIGNUP)? ?? ""
+    // Single-use: always delete before verification
+    djugular.session.delete(SESS_PASSKEY_SIGNUP)?
+    if raw_pending.is_empty() { return json_err(400, "Missing or expired passkey sign-up challenge.") }
+    let parsed_pending: Option<PendingPasskeySignup> = try std.json.decode<PendingPasskeySignup>(raw_pending)
+    let .Some(pending) = parsed_pending else { return json_err(400, "Invalid passkey sign-up challenge.") }
+    let now_secs = djugular.Configuration.now().ns / 1_000_000_000
+    if now_secs > pending.expires_at { return json_err(400, "Passkey sign-up challenge expired.") }
+
+    let raw_body = djugular.Request.raw_body()
+    let parsed_body: Option<std.json.Value> = try std.json.Value.parse(raw_body)
+    let .Some(doc) = parsed_body else { return json_err(400, "Invalid JSON payload.") }
+    let cd_b64 = json_str_field(doc, "clientDataJSON") ?? ""
+    let att_b64 = json_str_field(doc, "attestationObject") ?? ""
+    let name_raw = (json_str_field(doc, "name") ?? "").trim()
+    let label = if name_raw.is_empty() { "Passkey" } else { truncate_str("$name_raw", 100) }
+
+    let verified = try {
+        webauthn_verify_registration(cd_b64, att_b64, pending.challenge, two_factor_rp_id(), two_factor_origins())?
+    } catch {
+        e => return json_err(400, webauthn_err_msg(e))
+    }
+
+    let dup_cred = Passkey.objects().filter { p => p.credential_id.eq(verified.credential_id) }.exists()?
+    if dup_cred { return json_err(400, "This passkey is already registered.") }
+
+    let req_hook = SignupRequest {
+        username: pending.username.clone()
+        email: pending.email.clone()
+        method: "passkey"
+        extra: [(f.key.clone(), f.val.clone()) for f in pending.extra]
+    }
+    let now = djugular.Configuration.now()
+    let pk_err = ""
+    let created: Option<(User, Passkey, Vec<str>)> = try {
+        let res = hemorm.atomic(|| {
+            let name_exists = User.objects().filter { u => u.username.eq(pending.username) }.exists()?
+            if name_exists {
+                fail djugular.Error.Broken { message: "That username is already taken." }
+            }
+            if !pending.email.is_empty() {
+                let mail_exists = User.objects().filter { u => u.confirmed_email.iexact(pending.email) }.exists()?
+                if mail_exists {
+                    fail djugular.Error.Broken { message: "An account with that email address already exists." }
+                }
+            }
+            let u = User.create(User {
+                username: pending.username.clone()
+                email: pending.email.clone()
+                password: ""
+                is_active: true
+            })?
+            let pk = Passkey.create(Passkey {
+                user: u.key()
+                name: label
+                credential_id: verified.credential_id
+                user_handle: pending.user_handle.clone()
+                public_key_cose: verified.public_key_cose
+                alg: verified.alg
+                sign_count: verified.sign_count
+                backup_eligible: verified.backup_eligible
+                backup_state: verified.backup_state
+                created_at: now
+            })?
+            // Always generate 10 recovery codes so passwordless passkey users aren't locked out if they lose their device!
+            let codes = replace_recovery_codes(u.clone())?
+            AccountHook.after_signup(u.clone(), req_hook.clone())?
+            (u, pk, codes)
+        })?
+        .Some(res)
+    } catch {
+        djugular.Error.Broken { message } => { pk_err = message; .None }
+        djugular.Error.PermissionDenied => { pk_err = "Sign-up was declined."; .None }
+        _ => { pk_err = "Could not complete passkey sign-up."; .None }
+    }
+
+    match created {
+        .None => json_err(400, pk_err)
+        .Some((u, pk, codes)) => {
+            clear_auth_failures("signup", pending.username)?
+            emit_auth_event(.SignedUp { user_id: u.id, method: "passkey" })
+            if with_mail && djugular.Configuration.confirm_email() && !u.email.is_empty() {
+                send_confirmation(u)?
+                return json_ok_body(std.json.encode(PasskeyRegResult {
+                    ok: true
+                    id: pk.id
+                    recovery_codes: codes
+                    redirect: djugular.Configuration.login_url()
+                }))
+            }
+            complete_2fa_login(u, "passkey")?
+            let dest = if pending.next.is_empty() { djugular.Configuration.login_redirect_url() } else { pending.next }
+            json_ok_body(std.json.encode(PasskeyRegResult { ok: true, id: pk.id, recovery_codes: codes, redirect: dest }))
+        }
+    }
+}
+
+priv fn passkey_signup_finish_nomail_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    if djugular.Configuration.confirm_email() {
+        return json_err(400, "Signup with `confirm_email: true` requires `djugular.auth.Accounts`.")
+    }
+    provide { djugular.capillary.Memory } {
+        passkey_signup_finish_view(false)?
+    }
+}
+
+// ── Magic Links & Browser-Bound 6-Digit Email OTP ───────────────────────────
+
+priv fn generate_6_digit_code() -> str needs { djugular.Configuration } {
+    let raw = std.crypto.sha256("magic-otp-gen:${djugular.Configuration.new_secret()}:${djugular.Configuration.now().ns}")
+    let val: u64 = ((raw[0].to_u64() << 24) | (raw[1].to_u64() << 16) | (raw[2].to_u64() << 8) | raw[3].to_u64()) % 1_000_000
+    let s = "$val"
+    while s.len() < 6 { s = "0$s" }
+    s
+}
+
+priv fn hash_magic_token(raw_token: str) -> str needs { djugular.Configuration } {
+    djugular.Configuration.signed("magic-link-token", raw_token)
+}
+
+priv fn hash_email_otp(challenge_id: i64, code: str) -> str needs { djugular.Configuration } {
+    djugular.Configuration.signed("magic-otp:$challenge_id", code.trim())
+}
+
+priv fn hash_browser_token(raw: str) -> str needs { djugular.Configuration } {
+    djugular.Configuration.signed("magic-browser", raw)
+}
+
+/// Resolves an unambiguous, single active user whose `confirmed_email` matches `email` (case-insensitive).
+/// Returns `.None` if 0 users match OR if multiple users share the same confirmed address.
+priv fn resolve_unique_confirmed_user(email: str) -> Option<User> needs { hemorm.Db } fails { hemorm.Error } {
+    let norm = tidy_email(email)
+    if norm.is_empty() { return .None }
+    let matches = User.objects().filter { u => u.is_active.eq(true).and(u.confirmed_email.iexact(norm)) }.all()?
+    let exact: Vec<User> = []
+    for u in matches {
+        if u.has_confirmed_email() && tidy_email(u.confirmed_email) == norm {
+            exact.push(u.clone())
+        }
+    }
+    if exact.len() == 1 { .Some(exact[0].clone()) } else { .None }
+}
+
+/// Sends a passwordless email sign-in link / 6-digit code if `email` maps unambiguously to one active confirmed account.
+/// Returns `.Some(browser_cookie_secret)` when a challenge was issued (used by HTTP views to bind 6-digit codes to the browser).
+pub fn send_magic_link(email: str, next: str = "") needs { hemorm.Db, templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
+    let _ = issue_email_challenge(email, next, "login", "")?
+}
+
+priv fn issue_email_challenge(email: str, next: str, purpose: str, browser_secret: str) -> Option<EmailChallenge> needs { hemorm.Db, templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
+    let acc = djugular.Configuration.account()
+    let norm = tidy_email(email)
+    if norm.is_empty() || !consume_email_budget(norm)? { return .None }
+    let .Some(u) = resolve_unique_confirmed_user(norm)? else { return .None }
+
+    let now = djugular.Configuration.now()
+    let ttl = if acc.email_login_ttl_secs > 0 { acc.email_login_ttl_secs.to_i64() } else { 900 }
+    let expires_at = std.time.Timestamp { ns: now.ns + ttl * 1_000_000_000 }
+    let raw_token = "${djugular.Configuration.new_secret()}${djugular.Configuration.new_secret()}"
+    let raw_code = generate_6_digit_code()
+    let browser_hash = if browser_secret.is_empty() { "" } else { hash_browser_token(browser_secret) }
+
+    // Create challenge row first so code_hash is domain-bound to `ch.id`!
+    let ch = EmailChallenge.create(EmailChallenge {
+        user: u.key()
+        token_hash: hash_magic_token(raw_token)
+        code_hash: ""
+        browser_hash
+        purpose: purpose.clone()
+        email: u.email.clone()
+        next_url: own_address(.Some(next.clone()))
+        attempts: 0
+        expires_at
+        created_at: now
+    })?
+    let ch_id = ch.id
+    let code_h = hash_email_otp(ch_id, raw_code)
+    let _ = EmailChallenge.objects().filter { c => c.id.eq(ch_id) }.update { c => [c.code_hash.set(code_h)] }?
+
+    let site = djugular.Configuration.site_url()
+    let base = accounts_base()
+    let link = if purpose == "login" && (acc.email_login == .LinkOnly || acc.email_login == .LinkAndCode) {
+        "$site$base/magic/verify/?token=$raw_token"
+    } else {
+        ""
+    }
+    let shown_code = if purpose == "reauth" || acc.email_login == .CodeOnly || acc.email_login == .LinkAndCode {
+        raw_code
+    } else {
+        ""
+    }
+
+    let ctx = templatelet.Context.to_value(MagicMailCtx {
+        user: user_value(.Some(u.clone()))
+        link
+        code: shown_code
+        ttl_minutes: if ttl >= 60 { ttl / 60 } else { 1 }
+    })
+    let m = djugular.capillary.filled("email/magic_login", ctx)?
+    m.to = [u.email.clone()]
+    try { djugular.capillary.send(m)? } catch { _ => fail djugular.Error.Broken { message: "Could not send sign-in email." } }
+    .Some(ch)
+}
+
+priv fn email_login_mode_label(m: djugular.EmailLoginMode) -> str {
+    match m {
+        .Disabled => "disabled"
+        .LinkOnly => "link"
+        .CodeOnly => "code"
+        .LinkAndCode => "both"
+    }
+}
+
+priv fn magic_login_get_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let mode = djugular.Configuration.account().email_login
+    if mode == .Disabled { fail djugular.Error.NotFound }
+    let base = mount_root_from_path("/magic/")
+    let next = own_address(djugular.Request.get("next"))
+    private(djugular.render("registration/magic_login.html", MagicLoginPage {
+        form: MagicLoginForm.blank()
+        sent: false
+        mode: email_login_mode_label(mode)
+        next
+        verify_url: "$base/magic/verify/"
+    })?)
+}
+
+priv fn magic_login_post_view() -> http.Response needs { djugular.Web, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
+    let mode = djugular.Configuration.account().email_login
+    if mode == .Disabled { fail djugular.Error.NotFound }
+    let base = mount_root_from_path("/magic/")
+    let post = djugular.Request.post()
+    let next = next_page()
+    let form = MagicLoginForm.bind(post)
+
+    if form.clean() is .Some(data) {
+        let email = tidy_email(data.email)
+        let browser_secret = djugular.Configuration.new_secret()
+        let _ = issue_email_challenge(email, next.clone(), "login", browser_secret)?
+        let r = djugular.render("registration/magic_login.html", MagicLoginPage {
+            form: MagicLoginForm.blank()
+            sent: true
+            mode: email_login_mode_label(mode)
+            next
+            verify_url: "$base/magic/verify/"
+        })?
+        let secure = if djugular.Configuration.https() { "; Secure" } else { "" }
+        let ttl = djugular.Configuration.account().email_login_ttl_secs
+        return private(r.with_added_header("Set-Cookie", "$MAGIC_COOKIE=$browser_secret; Max-Age=$ttl; Path=/; HttpOnly; SameSite=Lax$secure"))
+    }
+
+    private(djugular.render("registration/magic_login.html", MagicLoginPage {
+        form
+        sent: false
+        mode: email_login_mode_label(mode)
+        next
+        verify_url: "$base/magic/verify/"
+    })?)
+}
+
+priv fn magic_verify_get_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let mode = djugular.Configuration.account().email_login
+    if mode == .Disabled { fail djugular.Error.NotFound }
+    let base = mount_root_from_path("/magic/verify/")
+    // Move raw token out of the URL into session and redirect to clean URL (prevents Referer/log leaks and survives GET link scanners!).
+    if djugular.Request.get("token") is .Some(raw_tok) {
+        let t = raw_tok.trim()
+        if !t.is_empty() {
+            djugular.session.set(SESS_MAGIC_TOKEN, "$t")?
+            return private(djugular.redirect("$base/magic/verify/"))
+        }
+    }
+
+    let held_tok = djugular.session.get(SESS_MAGIC_TOKEN)? ?? ""
+    let has_link = false
+    let account_label = ""
+    let next = ""
+    if !held_tok.is_empty() {
+        let now = djugular.Configuration.now()
+        let th = hash_magic_token(held_tok)
+        let found_ch = EmailChallenge.objects().filter { c => c.token_hash.eq(th).and(c.purpose.eq("login")).and(c.used_at.is_null()).and(c.expires_at.gt(now)) }.first()?
+        if found_ch is .Some(ch) {
+            let found_u = User.objects().filter { u => u.id.eq(ch.user.id).and(u.is_active.eq(true)) }.first()?
+            if found_u is .Some(u) {
+                has_link = true
+                account_label = u.username.clone()
+                next = ch.next_url.clone()
+            }
+        }
+    }
+
+    let allow_code = mode == .CodeOnly || mode == .LinkAndCode
+    private(djugular.render("registration/magic_verify.html", MagicVerifyPage {
+        form: MagicVerifyForm.blank()
+        has_link_token: has_link
+        allow_code
+        account_label
+        next
+    })?)
+}
+
+priv fn magic_verify_post_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    let mode = djugular.Configuration.account().email_login
+    if mode == .Disabled { fail djugular.Error.NotFound }
+    let post = djugular.Request.post()
+    let form = MagicVerifyForm.bind(post.clone())
+    let now = djugular.Configuration.now()
+    let allow_code = mode == .CodeOnly || mode == .LinkAndCode
+    let held_tok = djugular.session.get(SESS_MAGIC_TOKEN)? ?? ""
+    let submitted_code = (djugular.last_of(post, "code") ?? "").trim()
+    let submitted_tok = (djugular.last_of(post, "token") ?? "").trim()
+    let tok_to_try = if !submitted_tok.is_empty() { "$submitted_tok" } else { held_tok.clone() }
+
+    // Path 1: Confirming a magic link (explicit POST, never GET!)
+    if submitted_code.is_empty() && !tok_to_try.is_empty() && (mode == .LinkOnly || mode == .LinkAndCode) {
+        let th = hash_magic_token(tok_to_try)
+        let matched = EmailChallenge.objects()
+            .filter { c => c.token_hash.eq(th).and(c.purpose.eq("login")).and(c.used_at.is_null()).and(c.expires_at.gt(now)) }
+            .first()?
+        djugular.session.delete(SESS_MAGIC_TOKEN)?
+        if matched is .Some(ch) {
+            let cid = ch.id
+            let spent = EmailChallenge.objects()
+                .filter { c => c.id.eq(cid).and(c.used_at.is_null()) }
+                .update { c => [c.used_at.set(.Some(now))] }?
+            if spent == 1 {
+                let found_u = User.objects().filter { u => u.id.eq(ch.user.id).and(u.is_active.eq(true)) }.first()?
+                if found_u is .Some(u) {
+                    if u.has_confirmed_email() && tidy_email(u.email) == tidy_email(ch.email) {
+                        // Always route through `begin_login` so 2FA-enabled users still complete their second step!
+                        return begin_login(u, ch.next_url)?
+                    }
+                }
+            }
+        }
+        form.add_error("", "That sign-in link has expired or was already used.")
+    } else if !submitted_code.is_empty() && allow_code {
+        // Path 2: Browser-bound 6-digit keyed-HMAC code
+        let b_cookie = djugular.Request.cookie(MAGIC_COOKIE) ?? ""
+        if b_cookie.is_empty() {
+            form.add_error("code", "Request a fresh sign-in code in this browser and try again.")
+        } else {
+            let bh = hash_browser_token(b_cookie)
+            let pending_list = EmailChallenge.objects()
+                .filter { c => c.browser_hash.eq(bh).and(c.purpose.eq("login")).and(c.used_at.is_null()).and(c.expires_at.gt(now)).and(c.attempts.lt(MAX_EMAIL_OTP_ATTEMPTS)) }
+                .order_by { c => [c.id.desc()] }
+                .limit(1)
+                .all()?
+            let first_ch: Option<EmailChallenge> = if pending_list.is_empty() { .None } else { .Some(pending_list[0].clone()) }
+            if first_ch is .Some(ch) {
+                let cid = ch.id
+                let expected = hash_email_otp(cid, "$submitted_code")
+                if std.crypto.ct_eq(ch.code_hash, expected) {
+                    let spent = EmailChallenge.objects()
+                        .filter { c => c.id.eq(cid).and(c.used_at.is_null()).and(c.attempts.lt(MAX_EMAIL_OTP_ATTEMPTS)) }
+                        .update { c => [c.used_at.set(.Some(now))] }?
+                    if spent == 1 {
+                        djugular.session.delete(SESS_MAGIC_TOKEN)?
+                        let found_u = User.objects().filter { u => u.id.eq(ch.user.id).and(u.is_active.eq(true)) }.first()?
+                        if found_u is .Some(u) {
+                            if u.has_confirmed_email() && tidy_email(u.email) == tidy_email(ch.email) {
+                                return begin_login(u, ch.next_url)?
+                            }
+                        }
+                    }
+                } else {
+                    let next_att = ch.attempts + 1
+                    let _ = EmailChallenge.objects().filter { c => c.id.eq(cid) }.update { c => [c.attempts.set(next_att)] }?
+                }
+            }
+            form.add_error("code", "That code isn't valid or has expired.")
+        }
+    } else {
+        form.add_error("", "Enter your 6-digit sign-in code or open your sign-in link.")
+    }
+
+    private(djugular.render("registration/magic_verify.html", MagicVerifyPage {
+        form
+        has_link_token: false
+        allow_code
+        account_label: ""
+        next: ""
+    })?)
+}
+
+/// Sends a 6-digit email reauth code for logged-in passwordless users without 2FA.
+priv fn reauth_email_send_view() -> http.Response needs { djugular.Web, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
+    let u = login_required()?
+    let base = mount_root_from_path("/two_factor/reauth/email/")
+    let next = next_page()
+    let browser_secret = djugular.Configuration.new_secret()
+    if u.has_confirmed_email() {
+        let _ = issue_email_challenge(u.email, next.clone(), "reauth", browser_secret)?
+    }
+    djugular.messages.info("We sent a 6-digit confirmation code to your email address.")?
+    let secure = if djugular.Configuration.https() { "; Secure" } else { "" }
+    let dest = if next.is_empty() { "$base/two_factor/reauth/" } else { "$base/two_factor/reauth/?next=${djugular.escaped_path(next)}" }
+    private(djugular.redirect(dest).with_added_header("Set-Cookie", "$MAGIC_COOKIE=$browser_secret; Max-Age=900; Path=/; HttpOnly; SameSite=Lax$secure"))
+}
+
+/// Verifies a browser-bound 6-digit email reauth code for `u`.
+fn verify_email_reauth_code(u: User, raw_code: str) -> bool needs { djugular.Request, hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    let code = raw_code.trim()
+    if code.is_empty() { return false }
+    let b_cookie = djugular.Request.cookie(MAGIC_COOKIE) ?? ""
+    if b_cookie.is_empty() { return false }
+    let bh = hash_browser_token(b_cookie)
+    let now = djugular.Configuration.now()
+    let list = EmailChallenge.objects()
+        .filter { c => c.user.eq(u.key()).and(c.browser_hash.eq(bh)).and(c.purpose.eq("reauth")).and(c.used_at.is_null()).and(c.expires_at.gt(now)).and(c.attempts.lt(MAX_EMAIL_OTP_ATTEMPTS)) }
+        .order_by { c => [c.id.desc()] }
+        .limit(1)
+        .all()?
+    if list.is_empty() { return false }
+    let ch = list[0].clone()
+    let cid = ch.id
+    let expected = hash_email_otp(cid, "$code")
+    if std.crypto.ct_eq(ch.code_hash, expected) {
+        let spent = EmailChallenge.objects()
+            .filter { c => c.id.eq(cid).and(c.used_at.is_null()).and(c.attempts.lt(MAX_EMAIL_OTP_ATTEMPTS)) }
+            .update { c => [c.used_at.set(.Some(now))] }?
+        return spent == 1
+    }
+    let next_att = ch.attempts + 1
+    let _ = EmailChallenge.objects().filter { c => c.id.eq(cid) }.update { c => [c.attempts.set(next_att)] }?
+    false
+}
+
+/// Invalidates all outstanding magic-link / reauth challenges for `u` (called on email/password change).
+fn invalidate_email_challenges(u: User) needs { hemorm.Db } fails { hemorm.Error } {
+    if !hemorm.table_names()?.contains("auth_emailchallenge") { return }
+    let _ = EmailChallenge.objects().filter { c => c.user.eq(u.key()).and(c.used_at.is_null()) }.delete()?
+}
+
+// ── Verified Email Change (reusing `change_email` + `/confirm_email/{token}/`) ──
+
+priv fn email_change_get_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    if !djugular.Configuration.account().allow_email_change { fail djugular.Error.NotFound }
+    let u = fresh_auth_required(300)?
+    private(djugular.render("registration/email_change.html", EmailChangePage {
+        form: EmailChangeForm.blank()
+        current_email: u.email.clone()
+    })?)
+}
+
+priv fn email_change_post_view() -> http.Response needs { djugular.Web, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
+    if !djugular.Configuration.account().allow_email_change { fail djugular.Error.NotFound }
+    let u = fresh_auth_required(300)?
+    let base = mount_root_from_path("/email/change/")
+    let form = EmailChangeForm.bind(djugular.Request.post())
+    if form.clean() is .Some(data) {
+        let new_addr = tidy_email(data.email)
+        let taken = User.objects().filter { x => x.confirmed_email.iexact(new_addr).and(x.id.eq(u.id).not()) }.exists()?
+        if taken {
+            form.add_error("email", "That email address is already in use.")
+        } else {
+            let old_addr = u.email.clone()
+            change_email(u.clone(), new_addr.clone())?
+            emit_auth_event(.EmailChangeRequested { user_id: u.id, old_email: old_addr, new_email: new_addr.clone() })
+            djugular.messages.info("Check your new email address to confirm the change.")?
+            return private(djugular.redirect("$base/email/change/"))
+        }
+    }
+    private(djugular.render("registration/email_change.html", EmailChangePage {
+        form
+        current_email: u.email.clone()
+    })?)
+}
+
+// ── Fresh-Auth Account Deletion ─────────────────────────────────────────────
+
+priv fn delete_account_get_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    if !djugular.Configuration.account().allow_account_delete { fail djugular.Error.NotFound }
+    let u = fresh_auth_required(300)?
+    private(djugular.render("registration/delete_account.html", DeleteAccountPage {
+        form: DeleteAccountForm.blank()
+        username: u.username.clone()
+    })?)
+}
+
+priv fn delete_account_post_view(with_mail: bool) -> http.Response needs { djugular.Web, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
+    if !djugular.Configuration.account().allow_account_delete { fail djugular.Error.NotFound }
+    let u = fresh_auth_required(300)?
+    let form = DeleteAccountForm.bind(djugular.Request.post())
+    if form.clean() is .Some(data) {
+        if data.username.trim() != u.username {
+            form.add_error("username", "Type your exact username to confirm deletion.")
+        } else {
+            // Never allow the last active superuser to delete themselves!
+            let is_last_su = if u.is_superuser {
+                User.objects().filter { x => x.is_superuser.eq(true).and(x.is_active.eq(true)).and(x.id.eq(u.id).not()) }.count()? == 0
+            } else {
+                false
+            }
+            if is_last_su {
+                form.add_error("", "You cannot delete the last active superuser account.")
+            } else if AccountHook.before_delete(u.clone())? is .Some(reason) {
+                form.add_error("", reason)
+            } else {
+                let uid = u.id
+                let uname = u.username.clone()
+                let uemail = u.email.clone()
+                let del_res: Result<(), hemorm.Error> = try {
+                    hemorm.atomic(|| {
+                        if hemorm.table_names()?.contains("auth_session") {
+                            let _ = Session.objects().filter { s => s.user_id.eq(uid) }.delete()?
+                        }
+                        if hemorm.table_names()?.contains("auth_authlockout") {
+                            let _ = AuthLockout.objects().filter { l => l.key.eq(norm_key(uname)).and(l.scope.eq("ip").not()) }.delete()?
+                        }
+                        let _ = User.objects().filter { x => x.id.eq(uid) }.delete()?
+                    })?
+                }
+                match del_res {
+                    .Ok(()) => {
+                        logout()?
+                        let ev = AuthEvent.AccountDeleted { user_id: uid, username: uname.clone(), email: uemail.clone() }
+                        if with_mail {
+                            notify_security_alert_to(uname, uemail, "Account deleted", "Your account has been permanently deleted.", ev)
+                        } else {
+                            emit_auth_event(ev)
+                        }
+                        return private(djugular.redirect("/"))
+                    }
+                    .Err(_) => {
+                        form.add_error("", "Your account could not be deleted because related records still reference it.")
+                    }
+                }
+            }
+        }
+    }
+    private(djugular.render("registration/delete_account.html", DeleteAccountPage {
+        form
+        username: u.username.clone()
+    })?)
+}
+
+priv fn delete_account_post_nomail_view() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    provide { djugular.capillary.Memory } {
+        delete_account_post_view(false)?
+    }
+}
+
+// ── Default Built-in Templates for Auth Pack #1 ─────────────────────────────
+
+fn account_security_templates() -> Vec<(str, str)> {
+    [
+        ("registration/signup.html", "<h1>Create an account</h1>\n{% if allow_password_signup %}<form method=\"post\">{{ csrf_input }}<input type=\"hidden\" name=\"next\" value=\"{{ next }}\">{{ form }}<button>Sign up</button></form>{% endif %}\n{% if allow_passkey_signup %}<div data-passkey-signup=\"1\" data-begin-url=\"{{ passkey_signup_begin_url }}\" data-finish-url=\"{{ passkey_signup_finish_url }}\" data-next=\"{{ next }}\"><h2>Sign up with a passkey</h2><p><input type=\"text\" name=\"pk_username\" placeholder=\"Username\" autocomplete=\"username\"> <input type=\"email\" name=\"pk_email\" placeholder=\"Email address\" autocomplete=\"email\"> <button type=\"button\" data-passkey-signup-btn=\"1\">Create passkey account</button></p><p data-passkey-status></p></div><script src=\"{{ static('auth/passkeys.js') }}\" defer></script>{% endif %}\n{% if providers %}<hr>{% for p in providers %}<form method=\"post\" action=\"{{ p.start_url }}\">{{ csrf_input }}<input type=\"hidden\" name=\"next\" value=\"{{ next }}\"><button>{{ p.label }}</button></form>{% endfor %}{% endif %}")
+        ("registration/magic_login.html", "<h1>Sign in by email</h1>\n{% if sent %}<p>Check your email. If that address matches a confirmed account, we sent sign-in instructions.</p><p><a href=\"{{ verify_url }}\">Enter your 6-digit code</a></p>{% else %}<form method=\"post\">{{ csrf_input }}<input type=\"hidden\" name=\"next\" value=\"{{ next }}\">{{ form }}<button>Send sign-in email</button></form>{% endif %}")
+        ("registration/magic_verify.html", "<h1>Confirm sign-in</h1>\n{% if has_link_token %}<p>Sign in as <strong>{{ account_label }}</strong>?</p><form method=\"post\">{{ csrf_input }}<button>Continue as {{ account_label }}</button></form>{% endif %}\n{% if allow_code %}<form method=\"post\">{{ csrf_input }}{{ form }}<button>Verify code</button></form>{% endif %}")
+        ("registration/sessions.html", "<h1>Active sessions</h1>\n<ul>{% for s in sessions %}<li><strong>{{ s.device }}</strong>{% if s.is_current %} (Current device){% endif %}{% if s.ip_address %} &mdash; {{ s.ip_address }}{% endif %}{% if not s.is_current %} <form method=\"post\" action=\"{{ s.revoke_url }}\" style=\"display:inline\">{{ csrf_input }}<button>Sign out</button></form>{% endif %}</li>{% endfor %}</ul>\n<form method=\"post\" action=\"{{ revoke_others_url }}\">{{ csrf_input }}<button>Sign out all other devices</button></form>")
+        ("registration/email_change.html", "<h1>Change email address</h1>\n<p>Current email: {{ current_email }}</p>\n<form method=\"post\">{{ csrf_input }}{{ form }}<button>Send confirmation link</button></form>")
+        ("registration/delete_account.html", "<h1>Delete account</h1>\n<p>This permanently deletes <strong>{{ username }}</strong> and signs you out everywhere.</p>\n<form method=\"post\">{{ csrf_input }}{{ form }}<button>Delete my account</button></form>")
+    ]
+}
+
+fn account_security_mail_templates() -> Vec<(str, str)> {
+    [
+        ("email/magic_login_subject.txt", "Your sign-in link")
+        ("email/magic_login.txt", "Hello {{ user.username }},\n\nUse this to sign in (valid for {{ ttl_minutes }} minutes):\n{% if link %}\nLink: {{ link }}\n{% endif %}{% if code %}\nCode: {{ code }}\n{% endif %}\nIf you didn't ask to sign in, you can safely ignore this email.\n")
+        ("email/security_alert_subject.txt", "Security alert: {{ action }}")
+        ("email/security_alert.txt", "Hello {{ user.username }},\n\nSecurity notice: {{ action }}.\n{{ detail }}\n\nIf this wasn't you, reset your password and review your active sessions immediately.\n")
+    ]
+}

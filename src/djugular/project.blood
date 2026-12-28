@@ -51,6 +51,51 @@ pub struct TwoFactorOptions {
     pub pending_ttl_secs: u64 = 300
 }
 
+/// Self-service account signup mode on `/accounts/signup/`.
+@derive(Copy, Eq, Show)
+pub enum SignupMode { Closed, Password, Passkey, PasswordAndPasskey }
+
+/// Passwordless email login mode on `/accounts/magic/`.
+@derive(Copy, Eq, Show)
+pub enum EmailLoginMode { Disabled, LinkOnly, CodeOnly, LinkAndCode }
+
+/// Brute-force lockout options for password login, admin login, signup, password reset, and magic links.
+pub struct LockoutOptions {
+    pub enabled: bool = true
+    /// Failed attempts before lockout (default 5).
+    pub max_attempts: u64 = 5
+    /// Sliding failure window in seconds (default 15 minutes).
+    pub window_secs: u64 = 900
+    /// Base lockout cooldown in seconds (default 15 minutes).
+    pub cooloff_secs: u64 = 900
+    /// Progressive backoff multiplier per consecutive lockout (1 = fixed, 2 = 15m -> 30m -> 60m, capped at 24h).
+    pub backoff_factor: u64 = 2
+    /// Per-IP flood limit when peer IP is known (tests via `from_ip` or behind a trusted proxy).
+    pub ip_flood_limit: u64 = 25
+    /// Maximum passwordless / password-reset email requests per address per hour (default 5).
+    pub max_email_requests_per_hour: u64 = 5
+    /// Trust `X-Forwarded-For` / `X-Real-IP` headers from a reverse proxy (default false).
+    pub trust_proxy_headers: bool = false
+}
+
+/// Configuration for self-service signup, passwordless email login, lockout, active sessions, and account lifecycle.
+pub struct AccountOptions {
+    pub signup: SignupMode = .Closed
+    pub email_login: EmailLoginMode = .Disabled
+    /// Lifetime of magic links and 6-digit email OTP codes in seconds (default 15 minutes).
+    pub email_login_ttl_secs: u64 = 900
+    /// Enable `/accounts/email/change/` self-service verified email change (default true).
+    pub allow_email_change: bool = true
+    /// Enable `/accounts/delete/` self-service fresh-auth account deletion (default false).
+    pub allow_account_delete: bool = false
+    /// Send post-commit `capillary` security alert emails on password, email, 2FA, and deletion events (default true on `Accounts`).
+    pub security_alerts: bool = true
+    /// Update `Session.last_seen_at` at most once per this many seconds (default 300; 0 disables touch updates).
+    pub session_touch_secs: u64 = 300
+    /// Brute-force lockout settings.
+    pub lockout: LockoutOptions = LockoutOptions {}
+}
+
 pub struct Settings {
     pub apps: Vec<App>
     /// The project's URLs, such as `Site.urls()`.
@@ -88,6 +133,8 @@ pub struct Settings {
     pub admin_second_step: bool = false
     /// Options for TOTP, WebAuthn passkeys, and verification rate limits.
     pub two_factor: TwoFactorOptions = TwoFactorOptions {}
+    /// Options for self-service signup, passwordless email login, brute-force lockout, sessions, and security alerts.
+    pub account: AccountOptions = AccountOptions {}
     /// How long a session lasts, in seconds. Two weeks unless you say.
     pub session_cookie_age: u64 = 1209600
     /// Paths that don't need a CSRF token. `/hooks/*` is everything under `/hooks/`.
@@ -111,23 +158,23 @@ pub service Shared default NoShared { fn context() -> Vec<templatelet.Entry> fai
 pub layer NoShared: Shared { fn context() -> Vec<templatelet.Entry> fails { hemorm.Error } { [] } }
 
 /// What a program's `main` needs from the machine.
-pub bundle Host = { std.sys.Host, NoShared, PrintCoroner, djugular.capillary.NoErrorReports, djugular.bloodbank.NoBackups, http.SseHub.None, djugular.pulse.NoBroker, djugular.pulse.NoSockets, djugular.vite.NoVite, djugular.inertia.NoShared, djugular.drip.NoWorker, djugular.vitals.NoTrace, djugular.cache.Disabled, djugular.storage.Disabled, djugular.files.Disabled, djugular.tourniquet.Disabled, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook }
+pub bundle Host = { std.sys.Host, NoShared, PrintCoroner, djugular.capillary.NoErrorReports, djugular.bloodbank.NoBackups, http.SseHub.None, djugular.pulse.NoBroker, djugular.pulse.NoSockets, djugular.vite.NoVite, djugular.inertia.NoShared, djugular.drip.NoWorker, djugular.vitals.NoTrace, djugular.cache.Disabled, djugular.storage.Disabled, djugular.files.Disabled, djugular.tourniquet.Disabled, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook }
 /// Lets the site answer several visitors at once, and lets a view do several things at once.
 pub bundle Workers = { std.tasks.PoolTasks }
 /// What a view can use.
-pub bundle Web = { Request.Empty, hemorm.Sql, templatelet.Empty, Config.Default, NoShared, djugular.cache.Disabled, djugular.files.Disabled, djugular.tourniquet.Disabled, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook }
+pub bundle Web = { Request.Empty, hemorm.Sql, templatelet.Empty, Config.Default, NoShared, djugular.cache.Disabled, djugular.files.Disabled, djugular.tourniquet.Disabled, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook }
 
 /// Makes the site's server from the function that answers visitors: `@derive(djugular.Serve)` on `visitors` makes
 /// `visitors.Server`. It needs what the function needs, except the request, which it provides.
-@deriver(derive_serve, outputs: ["layer {T}.Server"], uses: [std.tasks.Tasks, Website, add_urls, Request, Request.Of, read_request, intercept, complete, Configuration, Shared, Coroner, djugular.cache.Cache, djugular.files.Storage, djugular.tourniquet.Switches, djugular.auth.Social, djugular.auth.SocialHook, djugular.inertia.Setup, djugular.inertia.Shared, djugular.vite.Runtime, djugular.capillary.Mailer, djugular.capillary.Message, djugular.capillary.pass_on, djugular.drip.Queue, djugular.vitals.Trace, djugular.vitals.NoTrace, djugular.vitals.TraceSlot, djugular.vitals.should_record, djugular.vitals.new_trace_slot, djugular.vitals.drop_trace_slot, djugular.vitals.LiveTrace, djugular.vitals.ObserveDb, djugular.vitals.ObserveTemplates, djugular.vitals.ObserveQueue, djugular.vitals.ObserveCache, djugular.vitals.ObserveSwitches, djugular.vitals.finalize_response, templatelet.Templates, hemorm.Db, std.sys.Fs, std.sys.Clock, http.Request, http.Response, http.RouterBuilder, http.RouteConflict])
+@deriver(derive_serve, outputs: ["layer {T}.Server"], uses: [std.tasks.Tasks, Website, add_urls, Request, Request.Of, read_request, intercept, complete, Configuration, Shared, Coroner, djugular.cache.Cache, djugular.files.Storage, djugular.tourniquet.Switches, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.inertia.Setup, djugular.inertia.Shared, djugular.vite.Runtime, djugular.capillary.Mailer, djugular.capillary.Message, djugular.capillary.pass_on, djugular.drip.Queue, djugular.vitals.Trace, djugular.vitals.NoTrace, djugular.vitals.TraceSlot, djugular.vitals.should_record, djugular.vitals.new_trace_slot, djugular.vitals.drop_trace_slot, djugular.vitals.LiveTrace, djugular.vitals.ObserveDb, djugular.vitals.ObserveTemplates, djugular.vitals.ObserveQueue, djugular.vitals.ObserveCache, djugular.vitals.ObserveSwitches, djugular.vitals.finalize_response, templatelet.Templates, hemorm.Db, std.sys.Fs, std.sys.Clock, http.Request, http.Response, http.RouterBuilder, http.RouteConflict])
 pub trait Serve {}
 
 /// What djugular's own steps use.
-fn serving() -> Vec<str> { ["djugular.Configuration", "hemorm.Db", "templatelet.Templates", "djugular.Shared", "djugular.Coroner", "djugular.cache.Cache", "djugular.files.Storage", "djugular.tourniquet.Switches", "djugular.auth.Social", "djugular.auth.SocialHook", "std.sys.Fs", "std.sys.Clock"] }
+fn serving() -> Vec<str> { ["djugular.Configuration", "hemorm.Db", "templatelet.Templates", "djugular.Shared", "djugular.Coroner", "djugular.cache.Cache", "djugular.files.Storage", "djugular.tourniquet.Switches", "djugular.auth.Social", "djugular.auth.SocialHook", "djugular.auth.AccountHook", "std.sys.Fs", "std.sys.Clock"] }
 /// The services in one of djugular's bundles.
 fn in_bundle(path: str) -> Vec<str> {
     if path == "djugular.Workers" { ["std.tasks.Tasks"] }
-    else if path == "djugular.Web" { ["djugular.Configuration", "hemorm.Db", "templatelet.Templates", "djugular.Shared", "djugular.cache.Cache", "djugular.files.Storage", "djugular.tourniquet.Switches", "djugular.auth.Social", "djugular.auth.SocialHook"] }
+    else if path == "djugular.Web" { ["djugular.Configuration", "hemorm.Db", "templatelet.Templates", "djugular.Shared", "djugular.cache.Cache", "djugular.files.Storage", "djugular.tourniquet.Switches", "djugular.auth.Social", "djugular.auth.SocialHook", "djugular.auth.AccountHook"] }
     else if path == "djugular.Inertia" { ["djugular.inertia.Setup", "djugular.inertia.Shared", "djugular.vite.Runtime"] }
     else { [] }
 }

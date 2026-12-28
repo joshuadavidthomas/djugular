@@ -38,6 +38,47 @@ fn hex(bytes: [u8]) -> str {
     out
 }
 
+/// Effective client IP for auth/session tracking: uses `X-Djugular-Peer` (tests via `from_ip`),
+/// and only reads `X-Forwarded-For` / `X-Real-IP` when `Settings.account.lockout.trust_proxy_headers` is true.
+pub fn auth_client_ip() -> str needs { Request, Configuration } {
+    if Request.header("X-Djugular-Peer") is .Some(peer) {
+        let p = peer.trim()
+        if !p.is_empty() { return truncate_str("$p", 64) }
+    }
+    if Configuration.account().lockout.trust_proxy_headers {
+        if Request.header("X-Forwarded-For") is .Some(xff) {
+            let first = xff.split(",")[0].trim()
+            if !first.is_empty() { return truncate_str("$first", 64) }
+        }
+        if Request.header("X-Real-IP") is .Some(xri) {
+            let ip = xri.trim()
+            if !ip.is_empty() { return truncate_str("$ip", 64) }
+        }
+    }
+    ""
+}
+
+priv fn truncate_str(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let out = ""
+    for c in s.chars() {
+        let ch = std.text.from_scalar(c)
+        if out.len() + ch.len() > max_bytes { break }
+        out.push(ch)
+    }
+    out
+}
+
+priv fn session_owner_id(data: Vec<(str, str)>) -> Option<i64> {
+    for d in data {
+        if d.0 == "_auth_user_id" {
+            let parsed: Option<i64> = try std.num.parse_i64(d.1)
+            return parsed
+        }
+    }
+    .None
+}
+
 /// The visit, with its session looked up.
 fn opened() -> Visit needs { Request, hemorm.Db, Configuration } fails { hemorm.Error } {
     let v = Request.visit()
@@ -51,6 +92,17 @@ fn opened() -> Visit needs { Request, hemorm.Db, Configuration } fails { hemorm.
                 v.key = key
                 v.row = s.id
                 v.data = pairs_from(s.data)
+                let touch_secs = Configuration.account().session_touch_secs
+                if s.user_id.is_some() && touch_secs > 0 {
+                    let should_touch = match s.last_seen_at {
+                        .None => true
+                        .Some(prev) => now.ns - prev.ns >= touch_secs.to_i64() * 1_000_000_000
+                    }
+                    if should_touch {
+                        let sid = s.id
+                        let _ = djugular.auth.Session.objects().filter { x => x.id.eq(sid) }.update { x => [x.last_seen_at.set(.Some(now))] }?
+                    }
+                }
             }
         }
     }
@@ -80,14 +132,35 @@ priv fn with_session(move r: http.Response) -> http.Response needs { Request, he
         return varying(if had_cookie { r.with_added_header("Set-Cookie", gone) } else { r }, "Cookie")
     }
     let age = Configuration.session_age()
-    let until = std.time.Timestamp { ns: Configuration.now().ns + age.to_i64() * 1000000000 }
+    let now = Configuration.now()
+    let until = std.time.Timestamp { ns: now.ns + age.to_i64() * 1000000000 }
     let key = if v.key.is_empty() || v.renew { Configuration.new_secret() } else { v.key.clone() }
     if key.is_empty() { fail hemorm.Error.DatabaseError { message: "the computer has no random numbers to make a session with" } }
     let (hash, text) = (hashed_key(key), pairs_text(v.data))
+    let owner_id = session_owner_id(v.data)
+    let ip = auth_client_ip()
+    let ua = truncate_str(Request.header("User-Agent") ?? "", 255)
     if row == 0 {
-        let _ = djugular.auth.Session.create(djugular.auth.Session { key: hash, data: text, expires_at: until })?
+        let _ = djugular.auth.Session.create(djugular.auth.Session {
+            key: hash
+            data: text
+            expires_at: until
+            user_id: owner_id
+            ip_address: ip
+            user_agent: ua
+            created_at: .Some(now)
+            last_seen_at: .Some(now)
+        })?
     } else {
-        let kept = djugular.auth.Session.objects().filter { s => s.id.eq(row) }.update { s => [s.key.set(hash), s.data.set(text), s.expires_at.set(until)] }?
+        let kept = djugular.auth.Session.objects().filter { s => s.id.eq(row) }.update { s => [
+            s.key.set(hash)
+            s.data.set(text)
+            s.expires_at.set(until)
+            s.user_id.set(owner_id)
+            s.ip_address.set(ip)
+            s.user_agent.set(ua)
+            s.last_seen_at.set(.Some(now))
+        ] }?
         // Another request threw it away in the meantime, such as by logging out. It stays thrown away.
         if kept == 0 { return varying(r.with_added_header("Set-Cookie", gone), "Cookie") }
     }

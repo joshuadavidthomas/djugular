@@ -49,6 +49,12 @@ pub struct Session {
     @hemorm.Model(max_length: 64, unique: true, secret: true) pub key: str
     @hemorm.Model(secret: true) pub data: str
     @hemorm.Model(index: true) pub expires_at: std.time.Timestamp
+    /// Indexed owner user id (`None` for anonymous or pending-2FA sessions).
+    @hemorm.Model(index: true) pub user_id: Option<i64> = .None
+    @hemorm.Model(max_length: 64, blank: true) pub ip_address: str = ""
+    @hemorm.Model(max_length: 255, blank: true) pub user_agent: str = ""
+    pub created_at: Option<std.time.Timestamp> = .None
+    pub last_seen_at: Option<std.time.Timestamp> = .None
 }
 
 /// A linked external OAuth2 / OpenID Connect identity for a `User`.
@@ -92,6 +98,8 @@ pub struct Passkey {
     @hemorm.Model(on_delete: .Cascade) pub user: hemorm.ForeignKey<User>
     @hemorm.Model(max_length: 100) pub name: str = "Passkey"
     @hemorm.Model(max_length: 512, unique: true) pub credential_id: str
+    /// Random WebAuthn `user.id` handle (base64url) generated before account creation for passkey-first signup.
+    @hemorm.Model(max_length: 128, index: true, blank: true, editable: false) pub user_handle: str = ""
     /// Base64url-encoded COSE_Key bytes.
     @hemorm.Model(editable: false) pub public_key_cose: str
     /// COSE algorithm identifier (`-7` ES256, `-8` EdDSA, `-257` RS256).
@@ -114,16 +122,50 @@ pub struct RecoveryCode {
     pub used_at: Option<std.time.Timestamp> = .None
 }
 
-/// List this in your settings' `apps`, for users, sessions, social accounts, and two-factor devices.
+/// One passwordless email login or email reauthentication challenge (link token + browser-bound 6-digit HMAC OTP).
+@derive(hemorm.Model)
+@hemorm.Model(ordering: "-created_at")
+pub struct EmailChallenge {
+    pub id: i64 = 0
+    @hemorm.Model(on_delete: .Cascade) pub user: hemorm.ForeignKey<User>
+    @hemorm.Model(max_length: 128, unique: true, secret: true, editable: false) pub token_hash: str
+    @hemorm.Model(max_length: 128, secret: true, editable: false) pub code_hash: str
+    /// Keyed hash of the requesting browser's challenge cookie so 6-digit codes are browser-bound.
+    @hemorm.Model(max_length: 128, blank: true, secret: true, editable: false) pub browser_hash: str = ""
+    @hemorm.Model(max_length: 32) pub purpose: str = "login"
+    @hemorm.Model(max_length: 254) pub email: str
+    @hemorm.Model(max_length: 255, blank: true) pub next_url: str = ""
+    pub attempts: i64 = 0
+    pub expires_at: std.time.Timestamp
+    pub used_at: Option<std.time.Timestamp> = .None
+    pub created_at: std.time.Timestamp
+}
+
+/// Brute-force lockout state per `(scope, key)` pair (superuser-only in `morgue` with bulk Unlock action).
+@derive(hemorm.Model)
+@hemorm.Model(display: "key", ordering: "-updated_at", unique_together: "scope,key")
+pub struct AuthLockout {
+    pub id: i64 = 0
+    @hemorm.Model(max_length: 32) pub scope: str
+    @hemorm.Model(max_length: 255, index: true) pub key: str
+    pub failures: i64 = 0
+    pub lockout_count: i64 = 0
+    pub window_started_at: std.time.Timestamp
+    pub locked_until: Option<std.time.Timestamp> = .None
+    pub updated_at: std.time.Timestamp
+}
+
+/// List this in your settings' `apps`, for users, sessions, social accounts, two-factor devices, and account security.
 pub fn app() -> djugular.App {
     let u = User.fields()
     let g = Group.fields()
     let s = SocialAccount.fields()
     let t = TotpDevice.fields()
     let p = Passkey.fields()
+    let l = AuthLockout.fields()
     djugular.App {
         name: "auth"
-        models: [Permission.model(), Group.model(), User.model(), Session.model(), SocialAccount.model(), TotpDevice.model(), Passkey.model(), RecoveryCode.model()]
+        models: [Permission.model(), Group.model(), User.model(), Session.model(), SocialAccount.model(), TotpDevice.model(), Passkey.model(), RecoveryCode.model(), EmailChallenge.model(), AuthLockout.model()]
         migrations: djugular.auth.migrations.all()
         installed: true
         admin: [
@@ -163,6 +205,17 @@ pub fn app() -> djugular.App {
                 list_display: [p.user.name(), p.name.name(), p.alg.name(), p.sign_count.name(), p.last_used_at.name()]
                 search_fields: [p.name.name(), p.credential_id.name()]
                 readonly_fields: [p.user.name(), p.name.name(), p.credential_id.name(), p.alg.name(), p.sign_count.name(), p.backup_eligible.name(), p.backup_state.name(), p.created_at.name(), p.last_used_at.name()]
+                can_add: false
+                can_change: false
+                can_delete: false
+            }
+            djugular.morgue.ModelAdmin {
+                model: AuthLockout.model()
+                list_display: [l.scope.name(), l.key.name(), l.failures.name(), l.lockout_count.name(), l.locked_until.name()]
+                list_filter: [l.scope.name()]
+                search_fields: [l.key.name()]
+                readonly_fields: [l.scope.name(), l.key.name(), l.failures.name(), l.lockout_count.name(), l.window_started_at.name(), l.locked_until.name(), l.updated_at.name()]
+                actions: [djugular.morgue.action("Unlock selected", [l.failures.set(0), l.lockout_count.set(0), l.locked_until.set(.None)])]
                 can_add: false
                 can_change: false
                 can_delete: false
