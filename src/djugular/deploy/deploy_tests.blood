@@ -52,10 +52,10 @@ layer HetznerTestBox(server_type: str): Platforms needs { Platforms } {
     }
 }
 
-test "builtin platforms cover all 7 Tier 1-3 targets and validate topologies" {
+test "builtin platforms cover all 8 Tier 1-4 targets and validate topologies" {
     provide { Builtins } {
         let names = [p.name.clone() for p in Platforms.list()]
-        assert names == ["vps", "docker", "fly", "kamal", "cloudflare-containers", "lambda", "cloud-run"]
+        assert names == ["vps", "docker", "fly", "kamal", "cloudflare-containers", "lambda", "cloud-run", "cloudflare-workers"]
 
         let m = camp_test_manifest()
         let snap = ProbeSnapshot { git_clean: true, tools: [("ssh", true), ("rsync", true), ("docker", true), ("flyctl", true), ("kamal", true), ("wrangler", true)], commands: [("fly_auth", "camp@example.com"), ("wrangler_auth", "camp@example.com")] }
@@ -143,8 +143,8 @@ test "builtin platforms cover all 7 Tier 1-3 targets and validate topologies" {
 test "custom stacked Platforms layer accepts config, chains onto Builtins, and reconciles 3-way safely" {
     provide { Builtins, HetznerTestBox("cx22") } {
         let names = [p.name.clone() for p in Platforms.list()]
-        assert names.len() == 8
-        assert names[0] == "vps" && names[7] == "hetzner"
+        assert names.len() == 9
+        assert names[0] == "vps" && names[8] == "hetzner"
 
         let m = camp_test_manifest()
         let snap = ProbeSnapshot { tools: [("hcloud", true)] }
@@ -465,4 +465,49 @@ test "render_embedded_module emits deterministic, properly escaped Blood source"
     assert out.contains("Hi $$$$name\\n\\\"quoted\\\"")
     assert out.contains("[137u8, 80u8, 78u8, 71u8]")
     assert out.contains("pub fn po_catalogs() -> Vec<(str, str)>")
+}
+
+test "cloudflare-workers enforces edge Wasm constraints and emits wrangler, JSPI shim, and build script" {
+    provide { Builtins } {
+        let snap = ProbeSnapshot {
+            git_clean: true
+            tools: [("wrangler", true), ("wasm-ld", true)]
+            commands: [("wrangler_auth", "camp@example.com")]
+        }
+        // Refuses SQLite + with_worker + Disk assets
+        assert dry_run("cloudflare-workers", camp_test_manifest(), snap) is .Err(.ValidationFailed { .. })
+
+        // Refuses raw TCP Postgres too
+        let pg_m = camp_test_manifest()
+        pg_m.db = .Postgres
+        pg_m.with_worker = false
+        pg_m.assets = .Embedded
+        assert dry_run("cloudflare-workers", pg_m, snap) is .Err(.ValidationFailed { .. })
+
+        // Accepts D1 + Embedded + no in-process worker
+        let edge_m = camp_test_manifest()
+        edge_m.db = .D1 { binding: "DB" }
+        edge_m.with_worker = false
+        edge_m.assets = .Embedded
+        edge_m.options = [("kv_binding", "CACHE"), ("r2_binding", "MEDIA")]
+        let res = dry_run("cloudflare-workers", edge_m, snap)
+        assert res is .Ok(_)
+        if res is .Ok(plan) {
+            assert plan.files.len() == 3
+            assert plan.files[0].path == "wrangler.jsonc"
+            assert plan.files[0].content.contains("\"binding\": \"DB\"")
+            assert plan.files[0].content.contains("\"binding\": \"CACHE\"")
+            assert plan.files[0].content.contains("\"binding\": \"MEDIA\"")
+            assert plan.files[1].path == "worker/index.ts"
+            assert plan.files[1].content.contains("WebAssembly")
+            assert plan.files[1].content.contains("djugular_fetch")
+            assert plan.files[2].path == "deploy/build-wasm.sh"
+            assert plan.files[2].mode == 493
+            assert plan.files[2].content.contains("wasm32-unknown-unknown")
+            // Must carry honest warnings about Argon2id CPU budget & D1 transactions
+            let joined_w = std.text.join(plan.warnings, "\n")
+            assert joined_w.contains("Argon2id")
+            assert joined_w.contains("D1")
+        }
+    }
 }

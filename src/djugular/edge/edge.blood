@@ -1,0 +1,518 @@
+namespace djugular.edge
+
+// Zero-POSIX Edge Wasm runtime layers (`Clock`, `Random`, `Console`, `D1`, `Kv`, `R2`)
+// and Web Standard Fetch JSON envelope dispatcher (`handle_fetch`).
+
+/// `std.sys.Clock` backed by `Bindings.now_ms()` (zero `__wasi_clock_time_get` import).
+pub layer Clock: std.sys.Clock needs { Bindings } {
+    fn now() -> u64 {
+        let ms = Bindings.now_ms()
+        if ms <= 0 { 0u64 } else { ms.to_u64() * 1_000_000u64 }
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: Bindings.now_ms() * 1_000_000 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+/// `std.sys.Random` backed by `Bindings.random_bytes()` (zero `getentropy` import).
+pub layer Random: std.sys.Random needs { Bindings } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { Bindings.random_bytes(n) }
+}
+
+/// `std.sys.Stdio` routing output to `Bindings.log()` (zero POSIX/WASI fd writes).
+pub layer Console: std.sys.Stdio needs { Bindings } {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        Bindings.log(std.text.from_utf8_lossy(bytes.to_vec()))
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        Bindings.log(std.text.from_utf8_lossy(bytes.to_vec()))
+    }
+    fn eprintln(s: str) { Bindings.log(s) }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+/// Cloudflare D1 `sql.Db` layer (SQLite dialect). Pair with `hemorm.Sql` to run ordinary
+/// `hemorm` queries against D1 with zero `sql.sqlite` linked into Wasm.
+/// Interactive multi-statement transactions (`begin`/`commit`/`rollback`) fail closed
+/// with `sql.Error.Transaction` because D1 executes statements non-interactively.
+pub layer D1(binding: str): sql.Db needs { Bindings } {
+    fn dialect() -> sql.Dialect { sql.Dialect.Sqlite }
+
+    fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let want_rows = !(kind is .Exec)
+        let params_json = encode_sql_params(params)
+        let raw = match Bindings.d1_query(binding, s, params_json, want_rows) {
+            .Ok(text) => text
+            .Err(msg) => fail map_d1_error(msg)
+        }
+        decode_d1_response(raw, want_rows)?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        for stmt in hemorm.statements(s) {
+            let trimmed = stmt.trim()
+            if trimmed.is_empty() { continue }
+            match Bindings.d1_query(binding, trimmed, "[]", false) {
+                .Ok(_) => ()
+                .Err(msg) => fail map_d1_error(msg)
+            }
+        }
+    }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Transaction }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Transaction }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Transaction }
+}
+
+/// Workers KV `djugular.cache.Cache` layer (intentionally does NOT implement atomic `Counters`).
+pub layer Kv(binding: str): djugular.cache.Cache needs { Bindings } {
+    fn raw_read(key: str) -> Option<str> fails { djugular.Error } {
+        match Bindings.kv_get(binding, key) {
+            .Ok(v) => v
+            .Err(msg) => fail djugular.Error.Broken { message: "edge KV read failed: $msg" }
+        }
+    }
+
+    fn raw_write(key: str, value: str, ttl_secs: u64) fails { djugular.Error } {
+        // Cloudflare Workers KV enforces a 60-second minimum expirationTtl when set.
+        let eff_ttl = if ttl_secs > 0u64 && ttl_secs < 60u64 { 60u64 } else { ttl_secs }
+        match Bindings.kv_put(binding, key, value, eff_ttl) {
+            .Ok(_) => ()
+            .Err(msg) => fail djugular.Error.Broken { message: "edge KV write failed: $msg" }
+        }
+    }
+
+    fn raw_delete(key: str) fails { djugular.Error } {
+        match Bindings.kv_delete(binding, key) {
+            .Ok(_) => ()
+            .Err(msg) => fail djugular.Error.Broken { message: "edge KV delete failed: $msg" }
+        }
+    }
+
+    fn raw_read_many(keys: [str]) -> Vec<(str, str)> fails { djugular.Error } {
+        let out: Vec<(str, str)> = []
+        for k in keys {
+            match Bindings.kv_get(binding, k) {
+                .Ok(.Some(v)) => out.push((k.clone(), v))
+                .Ok(.None) => ()
+                .Err(msg) => fail djugular.Error.Broken { message: "edge KV read_many failed: $msg" }
+            }
+        }
+        out
+    }
+
+    fn raw_write_many(entries: [(str, str)], ttl_secs: u64) fails { djugular.Error } {
+        let eff_ttl = if ttl_secs > 0u64 && ttl_secs < 60u64 { 60u64 } else { ttl_secs }
+        for e in entries {
+            match Bindings.kv_put(binding, e.0, e.1, eff_ttl) {
+                .Ok(_) => ()
+                .Err(msg) => fail djugular.Error.Broken { message: "edge KV write_many failed: $msg" }
+            }
+        }
+    }
+
+    fn tag_gen(tag: str) -> u64 fails { djugular.Error } {
+        let tkey = "__dj_tag__:$tag"
+        match Bindings.kv_get(binding, tkey) {
+            .Ok(.Some(raw)) => parse_u64_or(raw.trim(), 1u64)
+            .Ok(.None) => 1u64
+            .Err(msg) => fail djugular.Error.Broken { message: "edge KV tag_gen failed: $msg" }
+        }
+    }
+
+    fn bump_tag(tag: str) -> u64 fails { djugular.Error } {
+        let tkey = "__dj_tag__:$tag"
+        let cur = match Bindings.kv_get(binding, tkey) {
+            .Ok(.Some(raw)) => parse_u64_or(raw.trim(), 1u64)
+            .Ok(.None) => 1u64
+            .Err(msg) => fail djugular.Error.Broken { message: "edge KV bump_tag failed: $msg" }
+        }
+        let next = cur + 1u64
+        match Bindings.kv_put(binding, tkey, "$next", 0u64) {
+            .Ok(_) => next
+            .Err(msg) => fail djugular.Error.Broken { message: "edge KV bump_tag write failed: $msg" }
+        }
+    }
+
+    fn is_disabled() -> bool { false }
+    fn fail_open() -> bool { true }
+    fn clear() fails { djugular.Error } { () }
+    fn flight_enter(_key: str) -> djugular.cache.FlightTicket { djugular.cache.FlightTicket { id: 0, is_leader: true } }
+    fn flight_finish(_key: str, _ticket_id: u64) { () }
+}
+
+/// Cloudflare R2 `djugular.storage.ObjectStore` layer backed by `Bindings.r2_*`.
+/// Use `R2(binding)` for private buckets, or `R2Public(binding, public_base)` when served from a custom public domain.
+pub layer R2(binding: str): djugular.storage.ObjectStore needs { Bindings } {
+    fn put(key: str, data: Vec<u8>, opts: djugular.storage.PutOptions) fails { djugular.storage.Error } { r2_do_put(binding, key, data, opts)? }
+    fn get(key: str) -> Vec<u8> fails { djugular.storage.Error } { r2_do_get(binding, key)? }
+    fn get_range(key: str, from: u64, len: u64) -> Vec<u8> fails { djugular.storage.Error } { r2_do_get_range(binding, key, from, len)? }
+    fn head(key: str) -> djugular.storage.ObjectMeta fails { djugular.storage.Error } { r2_do_head(binding, key)? }
+    fn delete(key: str) fails { djugular.storage.Error } { r2_do_delete(binding, key)? }
+    fn copy(src: str, dst: str, if_none_match: bool) fails { djugular.storage.Error } { r2_do_copy(binding, src, dst, if_none_match)? }
+    fn list(prefix: str) -> Vec<djugular.storage.ObjectMeta> fails { djugular.storage.Error } { r2_do_list(binding, prefix)? }
+    fn public_url(_key: str) -> Option<str> { .None }
+    fn presign_get(_key: str, _opts: djugular.storage.PresignOptions) -> str fails { djugular.storage.Error } { r2_no_presign()? }
+    fn presign_put(_key: str, _opts: djugular.storage.PresignOptions) -> djugular.storage.PresignedRequest fails { djugular.storage.Error } { r2_no_presign_put()? }
+    fn begin_multipart(_key: str, _opts: djugular.storage.PutOptions) -> djugular.storage.MultipartSession fails { djugular.storage.Error } { r2_no_multipart()? }
+    fn put_part(mut _session: djugular.storage.MultipartSession, _data: Vec<u8>) fails { djugular.storage.Error } { r2_no_multipart_op()? }
+    fn complete_multipart(_session: djugular.storage.MultipartSession, _modified_ms: i64) fails { djugular.storage.Error } { r2_no_multipart_op()? }
+    fn abort_multipart(_session: djugular.storage.MultipartSession) { () }
+    fn is_private() -> bool { true }
+    fn is_disabled() -> bool { false }
+}
+
+pub layer R2Public(binding: str, public_base: str): djugular.storage.ObjectStore needs { Bindings } {
+    fn put(key: str, data: Vec<u8>, opts: djugular.storage.PutOptions) fails { djugular.storage.Error } { r2_do_put(binding, key, data, opts)? }
+    fn get(key: str) -> Vec<u8> fails { djugular.storage.Error } { r2_do_get(binding, key)? }
+    fn get_range(key: str, from: u64, len: u64) -> Vec<u8> fails { djugular.storage.Error } { r2_do_get_range(binding, key, from, len)? }
+    fn head(key: str) -> djugular.storage.ObjectMeta fails { djugular.storage.Error } { r2_do_head(binding, key)? }
+    fn delete(key: str) fails { djugular.storage.Error } { r2_do_delete(binding, key)? }
+    fn copy(src: str, dst: str, if_none_match: bool) fails { djugular.storage.Error } { r2_do_copy(binding, src, dst, if_none_match)? }
+    fn list(prefix: str) -> Vec<djugular.storage.ObjectMeta> fails { djugular.storage.Error } { r2_do_list(binding, prefix)? }
+    fn public_url(key: str) -> Option<str> {
+        let base = public_base.trim()
+        if base.is_empty() { return .None }
+        let trimmed_base = base.strip_suffix("/") ?? base
+        let trimmed_key = key.strip_prefix("/") ?? key.clone()
+        .Some("$trimmed_base/$trimmed_key")
+    }
+    fn presign_get(_key: str, _opts: djugular.storage.PresignOptions) -> str fails { djugular.storage.Error } { r2_no_presign()? }
+    fn presign_put(_key: str, _opts: djugular.storage.PresignOptions) -> djugular.storage.PresignedRequest fails { djugular.storage.Error } { r2_no_presign_put()? }
+    fn begin_multipart(_key: str, _opts: djugular.storage.PutOptions) -> djugular.storage.MultipartSession fails { djugular.storage.Error } { r2_no_multipart()? }
+    fn put_part(mut _session: djugular.storage.MultipartSession, _data: Vec<u8>) fails { djugular.storage.Error } { r2_no_multipart_op()? }
+    fn complete_multipart(_session: djugular.storage.MultipartSession, _modified_ms: i64) fails { djugular.storage.Error } { r2_no_multipart_op()? }
+    fn abort_multipart(_session: djugular.storage.MultipartSession) { () }
+    fn is_private() -> bool { public_base.trim().is_empty() }
+    fn is_disabled() -> bool { false }
+}
+
+priv fn r2_do_put(binding: str, key: str, data: Vec<u8>, opts: djugular.storage.PutOptions) needs { Bindings } fails { djugular.storage.Error } {
+    let clean = djugular.storage.validate_key(key)?
+    if opts.if_none_match {
+        let exists = match Bindings.r2_head(binding, clean) {
+            .Ok(opt) => opt.is_some()
+            .Err(msg) => fail djugular.storage.Error.Unavailable { message: "edge R2 head failed: $msg" }
+        }
+        if exists { fail djugular.storage.Error.AlreadyExists }
+    }
+    let ct = if opts.content_type.is_empty() { "application/octet-stream" } else { opts.content_type.clone() }
+    match Bindings.r2_put(binding, clean, data, ct) {
+        .Ok(_) => ()
+        .Err(msg) => fail djugular.storage.Error.Unavailable { message: "edge R2 put failed: $msg" }
+    }
+}
+
+priv fn r2_do_get(binding: str, key: str) -> Vec<u8> needs { Bindings } fails { djugular.storage.Error } {
+    let clean = djugular.storage.validate_key(key)?
+    match Bindings.r2_get(binding, clean) {
+        .Ok(.Some(bytes)) => bytes
+        .Ok(.None) => fail djugular.storage.Error.NotFound
+        .Err(msg) => fail djugular.storage.Error.Unavailable { message: "edge R2 get failed: $msg" }
+    }
+}
+
+priv fn r2_do_get_range(binding: str, key: str, from: u64, len: u64) -> Vec<u8> needs { Bindings } fails { djugular.storage.Error } {
+    let all = r2_do_get(binding, key)?
+    if from >= all.len() { return [] }
+    let end = if from + len < all.len() { from + len } else { all.len() }
+    all[from..end].to_vec()
+}
+
+priv fn r2_do_head(binding: str, key: str) -> djugular.storage.ObjectMeta needs { Bindings } fails { djugular.storage.Error } {
+    let clean = djugular.storage.validate_key(key)?
+    match Bindings.r2_head(binding, clean) {
+        .Ok(.Some(meta)) => meta
+        .Ok(.None) => fail djugular.storage.Error.NotFound
+        .Err(msg) => fail djugular.storage.Error.Unavailable { message: "edge R2 head failed: $msg" }
+    }
+}
+
+priv fn r2_do_delete(binding: str, key: str) needs { Bindings } fails { djugular.storage.Error } {
+    let clean = djugular.storage.validate_key(key)?
+    match Bindings.r2_delete(binding, clean) {
+        .Ok(_) => ()
+        .Err(msg) => fail djugular.storage.Error.Unavailable { message: "edge R2 delete failed: $msg" }
+    }
+}
+
+priv fn r2_do_copy(binding: str, src: str, dst: str, if_none_match: bool) needs { Bindings } fails { djugular.storage.Error } {
+    let clean_src = djugular.storage.validate_key(src)?
+    let clean_dst = djugular.storage.validate_key(dst)?
+    let data = r2_do_get(binding, clean_src)?
+    if if_none_match {
+        let exists = match Bindings.r2_head(binding, clean_dst) {
+            .Ok(opt) => opt.is_some()
+            .Err(msg) => fail djugular.storage.Error.Unavailable { message: "edge R2 copy head failed: $msg" }
+        }
+        if exists { fail djugular.storage.Error.AlreadyExists }
+    }
+    match Bindings.r2_put(binding, clean_dst, data, "application/octet-stream") {
+        .Ok(_) => ()
+        .Err(msg) => fail djugular.storage.Error.Unavailable { message: "edge R2 copy write failed: $msg" }
+    }
+}
+
+priv fn r2_do_list(binding: str, prefix: str) -> Vec<djugular.storage.ObjectMeta> needs { Bindings } fails { djugular.storage.Error } {
+    match Bindings.r2_list(binding, prefix) {
+        .Ok(items) => items
+        .Err(msg) => fail djugular.storage.Error.Unavailable { message: "edge R2 list failed: $msg" }
+    }
+}
+
+priv fn r2_no_presign() -> str fails { djugular.storage.Error } {
+    fail djugular.storage.Error.Misconfigured { message: "edge R2 Worker bindings do not hold S3 credentials for presigning; use `djugular.storage.S3` with R2 S3 API keys" }
+}
+priv fn r2_no_presign_put() -> djugular.storage.PresignedRequest fails { djugular.storage.Error } {
+    fail djugular.storage.Error.Misconfigured { message: "edge R2 Worker bindings do not hold S3 credentials for presigning; use `djugular.storage.S3` with R2 S3 API keys" }
+}
+priv fn r2_no_multipart() -> djugular.storage.MultipartSession fails { djugular.storage.Error } {
+    fail djugular.storage.Error.Misconfigured { message: "edge R2 multipart uploads are not supported through the single-call Worker binding" }
+}
+priv fn r2_no_multipart_op() fails { djugular.storage.Error } {
+    fail djugular.storage.Error.Misconfigured { message: "edge R2 multipart uploads are not supported" }
+}
+
+/// Dispatches a Cloudflare Worker Fetch JSON envelope against `djugular.Website`.
+/// Request:  `{"method":"GET","url":"https://host/path?q=1","headers":[["k","v"]],"body_b64":"..."}`
+/// Response: `{"status":200,"headers":[["content-type","..."],["set-cookie","..."]],"body_b64":"..."}`
+pub fn handle_fetch(req_json: str) -> str needs { djugular.Website } fails { djugular.Error } {
+    let doc = std.json.Value.parse(req_json) catch {
+        _ => fail djugular.Error.Broken { message: "edge: invalid fetch request JSON" }
+    }
+    let method_str = edge_str_field(doc, "method") ?? "GET"
+    let method = parse_edge_method(method_str)
+    let raw_url = edge_str_field(doc, "url") ?? "https://localhost/"
+    let (scheme, url_host, target) = split_fetch_url(raw_url)
+
+    let headers: Vec<(str, str)> = []
+    let has_host = false
+    let has_proto = false
+    if edge_obj_field(doc, "headers") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items[i] is .List { items: pair } && pair.len() >= 2 {
+                if pair[0] is .Str { value: k } && pair[1] is .Str { value: v } {
+                    let low = std.text.lower(k)
+                    if low == "host" { has_host = true }
+                    if low == "x-forwarded-proto" { has_proto = true }
+                    headers.push((k.clone(), v.clone()))
+                }
+            }
+        }
+    }
+    if !has_host && !url_host.is_empty() { headers.push(("Host", url_host)) }
+    if !has_proto { headers.push(("X-Forwarded-Proto", scheme)) }
+
+    let body_b64 = edge_str_field(doc, "body_b64") ?? ""
+    let body = if body_b64.is_empty() { [] } else { edge_decode_b64(body_b64)? }
+
+    let resp = provide { djugular.Serving } {
+        let router = http.compile_app() catch { e => fail djugular.Error.Broken { message: "edge: route conflict: ${std.text.show(e)}" } }
+        dispatch_edge(router, method, target, headers, body)
+    }
+    encode_fetch_response(resp, method is .Head)
+}
+
+// ── Internal Helpers ─────────────────────────────────────────────────────────
+
+priv fn dispatch_edge(router: http.Router, method: http.Method, target: str, headers: Vec<(str, str)>, body: Vec<u8>) -> http.Response needs { http.App } {
+    let mname = http.method_name(method)
+    let rx = std.bytes.Bytes.with_capacity(mname.len() + target.len() + body.len() + 256u64)
+    rx.push_str(mname)
+    rx.push_byte(' ')
+    rx.push_str(target)
+    rx.push_str(" HTTP/1.1\r\n")
+    let has_cl = false
+    for h in headers {
+        let low = std.text.lower(h.0)
+        if low == "content-length" || low == "transfer-encoding" { has_cl = true }
+        rx.push_str(h.0.replace("\r", "").replace("\n", ""))
+        rx.push_str(": ")
+        rx.push_str(h.1.replace("\r", "").replace("\n", ""))
+        rx.push_str("\r\n")
+    }
+    if !body.is_empty() && !has_cl {
+        rx.push_str("Content-Length: ")
+        rx.push_u64(body.len())
+        rx.push_str("\r\n")
+    }
+    rx.push_str("\r\n")
+    if !body.is_empty() { rx.push_bytes(body.view_of()) }
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, rx.len()) {
+        http.Parsed.Whole { req: wire } => {
+            let req = http.Request.from_wire(wire, move rx)
+            http.dispatch(router, mut req)
+        }
+        http.Parsed.Refused { status, .. } => http.Response.text(status, "")
+        http.Parsed.More => http.Response.text(400u16, "")
+    }
+}
+
+priv fn encode_fetch_response(res: http.Response, is_head: bool) -> str {
+    let pairs: Vec<str> = []
+    let has_ct = false
+    for raw_line in res.headers.split("\r\n") {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let colon: Option<u64> = try line.find(":")
+        let .Some(pos) = colon else { continue }
+        let name = line[0..pos].trim()
+        let val = line[pos + 1..line.len()].trim()
+        if std.text.lower(name) == "content-type" { has_ct = true }
+        pairs.push("[${std.json.encode(name)},${std.json.encode(val)}]")
+    }
+    if !has_ct && !res.content_type.is_empty() {
+        pairs.push("[\"content-type\",${std.json.encode(res.content_type)}]")
+    }
+    let body_b64 = if is_head || res.body.as_bytes().is_empty() {
+        ""
+    } else {
+        std.enc.base64_str(res.body.as_bytes(), .Standard)
+    }
+    "{\"status\":${res.status},\"headers\":[${std.text.join(pairs, ",")}],\"body_b64\":${std.json.encode(body_b64)}}"
+}
+
+priv fn split_fetch_url(url: str) -> (str, str, str) {
+    let scheme = if url.starts_with("http://") { "http" } else { "https" }
+    let sep: Option<u64> = try url.find("://")
+    let rest = match sep {
+        .Some(pos) => url[pos + 3..url.len()].clone()
+        .None => url.clone()
+    }
+    let slash: Option<u64> = try rest.find("/")
+    match slash {
+        .Some(pos) => (scheme, rest[0..pos].clone(), rest[pos..rest.len()].clone())
+        .None => {
+            let q: Option<u64> = try rest.find("?")
+            match q {
+                .Some(qpos) => (scheme, rest[0..qpos].clone(), "/${rest[qpos..rest.len()]}")
+                .None => (scheme, rest, "/")
+            }
+        }
+    }
+}
+
+priv fn encode_sql_params(params: [sql.Val]) -> str {
+    let parts: Vec<str> = []
+    for i in 0..params.len() {
+        match params[i] {
+            .Null => parts.push("null")
+            .Bool(b) => parts.push(if b { "1" } else { "0" })
+            .Int(n) => parts.push("$n")
+            .Real(f) => parts.push("$f")
+            .Text(s) => parts.push(std.json.encode(s))
+            .Bytes(bs) => parts.push(std.json.encode(std.enc.base64_str(bs.view_of(), .Standard)))
+            .Ext { bytes, .. } => parts.push(std.json.encode(std.enc.base64_str(bytes.view_of(), .Standard)))
+        }
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn decode_d1_response(raw: str, want_rows: bool) -> sql.BatchOut fails { sql.Error } {
+    let doc = std.json.Value.parse(raw) catch { _ => fail sql.Error.Decode }
+    if !want_rows {
+        let changes = edge_int_field(doc, "changes") ?? 0
+        return sql.BatchOut.Exec { changes }
+    }
+    let columns: Vec<str> = []
+    if edge_obj_field(doc, "columns") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } { columns.push(value.clone()) }
+        }
+    }
+    let records: Vec<sql.Record> = []
+    if edge_obj_field(doc, "rows") is .Some(.List { items: row_items }) {
+        for r in 0..row_items.len() {
+            if row_items[r] is .List { items: cells } {
+                let vals: Vec<sql.Val> = []
+                for c in 0..cells.len() {
+                    vals.push(json_to_sql_val(cells[c]))
+                }
+                records.push(sql.Record { vals })
+            }
+        }
+    }
+    sql.BatchOut.Rows { rows: sql.Rows { columns, items: records } }
+}
+
+priv fn json_to_sql_val(v: std.json.Value) -> sql.Val {
+    match v {
+        .Null => sql.Val.Null
+        .Bool { value } => sql.Val.Bool(value)
+        .Number { value } => {
+            if !value.text.contains(".") && !value.text.contains("e") && !value.text.contains("E") {
+                let n_opt: Option<i64> = try std.num.parse_i64(value.text)
+                if n_opt is .Some(n) { return sql.Val.Int(n) }
+            }
+            let f_opt: Option<f64> = try std.num.parse_f64(value.text)
+            sql.Val.Real(f_opt ?? 0.0)
+        }
+        .Str { value } => sql.Val.Text(value.clone())
+        other => sql.Val.Text(std.text.show(other))
+    }
+}
+
+priv fn parse_u64_or(text: str, fallback: u64) -> u64 {
+    let n_opt: Option<u64> = try std.num.parse_u64(text)
+    n_opt ?? fallback
+}
+
+priv fn map_d1_error(msg: str) -> sql.Error {
+    let low = std.text.lower(msg)
+    if low.contains("unique") { sql.Error.UniqueViolation }
+    else if low.contains("foreign key") { sql.Error.ForeignKeyViolation }
+    else if low.contains("constraint") { sql.Error.Constraint }
+    else if low.contains("syntax") { sql.Error.Syntax { at: 0u64 } }
+    else if low.contains("timeout") { sql.Error.Timeout }
+    else if low.contains("busy") || low.contains("locked") { sql.Error.Busy }
+    else { sql.Error.Internal }
+}
+
+priv fn edge_decode_b64(text: str) -> Vec<u8> fails { djugular.Error } {
+    let clean = text.trim()
+    if clean.is_empty() { return [] }
+    let out = Vec.filled<u8>((clean.len() / 4 + 1) * 3, 0u8)
+    let n = std.enc.base64_decode_into(clean, .Standard, mut out) ?? fail djugular.Error.Broken { message: "edge: invalid base64 body" }
+    out.truncate(n)
+    out
+}
+
+priv fn parse_edge_method(m: str) -> http.Method {
+    match std.text.upper(m.trim()) {
+        "GET" => .Get
+        "POST" => .Post
+        "PUT" => .Put
+        "PATCH" => .Patch
+        "DELETE" => .Delete
+        "HEAD" => .Head
+        "OPTIONS" => .Options
+        _ => .Get
+    }
+}
+
+priv fn edge_obj_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key { return .Some(values[i].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn edge_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match edge_obj_field(v, key) {
+        .Some(.Str { value }) => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn edge_int_field(v: std.json.Value, key: str) -> Option<i64> {
+    match edge_obj_field(v, key) {
+        .Some(.Number { value }) => try std.num.parse_i64(value.text)
+        _ => .None
+    }
+}

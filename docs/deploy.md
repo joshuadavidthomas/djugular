@@ -3,8 +3,8 @@
 `djugular.deploy` pairs a [`django-simple-deploy`](https://django-simple-deploy.readthedocs.io/)-style plugin engine with production runtime primitives so you can go from a local Camp Redwater checkout to a live server without hand-writing boilerplate or locking into one host.
 
 - **Pre-boot CLI:** `djugular.deploy.manage(manifest)` runs before `read_env()` and before opening a database, so `deploy list`, `deploy doctor`, `deploy init`, and `deploy diff` work on a laptop with no production database or secrets loaded.
-- **Stacked `Platforms` plugins:** built-in adapters (`vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`) and custom third-party plugins are Blood layers on `djugular.deploy.Platforms`. Each plugin declares pure read-only probes and returns a declarative `DeployPlan`; one core engine handles git checks, 3-way SHA-256 managed-file reconciliation, stdin-only secret delivery, log redaction, and health verification.
-- **Shared runtime primitives:** exact-match `/healthz` and `/readyz` endpoints with composable `djugular.health.Readiness` layers, pre-open fail-closed `djugular.bloodbank.restore_if_missing`, supervised single-binary `runserver --with-worker`, build-time `deploy embed` asset bundling, and `djugular.lambda.serve()` for AWS Lambda custom runtimes.
+- **Stacked `Platforms` plugins:** built-in adapters (`vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`, `cloudflare-workers`) and custom third-party plugins are Blood layers on `djugular.deploy.Platforms`. Each plugin declares pure read-only probes and returns a declarative `DeployPlan`; one core engine handles git checks, 3-way SHA-256 managed-file reconciliation, stdin-only secret delivery, log redaction, and health verification.
+- **Shared runtime primitives:** exact-match `/healthz` and `/readyz` endpoints with composable `djugular.health.Readiness` layers, pre-open fail-closed `djugular.bloodbank.restore_if_missing`, supervised single-binary `runserver --with-worker`, build-time `deploy embed` asset bundling, `djugular.lambda.serve()` for AWS Lambda, and `djugular.edge` for Cloudflare Workers WebAssembly isolates.
 
 ## Describe your deployment (`Manifest`)
 
@@ -108,8 +108,9 @@ Paths are checked against traversal (`..`, absolute paths, or backslashes are re
 | `cloudflare-containers` | `Container` | `Dockerfile`, `.dockerignore`, `wrangler.jsonc`, `worker/index.ts` Container router (full native Linux binary on Cloudflare's edge with zero Wasm constraints) |
 | `lambda` | `Serverless` | `deploy/Dockerfile.lambda` (compiles `bootstrap` for `provided.al2023`), `template.yaml` (AWS SAM Function URL / HTTP API v2), `aws ssm put-parameter` stdin secret push |
 | `cloud-run` | `Serverless` | `Dockerfile`, `.dockerignore`, `service.yaml` (Knative/Cloud Run service with `/healthz` startup probe and `/readyz` readiness probe), `gcloud secrets versions add --data-file=-` stdin secret push |
+| `cloudflare-workers` | `EdgeWasm` | `wrangler.jsonc` (D1/KV/R2 bindings), `worker/index.ts` (JSPI-capable Worker shim), `deploy/build-wasm.sh` (`--target wasm32-unknown-unknown --emit cdylib`), `wrangler secret put` stdin secret push |
 
-Targets reject incompatible topologies up front during `doctor`/`init` (for example, `vps` requires `--domain`, `lambda` refuses native `.Sqlite` and in-process `with_worker: true`, and `cloudflare-containers` / `cloud-run` warn when SQLite is configured without `bloodbank` backups).
+Targets reject incompatible topologies up front during `doctor`/`init` (for example, `vps` requires `--domain`, `lambda` refuses native `.Sqlite` and in-process `with_worker: true`, `cloudflare-workers` refuses `.Sqlite`, `with_worker: true`, and `assets: .Disk`, and `cloudflare-containers` / `cloud-run` warn when SQLite is configured without `bloodbank` backups).
 
 ## Health checks (`/healthz` and `/readyz`)
 
@@ -227,6 +228,27 @@ fn build_embedded_source() -> str {
     )
 }
 ```
+
+## Cloudflare Workers Wasm (`djugular.edge`)
+
+For Tier 4 edge WebAssembly isolates, `djugular.edge` replaces POSIX/WASI runtime layers with host-imported Worker bindings (`djugular.edge.Bindings`) so the compiled `wasm32-unknown-unknown` module has zero POSIX filesystem or SQLite imports:
+
+- **`djugular.edge.Clock`**, **`djugular.edge.Random`**, **`djugular.edge.Console`** (paired with `std.sys.MemFs()`): satisfy `djugular.Config` and `djugular.Serve` without `__wasi_clock_time_get`, `getentropy`, or POSIX `open`/`fstat`/`pread`.
+- **`djugular.edge.D1("DB")`**: implements `sql.Db` (`Dialect.Sqlite`) over `Bindings.d1_query`, so pairing it with `hemorm.Sql` runs ordinary `hemorm` queries against Cloudflare D1 with zero `sql.sqlite` linked into Wasm. Interactive multi-statement transactions (`begin`/`commit`/`rollback`) fail closed with `sql.Error.Transaction` because D1 executes statements non-interactively.
+- **`djugular.edge.Kv("CACHE")`**: implements `djugular.cache.Cache` (not atomic `Counters`) over Workers KV.
+- **`djugular.edge.R2("MEDIA")`**: implements `djugular.storage.ObjectStore` over Cloudflare R2.
+- **`djugular.edge.handle_fetch(req_json)`**: parses the Worker shim's JSON fetch envelope (`method`, `url`, ordered `headers`, `body_b64`) and returns the JSON response envelope preserving repeated headers (such as multiple `Set-Cookie`) and arbitrary binary bodies.
+
+Test edge handlers, D1 queries, KV caches, and R2 objects completely offline with `djugular.edge.MemoryBindings`:
+
+```blood
+pub fn edge_request(req_json: str) -> str needs { djugular.Website } fails { djugular.Error } {
+    djugular.edge.handle_fetch(req_json)?
+}
+```
+
+> [!NOTE]
+> Linking a `wasm32-unknown-unknown` cdylib (`--emit cdylib`) requires `wasm-ld` (`brew install lld` or `BLOOD_WASM_LD`). Bridging async JS Worker bindings (`D1`, `KV`, `R2`, `fetch`) into synchronous Wasm imports uses WebAssembly JSPI in the generated `worker/index.ts` shim. If you need native SQLite, Argon2id password hashing without tight isolate CPU limits, interactive SQL transactions, or SSE/WebSockets on Cloudflare's network, use **`cloudflare-containers`** instead.
 
 ## Writing a custom platform plugin
 

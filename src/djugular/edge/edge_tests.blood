@@ -1,0 +1,135 @@
+namespace djugular.edge
+
+@derive(hemorm.Model)
+struct EdgeCabin {
+    id: i64 = 0
+    @hemorm.Model(max_length: 80) name: str
+}
+
+@derive(djugular.Views)
+service EdgeSite {
+    @http.get(path: "/cabins/")
+    fn cabins() -> http.Response fails { djugular.Error, hemorm.Error }
+
+    @http.post(path: "/bin/")
+    fn echo_bin() -> http.Response fails { djugular.Error }
+}
+
+layer EdgeSiteViews: EdgeSite needs { djugular.Web } {
+    fn cabins() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let rows = EdgeCabin.objects().all()?
+        let names = [c.name.clone() for c in rows]
+        let cached = djugular.cache.get<str>("banner")? ?? "none"
+        http.Response.text(200, "cabins=${std.text.join(names, ",")}|banner=$cached")
+            .with_added_header("Set-Cookie", "edge_a=1; Path=/")
+            .with_added_header("Set-Cookie", "edge_b=2; Path=/")
+    }
+
+    fn echo_bin() -> http.Response fails { djugular.Error } {
+        http.Response.bytes(200, djugular.Request.incoming().body_bytes.clone()).with_content_type("image/png")
+    }
+}
+
+@derive(djugular.Serve)
+fn edge_visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    provide { EdgeSiteViews, EdgeSite.App } { http.App.handle(mut req) }
+}
+
+fn edge_settings() -> djugular.Settings {
+    djugular.Settings {
+        apps: []
+        urls: EdgeSite.urls()
+        secret_key: "an-edge-worker-secret-key-that-is-long-enough-1234567890"
+        allowed_hosts: ["edge.example.com"]
+        csrf_exempt: ["/bin/"]
+        https: true
+        ssl_redirect: true
+    }
+}
+
+test "djugular.edge runs hemorm over D1, Workers KV, R2, and handle_fetch with zero std.sys.Host or sql.sqlite" {
+    let seed = MemoryEdgeState {
+        now_ms: 1798027200000
+        d1_stubs: [
+            D1Stub {
+                binding: "DB"
+                sql_contains: "SELECT 1"
+                response_json: "{\"columns\":[\"1\"],\"rows\":[[1]],\"changes\":0}"
+            }
+            D1Stub {
+                binding: "DB"
+                sql_contains: "edgecabin"
+                response_json: "{\"columns\":[\"id\",\"name\"],\"rows\":[[1,\"Pine\"],[2,\"Cedar\"]],\"changes\":0}"
+            }
+        ]
+    }
+
+    // Notice: NO std.sys.Host and NO sql.sqlite anywhere in this provide!
+    provide {
+        MemoryBindings(move seed)
+        Clock
+        Random
+        Console
+        std.sys.MemFs()
+        D1("DB")
+        hemorm.Sql
+        Kv("CACHE")
+        R2("MEDIA")
+        djugular.Config(edge_settings())
+        templatelet.Memory([])
+        djugular.NoShared
+        djugular.PrintCoroner
+        djugular.files.Disabled
+        djugular.tourniquet.Disabled
+        djugular.auth.NoSocial
+        djugular.auth.DefaultSocialHook
+        djugular.auth.DefaultAccountHook
+        djugular.ribosome.Disabled
+        djugular.health.Healthy
+        edge_visitors.Server
+    } {
+        // 1. Seed Workers KV cache via djugular.cache.set, then fetch via handle_fetch (D1 + KV + multi Set-Cookie)
+        djugular.cache.set("banner", "Lights out at 10", 60u64)?
+        let req = "{\"method\":\"GET\",\"url\":\"https://edge.example.com/cabins/\",\"headers\":[],\"body_b64\":\"\"}"
+        let resp = handle_fetch(req)?
+        assert resp.contains("\"status\":200")
+        assert resp.contains("edge_a=1; Path=/")
+        assert resp.contains("edge_b=2; Path=/")
+        let expected_body = std.enc.base64_str(std.bytes.of_str("cabins=Pine,Cedar|banner=Lights out at 10").view_of(), .Standard)
+        assert resp.contains("\"body_b64\":\"$expected_body\"")
+
+        // 2. Binary body roundtrip through handle_fetch
+        let png: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x00u8, 0xffu8]
+        let png_b64 = std.enc.base64_str(png.view_of(), .Standard)
+        let bin_req = "{\"method\":\"POST\",\"url\":\"https://edge.example.com/bin/\",\"headers\":[[\"content-type\",\"application/octet-stream\"]],\"body_b64\":\"$png_b64\"}"
+        let bin_resp = handle_fetch(bin_req)?
+        assert bin_resp.contains("\"status\":200")
+        assert bin_resp.contains("\"body_b64\":\"$png_b64\"")
+
+        // 3. /readyz pings D1 (SELECT 1) and returns 200
+        let ready = handle_fetch("{\"method\":\"GET\",\"url\":\"https://10.0.0.1/readyz\",\"headers\":[],\"body_b64\":\"\"}")?
+        assert ready.contains("\"status\":200")
+
+        // 4. D1 refuses interactive multi-statement transactions honestly
+        let tx: Result<(), hemorm.Error> = try hemorm.atomic(|| { let _ = EdgeCabin.objects().all()? })
+        assert tx is .Err(_)
+
+        // 5. Workers KV write/read/delete/tags work
+        djugular.cache.set("k1", "hello", 30u64)?
+        assert djugular.cache.get<str>("k1")? == .Some("hello")
+        djugular.cache.delete("k1")?
+        assert djugular.cache.get<str>("k1")? == .None
+
+        // 6. R2 put/get/get_range/head/copy/list/delete/if_none_match work
+        djugular.storage.ObjectStore.put("photos/lake.txt", std.bytes.of_str("camp-redwater"), .{ content_type: "text/plain", if_none_match: true })?
+        let dup: Result<(), djugular.storage.Error> = try djugular.storage.ObjectStore.put("photos/lake.txt", std.bytes.of_str("dup"), .{ if_none_match: true })
+        assert dup is .Err(.AlreadyExists)
+        assert std.text.from_utf8_lossy(djugular.storage.ObjectStore.get("photos/lake.txt")?) == "camp-redwater"
+        assert std.text.from_utf8_lossy(djugular.storage.ObjectStore.get_range("photos/lake.txt", 5, 8)?) == "redwater"
+        assert djugular.storage.ObjectStore.head("photos/lake.txt")?.size == 13
+        djugular.storage.ObjectStore.copy("photos/lake.txt", "photos/copy.txt", true)?
+        assert djugular.storage.ObjectStore.list("photos/")?.len() == 2
+        djugular.storage.ObjectStore.delete("photos/copy.txt")?
+        assert djugular.storage.ObjectStore.list("photos/")?.len() == 1
+    }
+}

@@ -8,6 +8,7 @@ namespace djugular.deploy
 //   - cloudflare-containers (Tier 2: Dockerfile + wrangler.jsonc + worker/index.ts Container router)
 //   - lambda                (Tier 3: AWS Lambda custom runtime `provided.al2023` + SAM template.yaml)
 //   - cloud-run             (Tier 3: Google Cloud Run container + Knative service.yaml + Secret Manager)
+//   - cloudflare-workers    (Tier 4: Cloudflare Workers wasm32-unknown-unknown + JSPI shim + D1/KV/R2)
 
 pub layer Builtins: Platforms {
     fn list() -> Vec<PlatformInfo> {
@@ -19,6 +20,7 @@ pub layer Builtins: Platforms {
             PlatformInfo { name: "cloudflare-containers", tier: .Container, summary: "Cloudflare Containers edge-routed Linux container (full native Blood binary)" }
             PlatformInfo { name: "lambda", tier: .Serverless, summary: "AWS Lambda custom runtime (`provided.al2023` bootstrap binary) via AWS SAM" }
             PlatformInfo { name: "cloud-run", tier: .Serverless, summary: "Google Cloud Run scale-to-zero Linux container with Secret Manager stdin push" }
+            PlatformInfo { name: "cloudflare-workers", tier: .EdgeWasm, summary: "Cloudflare Workers WebAssembly isolate (wasm32 + JSPI shim + D1/KV/R2)" }
         ]
     }
 
@@ -66,6 +68,12 @@ pub layer Builtins: Platforms {
                 .Command { label: "gcloud_auth", program: "gcloud", args: ["auth", "list", "--filter=status:ACTIVE", "--format=value(account)"] }
                 .ReadFile { path: "service.yaml" }
             ])
+            "cloudflare-workers" => .Some([
+                .ToolAvailable { program: "wrangler", hint: "Install Cloudflare Wrangler (`npm i -g wrangler`)." }
+                .ToolAvailable { program: "wasm-ld", hint: "Install LLD (`brew install lld`) or set BLOOD_WASM_LD to link wasm32-unknown-unknown." }
+                .Command { label: "wrangler_auth", program: "wrangler", args: ["whoami"] }
+                .ReadFile { path: "wrangler.jsonc" }
+            ])
             _ => .None
         }
     }
@@ -79,6 +87,7 @@ pub layer Builtins: Platforms {
             "cloudflare-containers" => .Some(plan_cf_containers(manifest, snapshot))
             "lambda" => .Some(plan_lambda(manifest, snapshot))
             "cloud-run" => .Some(plan_cloud_run(manifest, snapshot))
+            "cloudflare-workers" => .Some(plan_cf_workers(manifest, snapshot))
             _ => .None
         }
     }
@@ -944,6 +953,231 @@ priv fn plan_cloud_run(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, V
             "Set your GCP project via Manifest.options (`(\"gcp_project\", \"...\")`) or `--set gcp_project=...`."
             "Push secrets via stdin: `blood run -- deploy env push cloud-run --env-file .env.prod`."
             "Deploy with `blood run -- deploy up cloud-run`."
+        ]
+    })
+}
+
+// ---- Tier 4: Cloudflare Workers (`wasm32-unknown-unknown` + JSPI shim + D1/KV/R2) ----
+
+priv fn plan_cf_workers(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str>> {
+    let errors: Vec<str> = []
+    if validate_app_slug(m.app) is .Some(e) { errors.push(e) }
+    match m.db {
+        .Sqlite { .. } => errors.push("`cloudflare-workers` isolates have no POSIX filesystem for native `.Sqlite`. Use `.D1 { binding: \"DB\" }`, `.Turso`, `.NeonHttp`, or deploy with `cloudflare-containers`.")
+        .Postgres => errors.push("`cloudflare-workers` cannot open raw TCP PostgreSQL pools from Wasm without Hyperdrive; use `.D1 { binding: \"DB\" }`, `.NeonHttp`, `.Turso`, or `cloudflare-containers`.")
+        _ => ()
+    }
+    if m.with_worker {
+        errors.push("`cloudflare-workers` cannot run an in-process `drip` worker loop (`with_worker: true`). Use Cloudflare Queues or Cron Triggers, or `cloudflare-containers`.")
+    }
+    if m.assets == .Disk {
+        errors.push("`cloudflare-workers` has no runtime disk (`assets: .Disk`). Set `assets: .Embedded` (with `blood run -- deploy embed`) or `assets: .Cdn`.")
+    }
+    if !errors.is_empty() { return .Err(errors) }
+
+    let app = m.app.clone()
+    let pkg = if m.package_dir.is_empty() || m.package_dir == "." { "." } else { m.package_dir.clone() }
+    let kv_binding = option_value(m, "kv_binding")
+    let r2_binding = option_value(m, "r2_binding")
+    let warnings: Vec<str> = [
+        "Argon2id password hashing can exceed Cloudflare Workers Free 10 ms CPU limits; prefer passkeys (WebAuthn), social OAuth/OIDC, or email magic links/OTP on Workers (or use Workers Paid / `cloudflare-containers`)."
+        "Linking `--target wasm32-unknown-unknown --emit cdylib` requires `wasm-ld` (`brew install lld` or `BLOOD_WASM_LD`)."
+    ]
+    let d1_binding_opt: Option<str> = match m.db {
+        .D1 { binding } => {
+            warnings.push("Cloudflare D1 executes statements non-interactively (`djugular.edge.D1` refuses interactive `begin`/`commit`/`rollback`); run schema migrations via `wrangler d1 migrations apply`.")
+            .Some(binding.clone())
+        }
+        _ => .None
+    }
+
+    let wrangler_lines: Vec<str> = [
+        "{"
+        "  \"name\": \"$app\","
+        "  \"main\": \"worker/index.ts\","
+        "  \"compatibility_date\": \"2026-12-01\","
+        "  \"compatibility_flags\": [\"nodejs_compat\"],"
+        "  \"rules\": ["
+        "    { \"type\": \"CompiledWasm\", \"globs\": [\"**/*.wasm\"], \"fallthrough\": true }"
+        "  ]"
+    ]
+    if d1_binding_opt is .Some(b) {
+        wrangler_lines.push("  ,\"d1_databases\": [")
+        wrangler_lines.push("    { \"binding\": \"$b\", \"database_name\": \"$app\", \"database_id\": \"REPLACE_WITH_D1_ID\" }")
+        wrangler_lines.push("  ]")
+    }
+    if kv_binding is .Some(kv) {
+        wrangler_lines.push("  ,\"kv_namespaces\": [")
+        wrangler_lines.push("    { \"binding\": \"$kv\", \"id\": \"REPLACE_WITH_KV_ID\" }")
+        wrangler_lines.push("  ]")
+    }
+    if r2_binding is .Some(r2) {
+        wrangler_lines.push("  ,\"r2_buckets\": [")
+        wrangler_lines.push("    { \"binding\": \"$r2\", \"bucket_name\": \"$app\" }")
+        wrangler_lines.push("  ]")
+    }
+    wrangler_lines.push("}")
+    wrangler_lines.push("")
+
+    let worker_ts = std.text.join([
+        "// Generated by `blood run -- deploy init cloudflare-workers`."
+        "// Bridges Cloudflare Workers fetch + D1/KV/R2 bindings to Blood wasm32-unknown-unknown via JSPI."
+        "import wasmModule from \"./app.wasm\";"
+        ""
+        "export interface Env {"
+        "  [binding: string]: any;"
+        "}"
+        ""
+        "const enc = new TextEncoder();"
+        "const dec = new TextDecoder();"
+        ""
+        "function b64Encode(bytes: Uint8Array): string {"
+        "  let s = \"\";"
+        "  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);"
+        "  return btoa(s);"
+        "}"
+        ""
+        "function b64Decode(b64: string): Uint8Array {"
+        "  if (!b64) return new Uint8Array(0);"
+        "  const bin = atob(b64);"
+        "  const out = new Uint8Array(bin.length);"
+        "  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);"
+        "  return out;"
+        "}"
+        ""
+        "export default {"
+        "  async fetch(request: Request, env: Env): Promise<Response> {"
+        "    let memory!: WebAssembly.Memory;"
+        "    let alloc!: (n: number, align: number) => number;"
+        "    let free!: (ptr: number, n: number) => void;"
+        "    const readStr = (ptr: number, len: number) => dec.decode(new Uint8Array(memory.buffer, ptr, len));"
+        "    const writeStr = (text: string): [number, number] => {"
+        "      const bytes = enc.encode(text);"
+        "      const ptr = alloc(bytes.length, 16);"
+        "      new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);"
+        "      return [ptr, bytes.length];"
+        "    };"
+        ""
+        "    const susp = (fn: (...args: any[]) => Promise<any>) =>"
+        "      typeof (WebAssembly as any).Suspending === \"function\""
+        "        ? new (WebAssembly as any).Suspending(fn)"
+        "        : fn;"
+        ""
+        "    const imports: WebAssembly.Imports = {"
+        "      env: {"
+        "        edge_now_ms: () => BigInt(Date.now()),"
+        "        edge_random_into: (ptr: number, len: number) => {"
+        "          crypto.getRandomValues(new Uint8Array(memory.buffer, ptr, len));"
+        "        },"
+        "        edge_log: (ptr: number, len: number) => console.error(readStr(ptr, len)),"
+        "        edge_d1_query: susp(async (bPtr: number, bLen: number, sPtr: number, sLen: number, pPtr: number, pLen: number) => {"
+        "          const db = env[readStr(bPtr, bLen)];"
+        "          const sql = readStr(sPtr, sLen);"
+        "          const params = JSON.parse(readStr(pPtr, pLen));"
+        "          const res = await db.prepare(sql).bind(...params).raw({ columnNames: true });"
+        "          const columns = res.length > 0 ? res[0] : [];"
+        "          const rows = res.length > 1 ? res.slice(1) : [];"
+        "          return writeStr(JSON.stringify({ columns, rows, changes: 0 }))[0];"
+        "        }),"
+        "      },"
+        "    };"
+        ""
+        "    const instance = await WebAssembly.instantiate(wasmModule, imports);"
+        "    const exp = instance.exports as any;"
+        "    memory = exp.memory;"
+        "    alloc = exp.blood_alloc;"
+        "    free = exp.blood_free;"
+        ""
+        "    const bodyBytes = new Uint8Array(await request.arrayBuffer());"
+        "    const reqHeaders: [string, string][] = [];"
+        "    request.headers.forEach((v, k) => reqHeaders.push([k, v]));"
+        "    const envelope = JSON.stringify({"
+        "      method: request.method,"
+        "      url: request.url,"
+        "      headers: reqHeaders,"
+        "      body_b64: b64Encode(bodyBytes),"
+        "    });"
+        ""
+        "    const [inPtr, inLen] = writeStr(envelope);"
+        "    const entry = typeof (WebAssembly as any).promising === \"function\""
+        "      ? (WebAssembly as any).promising(exp.djugular_fetch)"
+        "      : exp.djugular_fetch;"
+        "    const outPtr: number = await entry(inPtr, inLen);"
+        "    free(inPtr, inLen);"
+        "    const view = new DataView(memory.buffer);"
+        "    const outLen = view.getUint32(outPtr, true);"
+        "    const respJson = readStr(outPtr + 4, outLen);"
+        "    free(outPtr, outLen + 4);"
+        ""
+        "    const parsed = JSON.parse(respJson) as { status: number; headers: [string, string][]; body_b64: string };"
+        "    const outHeaders = new Headers();"
+        "    for (const [k, v] of parsed.headers) outHeaders.append(k, v);"
+        "    return new Response(b64Decode(parsed.body_b64), { status: parsed.status, headers: outHeaders });"
+        "  },"
+        "};"
+        ""
+    ], "\n")
+
+    let build_sh = std.text.join([
+        "#!/bin/sh"
+        "set -eu"
+        "mkdir -p worker"
+        "blood build $pkg --target wasm32-unknown-unknown --emit cdylib --release -o worker/app.wasm"
+        ""
+    ], "\n")
+
+    let secrets = secret_names_from_manifest(m)
+    let steps: Vec<DeployStep> = [
+        .Build {
+            label: "Compile Blood wasm32-unknown-unknown Worker module"
+            program: "sh"
+            args: ["deploy/build-wasm.sh"]
+        }
+    ]
+    for s in secrets {
+        steps.push(.PushSecret {
+            label: "Upload Worker secret $s"
+            var_name: s.clone()
+            program: "wrangler"
+            args: ["secret", "put", s.clone()]
+            stdin_format: .RawValue
+        })
+    }
+    steps.push(.Run {
+        label: "Deploy Cloudflare Worker via Wrangler"
+        program: "wrangler"
+        args: ["deploy"]
+    })
+    if m.domain is .Some(d) {
+        steps.push(.Verify {
+            label: "Verify Cloudflare Worker readiness"
+            url: "https://$d${m.health_ready_path}"
+        })
+    }
+
+    let authed = snap.command_output("wrangler_auth").is_some()
+    let checks: Vec<DoctorCheck> = [
+        .{ name: "git working tree", status: if snap.git_clean { .Pass } else { .Warn }, detail: if snap.git_clean { "clean" } else { "uncommitted changes" } }
+        .{ name: "wrangler CLI", status: if snap.has_tool("wrangler") { .Pass } else { .Fail }, detail: "Install Cloudflare Wrangler (`npm i -g wrangler`)" }
+        .{ name: "wasm-ld linker", status: if snap.has_tool("wasm-ld") { .Pass } else { .Fail }, detail: "Install LLVM lld (`brew install lld`) or set BLOOD_WASM_LD" }
+        .{ name: "wrangler authentication", status: if authed { .Pass } else { .Warn }, detail: if authed { "authenticated" } else { "run `wrangler login`" } }
+    ]
+
+    .Ok(DeployPlan {
+        files: [
+            FileSpec { path: "wrangler.jsonc", content: std.text.join(wrangler_lines, "\n") }
+            FileSpec { path: "worker/index.ts", content: worker_ts }
+            FileSpec { path: "deploy/build-wasm.sh", content: build_sh, mode: 493 }
+        ]
+        steps
+        required_secrets: secrets
+        checks
+        warnings
+        next_steps: [
+            "Run `blood run -- deploy embed` to embed templates/static assets before compiling Wasm."
+            "Replace placeholder D1/KV IDs in wrangler.jsonc."
+            "Push secrets with `blood run -- deploy env push cloudflare-workers --env-file .env.prod`."
+            "Deploy with `blood run -- deploy up cloudflare-workers`."
         ]
     })
 }

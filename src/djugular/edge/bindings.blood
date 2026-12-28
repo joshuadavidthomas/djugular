@@ -1,0 +1,194 @@
+namespace djugular.edge
+
+// Swappable Cloudflare Workers / Edge Wasm host bindings service (`Bindings`)
+// plus a 100% in-memory `MemoryBindings` layer for offline tests.
+
+/// Host capabilities imported from an Edge Wasm runtime (e.g. Cloudflare Workers JS shim).
+/// In a `wasm32-unknown-unknown` Worker build, a thin layer delegates these calls to
+/// JSPI-backed host imports (`Date.now`, `crypto.getRandomValues`, `env.DB`, `env.KV`, `env.R2`, `fetch`).
+pub shareable service Bindings {
+    fn now_ms() -> i64
+    fn random_bytes(n: u64) -> Vec<u8>
+    fn log(line: str)
+    fn d1_query(binding: str, sql: str, params_json: str, want_rows: bool) -> Result<str, str>
+    fn kv_get(binding: str, key: str) -> Result<Option<str>, str>
+    fn kv_put(binding: str, key: str, value: str, ttl_secs: u64) -> Result<(), str>
+    fn kv_delete(binding: str, key: str) -> Result<(), str>
+    fn r2_get(binding: str, key: str) -> Result<Option<Vec<u8>>, str>
+    fn r2_put(binding: str, key: str, data: Vec<u8>, content_type: str) -> Result<(), str>
+    fn r2_head(binding: str, key: str) -> Result<Option<djugular.storage.ObjectMeta>, str>
+    fn r2_delete(binding: str, key: str) -> Result<(), str>
+    fn r2_list(binding: str, prefix: str) -> Result<Vec<djugular.storage.ObjectMeta>, str>
+    fn http_fetch(req_json: str) -> Result<str, str>
+}
+
+/// Canned D1 query response for `MemoryBindings` tests.
+/// Matches when `sql.contains(sql_contains)` (empty matches any query on `binding`).
+@derive(Eq, Show)
+pub struct D1Stub {
+    pub binding: str = "DB"
+    pub sql_contains: str = ""
+    pub response_json: str = "{\"columns\":[],\"rows\":[],\"changes\":0}"
+}
+
+/// Stored R2 object inside `MemoryBindings`.
+@derive(Eq, Show)
+pub struct MemoryR2Object {
+    pub binding: str
+    pub key: str
+    pub data: Vec<u8>
+    pub content_type: str = "application/octet-stream"
+    pub modified_ms: i64 = 0
+}
+
+/// Seed and live state for `MemoryBindings`.
+@derive(Eq, Show)
+pub struct MemoryEdgeState {
+    pub now_ms: i64 = 1798027200000
+    pub seed: u64 = 1
+    pub d1_stubs: Vec<D1Stub> = []
+    pub kv: Vec<(str, str, str)> = []
+    pub r2: Vec<MemoryR2Object> = []
+    pub logs: Vec<str> = []
+    pub recorded_sql: Vec<(str, str, str)> = []
+}
+
+priv fn new_edge_box(move st: MemoryEdgeState) -> std.sync.Shared<std.sync.Mutex<MemoryEdgeState>> {
+    std.sync.Shared.new_mutex(move st)
+}
+priv fn drop_edge_box(move b: std.sync.Shared<std.sync.Mutex<MemoryEdgeState>>) {
+    std.sync.Shared.release_mutex(move b)
+}
+
+/// Offline in-memory `Bindings` layer for testing Edge Wasm handlers, D1, KV, and R2 without Cloudflare.
+pub layer MemoryBindings(move initial: MemoryEdgeState): Bindings {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryEdgeState>> = new_edge_box(move initial)
+    defer drop_edge_box(move state)
+
+    fn now_ms() -> i64 {
+        std.sync.Shared.with_mutex<MemoryEdgeState, i64>(state) { mut s => s.now_ms }
+    }
+
+    fn random_bytes(n: u64) -> Vec<u8> {
+        let seed = std.sync.Shared.with_mutex<MemoryEdgeState, u64>(state) { mut s =>
+            let cur = s.seed
+            s.seed = cur + 1u64
+            cur
+        }
+        std.rand.stream_bytes(seed, n)
+    }
+
+    fn log(line: str) {
+        std.sync.Shared.with_mutex(state) { mut s => s.logs.push(line.clone()) }
+    }
+
+    fn d1_query(binding: str, sql: str, params_json: str, _want_rows: bool) -> Result<str, str> {
+        std.sync.Shared.with_mutex<MemoryEdgeState, Result<str, str>>(state) { mut s =>
+            s.recorded_sql.push((binding.clone(), sql.clone(), params_json.clone()))
+            for stub in s.d1_stubs {
+                if stub.binding == binding && (stub.sql_contains.is_empty() || sql.contains(stub.sql_contains)) {
+                    return .Ok(stub.response_json.clone())
+                }
+            }
+            .Ok("{\"columns\":[],\"rows\":[],\"changes\":0}")
+        }
+    }
+
+    fn kv_get(binding: str, key: str) -> Result<Option<str>, str> {
+        std.sync.Shared.with_mutex<MemoryEdgeState, Result<Option<str>, str>>(state) { mut s =>
+            for item in s.kv {
+                if item.0 == binding && item.1 == key { return .Ok(.Some(item.2.clone())) }
+            }
+            .Ok(.None)
+        }
+    }
+
+    fn kv_put(binding: str, key: str, value: str, _ttl_secs: u64) -> Result<(), str> {
+        std.sync.Shared.with_mutex<MemoryEdgeState, Result<(), str>>(state) { mut s =>
+            for i in 0..s.kv.len() {
+                if s.kv[i].0 == binding && s.kv[i].1 == key {
+                    s.kv[i] = (binding.clone(), key.clone(), value.clone())
+                    return .Ok(())
+                }
+            }
+            s.kv.push((binding.clone(), key.clone(), value.clone()))
+            .Ok(())
+        }
+    }
+
+    fn kv_delete(binding: str, key: str) -> Result<(), str> {
+        std.sync.Shared.with_mutex<MemoryEdgeState, Result<(), str>>(state) { mut s =>
+            s.kv = [item.clone() for item in s.kv if !(item.0 == binding && item.1 == key)]
+            .Ok(())
+        }
+    }
+
+    fn r2_get(binding: str, key: str) -> Result<Option<Vec<u8>>, str> {
+        std.sync.Shared.with_mutex<MemoryEdgeState, Result<Option<Vec<u8>>, str>>(state) { mut s =>
+            for obj in s.r2 {
+                if obj.binding == binding && obj.key == key { return .Ok(.Some(obj.data.clone())) }
+            }
+            .Ok(.None)
+        }
+    }
+
+    fn r2_put(binding: str, key: str, data: Vec<u8>, content_type: str) -> Result<(), str> {
+        std.sync.Shared.with_mutex<MemoryEdgeState, Result<(), str>>(state) { mut s =>
+            let now = s.now_ms
+            for i in 0..s.r2.len() {
+                if s.r2[i].binding == binding && s.r2[i].key == key {
+                    s.r2[i] = MemoryR2Object { binding: binding.clone(), key: key.clone(), data: data.clone(), content_type: content_type.clone(), modified_ms: now }
+                    return .Ok(())
+                }
+            }
+            s.r2.push(MemoryR2Object { binding: binding.clone(), key: key.clone(), data: data.clone(), content_type: content_type.clone(), modified_ms: now })
+            .Ok(())
+        }
+    }
+
+    fn r2_head(binding: str, key: str) -> Result<Option<djugular.storage.ObjectMeta>, str> {
+        std.sync.Shared.with_mutex<MemoryEdgeState, Result<Option<djugular.storage.ObjectMeta>, str>>(state) { mut s =>
+            for obj in s.r2 {
+                if obj.binding == binding && obj.key == key {
+                    return .Ok(.Some(djugular.storage.ObjectMeta {
+                        key: obj.key.clone()
+                        size: obj.data.len()
+                        content_type: obj.content_type.clone()
+                        modified_ms: obj.modified_ms
+                        etag: djugular.deploy.sha256_hex(std.text.from_utf8_lossy(obj.data.clone()))
+                    }))
+                }
+            }
+            .Ok(.None)
+        }
+    }
+
+    fn r2_delete(binding: str, key: str) -> Result<(), str> {
+        std.sync.Shared.with_mutex<MemoryEdgeState, Result<(), str>>(state) { mut s =>
+            s.r2 = [o.clone() for o in s.r2 if !(o.binding == binding && o.key == key)]
+            .Ok(())
+        }
+    }
+
+    fn r2_list(binding: str, prefix: str) -> Result<Vec<djugular.storage.ObjectMeta>, str> {
+        std.sync.Shared.with_mutex<MemoryEdgeState, Result<Vec<djugular.storage.ObjectMeta>, str>>(state) { mut s =>
+            let out: Vec<djugular.storage.ObjectMeta> = []
+            for obj in s.r2 {
+                if obj.binding == binding && (prefix.is_empty() || obj.key.starts_with(prefix)) {
+                    out.push(djugular.storage.ObjectMeta {
+                        key: obj.key.clone()
+                        size: obj.data.len()
+                        content_type: obj.content_type.clone()
+                        modified_ms: obj.modified_ms
+                        etag: djugular.deploy.sha256_hex(std.text.from_utf8_lossy(obj.data.clone()))
+                    })
+                }
+            }
+            .Ok(out)
+        }
+    }
+
+    fn http_fetch(_req_json: str) -> Result<str, str> {
+        .Err("MemoryBindings: no fetch stub configured")
+    }
+}
