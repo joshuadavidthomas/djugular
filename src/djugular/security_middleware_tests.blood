@@ -1,0 +1,128 @@
+namespace djugular
+
+// End-to-end tests for security middleware (`ssl_redirect`, `hsts_seconds`, `csp`, `csp_report_only`, `csp_nonce`)
+// and `blood run -- check [--deploy]`.
+
+@derive(djugular.Views)
+service SecMidApp {
+    @http.get(path: "/page/")
+    fn page() -> http.Response fails { Error, hemorm.Error }
+}
+
+@derive(templatelet.Context)
+struct EmptyCtx {}
+
+layer SecMidViews: SecMidApp needs { Web } {
+    fn page() -> http.Response fails { Error, hemorm.Error } {
+        render("sec/page.html", EmptyCtx {})?
+    }
+}
+
+@derive(djugular.Views)
+service SecMidSite {
+    @http.mount(path: "/")
+    fn app(mut r: http.At<SecMidApp.Routes>) -> http.Response
+}
+
+layer SecMidUrls: SecMidSite needs { Web } {
+    fn app(mut r: http.At<SecMidApp.Routes>) -> http.Response { provide { SecMidViews } { SecMidApp.handle(mut r) } }
+}
+
+@derive(djugular.Serve)
+fn sec_mid_visitors(mut req: http.Request) -> http.Response needs { Web } {
+    provide { SecMidUrls, SecMidSite.App } { http.App.handle(mut req) }
+}
+
+fn sec_mid_settings(https: bool, ssl_redirect: bool, hsts: u64) -> Settings {
+    Settings {
+        apps: []
+        urls: SecMidSite.urls()
+        secret_key: "a-very-strong-production-secret-key-with-at-least-50-characters-012345"
+        debug: false
+        allowed_hosts: ["camp.example"]
+        https
+        ssl_redirect
+        hsts_seconds: hsts
+        csp: [("default-src", "'self'"), ("script-src", "'self' 'nonce'")]
+        csp_report_only: [("img-src", "'self' https:")]
+    }
+}
+
+test "security middleware: ssl_redirect, hsts_seconds, csp/csp_report_only, and per-request csp_nonce" {
+    provide { Host } {
+        provide {
+            Config(sec_mid_settings(true, true, 31536000))
+            hemorm.Memory
+            templatelet.Memory([("sec/page.html", "<script nonce=\"{{ csp_nonce }}\"></script>")])
+            sec_mid_visitors.Server
+        } {
+            // Plain HTTP redirects 301 to https:// preserving path and query string
+            let redir = whole_answer(.Get, "/page/?tab=2", "Host: camp.example\r\n")
+            assert redir.status == 301 && redir.header("Location") == .Some("https://camp.example/page/?tab=2")
+
+            // HTTPS request succeeds with HSTS, CSP (with matching nonce), and CSP-Report-Only
+            let ok1 = whole_answer(.Get, "/page/", "Host: camp.example\r\nX-Forwarded-Proto: https\r\n")
+            assert ok1.status == 200
+            assert ok1.header("Strict-Transport-Security") == .Some("max-age=31536000")
+            assert ok1.header("Content-Security-Policy-Report-Only") == .Some("img-src 'self' https:")
+            let csp1 = ok1.header("Content-Security-Policy") ?? ""
+            assert csp1.starts_with("default-src 'self'; script-src 'self' 'nonce-")
+            let html1 = std.text.from_utf8_lossy(ok1.body.as_bytes().to_vec())
+            // Extract nonce from HTML and assert it matches the CSP header verbatim!
+            let start_opt: Option<u64> = try html1.find("nonce=\"")
+            let start = start_opt ?? 0
+            let rest = html1[start + 7..html1.len()].clone()
+            let end_opt: Option<u64> = try rest.find("\"")
+            let end = end_opt ?? 0
+            let nonce1 = rest[0..end].clone()
+            assert !nonce1.is_empty() && csp1.contains("'nonce-$nonce1'")
+
+            // Second request generates a distinct nonce!
+            let ok2 = whole_answer(.Get, "/page/", "Host: camp.example\r\nX-Forwarded-Proto: https\r\n")
+            let csp2 = ok2.header("Content-Security-Policy") ?? ""
+            assert csp2 != csp1 && csp2.contains("'nonce-")
+        }
+    }
+
+    // Without https/X-Forwarded-Proto, HSTS is NOT sent over plain HTTP
+    provide { Host } {
+        provide {
+            Config(sec_mid_settings(false, false, 31536000))
+            hemorm.Memory
+            templatelet.Memory([("sec/page.html", "ok")])
+            sec_mid_visitors.Server
+        } {
+            let plain = whole_answer(.Get, "/page/", "Host: camp.example\r\n")
+            assert plain.status == 200 && plain.header("Strict-Transport-Security").is_none()
+        }
+    }
+}
+
+test "check --deploy catches insecure settings and passes on hardened production config" {
+    let insecure = Settings {
+        apps: []
+        urls: SecMidSite.urls()
+        secret_key: "only-for-development"
+        debug: true
+        allowed_hosts: ["*"]
+        x_frame_options: ""
+    }
+    provide { Host } {
+        provide { Config(insecure), hemorm.Memory, templatelet.Memory([]), std.sys.Stdio.Capture, sec_mid_visitors.Server } {
+            let issues = deploy_checks()
+            let joined = std.text.join(issues, "\n")
+            assert joined.contains("W001") && joined.contains("W002") && joined.contains("W003")
+            assert joined.contains("W004") && joined.contains("W005") && joined.contains("W006")
+            assert joined.contains("W007") && joined.contains("W008")
+            let res: Option<str> = try { check_command(["--deploy"])?; .None } catch { Error.Broken { message } => .Some(message), _ => .None }
+            assert res is .Some(msg) && msg.contains("issue(s)")
+        }
+    }
+
+    provide { Host } {
+        provide { Config(sec_mid_settings(true, true, 31536000)), hemorm.Memory, templatelet.Memory([]), std.sys.Stdio.Capture, sec_mid_visitors.Server } {
+            assert deploy_checks().is_empty()
+            check_command(["--deploy"])?
+        }
+    }
+}

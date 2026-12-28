@@ -16,6 +16,13 @@ pub layer Serving: http.App needs { Website } {
 /// What djugular answers without asking the project.
 pub fn intercept(req: http.Request) -> Option<http.Response> needs { Request, Configuration, hemorm.Db, djugular.auth.AccountHook, djugular.files.Storage, std.sys.Fs } {
     if !Configuration.allows(Request.header("Host") ?? "") { return .Some(unfinished(400, "The site doesn't answer to \"${Request.header("Host") ?? ""}\". Add it to `allowed_hosts`.")) }
+    if Configuration.ssl_redirect() && std.text.lower((Request.header("X-Forwarded-Proto") ?? "").split(",")[0].trim()) != "https" {
+        let host = (Request.header("Host") ?? Configuration.a_host()).trim()
+        let raw = raw_path(req)
+        let query = std.text.from_utf8_lossy(req.query().to_vec())
+        let loc = if query.is_empty() { "https://$host$raw" } else { "https://$host$raw?$query" }
+        return .Some(http.Response.status(301).with_header("Location", loc))
+    }
     let inc = Request.incoming()
     if inc.upload_error is .Some(why) { return .Some(unfinished(413, why)) }
     let headers = inc.headers
@@ -83,11 +90,56 @@ fn inside(move path: str) -> Option<str> {
     .Some(path)
 }
 
+/// Returns the per-request CSP nonce, generating one lazily on first use.
+pub fn csp_nonce() -> str needs { Request, Configuration } {
+    let v = Request.visit()
+    if v.csp_nonce.is_empty() {
+        v.csp_nonce = Configuration.new_secret()
+        Request.keep(v.clone())
+    }
+    v.csp_nonce
+}
+
+priv fn format_csp_header(directives: [(str, str)]) -> str needs { Request, Configuration } {
+    let parts: Vec<str> = []
+    for d in directives {
+        let name = d.0.trim()
+        if name.is_empty() { continue }
+        let val = d.1.trim()
+        let rendered = if val.contains("'nonce'") {
+            let n = csp_nonce()
+            val.replace("'nonce'", "'nonce-$n'")
+        } else {
+            "$val"
+        }
+        if rendered.is_empty() { parts.push("$name") } else { parts.push("$name $rendered") }
+    }
+    std.text.join(parts, "; ")
+}
+
 /// Adds the security headers that the answer doesn't have yet.
-priv fn secured(move r: http.Response) -> http.Response needs { Configuration } {
+priv fn secured(move r: http.Response) -> http.Response needs { Request, Configuration } {
     let out = r
-    for h in [("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "same-origin"), ("X-Frame-Options", Configuration.frame_options())] {
+    let fo = Configuration.frame_options().trim()
+    for h in [("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "same-origin")] {
         if out.header(h.0) is .None { out = out.with_header(h.0, h.1) }
+    }
+    if !fo.is_empty() && out.header("X-Frame-Options") is .None {
+        out = out.with_header("X-Frame-Options", "$fo")
+    }
+    let hsts = Configuration.hsts_seconds()
+    if hsts > 0 && (Configuration.https() || by_https(Request.header("X-Forwarded-Proto"))) && out.header("Strict-Transport-Security") is .None {
+        out = out.with_header("Strict-Transport-Security", "max-age=$hsts")
+    }
+    let csp_dirs = Configuration.csp()
+    if !csp_dirs.is_empty() && out.header("Content-Security-Policy") is .None {
+        let hdr = format_csp_header(csp_dirs)
+        if !hdr.is_empty() { out = out.with_header("Content-Security-Policy", hdr) }
+    }
+    let csp_ro = Configuration.csp_report_only()
+    if !csp_ro.is_empty() && out.header("Content-Security-Policy-Report-Only") is .None {
+        let hdr = format_csp_header(csp_ro)
+        if !hdr.is_empty() { out = out.with_header("Content-Security-Policy-Report-Only", hdr) }
     }
     out
 }

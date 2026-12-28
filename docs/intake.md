@@ -1,8 +1,5 @@
 # Forms
 
-> [!WARNING]
-> intake works. [Uploads](files.md) aren't built.
-
 intake is forms. A form is a struct with the fields a person fills in. intake shows it, checks what comes back, and gives you the struct when it's right.
 
 ## Define a form

@@ -1,8 +1,5 @@
 # Models and queries
 
-> [!WARNING]
-> hemorm works, on SQLite and PostgreSQL.
-
 hemorm is the ORM. A struct is a table, a query is built a step at a time, and the compiler checks both.
 
 ## Define a model
@@ -45,6 +42,10 @@ When you add or change a model, [make a migration](bloodline.md).
 | `f64` | Floating point |
 | `bool` | Boolean |
 | `std.time.Timestamp` | Date and time |
+| `hemorm.Date` | Calendar date (`YYYY-MM-DD`, `date` column) |
+| `hemorm.Decimal` | Exact base-10 decimal (`decimal` on SQLite, `numeric` on PostgreSQL) |
+| `hemorm.Json` | Validated JSON document (`text` on SQLite, `jsonb` on PostgreSQL) |
+| `hemorm.Uuid` | Canonical lowercase RFC 4122 UUID (`varchar(36)` on SQLite, `uuid` on PostgreSQL) |
 | An enum that derives `hemorm.Choices` | The name, as text. This is Django's `choices` |
 | `hemorm.ForeignKey<T>` | The other row's `id` |
 | `hemorm.ManyToMany<T>` | A table of its own |

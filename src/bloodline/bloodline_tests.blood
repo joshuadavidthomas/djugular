@@ -297,7 +297,7 @@ test "plans, fakes and SQL" {
         assert said("migrate", ["camp", "0001"], apps)? == "Nothing to do."
         assert said("migrate", ["camp", "3"], apps)? == "! camp has no migration that starts with 3"
         assert said("migrate", ["lake"], apps)? == "! there's no app called lake. There's camp"
-        assert said("migrate", ["--fast"], apps)? == "! migrate has no option called --fast. It has --fake, --plan"
+        assert said("migrate", ["--fast"], apps)? == "! migrate has no option called --fast. It has --fake, --plan, --force-unlock"
         assert waiting(apps)? == 1
     }
 }
@@ -407,5 +407,23 @@ test "an app that came with a package isn't ours to change" {
         theirs.migrations = changes([theirs.clone()], [], "", .Stop)?
         theirs.installed = true
         assert changes([theirs], [], "", .Stop)?.is_empty()
+    }
+}
+
+
+test "migration lock prevents concurrent migrate and --force-unlock clears a stale lock" {
+    provide { std.sys.Clock.Fixed, hemorm.Memory } {
+        let apps: Vec<App> = [camp_with([step_of("camp", "0001_initial", [], [one_model("Cabin")])])]
+        // Hold the lock as if another server is migrating
+        acquire_migration_lock()?
+        let blocked = said("migrate", [], apps)?
+        assert blocked.contains("Another process is currently running migrations")
+        // --plan is read-only and still succeeds while locked
+        assert said("migrate", ["--plan"], apps)?.contains("Create the model Cabin")
+        // --force-unlock clears the stale lock and completes the migration cleanly
+        assert said("migrate", ["--force-unlock"], apps)?.ends_with("Done.")
+        assert hemorm.table_names()?.contains("camp_cabin")
+        // Subsequent migrate succeeds because the lock was released in defer
+        assert said("migrate", [], apps)? == "Nothing to do."
     }
 }

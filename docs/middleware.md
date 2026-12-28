@@ -1,8 +1,5 @@
 # Middleware
 
-> [!WARNING]
-> What works: everything on this page (including [CORS](#let-other-sites-in)) except `ssl_redirect`, `hsts_seconds`, `check --deploy` and the [Content Security Policy](#content-security-policy).
-
 Middleware is code that runs around your views. In Django it's a list of classes. In djugular it's a function of your own, `visitors`, which answers everybody who comes to your site.
 
 This one is Django's `LoginRequiredMiddleware`:

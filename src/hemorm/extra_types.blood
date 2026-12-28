@@ -1,0 +1,262 @@
+namespace hemorm
+
+// Extra typed column values: `hemorm.Date`, `hemorm.Decimal`, `hemorm.Json`, and `hemorm.Uuid`.
+// Stored canonically on both SQLite and PostgreSQL with full `Column`, `FromText`, `Sample`, and `templatelet.Context` support.
+
+// ── Date (`YYYY-MM-DD`) ─────────────────────────────────────────────────────
+
+/// A calendar date (`YYYY-MM-DD`) without time of day.
+@derive(Copy, Eq, Show)
+pub struct Date {
+    pub year: i32
+    pub month: u8
+    pub day: u8
+}
+
+priv fn is_leap_year(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+priv fn days_in_month(y: i32, m: u8) -> u8 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        4 | 6 | 9 | 11 => 30
+        2 => if is_leap_year(y) { 29 } else { 28 }
+        _ => 0
+    }
+}
+
+priv fn pad2_u8(v: u8) -> str { if v < 10 { "0$v" } else { "$v" } }
+priv fn pad4_i32(v: i32) -> str {
+    let s = "$v"
+    if s.len() >= 4 { s } else { "${std.text.repeat("0", 4 - s.len())}$s" }
+}
+
+/// Parses an ISO 8601 calendar date (`YYYY-MM-DD`).
+pub fn Date.parse(text: str) -> Option<Date> {
+    let t = text.trim()
+    if !t.is_ascii() || t.len() < 10 { return .None }
+    let core = if t.len() == 10 { "$t" } else if t.byte(10) == 84u8 || t.byte(10) == 32u8 { t[0..10].clone() } else { return .None }
+    if core.byte(4) != 45u8 || core.byte(7) != 45u8 { return .None }
+    let y: Option<i32> = try std.num.parse_i32(core[0..4])
+    let m: Option<u8> = try std.num.parse_u8(core[5..7])
+    let d: Option<u8> = try std.num.parse_u8(core[8..10])
+    match (y, m, d) {
+        (.Some(yr), .Some(mo), .Some(dy)) if mo >= 1 && mo <= 12 && dy >= 1 && dy <= days_in_month(yr, mo) => {
+            .Some(Date { year: yr, month: mo, day: dy })
+        }
+        _ => .None
+    }
+}
+
+/// Formats as `YYYY-MM-DD`.
+pub fn Date.to_iso(d: Date) -> str { "${pad4_i32(d.year)}-${pad2_u8(d.month)}-${pad2_u8(d.day)}" }
+
+/// Extracts the UTC calendar date of a `std.time.Timestamp`.
+pub fn Date.from_timestamp(ts: std.time.Timestamp) -> Date {
+    let at = std.time.utc(ts)
+    Date { year: at.date.year, month: at.date.month, day: at.date.day }
+}
+
+impl Column for Date {
+    fn kind() -> FieldType { .Date }
+    fn to_val(v: Self) -> Val { .Text { value: v.to_iso() } }
+    fn from_val(v: Val) -> Self fails { Error } {
+        match v {
+            .Text { value } => Date.parse(value) ?? fail unlike("a date (YYYY-MM-DD)", v)
+            .Time { value } => Date.from_timestamp(value)
+            _ => fail unlike("a date (YYYY-MM-DD)", v)
+        }
+    }
+}
+impl FromText for Date { fn from_text(text: str) -> Option<Self> { Date.parse(text) } }
+impl Sample for Date {
+    fn sample(_name: str, n: u64) -> Self {
+        let day = ((n % 28) + 1).to_u8()
+        Date { year: 2026, month: 6, day }
+    }
+}
+impl templatelet.Context for Date {
+    fn to_value(v: Self) -> templatelet.Value { templatelet.text(v.to_iso()) }
+}
+
+// ── Decimal (exact base-10 text, no binary float drift) ─────────────────────
+
+/// An exact base-10 decimal value (e.g. money or measurements) stored without floating-point rounding drift.
+@derive(Eq, Show)
+pub struct Decimal {
+    pub value: str
+}
+
+/// Validates and normalizes an exact base-10 decimal string (e.g. `"-12.50"`, `"0"`, `"99.99"`).
+pub fn Decimal.parse(text: str) -> Option<Decimal> {
+    let t = text.trim()
+    if t.is_empty() || !t.is_ascii() { return .None }
+    let i: u64 = 0
+    let neg = false
+    if t.byte(0) == 45u8 { neg = true; i = 1 }
+    else if t.byte(0) == 43u8 { i = 1 }
+    if i >= t.len() { return .None }
+    let saw_dot = false
+    let digits: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b >= 48u8 && b <= 57u8 { digits += 1 }
+        else if b == 46u8 && !saw_dot { saw_dot = true }
+        else { return .None }
+        i += 1
+    }
+    if digits == 0 { return .None }
+    let body = if t.byte(0) == 43u8 { t[1..t.len()].clone() } else { "$t" }
+    let _ = neg
+    .Some(Decimal { value: body })
+}
+
+/// Builds a two-decimal-place `Decimal` from an integer count of cents (e.g. `1995` -> `"19.95"`).
+pub fn Decimal.from_cents(cents: i64) -> Decimal {
+    let neg = cents < 0
+    let abs = if neg { 0 - cents } else { cents }
+    let whole = abs / 100
+    let frac = abs % 100
+    let fstr = if frac < 10 { "0$frac" } else { "$frac" }
+    Decimal { value: "${if neg { "-" } else { "" }}$whole.$fstr" }
+}
+
+pub fn Decimal.as_str(d: Decimal) -> str { d.value.clone() }
+
+impl Column for Decimal {
+    fn kind() -> FieldType { .Decimal }
+    fn to_val(v: Self) -> Val { .Text { value: v.value.clone() } }
+    fn from_val(v: Val) -> Self fails { Error } {
+        match v {
+            .Text { value } => Decimal.parse(value) ?? fail unlike("a decimal", v)
+            .Int { value } => Decimal { value: "$value" }
+            .Float { value } => Decimal { value: "$value" }
+            _ => fail unlike("a decimal", v)
+        }
+    }
+}
+impl FromText for Decimal { fn from_text(text: str) -> Option<Self> { Decimal.parse(text) } }
+impl Sample for Decimal { fn sample(_name: str, n: u64) -> Self { Decimal { value: "$n.00" } } }
+impl templatelet.Context for Decimal {
+    fn to_value(v: Self) -> templatelet.Value { templatelet.text(v.value) }
+}
+
+// ── Json (validated JSON document; `jsonb` on Postgres, `text` on SQLite) ───
+
+/// A validated JSON document stored as `jsonb` on PostgreSQL and `text` on SQLite.
+@derive(Eq, Show)
+pub struct Json {
+    pub raw: str
+}
+
+/// Validates JSON syntax and wraps the raw document.
+pub fn Json.parse(text: str) -> Option<Json> {
+    let t = text.trim()
+    if t.is_empty() { return .None }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse("$t")
+    match parsed {
+        .Some(_) => .Some(Json { raw: "$t" })
+        .None => .None
+    }
+}
+
+/// Encodes any `@derive(std.Json)` value into a `hemorm.Json` column.
+pub fn Json.from_value<T: std.Json>(value: T) -> Json {
+    Json { raw: std.json.encode(value) }
+}
+
+/// Decodes this JSON column into a `@derive(std.Json)` type.
+pub fn Json.decode<T: std.Json>(j: Json) -> T fails { std.json.Bad } {
+    std.json.decode<T>(j.raw)?
+}
+
+/// Parses this JSON column into a dynamic `std.json.Value`.
+pub fn Json.as_value(j: Json) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(j.raw)?
+}
+
+impl Column for Json {
+    fn kind() -> FieldType { .Json }
+    fn to_val(v: Self) -> Val { .Text { value: v.raw.clone() } }
+    fn from_val(v: Val) -> Self fails { Error } {
+        match v {
+            .Text { value } => Json.parse(value) ?? fail unlike("valid JSON", v)
+            _ => fail unlike("valid JSON", v)
+        }
+    }
+}
+impl FromText for Json { fn from_text(text: str) -> Option<Self> { Json.parse(text) } }
+impl Sample for Json { fn sample(_name: str, n: u64) -> Self { Json { raw: "{\"n\":$n}" } } }
+impl templatelet.Context for Json {
+    fn to_value(v: Self) -> templatelet.Value { templatelet.text(v.raw) }
+}
+
+// ── Uuid (canonical lowercase RFC 4122 UUID) ────────────────────────────────
+
+/// A canonical lowercase RFC 4122 UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+@derive(Eq, Show)
+pub struct Uuid {
+    pub value: str
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+/// Parses a hyphenated (36-char) or compact (32-hex) UUID into canonical lowercase hyphenated form.
+pub fn Uuid.parse(text: str) -> Option<Uuid> {
+    let t = text.trim()
+    if !t.is_ascii() { return .None }
+    let hex = ""
+    if t.len() == 36 {
+        if t.byte(8) != 45u8 || t.byte(13) != 45u8 || t.byte(18) != 45u8 || t.byte(23) != 45u8 { return .None }
+        for i in 0..36 {
+            if i == 8 || i == 13 || i == 18 || i == 23 { continue }
+            if !is_hex_byte(t.byte(i)) { return .None }
+            hex.push(std.text.lower(t[i..i + 1]))
+        }
+    } else if t.len() == 32 {
+        for i in 0..32 {
+            if !is_hex_byte(t.byte(i)) { return .None }
+            hex.push(std.text.lower(t[i..i + 1]))
+        }
+    } else {
+        return .None
+    }
+    .Some(Uuid { value: "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}" })
+}
+
+/// Generates a random RFC 4122 version 4 UUID using `std.sys.Random`.
+pub fn Uuid.v4() -> Uuid needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16) ?? [0u8 for _ in 0..16]
+    let bytes = if raw.len() >= 16 { raw } else { [0u8 for _ in 0..16] }
+    bytes[6] = (bytes[6] & 0x0fu8) | 0x40u8
+    bytes[8] = (bytes[8] & 0x3fu8) | 0x80u8
+    let hex = std.enc.hex_str(bytes.view_of())
+    Uuid { value: "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}" }
+}
+
+pub fn Uuid.as_str(u: Uuid) -> str { u.value.clone() }
+
+impl Column for Uuid {
+    fn kind() -> FieldType { .Uuid }
+    fn to_val(v: Self) -> Val { .Text { value: v.value.clone() } }
+    fn from_val(v: Val) -> Self fails { Error } {
+        match v {
+            .Text { value } => Uuid.parse(value) ?? fail unlike("a UUID", v)
+            _ => fail unlike("a UUID", v)
+        }
+    }
+}
+impl FromText for Uuid { fn from_text(text: str) -> Option<Self> { Uuid.parse(text) } }
+impl Sample for Uuid {
+    fn sample(_name: str, n: u64) -> Self {
+        let s = "$n"
+        let tail = if s.len() >= 12 { s[s.len() - 12..s.len()].clone() } else { "${std.text.repeat("0", 12 - s.len())}$s" }
+        Uuid { value: "00000000-0000-4000-8000-$tail" }
+    }
+}
+impl templatelet.Context for Uuid {
+    fn to_value(v: Self) -> templatelet.Value { templatelet.text(v.value) }
+}

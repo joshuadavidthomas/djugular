@@ -979,3 +979,49 @@ test "any text at all can be typed into any field" (seed: u64) {
         let _: Option<ForeignKey<Counselor>> = FromText.from_text(text)
     }
 }
+
+
+@derive(std.Json, Eq, Show)
+pub struct CampMeta { pub boats: i64, pub note: str }
+
+@derive(Model)
+pub struct LedgerEntry {
+    pub id: i64 = 0
+    pub external_id: Uuid
+    pub logged_on: Date
+    pub amount: Decimal
+    pub meta: Json
+}
+
+test "extra column types: Date, Decimal, Json, and Uuid round-trip, specimens, and SQL types" {
+    provide { std.sys.Host } {
+        provide { Memory } {
+            create_tables([LedgerEntry.model()])?
+            let uid = Uuid.v4()
+            let d = Date.parse("2026-12-28") ?? Date { year: 2026, month: 1, day: 1 }
+            let amt = Decimal.from_cents(1995)
+            let js = Json.from_value(CampMeta { boats: 4, note: "dock" })
+            let saved = LedgerEntry.create(LedgerEntry { external_id: uid.clone(), logged_on: d, amount: amt.clone(), meta: js.clone() })?
+            let got = LedgerEntry.objects().filter { e => e.external_id.eq(uid.clone()) }.get()?
+            assert got.id == saved.id && got.external_id == uid && got.logged_on.to_iso() == "2026-12-28"
+            assert got.amount.as_str() == "19.95"
+            let decoded: CampMeta = got.meta.decode<CampMeta>()?
+            assert decoded == CampMeta { boats: 4, note: "dock" }
+
+            // Validation & specimen support
+            assert Date.parse("2026-02-29").is_none() && Date.parse("2024-02-29").is_some()
+            assert Decimal.parse("not-a-num").is_none() && Decimal.parse("-42.50") is .Some(neg) && neg.as_str() == "-42.50"
+            assert Json.parse("{broken").is_none()
+            assert Uuid.parse("550E8400E29B41D4A716446655440000") is .Some(norm) && norm.as_str() == "550e8400-e29b-41d4-a716-446655440000"
+            let spec = LedgerEntry.specimen(1)
+            assert spec.logged_on.year == 2026 && spec.amount.as_str() == "1.00" && spec.external_id.as_str().len() == 36
+
+            // Dialect SQL types
+            let m = LedgerEntry.model()
+            assert column_type(m.fields[1], .Postgres) == "uuid" && column_type(m.fields[1], .Sqlite) == "varchar(36)"
+            assert column_type(m.fields[2], .Postgres) == "date" && column_type(m.fields[2], .Sqlite) == "date"
+            assert column_type(m.fields[3], .Postgres) == "numeric" && column_type(m.fields[3], .Sqlite) == "decimal"
+            assert column_type(m.fields[4], .Postgres) == "jsonb" && column_type(m.fields[4], .Sqlite) == "text"
+        }
+    }
+}

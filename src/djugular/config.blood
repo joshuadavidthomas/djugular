@@ -21,6 +21,12 @@ pub service Configuration {
     /// Serves a static file request under `static_url`, or returns `None` if `path` is outside `static_url`.
     fn serve_static(method: http.Method, path: str, accept_encoding: str, if_none_match: str) -> Option<http.Response>
     fn frame_options() -> str
+    fn ssl_redirect() -> bool
+    fn hsts_seconds() -> u64
+    fn csp() -> Vec<(str, str)>
+    fn csp_report_only() -> Vec<(str, str)>
+    /// Returns deployment security warnings for `blood run -- check --deploy`.
+    fn deploy_issues() -> Vec<str>
     /// How many requests can be answered at the same moment.
     fn workers() -> u64
     fn csrf_exempt(path: str) -> bool
@@ -147,6 +153,11 @@ pub layer Config(move settings: Settings): Configuration needs { std.sys.Random,
         serve_static_request(statics, settings.debug, settings.static_url, settings.static_dirs, app_installed(settings.apps, "admin"), method, path, accept_encoding, if_none_match)
     }
     fn frame_options() -> str { settings.x_frame_options.clone() }
+    fn ssl_redirect() -> bool { settings.ssl_redirect }
+    fn hsts_seconds() -> u64 { settings.hsts_seconds }
+    fn csp() -> Vec<(str, str)> { settings.csp.clone() }
+    fn csp_report_only() -> Vec<(str, str)> { settings.csp_report_only.clone() }
+    fn deploy_issues() -> Vec<str> { collect_deploy_issues(settings) }
     fn workers() -> u64 { if settings.workers == 0 { 1 } else { settings.workers } }
     fn csrf_exempt(path: str) -> bool { path_listed(path, settings.csrf_exempt) }
     fn csrf_trusts(origin: str) -> bool { origin_listed(origin, settings.csrf_trusted_origins) }
@@ -226,6 +237,11 @@ pub layer Config.Default: Configuration {
     fn prepare_static() fails { Error } { () }
     fn serve_static(_method: http.Method, _path: str, _accept_encoding: str, _if_none_match: str) -> Option<http.Response> { .None }
     fn frame_options() -> str { "DENY" }
+    fn ssl_redirect() -> bool { false }
+    fn hsts_seconds() -> u64 { 0 }
+    fn csp() -> Vec<(str, str)> { [] }
+    fn csp_report_only() -> Vec<(str, str)> { [] }
+    fn deploy_issues() -> Vec<str> { [] }
     fn workers() -> u64 { 1 }
     fn csrf_exempt(_path: str) -> bool { false }
     fn csrf_trusts(_origin: str) -> bool { false }
@@ -429,4 +445,37 @@ priv fn all_signed_keys(primary: str, fallbacks: Vec<str>, purpose: str, text: s
         }
     }
     out
+}
+
+priv fn collect_deploy_issues(s: Settings) -> Vec<str> {
+    let issues: Vec<str> = []
+    if s.debug {
+        issues.push("W001: `debug` is `true`. Set `debug: false` in production.")
+    }
+    let sk = s.secret_key.trim()
+    let low_sk = std.text.lower("$sk")
+    if sk.len() < 50 || low_sk.contains("only-for-development") || low_sk.contains("change-me") || low_sk.contains("insecure") {
+        issues.push("W002: `secret_key` is missing, shorter than 50 characters, or looks like a development placeholder.")
+    }
+    let wildcard_host = false
+    for h in s.allowed_hosts { if h.trim() == "*" { wildcard_host = true; break } }
+    if s.allowed_hosts.is_empty() || wildcard_host {
+        issues.push("W003: `allowed_hosts` is empty or contains `*`. List your explicit domain names.")
+    }
+    if !s.https {
+        issues.push("W004: `https` is `false`. Set `https: true` so session and CSRF cookies are marked `Secure`.")
+    }
+    if !s.ssl_redirect {
+        issues.push("W005: `ssl_redirect` is `false`. Enable `ssl_redirect: true` to redirect plain HTTP to HTTPS.")
+    }
+    if s.hsts_seconds == 0 {
+        issues.push("W006: `hsts_seconds` is `0`. Set `hsts_seconds` (for example `31536000`) once HTTPS is verified.")
+    }
+    if s.csp.is_empty() {
+        issues.push("W007: `csp` is empty. Configure a Content Security Policy (`Settings.csp`).")
+    }
+    if s.x_frame_options.trim().is_empty() {
+        issues.push("W008: `x_frame_options` is empty. Set `x_frame_options: \"DENY\"` or `\"SAMEORIGIN\"`.")
+    }
+    issues
 }

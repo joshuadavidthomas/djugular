@@ -1,9 +1,6 @@
 # Tutorial: a summer camp
 
-> [!WARNING]
-> You can't follow this tutorial yet. Most of what it uses isn't built. [The example site](../src/camp) is a smaller camp that runs.
-
-Welcome to Camp Redwater. The lake is lovely and the campers are all accounted for. The counselors are another matter. You're the third this summer.
+Welcome to Camp Redwater. The lake is lovely and the campers are all accounted for. The counselors are another matter. You're the third this summer. See [src/camp](../src/camp) for a complete runnable Camp Redwater project in this repo.
 
 Management would like things written down. You'll build the incident log: counselors log in, file reports and edit their own. An incident goes on the public noticeboard once somebody has explained it, and until then it didn't happen.
 

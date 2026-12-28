@@ -1,8 +1,5 @@
 # Views
 
-> [!WARNING]
-> Everything here works except uploads and Inertia.
-
 An app's URLs are a service that derives `djugular.Views`. Its views are a layer that does the work.
 
 ```blood

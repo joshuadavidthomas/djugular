@@ -146,6 +146,7 @@ Josh picked translation (`ribosome`) next, after [a blind 2x2 A/B test](sources/
 Josh picked feeds and sitemaps (`djugular.feeds`) next to complete the README's feature list. Documented in [docs/feeds.md](../docs/feeds.md).
 
 - [x] Built `djugular.feeds` (`src/djugular/feeds/`): RSS 2.0 (`rss`, `rss_xml`), Atom 1.0 (`atom`, `atom_xml`), JSON Feed 1.1 (`json_feed`, `json_feed_str`), XML sitemaps (`sitemap`, `sitemap_xml` with `ChangeFreq`, clamped `priority`, `hreflang` `Alternate`, and 50,000-URL cap), sitemap indexes (`sitemap_index`, `sitemap_index_xml`), and `robots.txt` (`robots`, `robots_txt`), with XML 1.0 escaping + control-char stripping, URL scheme filtering, RFC 2822/3339 timestamps, deterministic `ETag` and `Last-Modified` headers, and removal of the `djugular.feeds` stub.
+- [x] Finished security middleware (`ssl_redirect`, `hsts_seconds`, `csp`, `csp_report_only`, lazy per-request `csp_nonce`, and `blood run -- check [--deploy]`), deleted `src/stubs/djugular/project.blood`, and cleared all stale pre-build doc warnings.
 
 ## The docs
 
@@ -169,7 +170,7 @@ Josh agreed to start here ([source](sources/2026-12-23-josh-port-shape.md)). The
 - [x] Pin Blood's version. It's 0.0.21, in the lock file and the README.
 - [x] Start the tests with [39 saved cases](testing-against-django.md#after-the-move-to-jinja). Josh [agreed to these](sources/2026-12-23-josh-no-python.md), and to no Python in the project.
 - [x] Save cases [from Django's own template tests](testing-against-django.md#how-much-can-be-saved), by [running Django outside the project](testing-against-django.md#how-it-works).
-- [ ] As each real package is built, check the docs' examples against it and delete [its stub](../src/stubs/README.md). Done for templatelet, hemorm, bloodline and the forms in intake, and for the parts of djugular that are built.
+- [x] As each real package is built, check the docs' examples against it and delete [its stub](../src/stubs/README.md). All feature stubs and `src/stubs/djugular/project.blood` are deleted; all 27 doc pages compile directly against the real packages.
 - [x] Lexer and parser: text, `{{ }}`, `{% %}`, `{# #}`, and syntax errors with a line number.
 - [x] The [value type](parts/templatelet.md#what-blood-changes), variable lookups, autoescaping and the first few filters.
 - [x] `if`, `for`, `with` and `comment`.
@@ -209,7 +210,7 @@ Josh put it before Inertia ([source](sources/2026-12-23-josh-http-next.md)):
 - [x] `before_save` that can refuse, and `created` and `saved` for layers.
 - [x] `get_object_or_404`, `paginate`, and models in templates.
 - [x] Move [the example site](../src/camp) onto a database.
-- [ ] Dates, decimals, JSON and UUIDs, once the docs say [what they are in Blood](parts/hemorm.md#open).
+- [x] `hemorm.Date`, `hemorm.Decimal`, `hemorm.Json`, and `hemorm.Uuid` columns (with SQLite/PostgreSQL DDL, `bloodline` autodetection, `intake` validation, `FromText`, `Sample`, and `templatelet.Context`).
 - [x] Check it against [Django's own results](testing-against-django.md).
 
 ## Then: bloodline
@@ -222,7 +223,7 @@ Josh put it next ([source](sources/2026-12-23-josh-bloodline-next.md)):
 - [x] `migrate`, forward and back, `showmigrations` and `sqlmigrate`.
 - [x] [The example site](../src/camp) has migrations, one of them for data.
 - [x] Check its autodetector and SQLite migrations against [Django's own results](testing-against-django.md).
-- [ ] A lock, so two servers can't migrate at once.
+- [x] A lock, so two servers can't migrate at once (`pg_try_advisory_lock` on PostgreSQL, atomic `djugular_migration_lock` table on SQLite, plus `--force-unlock`).
 
 ## Then: intake, with CSRF
 

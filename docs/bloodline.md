@@ -1,8 +1,5 @@
 # bloodline
 
-> [!WARNING]
-> bloodline works, on SQLite and PostgreSQL.
-
 bloodline is migrations. Change a model, and it works out what changed, writes a migration, and applies it.
 
 ## Set it up
@@ -46,7 +43,7 @@ These options work as in Django:
 | Command | Options |
 |---|---|
 | `makemigrations` | App names, `--check`, `--dry-run`, `--empty`, `--merge`, `--name`, `--noinput` |
-| `migrate` | `--fake`, `--plan` |
+| `migrate` | `--fake`, `--plan`, `--force-unlock` (migrations take an exclusive lock automatically—`pg_try_advisory_lock` on PostgreSQL, `djugular_migration_lock` on SQLite—so two servers can't migrate concurrently) |
 | `sqlmigrate` | `--backwards` |
 
 `makemigrations` asks when it can't tell:

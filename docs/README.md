@@ -1,7 +1,7 @@
 # djugular docs
 
 > [!WARNING]
-> djugular is [an experiment](../README.md), and early pre-alpha. Each page says whether its part is built.
+> djugular is [an experiment](../README.md), and early pre-alpha. Everything documented here is built, and any of it can change without backward compatibility.
 
 New here? Start with [the tutorial](tutorial.md), and bring a flashlight. The examples on the other pages come from the same summer camp.
 

@@ -136,15 +136,65 @@ pub fn waiting(apps: Vec<App>) -> u64 needs { hemorm.Db } fails { Error, hemorm.
 
 /// Brings the database up to date, without saying anything. For a test, or a program that sets itself up.
 pub fn migrate_all(apps: Vec<App>) needs { hemorm.Db } fails { Error, hemorm.Error } {
+    acquire_migration_lock()?
+    defer { let _: Option<()> = try release_migration_lock() }
     let g = graph(apps)?
     g.check_leaves(apps)?
     let done = already(g)?
     for i in 0..g.all.len() { if !done[i] { forward(g, mut done, i, false)? } }
 }
 
+priv const PG_MIGRATION_LOCK_KEY: i64 = 7216944019
+
+/// Acquires an exclusive migration lock so two servers cannot apply migrations concurrently.
+/// Uses `pg_try_advisory_lock` on PostgreSQL and a single-row lock table (`djugular_migration_lock`) on SQLite.
+pub fn acquire_migration_lock() needs { hemorm.Db } fails { Error, hemorm.Error } {
+    match hemorm.dialect()? {
+        .Postgres => {
+            let rows = hemorm.raw_rows("SELECT pg_try_advisory_lock(?)", [hemorm.value(PG_MIGRATION_LOCK_KEY)])?
+            let got = if !rows.is_empty() && !rows[0].is_empty() {
+                hemorm.Column.from_val<bool>(rows[0][0]) ?? false
+            } else { false }
+            if !got {
+                fail stop("Another process is currently running migrations. Wait for it to finish and try again.")
+            }
+        }
+        .Sqlite => {
+            let ok: bool = try {
+                let _ = hemorm.execute(
+                    "CREATE TABLE \"djugular_migration_lock\" (\"id\" integer PRIMARY KEY, \"locked_at\" text NOT NULL)",
+                    [],
+                )?
+                true
+            } catch {
+                hemorm.Error.IntegrityError { .. } | hemorm.Error.DatabaseError { .. } => false
+                e => fail e
+            }
+            if !ok {
+                fail stop("Another process is currently running migrations (lock held in `djugular_migration_lock`). Wait for it to finish, or pass `--force-unlock` if a previous run crashed.")
+            }
+        }
+    }
+}
+
+/// Releases the active migration lock.
+pub fn release_migration_lock() needs { hemorm.Db } fails { hemorm.Error } {
+    match hemorm.dialect()? {
+        .Postgres => {
+            let _ = hemorm.raw_rows("SELECT pg_advisory_unlock(?)", [hemorm.value(PG_MIGRATION_LOCK_KEY)])?
+        }
+        .Sqlite => {
+            let _ = hemorm.execute("DROP TABLE IF EXISTS \"djugular_migration_lock\"", [])?
+        }
+    }
+}
+
 priv fn migrate(args: Vec<str>, apps: Vec<App>) needs { hemorm.Db, std.sys.Stdio } fails { Error, hemorm.Error } {
-    let o = options("migrate", args, ["--fake", "--plan"])?
+    let o = options("migrate", args, ["--fake", "--plan", "--force-unlock"])?
+    if o.has("--force-unlock") { release_migration_lock()? }
     if o.words.len() > 2 { fail stop("migrate takes an app and a migration, such as `migrate camp 0001`") }
+    if !o.has("--plan") { acquire_migration_lock()? }
+    defer { if !o.has("--plan") { let _: Option<()> = try release_migration_lock() } }
     let g = graph(apps)?
     let done = already(g)?
     for i in 0..g.all.len() {
