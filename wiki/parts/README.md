@@ -11,6 +11,7 @@ The parts of djugular, and the piece of Django each one ports. Inertia, bloodban
 - [Caching](cache.md): typed `@derive(djugular.cache.Key)`, atomic `Counters`, six vendor-neutral backends (`Memory`, `Database`, `RespStore`, `Memcached`, `CloudflareKv`, `Disabled`), `{% cache %}`, and HTTP `page()`.
 - [Uploaded files and storage](files.md): shared `djugular.storage` (`ObjectStore`, `Local`, `S3`, `Memory`), `@derive(djugular.files.Policy)`, byte-safe multipart parsing, staged cleanup, named stores, and two-step verified direct uploads.
 - [Mail](mail.md): email, forgotten passwords and confirming an address.
+- [Auth and social login](auth.md): users, sessions, permissions, and OAuth2/OIDC social login (`SocialProviders`, `SocialHook`, `FakeSocial`).
 - [intake](intake.md): forms and format-agnostic schemas (`intake.Schema`).
 - [APIs](api.md): format-agnostic REST, OpenAPI 3.1, SSE, WebSockets, and generated TypeScript clients.
 - [Inertia](inertia.md): React, Vue and Svelte pages, and Vite.
