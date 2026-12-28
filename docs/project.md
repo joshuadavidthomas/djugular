@@ -1,31 +1,35 @@
 # Project
 
 > [!WARNING]
-> What works: `djugular.manage()` with `runserver` and the [migration commands](bloodline.md), `createsuperuser`, `changepassword`, `clearsessions`, `sendtestemail`, `collectstatic`, `backups` and `restore`, `djugular.env`, an app's `name`, `models`, `migrations`, `folder`, `installed` and `admin`, databases, [the admin](morgue.md), static files with `debug` on or off, and the settings `apps`, `urls`, `secret_key`, `debug`, `allowed_hosts`, `workers`, `https`, `static_url`, `static_dirs`, `static_root`, `x_frame_options`, `csrf_exempt`, `csrf_trusted_origins`, `login_url`, `login_redirect_url`, `session_cookie_age`, `site_url`, `password_reset_timeout` and `confirm_email`. The rest isn't built. [The example site](../src/camp/main.blood) has a `main` that runs.
+> What works: `djugular.manage()` with `runserver`, `runworker` ([drip](drip.md)), `typescript`, `build`, and the [migration commands](bloodline.md), `createsuperuser`, `changepassword`, `clearsessions`, `sendtestemail`, `collectstatic`, `backups` and `restore`, `djugular.manage_env()`, `@derive(djugular.Env)`, `djugular.Secret`, `djugular.read_env()`, `djugular.env`, an app's `name`, `models`, `migrations`, `folder`, `installed`, `admin`, `sse`, `sockets`, `pages`, `jobs` and `schedules`, databases, [the admin](morgue.md), [vitals](vitals.md), static files with `debug` on or off, and the settings `apps`, `urls`, `secret_key`, `env_secrets`, `secret_guard`, `debug`, `allowed_hosts`, `workers`, `https`, `static_url`, `static_dirs`, `static_root`, `x_frame_options`, `csrf_exempt`, `csrf_trusted_origins`, `login_url`, `login_redirect_url`, `session_cookie_age`, `site_url`, `password_reset_timeout`, `confirm_email`, `time_zone`, `drip_retain_days` and `internal_ips`. The rest isn't built. [The example site](../src/camp/main.blood) has a `main` that runs.
 
 A djugular project is a Blood program. Its `main` says what to use, and hands over to `djugular.manage()`:
 
 ```blood
 @derive(djugular.Env)
 struct Env {
-    secret_key: str
-    database_url: str = "postgres://camp@localhost/camp"
-    debug: bool = false
+    @djugular.Env(min_length: 32)
+    pub secret_key: djugular.Secret
+    @djugular.Env(kind: .Url, dev_default: "postgres://camp@localhost/camp")
+    pub database_url: djugular.Secret
+    pub debug: bool = false
 }
 
 pub fn main() needs { djugular.Host } fails { djugular.Error, hemorm.Error } {
+    if djugular.manage_env<Env>()? { return }
     let env: Env = djugular.read_env()?
     let settings = djugular.Settings {
         apps: [djugular.auth.app(), djugular.morgue.app(), app()]
         urls: Site.urls()
-        secret_key: env.secret_key.clone()
+        secret_key: env.secret_key.expose()
+        env_secrets: env.secrets()
         debug: env.debug
         allowed_hosts: ["example.com"]
     }
     provide {
         djugular.Config(settings)
         djugular.Workers
-        hemorm.Postgres(env.database_url)
+        hemorm.Postgres(env.database_url.expose())
         templatelet.Dir("templates")
         visitors.Server
     } {
@@ -42,22 +46,22 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, hemorm.Error } {
 
 Keep passwords, and anything that changes from one computer to the next, out of your code. A struct that derives `djugular.Env` says what your program needs, and `djugular.read_env()?` fills it in. `secret_key` comes from `SECRET_KEY`.
 
-While you work on your site, put them in a file called `.env`, next to `package.blood`:
+While you work on your site, put local overrides in `.env.local` (gitignored) or shared non-secret defaults in `.env`, next to `package.blood`:
 
 ```sh
-SECRET_KEY=only-for-development
+SECRET_KEY=only-for-development-0123456789abcdef
 DEBUG=true
 ```
 
-- **The real environment wins** over `.env`, so a server doesn't need the file.
-- **A field without a default is required.** If some are missing or wrong, the program stops before it starts, and lists them all.
-- **Values are never in the error,** only the names, and where each one came from.
-- **Types are checked.** A field can be a `str`, `bool`, `i64`, `u64`, `Option<T>`, or a `Vec<str>` with commas between.
+- **The real environment wins** over `.env` files, so a server or [`varlock run`](env.md#file-layering-resolvers-and-varlock-interop) doesn't need `.env.local`.
+- **Secrets stay wrapped in `djugular.Secret`** (`Show` and JSON always print `"[REDACTED]"`; pass `env.secrets()` to `Settings.env_secrets` to turn on the runtime Secret Guard across responses, error reports, and `vitals`).
+- **A field without a default is required.** If some are missing or wrong, the program stops before it starts, and lists them all — never echoing secret values.
+- **Types and rules are checked.** Fields can be `djugular.Secret`, `str`, `bool`, `i64`, `u64`, `f64`, `Option<T>`, `Vec<str>`, or a unit enum, with `kind`, `min_length`, `min`, `max`, `dev_default`, `required_in`, and `public: true`.
 
 > [!CAUTION]
-> Don't commit `.env`. Add it to `.gitignore`, and commit a `.env.example` with the names and no values.
+> Never commit `.env.local` or live secrets. Commit `.env.schema` (generated by `blood run -- env schema`) so humans, CI, and AI agents can read the schema safely.
 
-For only one value, there's `djugular.env("SECRET_KEY")?`. It reads `.env` too.
+See [Environment and secrets](env.md) for Varlock `@env-spec` schema generation, `file(...)` / `exec(...)` resolvers, runtime leak prevention, and in-memory testing. For only one value, there's `djugular.env("SECRET_KEY")?`. It reads `.env` too.
 
 ## Settings
 
@@ -68,6 +72,7 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `apps` | | Every app, as in `INSTALLED_APPS` |
 | `urls` | | The project's URLs, as in `ROOT_URLCONF`, such as `Site.urls()` |
 | `secret_key` | | Signs sessions and tokens. Keep it out of your code. Changing it logs everybody out. `runserver` stops if it's empty |
+| `env_secrets`, `secret_guard` | `[]`, on | Registered live secrets (`env.secrets()`) and [Secret Guard](env.md#runtime-secret-guard) options for response leak blocking and report/trace redaction |
 | `debug` | `false` | Show [the autopsy](views.md#stop-early) when a view fails, read templates again on every request, and serve static files straight from `static_dirs` without hashing them |
 | `allowed_hosts` | `[]` | The names your site answers to. `.example.com` is every name that ends in it, and `*` is any name. With `debug` on and none listed, it answers to your own computer |
 | `workers` | `8` | How many requests can be answered [at the same moment](#answer-several-visitors-at-once) |
@@ -133,6 +138,7 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 | `clearsessions` | Removes old sessions |
 | `typescript` | Writes `frontend/djugular.ts` with [API clients](api.md#typescript-client), [Inertia page types](inertia.md#typescript), and typed route helpers (`--check` fails if stale) |
 | `makemessages`, `compilemessages` | See [translation](i18n.md) |
+| `env` | `env schema [--check] [--ts path]`, `env check`, and `env scan`. See [environment and secrets](env.md) |
 | `sendtestemail` | Checks that [mail](email.md) works |
 
 To add one, look at the command before `manage` does:

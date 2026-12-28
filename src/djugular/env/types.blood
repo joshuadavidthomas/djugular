@@ -1,0 +1,300 @@
+namespace djugular
+
+// Core types for `@derive(djugular.Env)`, `djugular.Secret`, `djugular.SecretGuard`,
+// `djugular.EnvSources`, and `djugular.EnvErrors`.
+
+/// Opaque wrapper around a sensitive string (API key, signing secret, database URL).
+/// `Show`, `std.Json`, and `templatelet.Context` always emit `"[REDACTED]"`.
+/// Call `.expose()` at the boundary where the raw string is required.
+pub struct Secret {
+    priv value: str
+}
+
+pub fn Secret.new(value: str) -> Secret { Secret { value: value.clone() } }
+pub fn Secret.expose(s: Secret) -> str { s.value.clone() }
+pub fn Secret.len(s: Secret) -> u64 { s.value.len() }
+pub fn Secret.is_empty(s: Secret) -> bool { s.value.is_empty() }
+
+impl std.Show for Secret {
+    fn show(_x: Self, mut s: str) { s.push("[REDACTED]") }
+}
+
+impl std.Eq for Secret {
+    fn eq(a: Self, b: Self) -> bool {
+        let al = a.value.len()
+        let bl = b.value.len()
+        let diff: u64 = al ^ bl
+        let n = if al < bl { al } else { bl }
+        for i in 0..n {
+            diff = diff | (a.value.byte(i) ^ b.value.byte(i)).to_u64()
+        }
+        diff == 0u64
+    }
+}
+
+impl std.Json for Secret {
+    fn to_json(_x: Self, mut out: [u8], mut at: u64) {
+        let text = "\"[REDACTED]\""
+        for i in 0..text.len() {
+            if at < out.len() { out[at] = text.byte(i) }
+            at += 1
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        let v = std.Json.from_json_at<str>(bytes, mut at, 0u64)?
+        Secret { value: v }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        Secret { value: v }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "string", found: .Missing }
+    }
+}
+
+impl templatelet.Context for Secret {
+    fn to_value(_c: Self) -> templatelet.Value { templatelet.text("[REDACTED]") }
+}
+
+/// Built-in format validator for `@djugular.Env(kind: ...)`.
+@derive(Copy, Eq, Show)
+pub enum EnvKind {
+    Any
+    Url
+    Email
+    Port
+    Host
+}
+
+/// Attribute schema for `@djugular.Env(...)` on structs and fields.
+pub struct EnvAttrs {
+    /// Struct-level: variable name that selects `.env.<env>` (default `"APP_ENV"`).
+    pub env_flag: str = ""
+    /// Field-level: override environment variable name (default: `UPPER_SNAKE_CASE` of field name).
+    pub env: str = ""
+    /// Human description emitted into `.env.schema` and `env check`.
+    pub doc: str = ""
+    /// Format check (`.Url`, `.Email`, `.Port`, `.Host`).
+    pub kind: EnvKind = .Any
+    /// Minimum character length (strings and `Secret`).
+    pub min_length: i64 = 0
+    /// Maximum character length (strings and `Secret`).
+    pub max_length: i64 = 0
+    /// Minimum numeric value (`i64`, `u64`, `f64`).
+    pub min: i64 = 0
+    /// Maximum numeric value (`i64`, `u64`, `f64`).
+    pub max: i64 = 0
+    /// Explicitly mark a non-secret field safe for browser/templates and `--ts` export.
+    pub public: bool = false
+    /// Fallback value used ONLY when active environment is `development` or `test`.
+    pub dev_default: str = ""
+    /// Comma-separated environments where the variable is required (e.g. `"production,staging"`).
+    pub required_in: str = ""
+}
+
+/// Runtime metadata for one field of an `@derive(djugular.Env)` struct.
+@derive(Eq, Show)
+pub struct EnvFieldSpec {
+    pub field_name: str
+    pub var_name: str
+    pub ty_name: str
+    pub is_secret: bool = false
+    pub is_public: bool = false
+    pub is_optional: bool = false
+    pub has_default: bool = false
+    pub default_display: str = ""
+    pub dev_default: str = ""
+    pub required_in: Vec<str> = []
+    pub kind: EnvKind = .Any
+    pub min_length: u64 = 0
+    pub max_length: u64 = 0
+    pub has_min: bool = false
+    pub min: i64 = 0
+    pub has_max: bool = false
+    pub max: i64 = 0
+    pub enum_values: Vec<str> = []
+    pub doc: str = ""
+}
+
+/// Complete schema specification of an `@derive(djugular.Env)` struct.
+@derive(Eq, Show)
+pub struct EnvSchemaSpec {
+    pub struct_name: str
+    pub env_flag: str = "APP_ENV"
+    pub fields: Vec<EnvFieldSpec> = []
+}
+
+/// One live secret registered with `Settings.env_secrets` (returned by `env.secrets()`).
+@derive(Eq, Show)
+pub struct EnvSecret {
+    pub name: str
+    pub value: Secret
+    pub is_url: bool = false
+}
+
+/// Options for djugular's runtime Secret Guard (`Settings.secret_guard`).
+@derive(Eq, Show)
+pub struct SecretGuard {
+    /// Scan buffered text responses and headers for registered live secret values (`true` by default).
+    pub prevent_leaks: bool = true
+    /// Scrub registered live secret values from 500 `Reports`, debug autopsy pages, and `vitals` traces (`true` by default).
+    pub redact_logs: bool = true
+    /// Minimum character length for a secret to be scanned in responses/logs (prevents false positives and guessing oracles).
+    pub min_secret_len: u64 = 12
+    /// Route paths exempt from response leak scanning (exact path or trailing `*` prefix).
+    pub exempt_paths: Vec<str> = []
+}
+
+/// Options for `djugular.read_env_opts<T>(opts)`.
+@derive(Eq, Show)
+pub struct EnvLoadOptions {
+    /// Enable `exec("...")` resolvers in `.env*` files (`false` by default for safety).
+    pub allow_exec: bool = false
+    /// Directory containing `.env.schema`, `.env`, `.env.<env>`, and `.env.local` (default `"."`).
+    pub dir: str = "."
+}
+
+/// One validation error reported by environment loading or cross-field checks.
+@derive(Eq, Show)
+pub struct EnvProblem {
+    pub var_name: str
+    pub source: str = ""
+    pub reason: str
+}
+
+/// Aggregated validation error collector (never includes sensitive values).
+@derive(Eq, Show)
+pub struct EnvErrors {
+    pub items: Vec<EnvProblem> = []
+}
+
+pub fn EnvErrors.add(mut e: EnvErrors, var_name: str, reason: str) {
+    e.items.push(EnvProblem { var_name: var_name.clone(), source: "", reason: reason.clone() })
+}
+
+pub fn EnvErrors.add_from(mut e: EnvErrors, var_name: str, source: str, reason: str) {
+    e.items.push(EnvProblem { var_name: var_name.clone(), source: source.clone(), reason: reason.clone() })
+}
+
+pub fn EnvErrors.is_empty(e: EnvErrors) -> bool { e.items.is_empty() }
+pub fn EnvErrors.len(e: EnvErrors) -> u64 { e.items.len() }
+
+pub fn EnvErrors.format(e: EnvErrors, active_env: str) -> str {
+    let lines: Vec<str> = ["Environment validation failed (${e.items.len()} error${if e.items.len() == 1 { "" } else { "s" }}, env=$active_env):"]
+    for p in e.items {
+        let src = if p.source.is_empty() { "" } else { " (from ${p.source})" }
+        lines.push("  - ${p.var_name}$src: ${p.reason}")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Where a resolved variable's winning value came from.
+@derive(Copy, Eq, Show)
+pub enum EnvSourceKind {
+    Schema
+    Dotenv
+    DotenvEnv
+    DotenvLocal
+    Os
+    Default
+    DevDefault
+    Missing
+}
+
+/// One resolved variable value plus provenance metadata.
+@derive(Eq, Show)
+pub struct EnvEntry {
+    pub var_name: str
+    pub value: Option<str> = .None
+    pub source: EnvSourceKind = .Missing
+    pub source_label: str = ""
+    pub from_os: bool = false
+    pub taint_secret: bool = false
+}
+
+/// Resolved environment snapshot handed to derived `Env.decode_env`.
+@derive(Eq, Show)
+pub struct EnvResolved {
+    pub active_env: str = "development"
+    pub entries: Vec<EnvEntry> = []
+}
+
+pub fn EnvResolved.find(r: EnvResolved, var_name: str) -> Option<EnvEntry> {
+    for e in r.entries {
+        if e.var_name == var_name { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// In-memory environment fixture builder for tests (`djugular.read_env_from<T>(sources)`).
+@derive(Eq, Show)
+pub struct EnvSources {
+    pub dotenvs: Vec<(str, str)> = []
+    pub files: Vec<(str, str)> = []
+    pub os_vars: Vec<(str, str)> = []
+    pub exec_stubs: Vec<(str, str)> = []
+    pub allow_exec_flag: bool = false
+}
+
+pub fn EnvSources.empty() -> EnvSources { EnvSources {} }
+
+pub fn EnvSources.dotenv(mut s: EnvSources, filename: str, text: str) {
+    for i in 0..s.dotenvs.len() {
+        if s.dotenvs[i].0 == filename {
+            s.dotenvs[i] = (filename.clone(), text.clone())
+            return
+        }
+    }
+    s.dotenvs.push((filename.clone(), text.clone()))
+}
+
+pub fn EnvSources.remove_dotenv(mut s: EnvSources, filename: str) {
+    let next: Vec<(str, str)> = []
+    for d in s.dotenvs {
+        if d.0 != filename { next.push(d.clone()) }
+    }
+    s.dotenvs = next
+}
+
+pub fn EnvSources.file(mut s: EnvSources, path: str, content: str) {
+    for i in 0..s.files.len() {
+        if s.files[i].0 == path {
+            s.files[i] = (path.clone(), content.clone())
+            return
+        }
+    }
+    s.files.push((path.clone(), content.clone()))
+}
+
+pub fn EnvSources.os(mut s: EnvSources, key: str, value: str) {
+    for i in 0..s.os_vars.len() {
+        if s.os_vars[i].0 == key {
+            s.os_vars[i] = (key.clone(), value.clone())
+            return
+        }
+    }
+    s.os_vars.push((key.clone(), value.clone()))
+}
+
+pub fn EnvSources.remove_os(mut s: EnvSources, key: str) {
+    let next: Vec<(str, str)> = []
+    for p in s.os_vars {
+        if p.0 != key { next.push(p.clone()) }
+    }
+    s.os_vars = next
+}
+
+pub fn EnvSources.exec_stub(mut s: EnvSources, cmd: str, output: str) {
+    for i in 0..s.exec_stubs.len() {
+        if s.exec_stubs[i].0 == cmd {
+            s.exec_stubs[i] = (cmd.clone(), output.clone())
+            return
+        }
+    }
+    s.exec_stubs.push((cmd.clone(), output.clone()))
+}
+
+pub fn EnvSources.allow_exec(mut s: EnvSources, yes: bool) {
+    s.allow_exec_flag = yes
+}

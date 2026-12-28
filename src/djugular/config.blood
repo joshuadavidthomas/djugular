@@ -94,6 +94,12 @@ pub service Configuration {
     fn vitals_find(id: u64) -> Option<djugular.vitals.RecordedRequest>
     /// Consumes one per-action rate-limit slot; returns `(allowed, reset_secs)`.
     fn rate_limit_take(key: str, max: u64, window_secs: u64) -> (bool, u64)
+    /// Scrubs any registered live secret values from `text` (`[REDACTED]`).
+    fn scrub_secrets(text: str) -> str
+    /// Scans an outgoing HTTP response for live secrets; returns `(response, Option<leaked_var>)`.
+    fn scan_response(path: str, move res: http.Response) -> (http.Response, Option<str>)
+    /// Names of registered secrets skipped by the guard because they were shorter than `min_secret_len`.
+    fn skipped_short_secrets() -> Vec<str>
 }
 
 pub layer Config(move settings: Settings): Configuration needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
@@ -105,6 +111,8 @@ pub layer Config(move settings: Settings): Configuration needs { std.sys.Random,
     defer drop_limiter(move limiter)
     let vitals_store: djugular.vitals.StoreSlot = djugular.vitals.new_store_slot()
     defer djugular.vitals.drop_store_slot(move vitals_store)
+    let secret_slot: std.sync.Shared<std.sync.Mutex<SecretSlot>> = new_secret_slot()
+    defer drop_secret_slot(move secret_slot)
     fn debug() -> bool { settings.debug }
     fn allows(host: str) -> bool { host_allowed(host, settings.allowed_hosts, settings.debug) }
     fn https() -> bool { settings.https }
@@ -175,6 +183,11 @@ pub layer Config(move settings: Settings): Configuration needs { std.sys.Random,
         let res = take_slot(limiter, key, max, window_secs, std.time.wall_ns() / 1000000000)
         (res.allowed, res.reset_secs)
     }
+    fn scrub_secrets(text: str) -> str { scrub_secret_slot(secret_slot, settings.env_secrets, settings.secret_guard, text) }
+    fn scan_response(path: str, move res: http.Response) -> (http.Response, Option<str>) {
+        guard_http_slot(secret_slot, settings.env_secrets, settings.secret_guard, path, settings.debug, move res)
+    }
+    fn skipped_short_secrets() -> Vec<str> { skipped_short_slot(secret_slot, settings.env_secrets, settings.secret_guard) }
 }
 
 /// A project with no apps and no URLs.
@@ -234,6 +247,9 @@ pub layer Config.Default: Configuration {
     fn vitals_history() -> Vec<djugular.vitals.RecordedRequest> { [] }
     fn vitals_find(_id: u64) -> Option<djugular.vitals.RecordedRequest> { .None }
     fn rate_limit_take(_key: str, _max: u64, _window_secs: u64) -> (bool, u64) { (true, 0) }
+    fn scrub_secrets(text: str) -> str { text.clone() }
+    fn scan_response(_path: str, move res: http.Response) -> (http.Response, Option<str>) { (move res, .None) }
+    fn skipped_short_secrets() -> Vec<str> { [] }
 }
 
 priv fn app_installed(apps: [App], name: str) -> bool {

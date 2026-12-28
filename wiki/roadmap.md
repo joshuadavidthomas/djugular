@@ -55,6 +55,17 @@ Josh picked `vitals` (debug toolbar, request profiler, and test query budgets) n
 - [x] `djugular.vitals.Profiler` bundle + `capture`, `profile`, `assert_queries`, `assert_no_n_plus_one`, `Profile.over_budget`/`assert_budget`, `span`, `note`, `history()`, `find(id)`, and `djugular.testing.Client.from_ip(...)`.
 - [x] Removed `djugular.vitals` stub so [docs/vitals.md](../docs/vitals.md) type-checks against the real package.
 
+## Next: Environment and secrets
+
+Josh picked `.env` / secret management next and asked to explore Varlock and run [a blind 2x2 A/B test](sources/2026-12-27-josh-env.md). Design and notes in [Environment and secrets](parts/env.md) and [docs/env.md](../docs/env.md).
+
+- [x] Blind 2x2 A/B test comparing Proposal A (Blood-struct-first + Varlock `.env.schema`, `djugular.Secret`, always-on Secret Guard) vs Proposal B (`.env.schema`-first codegen, plain `str` + metadata, opt-in `EnvGuard`), synthesizing Proposal A + real upstream Varlock `@env-spec` syntax and all unanimous fixes into [docs/env.md](../docs/env.md) and [docs/project.md](../docs/project.md).
+- [x] `djugular.Secret` opaque wrapper (`Show`, `std.Json`, and `templatelet.Context` always emit `"[REDACTED]"`; constant-time `Eq`; explicit `.expose()`).
+- [x] `@derive(djugular.Env)` with `Secret`, `Option<Secret>`, `str`, `bool`, `i64`, `u64`, `f64`, `Vec<str>`, `Option<T>`, unit enums, `kind: .Url/.Email/.Port/.Host`, `min_length`/`max_length`/`min`/`max`, `public: true`, `dev_default`, `required_in`, and `{T}.schema()` / `{T}.secrets()`.
+- [x] Layered `.env` / Varlock `@env-spec` loader (`read_env`, `read_env_with`, `read_env_opts`, `read_env_from`, `EnvSources`) with strict precedence (`.env.schema` < `.env` < `.env.<env>` < `.env.local` [skipped in `production`/`test`/`CI` or `# @disable=forEnv(...)`] < OS env), lazy winning-layer resolvers (`file(...)`, `if(forEnv(...), ...)`, `${VAR}` with cycle & taint checks, capability-gated `exec(...)`), and seamless upstream `varlock run -- ...` interop.
+- [x] Always-on runtime Secret Guard (`Settings.env_secrets`, `Settings.secret_guard`) scanning buffered text responses and outgoing headers (with embedded URL password extraction, URL/JSON/HTML-escaped variants, `min_secret_len: 12`, binary skip, and `exempt_paths`), plus automatic scrubbing of 500 `Reports`, debug autopsy pages, and `djugular.vitals` traces.
+- [x] Pre-startup `djugular.manage_env<T>()` CLI (`env schema [--check] [--ts <path>]`, `env check`, `env scan`) and removal of the `@derive(djugular.Env)` / `read_env` stub.
+
 ## The docs
 
 Josh wants the API right in the README and docs before any code ([source](sources/2026-12-23-josh-docs-first.md)).

@@ -8,6 +8,7 @@ New here? Start with [the tutorial](tutorial.md), and bring a flashlight. The ex
 **The basics**
 
 - [Project](project.md): settings, apps, commands, static files and deployment
+- [Environment and secrets](env.md): typed `.env`, Varlock `@env-spec`, `Secret`, and runtime leak guard
 - [Models and queries](hemorm.md), with hemorm
 - [Migrations](bloodline.md), with bloodline
 - [SQLite in production](sqlite.md)

@@ -1,0 +1,241 @@
+namespace djugular
+
+// Runtime Secret Guard: compiles registered `EnvSecret` values (plus embedded URL
+// passwords and URL/JSON/HTML-escaped variants), scrubs diagnostics/logs/traces,
+// and blocks buffered text responses or headers that accidentally echo a live secret.
+
+/// One searchable secret pattern and the env var name it came from.
+@derive(Eq, Show)
+pub struct SecretNeedle {
+    pub var_name: str
+    pub needle: str
+}
+
+/// Compiled secret matcher stored on `djugular.Configuration`.
+@derive(Eq, Show)
+pub struct SecretMatcher {
+    pub guard: SecretGuard = SecretGuard {}
+    pub needles: Vec<SecretNeedle> = []
+    pub skipped_short: Vec<str> = []
+}
+
+/// Lazy slot holding a compiled `SecretMatcher` on `djugular.Configuration`.
+pub struct SecretSlot {
+    pub ready: bool = false
+    pub matcher: SecretMatcher = SecretMatcher {}
+}
+
+pub fn new_secret_slot() -> std.sync.Shared<std.sync.Mutex<SecretSlot>> {
+    std.sync.Shared.new_mutex(SecretSlot {})
+}
+
+pub fn drop_secret_slot(move slot: std.sync.Shared<std.sync.Mutex<SecretSlot>>) {
+    std.sync.Shared.release_mutex(move slot)
+}
+
+priv fn ensure_secret_matcher(slot: std.sync.Shared<std.sync.Mutex<SecretSlot>>, secrets: [EnvSecret], guard: SecretGuard) -> SecretMatcher {
+    std.sync.Shared.with_mutex<SecretSlot, SecretMatcher>(slot) { mut s =>
+        if !s.ready {
+            s.matcher = compile_secret_matcher(secrets, guard)
+            s.ready = true
+        }
+        s.matcher.clone()
+    }
+}
+
+pub fn scrub_secret_slot(slot: std.sync.Shared<std.sync.Mutex<SecretSlot>>, secrets: [EnvSecret], guard: SecretGuard, text: str) -> str {
+    let m = ensure_secret_matcher(slot, secrets, guard)
+    scrub_secret_text(m, text)
+}
+
+pub fn guard_http_slot(slot: std.sync.Shared<std.sync.Mutex<SecretSlot>>, secrets: [EnvSecret], guard: SecretGuard, path: str, debug: bool, move res: http.Response) -> (http.Response, Option<str>) {
+    let m = ensure_secret_matcher(slot, secrets, guard)
+    guard_http_response(m, path, debug, move res)
+}
+
+pub fn skipped_short_slot(slot: std.sync.Shared<std.sync.Mutex<SecretSlot>>, secrets: [EnvSecret], guard: SecretGuard) -> Vec<str> {
+    let m = ensure_secret_matcher(slot, secrets, guard)
+    m.skipped_short.clone()
+}
+
+/// Compiles `secrets` and `guard` into a reusable `SecretMatcher`.
+/// Secrets shorter than `guard.min_secret_len` are skipped (recorded in `skipped_short`)
+/// to prevent false-positive 500s and reflected-input guessing oracles.
+pub fn compile_secret_matcher(secrets: [EnvSecret], guard: SecretGuard) -> SecretMatcher {
+    let min_len = if guard.min_secret_len == 0 { 12u64 } else { guard.min_secret_len }
+    let needles: Vec<SecretNeedle> = []
+    let skipped: Vec<str> = []
+    for s in secrets {
+        let raw = s.value.expose()
+        if raw.is_empty() { continue }
+        if raw.len() < min_len {
+            skipped.push(s.name.clone())
+            continue
+        }
+        push_secret_variants(mut needles, s.name, raw, min_len)
+        if s.is_url {
+            if extract_url_password(raw) is .Some(pw) {
+                if pw.len() >= min_len {
+                    push_secret_variants(mut needles, s.name, pw, min_len)
+                }
+            }
+        }
+    }
+    // Sort longest needles first so full URLs/tokens redact cleanly before shorter substrings.
+    needles.sort_by { a, b => b.needle.len().cmp(a.needle.len()) }
+    SecretMatcher { guard: guard.clone(), needles, skipped_short: skipped }
+}
+
+priv fn push_unique_needle(mut needles: Vec<SecretNeedle>, var_name: str, needle: str, min_len: u64) {
+    if needle.len() < min_len { return }
+    for existing in needles {
+        if existing.needle == needle { return }
+    }
+    needles.push(SecretNeedle { var_name: var_name.clone(), needle: needle.clone() })
+}
+
+priv fn push_secret_variants(mut needles: Vec<SecretNeedle>, var_name: str, raw: str, min_len: u64) {
+    push_unique_needle(mut needles, var_name, raw, min_len)
+    let url_enc = url_encode_secret(raw)
+    if url_enc != raw { push_unique_needle(mut needles, var_name, url_enc, min_len) }
+    let html_enc = html_escape_secret(raw)
+    if html_enc != raw { push_unique_needle(mut needles, var_name, html_enc, min_len) }
+    let json_enc = json_escape_secret(raw)
+    if json_enc != raw { push_unique_needle(mut needles, var_name, json_enc, min_len) }
+}
+
+/// Extracts `PASS` from `scheme://user:PASS@host...` when present.
+pub fn extract_url_password(url: str) -> Option<str> {
+    let sep: Option<u64> = try url.find("://")
+    let .Some(s_idx) = sep else { return .None }
+    let after = url[s_idx + 3..url.len()]
+    let slash: Option<u64> = try after.find("/")
+    let authority = match slash { .Some(k) => after[0..k].clone(), .None => after.clone() }
+    let at: Option<u64> = try authority.find("@")
+    let .Some(a_idx) = at else { return .None }
+    let userinfo = authority[0..a_idx]
+    let colon: Option<u64> = try userinfo.find(":")
+    let .Some(c_idx) = colon else { return .None }
+    let pw = userinfo[c_idx + 1..userinfo.len()].clone()
+    if pw.is_empty() { .None } else { .Some(pw) }
+}
+
+priv fn hex_upper_nibble(n: u8) -> str {
+    match n {
+        0u8 => "0", 1u8 => "1", 2u8 => "2", 3u8 => "3", 4u8 => "4", 5u8 => "5", 6u8 => "6", 7u8 => "7",
+        8u8 => "8", 9u8 => "9", 10u8 => "A", 11u8 => "B", 12u8 => "C", 13u8 => "D", 14u8 => "E", _ => "F",
+    }
+}
+
+priv fn url_encode_secret(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push(s[i..i + 1].clone())
+        } else {
+            out.push("%${hex_upper_nibble((b >> 4) & 0x0Fu8)}${hex_upper_nibble(b & 0x0Fu8)}")
+        }
+    }
+    out
+}
+
+priv fn html_escape_secret(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+priv fn json_escape_secret(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+}
+
+/// Replaces every matched live secret value in `text` with `"[REDACTED]"`.
+pub fn scrub_secret_text(matcher: SecretMatcher, text: str) -> str {
+    if !matcher.guard.redact_logs || matcher.needles.is_empty() || text.is_empty() {
+        return text.clone()
+    }
+    let out = text.clone()
+    for n in matcher.needles {
+        if out.contains(n.needle) {
+            out = out.replace(n.needle, "[REDACTED]")
+        }
+    }
+    out
+}
+
+/// Returns the first leaked env var name found in `text`, if any.
+pub fn detect_secret_leak(matcher: SecretMatcher, text: str) -> Option<str> {
+    if matcher.needles.is_empty() || text.is_empty() { return .None }
+    for n in matcher.needles {
+        if text.contains(n.needle) { return .Some(n.var_name.clone()) }
+    }
+    .None
+}
+
+priv fn is_scannable_content_type(ct: str) -> bool {
+    let low = std.text.lower(ct.trim())
+    if low.is_empty() { return true }
+    if low.starts_with("text/") { return true }
+    if low.contains("json") || low.contains("xml") || low.contains("javascript") || low.contains("x-www-form-urlencoded") {
+        return true
+    }
+    // Binary/media/archives/fonts are skipped.
+    false
+}
+
+priv fn is_exempt_path(path: str, exempt: [str]) -> bool {
+    for one in exempt {
+        if one == path || (one.ends_with("*") && path.starts_with(one[0..one.len() - 1])) { return true }
+    }
+    false
+}
+
+/// Scans response headers and buffered textual response bodies for live secrets.
+/// Returns `(response, Option<leaked_var_name>)`. Never re-scans the replacement 500 response.
+pub fn guard_http_response(matcher: SecretMatcher, path: str, debug: bool, move res: http.Response) -> (http.Response, Option<str>) {
+    if !matcher.guard.prevent_leaks || matcher.needles.is_empty() {
+        return (move res, .None)
+    }
+    if is_exempt_path(path, matcher.guard.exempt_paths) {
+        return (move res, .None)
+    }
+
+    // 1. Scan outgoing headers (`res.headers` is the raw header block: Location, Set-Cookie, custom headers, etc.).
+    let leaked: Option<str> = detect_secret_leak(matcher, res.headers)
+
+    // 2. Scan buffered textual body (skip binary/static/compressed responses).
+    if leaked is .None && is_scannable_content_type(res.content_type) {
+        let encoded = match res.header("Content-Encoding") {
+            .Some(v) => !v.trim().is_empty() && std.text.lower(v.trim()) != "identity"
+            .None => false
+        }
+        if !encoded {
+            let body_text = std.text.from_utf8_lossy(res.body.as_bytes().to_vec())
+            if detect_secret_leak(matcher, body_text) is .Some(name) {
+                leaked = .Some(name)
+            }
+        }
+    }
+
+    match leaked {
+        .None => (move res, .None)
+        .Some(var_name) => {
+            let blocked = if debug {
+                let html = leak_blocked_debug_page(var_name, path)
+                http.Response.text(500, html).with_content_type("text/html; charset=utf-8")
+            } else {
+                http.Response.text(500, "<!doctype html>\n<html lang=\"en\">\n<title>Server Error</title>\n<h1>Server Error</h1>\n</html>\n").with_content_type("text/html; charset=utf-8")
+            }
+            (move blocked, .Some(var_name))
+        }
+    }
+}
+
+priv fn leak_blocked_debug_page(var_name: str, path: str) -> str {
+    let b = http.HtmlBuf.new()
+    b.raw("<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<title>Secret leak blocked</title>\n<style>body{margin:0;font:16px/1.5 system-ui,sans-serif;color:#1c1917;background:#faf7f2}header{padding:2rem;color:#fff;background:#991b1b}h1{margin:0}header p{margin:.25rem 0 0;font-family:ui-monospace,monospace}main{padding:1.5rem 2rem;max-width:54rem}code{background:#fee2e2;padding:.1rem .35rem;border-radius:4px;font-family:ui-monospace,monospace}.note{color:#57534e;margin-top:1.5rem}</style>\n<header><h1>Secret leak blocked</h1><p>")
+    b.text(path)
+    b.raw("</p></header>\n<main>\n<p>djugular's Secret Guard blocked this response because it contained the live value of <code>")
+    b.text(var_name)
+    b.raw("</code>.</p>\n<p>Check where <code>.expose()</code> was called on this secret, and remove it from templates, JSON responses, or outgoing headers.</p>\n<p class=\"note\">In production (<code>debug: false</code>), visitors receive a generic 500 response and only the incident report names the variable.</p>\n</main>\n</html>\n")
+    http.SafeHtml.into_str(b.finish())
+}

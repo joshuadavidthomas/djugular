@@ -1,0 +1,569 @@
+namespace djugular
+
+// `@derive(djugular.Env)` — generates:
+//   - `impl djugular.Env for {T}` (`schema`, `decode_env`, `collect_secrets`)
+//   - inherent `{T}.schema() -> EnvSchemaSpec`
+//   - inherent `{T}.secrets(v: {T}) -> Vec<EnvSecret>`
+
+@deriver(
+    derive_env,
+    attrs: EnvAttrs,
+    outputs: ["default", "fn {T}.schema", "fn {T}.secrets"],
+    uses: [
+        Secret,
+        EnvKind,
+        EnvFieldSpec,
+        EnvSchemaSpec,
+        EnvSecret,
+        EnvErrors,
+        EnvResolved,
+        env_split_csv,
+        env_parse_str,
+        env_parse_secret,
+        env_parse_bool,
+        env_parse_i64,
+        env_parse_u64,
+        env_parse_f64,
+        env_parse_vec_str,
+        env_raw_enum,
+        env_bad_enum,
+        env_err_count,
+        env_push_secret,
+        env_push_opt_secret,
+        env_empty_secret,
+        env_format_str_vec,
+        env_format_i64,
+        env_format_u64,
+        env_format_f64,
+        env_format_bool,
+        env_format_str,
+        env_format_enum_lower,
+        std.Option,
+        std.Vec,
+    ],
+)
+pub trait Env {
+    fn schema() -> EnvSchemaSpec
+    fn decode_env(resolved: EnvResolved, mut errors: EnvErrors) -> Option<Self>
+    fn collect_secrets(value: Self) -> Vec<EnvSecret>
+}
+
+@budget(max_steps: 12000000)
+pub fn derive_env(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { env_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn env_refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv enum EnvStep {
+    Stmt { expr: std.meta.Expr }
+    Bind { name: str, ty: std.meta.Ty, value: std.meta.Expr }
+}
+
+priv fn build_env_steps(mut b: std.meta.Builder, steps: Vec<EnvStep>, tail: std.meta.Expr) -> std.meta.Expr {
+    let cur = tail
+    let i = steps.len()
+    while i > 0 {
+        i -= 1
+        match steps[i] {
+            .Bind { name, ty, value } => {
+                cur = std.meta.push_expr(mut b, .Let { ty, value, name: name.clone(), body: cur })
+            }
+            .Stmt { expr } => {
+                cur = std.meta.push_expr(mut b, .Block { stmts: [expr], has_tail: true, tail: cur })
+            }
+        }
+    }
+    cur
+}
+
+priv fn env_ty_path(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    if s.types[ty.id] is .Named { def, .. } {
+        let info = std.meta.def_info(s, def)
+        return if info.generic_path != "" { info.generic_path.clone() } else { info.path.clone() }
+    }
+    ""
+}
+
+priv enum FieldShape {
+    Str
+    Secret
+    Bool
+    I64
+    U64
+    F64
+    VecStr
+    UnitEnum { def: std.meta.Def, variants: Vec<str> }
+    OptStr
+    OptSecret
+    OptBool
+    OptI64
+    OptU64
+    OptF64
+}
+
+priv fn classify_field(s: std.meta.Schema, field_name: str, ty: std.meta.Ty) -> FieldShape fails { std.meta.Refused } {
+    match s.types[ty.id] {
+        .Str => .Str
+        .Bool => .Bool
+        .Scalar { kind: .Bool } => .Bool
+        .Scalar { kind: .I64 } => .I64
+        .Scalar { kind: .U64 } => .U64
+        .Scalar { kind: .F64 } => .F64
+        .Named { def, args } => {
+            let p = env_ty_path(s, ty)
+            if p == "djugular.Secret" { return .Secret }
+            if p == "std.Vec" && args.len() == 1 {
+                if s.types[args[0].id] is .Str { return .VecStr }
+                fail env_refuse(field_name, "`djugular.Env` supports `Vec<str>` for list fields")
+            }
+            if p == "std.Option" && args.len() == 1 {
+                let inner = args[0]
+                match s.types[inner.id] {
+                    .Str => return .OptStr
+                    .Bool | .Scalar { kind: .Bool } => return .OptBool
+                    .Scalar { kind: .I64 } => return .OptI64
+                    .Scalar { kind: .U64 } => return .OptU64
+                    .Scalar { kind: .F64 } => return .OptF64
+                    .Named { .. } => {
+                        if env_ty_path(s, inner) == "djugular.Secret" { return .OptSecret }
+                        fail env_refuse(field_name, "unsupported `Option<...>` field type in `djugular.Env`")
+                    }
+                    _ => fail env_refuse(field_name, "unsupported `Option<...>` field type in `djugular.Env`")
+                }
+            }
+            let info = std.meta.def_info(s, def)
+            match info.shape {
+                .Enum { variants, .. } => {
+                    let names: Vec<str> = []
+                    for v in variants {
+                        if !v.fields.is_empty() {
+                            fail env_refuse(field_name, "enum fields in `djugular.Env` must be unit enums (no variant payloads)")
+                        }
+                        names.push(v.name.clone())
+                    }
+                    if names.is_empty() {
+                        fail env_refuse(field_name, "enum field in `djugular.Env` must have at least one variant")
+                    }
+                    .UnitEnum { def, variants: names }
+                }
+                _ => fail env_refuse(field_name, "unsupported field type `$p` in `djugular.Env`")
+            }
+        }
+        _ => fail env_refuse(field_name, "unsupported field type in `djugular.Env`")
+    }
+}
+
+priv fn shape_is_secret(sh: FieldShape) -> bool {
+    match sh { .Secret | .OptSecret => true, _ => false }
+}
+
+priv fn shape_is_option(sh: FieldShape) -> bool {
+    match sh { .OptStr | .OptSecret | .OptBool | .OptI64 | .OptU64 | .OptF64 => true, _ => false }
+}
+
+priv fn shape_ty_name(sh: FieldShape) -> str {
+    match sh {
+        .Str | .OptStr => "string"
+        .Secret | .OptSecret => "secret"
+        .Bool | .OptBool => "boolean"
+        .I64 | .OptI64 => "i64"
+        .U64 | .OptU64 => "u64"
+        .F64 | .OptF64 => "f64"
+        .VecStr => "list"
+        .UnitEnum { .. } => "enum"
+    }
+}
+
+priv fn upper_snake(name: str) -> str {
+    std.text.upper(name)
+}
+
+priv fn env_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields: Vec<std.meta.Field> = match info.shape {
+        .Struct { fields, .. } => fields
+        _ => fail env_refuse("", "derive `djugular.Env` on a struct")
+    }
+    let struct_attrs = std.meta.def_attrs(s, s.target)
+    let env_flag_raw = std.meta.attr_str(struct_attrs, "env_flag", "APP_ENV")?
+    let env_flag = if env_flag_raw.trim().is_empty() { "APP_ENV" } else { env_flag_raw.trim() }
+
+    let secret_def = std.meta.declared_use(s, "djugular.Secret")?
+    let kind_def = std.meta.declared_use(s, "djugular.EnvKind")?
+    let field_spec_def = std.meta.declared_use(s, "djugular.EnvFieldSpec")?
+    let schema_spec_def = std.meta.declared_use(s, "djugular.EnvSchemaSpec")?
+    let env_secret_def = std.meta.declared_use(s, "djugular.EnvSecret")?
+    let opt_def = std.meta.declared_use(s, "std.Option")?
+    let vec_def = std.meta.declared_use(s, "std.Vec")?
+
+    let split_csv_fn = std.meta.declared_use(s, "djugular.env_split_csv")?
+    let p_str_fn = std.meta.declared_use(s, "djugular.env_parse_str")?
+    let p_sec_fn = std.meta.declared_use(s, "djugular.env_parse_secret")?
+    let p_bool_fn = std.meta.declared_use(s, "djugular.env_parse_bool")?
+    let p_i64_fn = std.meta.declared_use(s, "djugular.env_parse_i64")?
+    let p_u64_fn = std.meta.declared_use(s, "djugular.env_parse_u64")?
+    let p_f64_fn = std.meta.declared_use(s, "djugular.env_parse_f64")?
+    let p_vec_fn = std.meta.declared_use(s, "djugular.env_parse_vec_str")?
+    let p_enum_fn = std.meta.declared_use(s, "djugular.env_raw_enum")?
+    let bad_enum_fn = std.meta.declared_use(s, "djugular.env_bad_enum")?
+    let err_cnt_fn = std.meta.declared_use(s, "djugular.env_err_count")?
+    let push_sec_fn = std.meta.declared_use(s, "djugular.env_push_secret")?
+    let push_opt_sec_fn = std.meta.declared_use(s, "djugular.env_push_opt_secret")?
+    let empty_sec_fn = std.meta.declared_use(s, "djugular.env_empty_secret")?
+    let fmt_vec_fn = std.meta.declared_use(s, "djugular.env_format_str_vec")?
+    let fmt_i64_fn = std.meta.declared_use(s, "djugular.env_format_i64")?
+    let fmt_u64_fn = std.meta.declared_use(s, "djugular.env_format_u64")?
+    let fmt_f64_fn = std.meta.declared_use(s, "djugular.env_format_f64")?
+    let fmt_bool_fn = std.meta.declared_use(s, "djugular.env_format_bool")?
+    let fmt_str_fn = std.meta.declared_use(s, "djugular.env_format_str")?
+
+    let b = std.meta.builder(s)
+    let me = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let opt_none = std.meta.enum_unit(mut b, opt_def, "None")
+    let unit_expr: std.meta.Expr = quote { () }
+
+    // Classify every field and validate attributes up front.
+    let shapes: Vec<FieldShape> = []
+    let var_names: Vec<str> = []
+    let kind_names: Vec<str> = []
+    let is_publics: Vec<bool> = []
+    let dev_defaults: Vec<str> = []
+    let req_ins: Vec<str> = []
+    let docs: Vec<str> = []
+    let min_lens: Vec<u64> = []
+    let max_lens: Vec<u64> = []
+    let has_mins: Vec<bool> = []
+    let min_vals: Vec<i64> = []
+    let has_maxs: Vec<bool> = []
+    let max_vals: Vec<i64> = []
+
+    for f in fields {
+        let sh = classify_field(s, f.name, f.ty)?
+        let is_sec = shape_is_secret(sh)
+        let is_pub = std.meta.attr_bool(f.attrs, "public")?
+        if is_pub && is_sec {
+            fail env_refuse(f.name, "a `djugular.Secret` field cannot be marked `public: true`")
+        }
+        let custom_env = std.meta.attr_str(f.attrs, "env", "")?
+        let vn = if !custom_env.trim().is_empty() { custom_env.trim() } else { upper_snake(f.name) }
+        let kind_name = std.meta.attr_variant(f.attrs, "kind")? ?? "Any"
+        let min_l_raw = std.meta.attr_int(f.attrs, "min_length", 0)?
+        if min_l_raw < 0 { fail env_refuse(f.name, "`min_length` cannot be negative") }
+        let max_l_raw = std.meta.attr_int(f.attrs, "max_length", 0)?
+        if max_l_raw < 0 { fail env_refuse(f.name, "`max_length` cannot be negative") }
+        if max_l_raw > 0 && min_l_raw > max_l_raw { fail env_refuse(f.name, "`min_length` cannot exceed `max_length`") }
+        let h_min = std.meta.has_attr(f.attrs, "min")?
+        let v_min = std.meta.attr_int(f.attrs, "min", 0)?
+        let h_max = std.meta.has_attr(f.attrs, "max")?
+        let v_max = std.meta.attr_int(f.attrs, "max", 0)?
+        if h_min && h_max && v_min > v_max { fail env_refuse(f.name, "`min` cannot exceed `max`") }
+        let dev_def = std.meta.attr_str(f.attrs, "dev_default", "")?
+        let req_in = std.meta.attr_str(f.attrs, "required_in", "")?
+        let doc = std.meta.attr_str(f.attrs, "doc", f.doc)?
+
+        shapes.push(sh)
+        var_names.push(vn)
+        kind_names.push(kind_name)
+        is_publics.push(is_pub)
+        dev_defaults.push(dev_def)
+        req_ins.push(req_in)
+        docs.push(doc)
+        min_lens.push(min_l_raw.to_u64())
+        max_lens.push(max_l_raw.to_u64())
+        has_mins.push(h_min)
+        min_vals.push(v_min)
+        has_maxs.push(h_max)
+        max_vals.push(v_max)
+    }
+
+    // ── 1. Build `schema()` body (with real Blood defaults for non-secret fields) ──
+    let proto_inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if f.default is .Required {
+            let dummy: std.meta.Expr = match shapes[i] {
+                .Str => quote { "" }
+                .Secret => quote { $(empty_sec_fn)() }
+                .Bool => quote { false }
+                .I64 => quote { 0i64 }
+                .U64 => quote { 0u64 }
+                .F64 => quote { 0.0 }
+                .VecStr => quote { [] }
+                .UnitEnum { def, variants } => std.meta.enum_unit(mut b, def, variants[0])
+                .OptStr | .OptSecret | .OptBool | .OptI64 | .OptU64 | .OptF64 => opt_none
+            }
+            proto_inits.push(std.meta.FieldInit { name: f.name.clone(), value: dummy })
+        }
+    }
+    let proto_var = std.meta.local(mut b, "__proto")
+    let proto_make: std.meta.Expr = quote { $(s.target) { ..$proto_inits } }
+
+    let fspec_exprs: Vec<std.meta.Expr> = []
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let sh = shapes[i]
+        let fname = f.name
+        let vn = var_names[i]
+        let tname = shape_ty_name(sh)
+        let is_sec = shape_is_secret(sh)
+        let is_pub = is_publics[i]
+        let is_opt = shape_is_option(sh)
+        let has_def = !(f.default is .Required)
+        let dev_def = dev_defaults[i]
+        let req_in = req_ins[i]
+        let doc = docs[i]
+        let min_l = min_lens[i]
+        let max_l = max_lens[i]
+        let h_min = has_mins[i]
+        let v_min_e = std.meta.push_expr(mut b, .Int { value: min_vals[i] })
+        let h_max = has_maxs[i]
+        let v_max_e = std.meta.push_expr(mut b, .Int { value: max_vals[i] })
+        let kind_e = std.meta.enum_unit(mut b, kind_def, kind_names[i])
+
+        // Never leak a Secret's default into `.env.schema`.
+        let def_disp: std.meta.Expr = if has_def && !is_sec {
+            match sh {
+                .Str => quote { $(fmt_str_fn)($proto_var.$(fname)) }
+                .Bool => quote { $(fmt_bool_fn)($proto_var.$(fname)) }
+                .I64 => quote { $(fmt_i64_fn)($proto_var.$(fname)) }
+                .U64 => quote { $(fmt_u64_fn)($proto_var.$(fname)) }
+                .F64 => quote { $(fmt_f64_fn)($proto_var.$(fname)) }
+                .VecStr => quote { $(fmt_vec_fn)($proto_var.$(fname)) }
+                .UnitEnum { def, variants } => {
+                    // Build match over enum variants -> lowercase name (no Show requirement on user enum!)
+                    let arms: Vec<std.meta.MatchArm> = []
+                    for vname in variants {
+                        let pat = std.meta.push_pat(mut b, .Variant { ty: def, variant: vname.clone(), fields: [] })
+                        let low = std.text.lower(vname)
+                        arms.push(std.meta.MatchArm { pat, has_guard: false, guard: unit_expr, body: quote { $low } })
+                    }
+                    std.meta.push_expr(mut b, .Match { scrutinee: quote { $proto_var.$(fname) }, arms })
+                }
+                _ => quote { "" }
+            }
+        } else {
+            quote { "" }
+        }
+
+        let enum_vals_exprs: Vec<std.meta.Expr> = []
+        if sh is .UnitEnum { variants, .. } {
+            for vname in variants {
+                let low = std.text.lower(vname)
+                enum_vals_exprs.push(quote { $low })
+            }
+        }
+
+        fspec_exprs.push(quote {
+            $(field_spec_def) {
+                field_name: $fname
+                var_name: $vn
+                ty_name: $tname
+                is_secret: $is_sec
+                is_public: $is_pub
+                is_optional: $is_opt
+                has_default: $has_def
+                default_display: $def_disp
+                dev_default: $dev_def
+                required_in: $(split_csv_fn)($req_in)
+                kind: $kind_e
+                min_length: $min_l
+                max_length: $max_l
+                has_min: $h_min
+                min: $v_min_e
+                has_max: $h_max
+                max: $v_max_e
+                enum_values: [..$enum_vals_exprs]
+                doc: $doc
+            }
+        })
+    }
+
+    let struct_name = info.name
+    let schema_tail: std.meta.Expr = quote {
+        $(schema_spec_def) {
+            struct_name: $struct_name
+            env_flag: $env_flag
+            fields: [..$fspec_exprs]
+        }
+    }
+    let schema_body = std.meta.push_expr(mut b, .Let { ty: me, value: proto_make, name: "__proto", body: schema_tail })
+
+    // ── 2. Build `decode_env(resolved, mut errors)` body ──
+    let p_res = std.meta.param(mut b, 0)
+    let p_err = std.meta.param(mut b, 1)
+    let u64_ty = std.meta.push_ty(mut b, .Scalar { kind: .U64 })
+    let before_var = std.meta.local(mut b, "__before")
+    let out_var = std.meta.local(mut b, "__out")
+
+    let steps: Vec<EnvStep> = [
+        .Bind { name: "__before", ty: u64_ty, value: quote { $(err_cnt_fn)($p_err) } }
+    ]
+    let slot_names: Vec<str> = []
+    let req_inits: Vec<std.meta.FieldInit> = []
+    let assigns: Vec<std.meta.Expr> = []
+
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let sh = shapes[i]
+        let vn = var_names[i]
+        let req_in = req_ins[i]
+        let kind_e = std.meta.enum_unit(mut b, kind_def, kind_names[i])
+        let min_l = min_lens[i]
+        let max_l = max_lens[i]
+        let h_min = has_mins[i]
+        let v_min_e = std.meta.push_expr(mut b, .Int { value: min_vals[i] })
+        let h_max = has_maxs[i]
+        let v_max_e = std.meta.push_expr(mut b, .Int { value: max_vals[i] })
+
+        let is_opt = shape_is_option(sh)
+        let is_req = f.default is .Required && !is_opt
+        let slot = "__ef_$i"
+        slot_names.push(slot.clone())
+        let slot_local = std.meta.local(mut b, slot)
+
+        let slot_ty: std.meta.Ty = if is_opt {
+            f.ty
+        } else {
+            std.meta.push_ty(mut b, .Named { def: opt_def, args: [f.ty] })
+        }
+
+        let parse_expr: std.meta.Expr = match sh {
+            .Str | .OptStr => quote { $(p_str_fn)($p_res, $vn, $is_req, $req_in, $kind_e, $min_l, $max_l, mut $p_err) }
+            .Secret | .OptSecret => quote { $(p_sec_fn)($p_res, $vn, $is_req, $req_in, $kind_e, $min_l, $max_l, mut $p_err) }
+            .Bool | .OptBool => quote { $(p_bool_fn)($p_res, $vn, $is_req, $req_in, mut $p_err) }
+            .I64 | .OptI64 => quote { $(p_i64_fn)($p_res, $vn, $is_req, $req_in, $kind_e, $h_min, $v_min_e, $h_max, $v_max_e, mut $p_err) }
+            .U64 | .OptU64 => quote { $(p_u64_fn)($p_res, $vn, $is_req, $req_in, $kind_e, $h_min, $v_min_e, $h_max, $v_max_e, mut $p_err) }
+            .F64 | .OptF64 => quote { $(p_f64_fn)($p_res, $vn, $is_req, $req_in, $h_min, $v_min_e, $h_max, $v_max_e, mut $p_err) }
+            .VecStr => quote { $(p_vec_fn)($p_res, $vn, $is_req, $req_in, $kind_e, mut $p_err) }
+            .UnitEnum { def, variants } => {
+                let allowed_list: Vec<str> = [std.text.lower(v) for v in variants]
+                let allowed_str = std.text.join(allowed_list, ", ")
+                let val_var = std.meta.local(mut b, "__ev_$i")
+                let chain: std.meta.Expr = quote {
+                    $(bad_enum_fn)(mut $p_err, $vn, $val_var.1, $allowed_str)
+                    $opt_none
+                }
+                let vi: i64 = variants.len().to_i64() - 1
+                while vi >= 0 {
+                    let vname = variants[vi.to_u64()]
+                    let low = std.text.lower(vname)
+                    let ev = std.meta.enum_unit(mut b, def, vname)
+                    let cond = quote { $val_var.0 == $low }
+                    chain = std.meta.push_expr(mut b, .If { cond, then_branch: quote { $(opt_def).Some { value: $ev } }, else_branch: chain })
+                    vi -= 1
+                }
+                let val_pat = std.meta.push_pat(mut b, .Bind { name: "__ev_$i" })
+                let some_pat = std.meta.push_pat(mut b, .Variant { ty: opt_def, variant: "Some", fields: [std.meta.PatField { name: "value", pat: val_pat }] })
+                let none_pat = std.meta.push_pat(mut b, .Variant { ty: opt_def, variant: "None", fields: [] })
+                let raw_call = quote { $(p_enum_fn)($p_res, $vn, $is_req, $req_in, mut $p_err) }
+                std.meta.push_expr(mut b, .Match {
+                    scrutinee: raw_call
+                    arms: [
+                        std.meta.MatchArm { pat: some_pat, has_guard: false, guard: unit_expr, body: chain }
+                        std.meta.MatchArm { pat: none_pat, has_guard: false, guard: unit_expr, body: opt_none }
+                    ]
+                })
+            }
+        }
+
+        steps.push(.Bind { name: slot, ty: slot_ty, value: parse_expr })
+
+        if is_req {
+            let unwrap_local = std.meta.local(mut b, "__er_$i")
+            req_inits.push(std.meta.FieldInit { name: f.name.clone(), value: unwrap_local })
+        } else if is_opt {
+            if f.default is .Required {
+                req_inits.push(std.meta.FieldInit { name: f.name.clone(), value: slot_local })
+            } else {
+                let fname = f.name
+                assigns.push(quote { match $slot_local { $(opt_def).Some { value } => { $out_var.$(fname) = $(opt_def).Some { value } }, $(opt_def).None => () } })
+            }
+        } else {
+            let fname = f.name
+            assigns.push(quote { match $slot_local { $(opt_def).Some { value } => { $out_var.$(fname) = value }, $(opt_def).None => () } })
+        }
+    }
+
+    steps.push(.Stmt { expr: quote { if $(err_cnt_fn)($p_err) > $before_var { return $opt_none } } })
+
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let is_req = f.default is .Required && !shape_is_option(shapes[i])
+        if is_req {
+            let slot_local = std.meta.local(mut b, slot_names[i])
+            let unwrap_expr: std.meta.Expr = quote {
+                match $slot_local {
+                    $(opt_def).Some { value } => value
+                    $(opt_def).None => return $opt_none
+                }
+            }
+            steps.push(.Bind { name: "__er_$i", ty: f.ty, value: unwrap_expr })
+        }
+    }
+
+    let make_out: std.meta.Expr = quote { $(s.target) { ..$req_inits } }
+    steps.push(.Bind { name: "__out", ty: me, value: make_out })
+    for a in assigns { steps.push(.Stmt { expr: a }) }
+    let decode_body = build_env_steps(mut b, steps, quote { $(opt_def).Some { value: $out_var } })
+
+    // ── 3. Build `collect_secrets(value)` body ──
+    let p_val = std.meta.param(mut b, 0)
+    let sec_vec_ty = std.meta.push_ty(mut b, .Named { def: vec_def, args: [std.meta.push_ty(mut b, .Named { def: env_secret_def, args: [] })] })
+    let acc_var = std.meta.local(mut b, "__secs")
+    let sec_steps: Vec<EnvStep> = [
+        .Bind { name: "__secs", ty: sec_vec_ty, value: quote { [] } }
+    ]
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let vn = var_names[i]
+        let is_url = kind_names[i] == "Url"
+        let fname = f.name
+        match shapes[i] {
+            .Secret => {
+                sec_steps.push(.Stmt { expr: quote { $(push_sec_fn)(mut $acc_var, $vn, $p_val.$(fname), $is_url) } })
+            }
+            .OptSecret => {
+                sec_steps.push(.Stmt { expr: quote { $(push_opt_sec_fn)(mut $acc_var, $vn, $p_val.$(fname), $is_url) } })
+            }
+            _ => ()
+        }
+    }
+    let secrets_body = build_env_steps(mut b, sec_steps, acc_var)
+
+    // Inherent helper methods: `{T}.schema()` and `{T}.secrets(v: {T})`.
+    let schema_ret_ty = std.meta.push_ty(mut b, .Named { def: schema_spec_def, args: [] })
+    let schema_call = std.meta.trait_call_typed(mut b, s.trait_def, "schema", [me], [])
+    let secrets_call = std.meta.trait_call_typed(mut b, s.trait_def, "collect_secrets", [me], [std.meta.read_arg(p_val)])
+
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Impl {
+            trait_def: s.trait_def
+            self_type: me
+            fns: [
+                std.meta.ImplFn { name: "schema", overflow: .Default, body: schema_body }
+                std.meta.ImplFn { name: "decode_env", overflow: .Default, body: decode_body }
+                std.meta.ImplFn { name: "collect_secrets", overflow: .Default, body: secrets_body }
+            ]
+        }
+        std.meta.Item.Fn {
+            name: "${info.name}.schema"
+            params: []
+            return_type: schema_ret_ty
+            needs: []
+            overflow: .Default
+            body: schema_call
+        }
+        std.meta.Item.Fn {
+            name: "${info.name}.secrets"
+            params: [std.meta.ParamSig { name: "v", ty: me, convention: .Read, attrs: [], refined: .None }]
+            return_type: sec_vec_ty
+            needs: []
+            overflow: .Default
+            body: secrets_call
+        }
+    ]
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}

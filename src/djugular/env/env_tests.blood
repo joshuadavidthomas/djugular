@@ -1,0 +1,554 @@
+namespace djugular
+
+// Comprehensive unit & integration tests for `@derive(djugular.Env)`, `djugular.Secret`,
+// layered `.env` / Varlock `@env-spec` loading, resolvers, taint checks, CLI rendering/scanning,
+// and runtime Secret Guard response/header blocking + report/vitals scrubbing.
+
+@derive(Copy, Eq, Show)
+enum SampleAppEnv {
+    Development
+    Staging
+    Production
+    Test
+}
+
+@derive(djugular.Env)
+@djugular.Env(env_flag: "APP_ENV")
+struct SampleCampEnv {
+    @djugular.Env(doc: "Active deployment environment")
+    app_env: SampleAppEnv = .Development
+
+    @djugular.Env(min_length: 32, doc: "Signs sessions and cookies")
+    secret_key: Secret
+
+    @djugular.Env(kind: .Url, dev_default: "sqlite://src/camp/camp.db", required_in: "production,staging", doc: "Database URL")
+    database_url: Secret
+
+    @djugular.Env(doc: "Stripe API key")
+    stripe_api_key: Secret
+
+    debug: bool = false
+    allowed_hosts: Vec<str> = ["localhost"]
+
+    @djugular.Env(kind: .Port)
+    port: i64 = 8000
+
+    @djugular.Env(public: true, doc: "Shown in templates and frontend")
+    public_site_name: str = "Camp Redwater"
+
+    @djugular.Env(kind: .Url, doc: "Optional Sentry DSN")
+    sentry_dsn: Option<Secret> = .None
+}
+
+@derive(djugular.Env)
+struct TaintEnv {
+    api_secret: Secret
+    @djugular.Env(public: true)
+    public_banner: str = ""
+}
+
+@derive(djugular.Env)
+struct BoundsEnv {
+    @djugular.Env(kind: .Email)
+    admin_email: str
+    @djugular.Env(kind: .Host)
+    host: str = "localhost"
+    @djugular.Env(min: 1, max: 64)
+    workers: u64 = 4
+    @djugular.Env(min: 0, max: 100)
+    sample_rate: f64 = 1.0
+    @djugular.Env(env: "CUSTOM_TAG", min_length: 2, max_length: 8)
+    tag: str = "ok"
+}
+
+const GOOD_SECRET: str = "0123456789abcdef0123456789abcdef"
+const STRIPE_CANARY: str = "sk_live_camp_redwater_9876543210"
+const DB_PASS_CANARY: str = "SuperSecretDbPass2026!"
+const PROD_DB_URL: str = "postgres://camp:SuperSecretDbPass2026!@db.internal:5432/camp"
+
+fn base_prod_sources() -> EnvSources {
+    let s = EnvSources.empty()
+    s.os("APP_ENV", "production")
+    s.os("SECRET_KEY", GOOD_SECRET)
+    s.os("STRIPE_API_KEY", STRIPE_CANARY)
+    s.os("DATABASE_URL", PROD_DB_URL)
+    s.os("ALLOWED_HOSTS", "camp.example.com")
+    s
+}
+
+// ── 1. Backwards compatibility for `in_env_file` ─────────────────────────────
+
+test "values in .env" {
+    let text = "# keys\nS3_KEY=abc\r\nexport B = \"two words # here\"\nC='x=y'\nD=p#ss # why\nE=\nF=#nothing\n#G=no\nS3_KEY=last\nBROKEN\nH=\"open"
+    for (name, want) in [("S3_KEY", "last"), ("B", "two words # here"), ("C", "x=y"), ("D", "p#ss"), ("E", ""), ("F", ""), ("H", "\"open")] {
+        assert in_env_file(text, name) == .Some(want.clone())
+    }
+    for name in ["G", "BROKEN", "", "3_KEY"] {
+        assert in_env_file(text, name) is .None
+    }
+}
+
+// ── 2. `djugular.Secret` redaction & constant-time equality ──────────────────
+
+test "Secret redacts Show, Json, and templatelet.Context" {
+    let s = Secret.new(STRIPE_CANARY)
+    assert s.expose() == STRIPE_CANARY
+    assert s.len() == STRIPE_CANARY.len()
+    assert "$s" == "[REDACTED]"
+    assert std.text.show(s) == "[REDACTED]"
+    assert std.json.encode(s) == "\"[REDACTED]\""
+    assert templatelet.Context.to_value(s) is .Str { value: "[REDACTED]" }
+    assert s == Secret.new(STRIPE_CANARY)
+    assert !(s == Secret.new("different-secret-value-000000"))
+}
+
+// ── 3. Multi-error validation without leaking sensitive values ───────────────
+
+test "multi-error validation reports every bad field without echoing secret values" {
+    let s = EnvSources.empty()
+    s.os("APP_ENV", "production")
+    s.os("SECRET_KEY", "too-short-hunter2")
+    s.os("DATABASE_URL", "not-a-url-raccoons")
+    s.os("DEBUG", "maybe")
+    s.os("PORT", "99999")
+    s.os("SENTRY_DSN", "bad-dsn-secret-canary")
+    // STRIPE_API_KEY is missing
+
+    let err_msg = ""
+    let failed = false
+    try {
+        let _: SampleCampEnv = read_env_from(s)?
+    } catch {
+        Error.Broken { message } => {
+            failed = true
+            err_msg = message
+        }
+        _ => ()
+    }
+    assert failed
+    for name in ["SECRET_KEY", "DATABASE_URL", "STRIPE_API_KEY", "DEBUG", "PORT", "SENTRY_DSN"] {
+        assert err_msg.contains(name)
+    }
+    // Never echo sensitive values in error output.
+    assert !err_msg.contains("hunter2")
+    assert !err_msg.contains("raccoons")
+    assert !err_msg.contains("bad-dsn-secret-canary")
+}
+
+// ── 4. dev_default vs production required_in & cross-field read_env_from_with ─
+
+fn read_ok<T: Env>(sources: EnvSources) -> Option<T> {
+    let r: Option<T> = try read_env_from<T>(sources)
+    r
+}
+
+test "dev_default works in development but never silently applies in production" {
+    // Development gets sqlite dev_default
+    let dev = EnvSources.empty()
+    dev.os("APP_ENV", "development")
+    dev.os("SECRET_KEY", GOOD_SECRET)
+    dev.os("STRIPE_API_KEY", STRIPE_CANARY)
+    let .Some(dev_env) = read_ok<SampleCampEnv>(dev) else { assert false; return }
+    assert dev_env.app_env == .Development
+    assert dev_env.database_url.expose() == "sqlite://src/camp/camp.db"
+
+    // Production without DATABASE_URL fails loudly (no fallback to sqlite!)
+    let prod = EnvSources.empty()
+    prod.os("APP_ENV", "production")
+    prod.os("SECRET_KEY", GOOD_SECRET)
+    prod.os("STRIPE_API_KEY", STRIPE_CANARY)
+    let prod_err = ""
+    try {
+        let _: SampleCampEnv = read_env_from(prod)?
+    } catch {
+        Error.Broken { message } => { prod_err = message }
+        _ => ()
+    }
+    assert prod_err.contains("DATABASE_URL")
+    assert !prod_err.contains("sqlite://")
+
+    // Cross-field policy via read_env_from_with
+    let bad_prod = base_prod_sources()
+    bad_prod.os("DEBUG", "true")
+    bad_prod.os("DATABASE_URL", "sqlite://src/camp/camp.db")
+    let cross_err = ""
+    try {
+        let _: SampleCampEnv = read_env_from_with(bad_prod, |cfg, mut errs| {
+            if cfg.app_env == .Production {
+                if cfg.debug { errs.add("DEBUG", "must be false in production") }
+                if cfg.database_url.expose().starts_with("sqlite:") {
+                    errs.add("DATABASE_URL", "cannot use SQLite in production")
+                }
+            }
+        })?
+    } catch {
+        Error.Broken { message } => { cross_err = message }
+        _ => ()
+    }
+    assert cross_err.contains("DEBUG")
+    assert cross_err.contains("DATABASE_URL")
+}
+
+// ── 5. Layering precedence, .env.local skipping, file(), ${VAR}, if(forEnv) ─
+
+test "layering precedence, .env.local guards, file(), interpolation, and if(forEnv)" {
+    // Development: .env.schema < .env < .env.development < .env.local < OS
+    let s = EnvSources.empty()
+    s.os("SECRET_KEY", GOOD_SECRET)
+    s.os("STRIPE_API_KEY", STRIPE_CANARY)
+    s.dotenv(".env.schema", "PORT=8001\nPUBLIC_SITE_NAME=Schema")
+    s.dotenv(".env", "PORT=8002\nPUBLIC_SITE_NAME=Base")
+    s.dotenv(".env.development", "PORT=8003\nPUBLIC_SITE_NAME=Dev")
+    s.dotenv(".env.local", "PORT=8004\nPUBLIC_SITE_NAME=Local")
+
+    let .Some(e1) = read_ok<SampleCampEnv>(s.clone()) else { assert false; return }
+    assert e1.port == 8004
+    assert e1.public_site_name == "Local"
+
+    // OS always wins
+    s.os("PORT", "8005")
+    let .Some(e2) = read_ok<SampleCampEnv>(s.clone()) else { assert false; return }
+    assert e2.port == 8005
+
+    // CI=true skips .env.local
+    s.remove_os("PORT")
+    s.os("CI", "true")
+    let .Some(e3) = read_ok<SampleCampEnv>(s.clone()) else { assert false; return }
+    assert e3.port == 8003
+    assert e3.public_site_name == "Dev"
+
+    // Production ALWAYS skips .env.local
+    let prod = EnvSources.empty()
+    prod.os("APP_ENV", "production")
+    prod.os("SECRET_KEY", GOOD_SECRET)
+    prod.os("STRIPE_API_KEY", STRIPE_CANARY)
+    prod.dotenv(".env", "CAMP_HOST=camp.example.com\nPORT=8010")
+    prod.dotenv(".env.production", "PORT=8020\nALLOWED_HOSTS=$${CAMP_HOST},www.example.com\nDATABASE_URL=file(\"/run/secrets/db_url\")\nPUBLIC_SITE_NAME=if(forEnv(production), \"Camp Redwater Live\", \"Camp Dev\")")
+    prod.dotenv(".env.local", "PORT=9999\nPUBLIC_SITE_NAME=Hijacked")
+    prod.file("/run/secrets/db_url", "  $PROD_DB_URL\n")
+
+    let .Some(e4) = read_ok<SampleCampEnv>(prod) else { assert false; return }
+    assert e4.port == 8020
+    assert e4.public_site_name == "Camp Redwater Live"
+    assert e4.allowed_hosts == ["camp.example.com", "www.example.com"]
+    assert e4.database_url.expose() == PROD_DB_URL
+}
+
+// ── 6. Resolver safety: OS never runs resolvers, exec gated, lazy eval, taint ─
+
+test "resolver safety: OS env is literal, exec is gated, lazy winning layer, taint rejected" {
+    // 1. OS env value looking like file()/exec() is treated literally (never executed)
+    let lit = base_prod_sources()
+    lit.os("PUBLIC_SITE_NAME", "exec(\"rm -rf /\")")
+    let .Some(env_lit) = read_ok<SampleCampEnv>(lit) else { assert false; return }
+    assert env_lit.public_site_name == "exec(\"rm -rf /\")"
+
+    // 2. exec(...) in .env is rejected unless allow_exec is true
+    let ex = base_prod_sources()
+    ex.remove_os("STRIPE_API_KEY")
+    ex.dotenv(".env.production", "STRIPE_API_KEY=exec(\"op read op://camp/stripe\")")
+    ex.exec_stub("op read op://camp/stripe", STRIPE_CANARY)
+    let denied_msg = ""
+    try {
+        let _: SampleCampEnv = read_env_from(ex.clone())?
+    } catch {
+        Error.Broken { message } => { denied_msg = message }
+        _ => ()
+    }
+    assert denied_msg.contains("disabled")
+
+    // With allow_exec enabled, stub resolves cleanly
+    ex.allow_exec(true)
+    let .Some(env_ex) = read_ok<SampleCampEnv>(ex.clone()) else { assert false; return }
+    assert env_ex.stripe_api_key.expose() == STRIPE_CANARY
+
+    // 3. Lazy evaluation: if OS overrides STRIPE_API_KEY, shadowed exec() in .env.production does NOT run or fail
+    let lazy = base_prod_sources()
+    lazy.dotenv(".env.production", "STRIPE_API_KEY=exec(\"would-fail-if-evaluated\")")
+    let .Some(env_lazy) = read_ok<SampleCampEnv>(lazy) else { assert false; return }
+    assert env_lazy.stripe_api_key.expose() == STRIPE_CANARY
+
+    // 4. Taint check: public / non-secret var interpolating a Secret var fails validation
+    let tainted = EnvSources.empty()
+    tainted.dotenv(".env", "API_SECRET=$STRIPE_CANARY\nPUBLIC_BANNER=Key:$${API_SECRET}")
+    let taint_msg = ""
+    try {
+        let _: TaintEnv = read_env_from(tainted)?
+    } catch {
+        Error.Broken { message } => { taint_msg = message }
+        _ => ()
+    }
+    assert taint_msg.contains("PUBLIC_BANNER")
+    assert taint_msg.contains("sensitive")
+    assert !taint_msg.contains(STRIPE_CANARY)
+}
+
+// ── 7. Bounds, Email/Host kinds, custom env var name, u64/f64 ────────────────
+
+test "validates email, host, custom env name, u64/f64 bounds" {
+    let ok_s = EnvSources.empty()
+    ok_s.os("ADMIN_EMAIL", "counselor@camp.example.com")
+    ok_s.os("HOST", "camp.example.com")
+    ok_s.os("WORKERS", "16")
+    ok_s.os("SAMPLE_RATE", "50.5")
+    ok_s.os("CUSTOM_TAG", "v2")
+    let .Some(b) = read_ok<BoundsEnv>(ok_s) else { assert false; return }
+    assert b.admin_email == "counselor@camp.example.com"
+    assert b.workers == 16u64
+    assert b.tag == "v2"
+
+    let bad_s = EnvSources.empty()
+    bad_s.os("ADMIN_EMAIL", "not-an-email")
+    bad_s.os("HOST", "bad host/slash")
+    bad_s.os("WORKERS", "999")
+    bad_s.os("SAMPLE_RATE", "-5")
+    bad_s.os("CUSTOM_TAG", "x")
+    let msg = ""
+    try {
+        let _: BoundsEnv = read_env_from(bad_s)?
+    } catch {
+        Error.Broken { message } => { msg = message }
+        _ => ()
+    }
+    for n in ["ADMIN_EMAIL", "HOST", "WORKERS", "SAMPLE_RATE", "CUSTOM_TAG"] {
+        assert msg.contains(n)
+    }
+}
+
+// ── 8. Varlock `.env.schema`, public-only TS, masked check report, static scan
+
+test "Varlock .env.schema, public-only TS export, masked check report, and static scan" {
+    let schema_txt = render_env_schema<SampleCampEnv>()
+    assert schema_txt.contains("# @currentEnv=$$APP_ENV")
+    assert schema_txt.contains("# @redactLogs=true")
+    assert schema_txt.contains("# @preventLeaks=true")
+    assert schema_txt.contains("# ---")
+    assert schema_txt.contains("@required @sensitive @type=string(minLength=32)")
+    assert schema_txt.contains("@required=forEnv(production, staging) @sensitive @type=url")
+    assert schema_txt.contains("DATABASE_URL=if(forEnv(production, staging), \"\", \"sqlite://src/camp/camp.db\")")
+    assert schema_txt.contains("@public @type=string")
+    assert schema_txt.contains("PUBLIC_SITE_NAME=\"Camp Redwater\"")
+    assert schema_txt.contains("PORT=8000")
+    assert schema_txt.contains("@optional @sensitive @type=url")
+
+    // TS export includes ONLY public: true fields (never Secret, never server-only PORT/DEBUG)
+    let ts = render_env_ts<SampleCampEnv>()
+    assert ts.contains("readonly PUBLIC_SITE_NAME: string;")
+    assert !ts.contains("SECRET_KEY")
+    assert !ts.contains("STRIPE_API_KEY")
+    assert !ts.contains("PORT")
+    assert !ts.contains("DEBUG")
+
+    // Masked check report never contains live secret values
+    let (ok, report) = check_env_report<SampleCampEnv>(base_prod_sources())
+    assert ok
+    assert report.contains("SET (sensitive)")
+    assert !report.contains(STRIPE_CANARY)
+    assert !report.contains(GOOD_SECRET)
+    assert !report.contains(DB_PASS_CANARY)
+
+    // Static scan flags secret names in templates/frontend, ignores public vars
+    let hits = scan_env_text<SampleCampEnv>("templates/pay.html", "<p>{{ PUBLIC_SITE_NAME }}</p>\n<script>const k = STRIPE_API_KEY;</script>")
+    assert hits.len() == 1
+    assert hits[0].contains("STRIPE_API_KEY")
+    assert hits[0].contains("templates/pay.html:2")
+}
+
+// ── 9. End-to-end Secret Guard HTTP integration tests ────────────────────────
+
+@derive(djugular.Views)
+service GuardSite {
+    @http.get(path: "/ok/")
+    fn ok() -> http.Response
+    @http.get(path: "/leak-body/")
+    fn leak_body() -> http.Response
+    @http.get(path: "/leak-header/")
+    fn leak_header() -> http.Response
+    @http.get(path: "/leak-db-pass/")
+    fn leak_db_pass() -> http.Response
+    @http.get(path: "/leak-encoded/")
+    fn leak_encoded() -> http.Response
+    @http.get(path: "/crash/")
+    fn crash() -> http.Response fails { Error }
+    @http.get(path: "/exempt/")
+    fn exempt() -> http.Response
+    @http.get(path: "/binary/")
+    fn binary() -> http.Response
+}
+
+layer GuardSiteViews: GuardSite {
+    fn ok() -> http.Response {
+        // Contains `false` and `8000` — must NOT false-positive!
+        http.Response.text(200, "Camp Redwater: debug=false port=8000")
+    }
+    fn leak_body() -> http.Response {
+        http.Response.text(200, "Oops Stripe key: $STRIPE_CANARY")
+    }
+    fn leak_header() -> http.Response {
+        http.Response.status(302).with_header("Location", "https://evil.example/?k=$STRIPE_CANARY")
+    }
+    fn leak_db_pass() -> http.Response {
+        // Leaks only the password portion of DATABASE_URL (not the whole URL)
+        http.Response.text(200, "Driver failed for password $DB_PASS_CANARY")
+    }
+    fn leak_encoded() -> http.Response {
+        // Leaks HTML-escaped or URL-encoded password (`!` -> `%21`)
+        http.Response.text(200, "encoded=SuperSecretDbPass2026%21")
+    }
+    fn crash() -> http.Response fails { Error } {
+        fail Error.Broken { message: "Stripe refused Bearer $STRIPE_CANARY on $PROD_DB_URL" }
+    }
+    fn exempt() -> http.Response {
+        http.Response.text(200, "One-time token display: $STRIPE_CANARY")
+    }
+    fn binary() -> http.Response {
+        http.Response.text(200, "PNGDATA:$STRIPE_CANARY").with_content_type("image/png")
+    }
+}
+
+@derive(djugular.Serve)
+fn guard_visitors(mut req: http.Request) -> http.Response needs { Web } {
+    provide { GuardSiteViews, GuardSite.App } { http.App.handle(mut req) }
+}
+
+priv struct CapturedReports {
+    items: Vec<Report> = []
+}
+
+priv fn new_rep_box() -> std.sync.Shared<std.sync.Mutex<CapturedReports>> {
+    std.sync.Shared.new_mutex(CapturedReports {})
+}
+
+priv fn drop_rep_box(move b: std.sync.Shared<std.sync.Mutex<CapturedReports>>) {
+    std.sync.Shared.release_mutex(move b)
+}
+
+priv layer CaptureReports(box: std.sync.Shared<std.sync.Mutex<CapturedReports>>): Reports {
+    fn failed(report: Report) {
+        std.sync.Shared.with_mutex(box) { mut c => c.items.push(report.clone()) }
+    }
+}
+
+fn guard_settings(debug: bool, env: SampleCampEnv) -> Settings {
+    let extras = env.secrets()
+    // Also register a short secret (< 12 chars) to verify it's skipped cleanly
+    extras.push(EnvSecret { name: "SHORT_PIN", value: Secret.new("8000"), is_url: false })
+    Settings {
+        apps: []
+        urls: GuardSite.urls()
+        secret_key: env.secret_key.expose()
+        env_secrets: extras
+        secret_guard: SecretGuard {
+            prevent_leaks: true
+            redact_logs: true
+            min_secret_len: 12
+            exempt_paths: ["/exempt/"]
+        }
+        debug
+        allowed_hosts: ["localhost"]
+    }
+}
+
+test "Secret Guard blocks leaked body, headers, DB password, encoded forms, and scrubs Reports & vitals" {
+    let .Some(env) = read_ok<SampleCampEnv>(base_prod_sources()) else { assert false; return }
+
+    // ── Production mode (debug: false) ──
+    let reps = new_rep_box()
+    defer drop_rep_box(move reps)
+    provide { Host } {
+        provide {
+            Config(guard_settings(false, env.clone()))
+            CaptureReports(reps)
+            hemorm.Memory
+            templatelet.Memory([])
+            guard_visitors.Server
+        } {
+            assert Configuration.skipped_short_secrets() == ["SHORT_PIN"]
+
+            // Normal page with `false` and `8000` succeeds
+            let ok_res = whole_answer(.Get, "/ok/", "Host: localhost\r\n")
+            assert ok_res.status == 200u16
+            assert std.text.from_utf8_lossy(ok_res.body.as_bytes().to_vec()).contains("Camp Redwater")
+
+            // Body leak -> generic 500, neither value nor var name in body; Report names var only
+            let body_res = whole_answer(.Get, "/leak-body/", "Host: localhost\r\n")
+            let body_txt = std.text.from_utf8_lossy(body_res.body.as_bytes().to_vec())
+            assert body_res.status == 500u16
+            assert !body_txt.contains(STRIPE_CANARY)
+            assert !body_txt.contains("STRIPE_API_KEY")
+
+            // Header leak (Location) -> blocked 500
+            let hdr_res = whole_answer(.Get, "/leak-header/", "Host: localhost\r\n")
+            assert hdr_res.status == 500u16
+            assert hdr_res.header("Location") is .None
+
+            // Embedded DB URL password leak -> blocked 500
+            let db_res = whole_answer(.Get, "/leak-db-pass/", "Host: localhost\r\n")
+            assert db_res.status == 500u16
+            assert !std.text.from_utf8_lossy(db_res.body.as_bytes().to_vec()).contains(DB_PASS_CANARY)
+
+            // URL-encoded password leak -> blocked 500
+            let enc_res = whole_answer(.Get, "/leak-encoded/", "Host: localhost\r\n")
+            assert enc_res.status == 500u16
+
+            // 500 error report scrubs raw secrets cleanly
+            let crash_res = whole_answer(.Get, "/crash/", "Host: localhost\r\n")
+            assert crash_res.status == 500u16
+
+            // Exempt path passes through
+            let ex_res = whole_answer(.Get, "/exempt/", "Host: localhost\r\n")
+            assert ex_res.status == 200u16
+
+            // Binary response skipped
+            let bin_res = whole_answer(.Get, "/binary/", "Host: localhost\r\n")
+            assert bin_res.status == 200u16
+        }
+    }
+
+    let captured = std.sync.Shared.with_mutex<CapturedReports, Vec<Report>>(reps) { mut c => c.items.clone() }
+    assert captured.len() == 5u64
+    // First 4 are blocked leaks naming the var, never the secret value
+    assert captured[0].error.contains("STRIPE_API_KEY")
+    assert !captured[0].error.contains(STRIPE_CANARY)
+    assert captured[1].error.contains("STRIPE_API_KEY")
+    assert captured[2].error.contains("DATABASE_URL")
+    assert !captured[2].error.contains(DB_PASS_CANARY)
+    assert captured[3].error.contains("DATABASE_URL")
+    // 5th is the scrubbed 500 crash report
+    assert captured[4].error.contains("Stripe refused Bearer [REDACTED]")
+    assert !captured[4].error.contains(STRIPE_CANARY)
+    assert !captured[4].error.contains(DB_PASS_CANARY)
+
+    // ── Debug mode (debug: true) + vitals trace scrubbing ──
+    provide {
+        Host
+        Config(guard_settings(true, env))
+        djugular.vitals.Monitor(.{})
+        hemorm.Memory
+        templatelet.Memory([])
+        guard_visitors.Server
+    } {
+        let dev_leak = whole_answer(.Get, "/leak-body/", "Host: localhost\r\n")
+        let dev_txt = std.text.from_utf8_lossy(dev_leak.body.as_bytes().to_vec())
+        assert dev_leak.status == 500u16
+        assert dev_txt.contains("Secret leak blocked")
+        assert dev_txt.contains("STRIPE_API_KEY")
+        assert !dev_txt.contains(STRIPE_CANARY)
+
+        // Debug autopsy page scrubs secrets from error message
+        let dev_crash = whole_answer(.Get, "/crash/", "Host: localhost\r\n")
+        let crash_txt = std.text.from_utf8_lossy(dev_crash.body.as_bytes().to_vec())
+        assert dev_crash.status == 500u16
+        assert crash_txt.contains("Stripe refused Bearer [REDACTED]")
+        assert !crash_txt.contains(STRIPE_CANARY)
+        assert !crash_txt.contains(DB_PASS_CANARY)
+
+        // Vitals trace scrubs secret values passed in query string
+        let _ = whole_answer(.Get, "/ok/?note=$STRIPE_CANARY", "Host: localhost\r\n")
+        let hist = Configuration.vitals_history()
+        assert !hist.is_empty()
+        let last = hist[0]
+        assert !std.text.show(last).contains(STRIPE_CANARY)
+        assert std.text.show(last).contains("[REDACTED]")
+    }
+}
