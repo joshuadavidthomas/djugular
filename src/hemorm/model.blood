@@ -71,8 +71,26 @@ pub fn many_info<T: Model>(name: str, table: str, near: str, far: str, move opti
     FieldInfo { name: name.clone(), column: "", kind: .ManyToMany, options, to: Model.table<T>(), link: Link { table: table.clone(), near: near.clone(), far: far.clone() } }
 }
 
+/// One blank non-null foreign key parent to auto-create before inserting a child row.
+@derive(Eq, Show)
+pub struct SpecimenParent {
+    pub column: str
+    pub target_table: str
+    pub unique: bool
+    pub node: SpecimenNode
+}
+
+/// Pure description of one auto-generated specimen row and its blank non-null parents.
+@derive(Eq, Show)
+pub struct SpecimenNode {
+    pub table: str
+    pub columns: Vec<str>
+    pub values: Vec<Val>
+    pub parents: Vec<SpecimenParent>
+}
+
 /// A struct that's a table. `@derive(hemorm.Model)` writes all of this.
-@deriver(derive_model, attrs: ModelAttrs, outputs: ["default", "struct {T}.Fields", "fn {T}.fields", "fn {T}.objects", "fn {T}.model", "fn {T}.create", "fn {T}.bulk_create", "fn {T}.save", "fn {T}.delete", "fn {T}.key", "fn {T}.specimen", "impl templatelet.Context for {T}"], uses: [std.Vec, Field, QuerySet, id_entry, ModelInfo, FieldInfo, FieldOptions, OnDelete, Kind, now, field, objects, field_info, many_info, many_of, create, bulk_create, save, delete, key, ForeignKey, ManyToMany, templatelet.Context, templatelet.Value, templatelet.entry, sample, tidy, cell, put, load, with_defaults, row_value, val_words, unnamed])
+@deriver(derive_model, attrs: ModelAttrs, outputs: ["default", "struct {T}.Fields", "fn {T}.fields", "fn {T}.objects", "fn {T}.model", "fn {T}.create", "fn {T}.bulk_create", "fn {T}.save", "fn {T}.delete", "fn {T}.key", "fn {T}.specimen", "impl templatelet.Context for {T}"], uses: [std.Vec, Field, QuerySet, id_entry, ModelInfo, FieldInfo, FieldOptions, OnDelete, Kind, now, field, objects, field_info, many_info, many_of, create, bulk_create, save, delete, key, ForeignKey, ManyToMany, templatelet.Context, templatelet.Value, templatelet.entry, sample, sample_str, SpecimenParent, SpecimenNode, specimen_child, specimen_push, specimen_enter, specimen_leave, set_key, stored, tidy, cell, put, load, with_defaults, row_value, val_words, unnamed])
 pub trait Model {
     fn table() -> str
     /// Every field's column, in order. A many-to-many field has its own name.
@@ -90,6 +108,12 @@ pub trait Model {
     /// Puts rows that were loaded ahead of time in a field.
     fn fill(mut m: Self, field: u64, rows: Vec<Vec<Val>>) fails { Error }
     fn tidied(mut m: Self) fails { Error }
+    /// Deterministic unsaved specimen row for number `n`.
+    fn specimen_row(n: u64) -> Self
+    /// Pure recursive plan of blank non-null foreign key parents for `row`.
+    fn specimen_node(row: Self, mut path: Vec<str>, next: () -> u64) -> SpecimenNode fails { Error }
+    /// Writes a resolved foreign key `id` onto the named column.
+    fn set_fk_id(mut m: Self, column: str, id: i64)
 }
 
 /// Tidies or refuses a row before it's saved, for a model with `hooks: true`.
@@ -109,6 +133,41 @@ pub trait Choices { fn names() -> Vec<str> }
 pub fn now<V: Column>(was: V) -> Val { .Now { was: if Column.to_val(was) is .Time { value } { .Some(value) } else { .None } } }
 pub fn text_val(name: str) -> Val { .Text { value: name.clone() } }
 pub fn choice_text(v: Val) -> str { if v is .Text { value } { value.clone() } else { "" } }
+pub fn set_key<T>(mut fk: ForeignKey<T>, id: i64) { fk.id = id }
+
+/// Active-path cycle check when walking blank foreign keys for specimens.
+pub fn specimen_enter(table: str, mut path: Vec<str>) fails { Error } {
+    if path.contains(table) {
+        fail Error.DatabaseError { message: "required foreign key cycle while building specimen: ${std.text.join(path, " -> ")} -> $table. Pass one of the keys explicitly." }
+    }
+    path.push(table.clone())
+}
+
+pub fn specimen_leave(mut path: Vec<str>) {
+    let _: Option<str> = try path.pop()
+}
+
+pub fn specimen_push(mut parents: Vec<SpecimenParent>, move p: SpecimenParent) {
+    parents.push(move p)
+}
+
+/// Pure helper invoked by `@derive(hemorm.Model)` for each blank non-null `ForeignKey<T>`.
+pub fn specimen_child<T: Model>(column: str, unique: bool, mut path: Vec<str>, next: () -> u64) -> SpecimenParent fails { Error } {
+    let n = next()
+    let row = Model.specimen_row<T>(n)
+    Model.tidied(mut row)?
+    let node = Model.specimen_node<T>(row, mut path, next)?
+    SpecimenParent { column: column.clone(), target_table: Model.table<T>(), unique, node }
+}
+
+/// Inserts one resolved `SpecimenNode` row and returns its database-assigned `id`.
+pub fn insert_specimen_node(table: str, columns: Vec<str>, values: Vec<Val>) -> i64 needs { Db } fails { Error } {
+    let a = Db.run(Query { kind: .Insert, table: table.clone(), columns: columns.clone(), rows: [values.clone()] })?
+    if a.rows.is_empty() || a.rows[0].is_empty() {
+        fail Error.DatabaseError { message: "the database didn't return an id when creating specimen in `$table`" }
+    }
+    Column.from_val<i64>(a.rows[0][0])?
+}
 
 /// Saves the row: a new one if its `id` is 0, and otherwise the one it came from.
 pub fn save<M: Model>(mut row: M) needs { Db } fails { Error } {

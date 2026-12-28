@@ -93,6 +93,14 @@ Josh picked feature flags (`tourniquet`) next, after [a blind 2x2 A/B test](sour
 - [x] `@derive(djugular.tourniquet.Flags)` unit enum derive (`key`, `description`/doc fallback, `default_on`, `expose`, duplicate-key validation), `FlagRule` model + `bloodline` initial migration + `morgue` admin with bulk Kill/Unkill actions, and `djugular.tourniquet.app(specs)`.
 - [x] Fail-closed `Disabled` default on `djugular.Host`/`djugular.Web` (refused at startup via `djugular.tourniquet.check()` when `tourniquet.app(...)` is installed without `Database`/`DatabaseWith`), `mode` (`default`/`on`/`off`/`targeted`) separated from independent emergency `killed` cut-off, SHA-256 monotonic per-flag-salt percentage bucketing (immune to `secret_key` rotation), active-only `active_exposed<F>()`, `vitals` `ObserveSwitches` notes, deterministic in-memory `Rules(rules()...)` test layer, `blood run -- tourniquet` CLI (`status`, `sync`, `kill`, `unkill`, `on`, `off`, `default`, `percent`, `staff`), and removal of the `djugular.tourniquet` stub.
 
+## Next: specimens (sample rows)
+
+Josh picked `specimens` (test factories / sample rows) next, after [a blind 2x2 A/B test](sources/2026-12-28-josh-specimens.md). Design and notes in [specimens](parts/specimens.md) and [docs/specimens.md](../docs/specimens.md).
+
+- [x] Blind 2x2 A/B test comparing Proposal A (Model-First + Ambient `Lab`) vs Proposal B (Explicit `Tray` + `Recipe`), synthesizing `M.specimen(n)` + explicit local `Tray` + pure recursive `SpecimenNode` parent trees + all Blood 0.0.21 and safety fixes into [docs/specimens.md](../docs/specimens.md).
+- [x] Upgraded `@derive(hemorm.Model)` (`sample_str` with `max_length` truncation and `.Email`/`.Url`/`.Slug` kinds, `n`-varying `unique` and `unique_together` fields even when defaulted, pure `specimen_row`/`specimen_node`/`set_fk_id` trait methods with active-path cycle detection).
+- [x] Built `djugular.specimens` (`Tray`, `tray`, `tray_from`, `next`, `limit`, `created`, `build`, `share`, `share_column`, `unshare`, atomic `create`/`create_one`/`create_many`/`create_many_with`, `attach`, auth helpers `user`/`staff`/`superuser`/`user_with_password`, and one-shot `create` starting at `1001`) and removed the `djugular.specimens` stub.
+
 ## The docs
 
 Josh wants the API right in the README and docs before any code ([source](sources/2026-12-23-josh-docs-first.md)).
@@ -195,8 +203,6 @@ Josh put them next ([source](sources/2026-12-23-josh-users-next.md)):
 - [ ] Other sites' logins, and a second step.
 
 ## Later
-
-specimens, in an order Josh hasn't set.
 
 After Django's own parts, [the packages everybody installs](packages.md#first), then [the next ones](packages.md#next), and eventually [a CMS](packages.md#a-cms). Josh hasn't set an order.
 

@@ -1,0 +1,258 @@
+namespace djugular.specimens
+
+// Explicit deterministic test-factory `Tray` handle, pure parent-tree persistence,
+// parent sharing, M2M attachment, auth helpers, and one-shot `create`.
+
+priv const MAX_RETRIES: u64 = 16
+priv const DEFAULT_MAX_ROWS: u64 = 100
+priv const ONESHOT_START: u64 = 1001
+
+/// Explicit, local specimen sequence and parent-sharing handle (zero global state).
+pub struct Tray {
+    priv seq: u64 = 0
+    priv max_rows: u64 = DEFAULT_MAX_ROWS
+    priv saved_count: u64 = 0
+    priv shared_tables: Vec<(str, i64)> = []
+    priv shared_cols: Vec<(str, str, i64)> = []
+}
+
+/// Creates a new `Tray` starting at sequence number 1.
+pub fn tray() -> Tray { Tray {} }
+
+/// Creates a new `Tray` whose first `next()` returns `start`.
+pub fn tray_from(start: u64) -> Tray {
+    Tray { seq: if start > 0 { start - 1 } else { 0 } }
+}
+
+/// Advances and returns the next deterministic sequence number (`1, 2, 3, ...`).
+pub fn Tray.next(mut t: Tray) -> u64 {
+    t.seq += 1
+    t.seq
+}
+
+/// Sets the maximum number of auto-generated rows a single `create` call may insert (default 100).
+pub fn Tray.limit(mut t: Tray, max_rows: u64) {
+    t.max_rows = max_rows
+}
+
+/// Total number of rows (including auto-generated parents) saved through this tray so far.
+pub fn Tray.created(t: Tray) -> u64 { t.saved_count }
+
+/// Builds an unsaved deterministic specimen for `M` without touching the database.
+pub fn Tray.build<M: hemorm.Model>(mut t: Tray) -> M {
+    hemorm.Model.specimen_row<M>(t.next())
+}
+
+/// Pins an already-saved row so subsequent blank non-null `ForeignKey<M>` fields reuse it.
+/// Refuses unsaved rows (`id == 0`) and automatically skips `unique: true` FK columns.
+pub fn Tray.share<M: hemorm.Model>(mut t: Tray, row: M) fails { hemorm.Error } {
+    let id = hemorm.Model.id_of(row)
+    let table = hemorm.Model.table<M>()
+    if id == 0 {
+        fail hemorm.Error.DatabaseError { message: "`tray.share` needs a saved `$table` row (got id = 0). Save it first." }
+    }
+    for i in 0..t.shared_tables.len() {
+        if t.shared_tables[i].0 == table {
+            t.shared_tables[i] = (table, id)
+            return
+        }
+    }
+    t.shared_tables.push((table, id))
+}
+
+/// Pins an already-saved parent `id` for one specific `(child_table, fk_column)` pair
+/// (for example, pinning `reporter_id` without also pinning `reviewer_id`).
+pub fn Tray.share_column(mut t: Tray, child_table: str, column: str, id: i64) fails { hemorm.Error } {
+    if id == 0 {
+        fail hemorm.Error.DatabaseError { message: "`tray.share_column` needs a saved id for `$child_table.$column` (got 0)." }
+    }
+    for i in 0..t.shared_cols.len() {
+        if t.shared_cols[i].0 == child_table && t.shared_cols[i].1 == column {
+            t.shared_cols[i] = (child_table.clone(), column.clone(), id)
+            return
+        }
+    }
+    t.shared_cols.push((child_table.clone(), column.clone(), id))
+}
+
+/// Clears any shared parent row previously pinned via `tray.share` for `M`.
+pub fn Tray.unshare<M: hemorm.Model>(mut t: Tray) {
+    let table = hemorm.Model.table<M>()
+    t.shared_tables = [p.clone() for p in t.shared_tables if p.0 != table]
+}
+
+priv fn shared_id_for(t: Tray, child_table: str, parent: hemorm.SpecimenParent) -> Option<i64> {
+    if parent.unique { return .None }
+    for sc in t.shared_cols {
+        if sc.0 == child_table && sc.1 == parent.column { return .Some(sc.2) }
+    }
+    for st in t.shared_tables {
+        if st.0 == parent.target_table { return .Some(st.1) }
+    }
+    .None
+}
+
+priv fn set_col_val(columns: Vec<str>, mut values: Vec<hemorm.Val>, column: str, id: i64) {
+    for i in 0..columns.len() {
+        if columns[i] == column {
+            values[i] = .Int { value: id }
+            return
+        }
+    }
+}
+
+priv fn save_node(t: Tray, node: hemorm.SpecimenNode, mut inserted: u64) -> i64 needs { hemorm.Db } fails { hemorm.Error } {
+    let vals = node.values.clone()
+    for p in node.parents {
+        let pid = match shared_id_for(t, node.table, p) {
+            .Some(id) => id
+            .None => save_node(t, p.node.clone(), mut inserted)?
+        }
+        set_col_val(node.columns, mut vals, p.column, pid)
+    }
+    if inserted >= t.max_rows {
+        fail hemorm.Error.DatabaseError { message: "specimen graph exceeded limit of ${t.max_rows} auto-generated rows at `${node.table}`. Use `tray.share(...)` or `tray.limit(...)`." }
+    }
+    let id = hemorm.insert_specimen_node(node.table, node.columns, vals)?
+    inserted += 1
+    id
+}
+
+/// Saves `row` atomically, recursively creating any blank non-null `ForeignKey<T>` parents first.
+/// Auto-generated parents retry cleanly on unique collisions; failures on `row` itself roll back cleanly.
+pub fn Tray.create<M: hemorm.Model + std.Clone>(mut t: Tray, move row: M) -> M needs { hemorm.Db } fails { hemorm.Error } {
+    create_atomic<M>(mut t, move row, false)?
+}
+
+priv fn create_atomic<M: hemorm.Model + std.Clone>(mut t: Tray, move row: M, retry_root: bool) -> M needs { hemorm.Db } fails { hemorm.Error } {
+    let attempt: u64 = 0
+    while true {
+        attempt += 1
+        let candidate = if retry_root && attempt > 1 { hemorm.Model.specimen_row<M>(t.next()) } else { row.clone() }
+        let path: Vec<str> = []
+        let plan = hemorm.Model.specimen_node<M>(candidate.clone(), mut path, || { t.next() })?
+        let parents_done = false
+        let outcome: Result<(M, u64), hemorm.Error> = try hemorm.atomic(|| {
+            let mut_row = candidate.clone()
+            let count: u64 = 0
+            for p in plan.parents {
+                let pid = match shared_id_for(t, plan.table, p) {
+                    .Some(id) => id
+                    .None => save_node(t, p.node.clone(), mut count)?
+                }
+                hemorm.Model.set_fk_id<M>(mut mut_row, p.column, pid)
+            }
+            parents_done = true
+            let saved = hemorm.create<M>(move mut_row)?
+            (saved, count + 1)
+        })
+        match outcome {
+            .Ok((saved, added)) => {
+                t.saved_count += added
+                return saved
+            }
+            .Err(hemorm.Error.IntegrityError { .. }) if (!parents_done || retry_root) && attempt < MAX_RETRIES => continue
+            .Err(e) => fail e
+        }
+    }
+    row
+}
+
+/// Builds and saves one deterministic specimen of `M` (retrying on unique collisions with existing rows).
+pub fn Tray.create_one<M: hemorm.Model + std.Clone>(mut t: Tray) -> M needs { hemorm.Db } fails { hemorm.Error } {
+    let row = t.build<M>()
+    create_atomic<M>(mut t, move row, true)?
+}
+
+/// Builds and saves `count` distinct specimens of `M`.
+pub fn Tray.create_many<M: hemorm.Model + std.Clone>(mut t: Tray, count: u64) -> Vec<M> needs { hemorm.Db } fails { hemorm.Error } {
+    let out: Vec<M> = []
+    for _ in 0..count {
+        out.push(t.create_one<M>()?)
+    }
+    out
+}
+
+/// Builds `count` specimens of `M`, lets `customize(mut row, index)` edit each in place (0-based `index`),
+/// and saves each via `tray.create`.
+@inline
+pub fn Tray.create_many_with<M: hemorm.Model + std.Clone>(mut t: Tray, count: u64, customize: (mut M, u64) -> ()) -> Vec<M> needs { hemorm.Db } fails { hemorm.Error } {
+    let out: Vec<M> = []
+    for i in 0..count {
+        let row = t.build<M>()
+        customize(mut row, i)
+        out.push(create_atomic<M>(mut t, move row, false)?)
+    }
+    out
+}
+
+/// Creates `count` specimens of `T` and attaches them to a saved row's `ManyToMany<T>` field.
+pub fn Tray.attach<T: hemorm.Model + std.Clone>(mut t: Tray, mut field: hemorm.ManyToMany<T>, count: u64) -> Vec<T> needs { hemorm.Db } fails { hemorm.Error } {
+    let made: Vec<T> = []
+    for _ in 0..count {
+        let item = t.create_one<T>()?
+        field.add(item.clone())?
+        made.push(item)
+    }
+    made
+}
+
+// ── Auth helpers ────────────────────────────────────────────────────────────
+
+/// Creates an active regular `djugular.auth.User` (unusable password; log in with `client.login`).
+pub fn Tray.user(mut t: Tray) -> djugular.auth.User needs { hemorm.Db } fails { hemorm.Error } {
+    let row = t.build<djugular.auth.User>()
+    create_atomic<djugular.auth.User>(mut t, move row, true)?
+}
+
+/// Creates an active staff `djugular.auth.User` (`is_staff: true, is_superuser: false`).
+pub fn Tray.staff(mut t: Tray) -> djugular.auth.User needs { hemorm.Db } fails { hemorm.Error } {
+    create_user_with(mut t, true, false)?
+}
+
+/// Creates an active superuser `djugular.auth.User` (`is_staff: true, is_superuser: true`).
+pub fn Tray.superuser(mut t: Tray) -> djugular.auth.User needs { hemorm.Db } fails { hemorm.Error } {
+    create_user_with(mut t, true, true)?
+}
+
+priv fn create_user_with(mut t: Tray, is_staff: bool, is_superuser: bool) -> djugular.auth.User needs { hemorm.Db } fails { hemorm.Error } {
+    let attempt: u64 = 0
+    while true {
+        attempt += 1
+        let n = t.next()
+        let row = djugular.auth.User { is_staff, is_superuser, ..djugular.auth.User.specimen(n) }
+        let outcome: Result<djugular.auth.User, hemorm.Error> = try create_atomic<djugular.auth.User>(mut t, move row, false)
+        match outcome {
+            .Ok(u) => return u.clone()
+            .Err(hemorm.Error.IntegrityError { .. }) if attempt < MAX_RETRIES => continue
+            .Err(e) => fail e
+        }
+    }
+    djugular.auth.User.specimen(0)
+}
+
+/// Creates an active `djugular.auth.User` with a real Argon2id password hash.
+pub fn Tray.user_with_password(mut t: Tray, raw_password: str) -> djugular.auth.User needs { hemorm.Db, std.sys.Random, djugular.Configuration } fails { hemorm.Error, djugular.Error } {
+    let attempt: u64 = 0
+    while true {
+        attempt += 1
+        let row = t.build<djugular.auth.User>()
+        row.set_password(raw_password)?
+        let outcome: Result<djugular.auth.User, hemorm.Error> = try create_atomic<djugular.auth.User>(mut t, move row, false)
+        match outcome {
+            .Ok(u) => return u.clone()
+            .Err(hemorm.Error.IntegrityError { .. }) if attempt < MAX_RETRIES => continue
+            .Err(e) => fail e
+        }
+    }
+    djugular.auth.User.specimen(0)
+}
+
+// ── One-shot convenience ────────────────────────────────────────────────────
+
+/// One-shot convenience: saves `row` using a fresh tray starting at 1001 so auto-filled parents
+/// won't collide with manually saved `specimen(1)` rows.
+pub fn create<M: hemorm.Model + std.Clone>(move row: M) -> M needs { hemorm.Db } fails { hemorm.Error } {
+    let t = tray_from(ONESHOT_START)
+    create_atomic<M>(mut t, move row, false)?
+}

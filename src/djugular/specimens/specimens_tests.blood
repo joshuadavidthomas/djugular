@@ -1,0 +1,359 @@
+namespace djugular.specimens
+
+@derive(Copy, Eq, Show, hemorm.Choices)
+pub enum SpStatus {
+    Unexplained
+    Explained
+}
+
+@derive(hemorm.Model)
+@hemorm.Model(table: "sp_cabins", display: "name")
+pub struct SpCabin {
+    id: i64 = 0
+    @hemorm.Model(max_length: 50, unique: true) name: str
+    @hemorm.Model(max_length: 5) code: str
+    @hemorm.Model(kind: .Email) contact: str
+    @hemorm.Model(kind: .Url) site: str
+    @hemorm.Model(kind: .Slug, max_length: 12) slug: str
+    @hemorm.Model(unique: true) slot: i64 = 7
+}
+
+@derive(hemorm.Model)
+@hemorm.Model(table: "sp_counselors", display: "username")
+pub struct SpCounselor {
+    id: i64 = 0
+    @hemorm.Model(max_length: 50, unique: true) username: str
+    @hemorm.Model(on_delete: .Cascade) cabin: hemorm.ForeignKey<SpCabin>
+    @hemorm.Model(on_delete: .SetNull) boss: Option<hemorm.ForeignKey<SpCounselor>> = .None
+}
+
+@derive(hemorm.Model)
+@hemorm.Model(table: "sp_weapons", display: "name")
+pub struct SpWeapon {
+    id: i64 = 0
+    @hemorm.Model(max_length: 50, unique: true) name: str
+}
+
+@derive(hemorm.Model)
+@hemorm.Model(table: "sp_incidents", unique_together: "reporter,title")
+pub struct SpIncident {
+    id: i64 = 0
+    @hemorm.Model(max_length: 200) title: str
+    status: SpStatus
+    screams: i64 = 0
+    created_at: std.time.Timestamp
+    explained_at: Option<std.time.Timestamp> = .None
+    @hemorm.Model(on_delete: .Cascade) reporter: hemorm.ForeignKey<SpCounselor>
+    @hemorm.Model(on_delete: .SetNull) witness: Option<hemorm.ForeignKey<SpCounselor>> = .None
+    weapons: hemorm.ManyToMany<SpWeapon> = hemorm.many()
+}
+
+@derive(hemorm.Model)
+@hemorm.Model(table: "sp_reviews")
+pub struct SpReview {
+    id: i64 = 0
+    @hemorm.Model(max_length: 200) note: str
+    @hemorm.Model(on_delete: .Cascade) reporter: hemorm.ForeignKey<SpCounselor>
+    @hemorm.Model(on_delete: .Cascade) reviewer: hemorm.ForeignKey<SpCounselor>
+}
+
+@derive(hemorm.Model)
+@hemorm.Model(table: "sp_badges")
+pub struct SpBadge {
+    id: i64 = 0
+    @hemorm.Model(unique: true, on_delete: .Cascade) owner: hemorm.ForeignKey<SpCounselor>
+}
+
+@derive(hemorm.Model)
+@hemorm.Model(table: "sp_cycle_a")
+pub struct SpCycleA {
+    id: i64 = 0
+    @hemorm.Model(on_delete: .Cascade) b: hemorm.ForeignKey<SpCycleB>
+}
+
+@derive(hemorm.Model)
+@hemorm.Model(table: "sp_cycle_b")
+pub struct SpCycleB {
+    id: i64 = 0
+    @hemorm.Model(on_delete: .Cascade) a: hemorm.ForeignKey<SpCycleA>
+}
+
+fn setup_sp_tables() needs { hemorm.Db } fails { hemorm.Error } {
+    hemorm.create_tables(djugular.auth.app().models)?
+    hemorm.create_tables([
+        SpCabin.model()
+        SpCounselor.model()
+        SpWeapon.model()
+        SpIncident.model()
+        SpReview.model()
+        SpBadge.model()
+        SpCycleA.model()
+        SpCycleB.model()
+    ])?
+}
+
+fn armed_incident(mut t: Tray, weapons: u64) -> SpIncident needs { hemorm.Db } fails { hemorm.Error } {
+    let row = t.create(SpIncident { status: .Explained, ..t.build<SpIncident>() })?
+    let _ = t.attach(mut row.weapons, weapons)?
+    row
+}
+
+@derive(djugular.Views)
+service SpOffice {
+    @http.get(path: "/")
+    fn index() -> http.Response fails { djugular.Error, hemorm.Error }
+}
+
+layer SpOfficeViews: SpOffice needs { djugular.Web } {
+    fn index() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let user = djugular.auth.login_required()?
+        if user.is_staff { http.Response.ok("welcome ${user.username}") } else { djugular.redirect("/no/") }
+    }
+}
+
+@derive(djugular.Views)
+service SpSite {
+    @http.mount(path: "/office")
+    fn office(mut r: http.At<SpOffice.Routes>) -> http.Response
+}
+
+layer SpSiteUrls: SpSite needs { djugular.Web } {
+    fn office(mut r: http.At<SpOffice.Routes>) -> http.Response {
+        provide { SpOfficeViews } { SpOffice.handle(mut r) }
+    }
+}
+
+@derive(djugular.Serve)
+fn sp_visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    provide { SpSiteUrls, SpSite.App } { http.App.handle(mut req) }
+}
+
+fn sp_settings() -> djugular.Settings {
+    djugular.Settings {
+        apps: [djugular.auth.app()]
+        urls: SpSite.urls()
+        secret_key: "test-secret-key-at-least-fifty-characters-long-12345"
+        debug: true
+    }
+}
+
+test "unsaved specimens are deterministic and respect kinds, max_length, defaults, and unique_together" {
+    let a = SpCabin.specimen(1)
+    let again = SpCabin.specimen(1)
+    let b = SpCabin.specimen(2)
+
+    assert a.id == 0 && again.id == 0
+    assert a.name == again.name && a.name != b.name
+    assert a.code.len() <= 5
+    assert a.contact == "email-1@example.com" && a.contact != b.contact
+    assert a.site == "https://example.com/1"
+    assert a.slug == "slug-1" && a.slug.len() <= 12
+    // Unique field with explicit default still varies with n!
+    assert a.slot == 1 && b.slot == 2
+
+    let i1 = SpIncident.specimen(1)
+    let i2 = SpIncident.specimen(2)
+    // Title is part of unique_together, so it varies with n
+    assert i1.title != i2.title
+    // Non-unique defaulted field keeps its default
+    assert i1.screams == 0 && i2.screams == 0
+    assert i1.status == .Unexplained
+    assert i1.created_at.ns == 329702400_000_000_000
+    assert i1.explained_at is .None
+    assert i1.witness is .None
+    assert i1.reporter.id == 0
+}
+
+test "multi-hop blank FKs auto-create distinct parents and retry past manual specimen(1)" {
+    provide { djugular.Host, hemorm.Memory } {
+        setup_sp_tables()?
+        let manual = SpCabin.create(SpCabin.specimen(1))?
+
+        let t = tray()
+        let a = t.create_one<SpIncident>()?
+        let b = t.create_one<SpIncident>()?
+        let c = t.create_one<SpIncident>()?
+
+        assert a.witness is .None && b.witness is .None && c.witness is .None
+        assert a.reporter != b.reporter && b.reporter != c.reporter && a.reporter != c.reporter
+        assert a.reporter.get()?.cabin.id != manual.id
+        assert SpIncident.objects().count()? == 3
+        assert SpCounselor.objects().count()? == 3
+        assert SpCabin.objects().count()? == 4
+        assert t.created() == 9
+    }
+}
+
+test "one-shot create starts at 1001 and avoids manual specimen(1) collisions" {
+    provide { djugular.Host, hemorm.Memory } {
+        setup_sp_tables()?
+        let _ = SpCabin.create(SpCabin.specimen(1))?
+        let inc = create(SpIncident.specimen(1))?
+        assert inc.id != 0
+        assert inc.reporter.id != 0
+        assert SpCabin.objects().count()? == 2
+        assert SpCounselor.objects().count()? == 1
+        assert SpIncident.objects().count()? == 1
+    }
+}
+
+test "share, share_column, unshare, unique FK skip, and unsaved rejection" {
+    provide { djugular.Host, hemorm.Memory } {
+        setup_sp_tables()?
+        let t = tray()
+
+        // Unsaved row rejected
+        let unsaved = t.build<SpCounselor>()
+        let bad: Result<(), hemorm.Error> = try t.share(unsaved)
+        assert bad is .Err(_)
+
+        let robin = t.create(SpCounselor { username: "robin", ..t.build<SpCounselor>() })?
+        t.share(robin.clone())?
+
+        let batch = t.create_many_with<SpIncident>(5) { mut row, i =>
+            row.status = .Explained
+            row.screams = i.to_i64()
+        }?
+        assert batch.len() == 5
+        for idx in 0..5 {
+            assert batch[idx].reporter == robin.key()
+            assert batch[idx].status == .Explained
+            assert batch[idx].screams == idx.to_i64()
+        }
+        assert SpCounselor.objects().count()? == 1
+        assert SpCabin.objects().count()? == 1
+
+        // Unique FK column ignores table-level share so 2 badges don't collide
+        let b1 = t.create_one<SpBadge>()?
+        let b2 = t.create_one<SpBadge>()?
+        assert b1.owner != b2.owner
+        assert SpCounselor.objects().count()? == 3
+
+        // Unshare resumes creating fresh counselors for incidents
+        t.unshare<SpCounselor>()
+        let solo = t.create_one<SpIncident>()?
+        assert solo.reporter != robin.key()
+        assert SpCounselor.objects().count()? == 4
+
+        // share_column pins only reporter_id on SpReview, leaving reviewer_id fresh
+        t.share_column("sp_reviews", "reporter_id", robin.id)?
+        let rev = t.create_one<SpReview>()?
+        assert rev.reporter == robin.key()
+        assert rev.reviewer != robin.key()
+    }
+}
+
+test "M2M attach and plain-function presets work in comprehensions" {
+    provide { djugular.Host, hemorm.Memory } {
+        setup_sp_tables()?
+        let t = tray()
+        let robin = t.create_one<SpCounselor>()?
+        t.share(robin.clone())?
+
+        let filed = [armed_incident(mut t, 2)? for _ in 0..3]
+        assert filed.len() == 3
+        for i in filed {
+            assert i.reporter == robin.key()
+            assert i.status == .Explained
+            assert i.weapons.all()?.len() == 2
+        }
+        assert SpCounselor.objects().count()? == 1
+        assert SpWeapon.objects().count()? == 6
+    }
+}
+
+test "sibling FKs to same table, nullable self-FK, and required FK cycle detection" {
+    provide { djugular.Host, hemorm.Memory } {
+        setup_sp_tables()?
+        let t = tray()
+
+        // Sibling FKs to SpCounselor are NOT a cycle
+        let rev = t.create_one<SpReview>()?
+        assert rev.reporter != rev.reviewer
+        assert rev.reporter.get()?.boss is .None
+        assert rev.reviewer.get()?.boss is .None
+        assert SpCounselor.objects().count()? == 2
+
+        // Nullable self-FK can still be set explicitly
+        let head = t.create_one<SpCounselor>()?
+        let junior = t.create(SpCounselor { boss: .Some(head.key()), ..t.build<SpCounselor>() })?
+        assert junior.boss == .Some(head.key())
+
+        // Required FK cycle fails clearly with the cycle path
+        let cyc: Result<SpCycleA, hemorm.Error> = try t.create_one<SpCycleA>()
+        match cyc {
+            .Err(hemorm.Error.DatabaseError { message }) => {
+                assert message.contains("cycle")
+                assert message.contains("sp_cycle_a")
+                assert message.contains("sp_cycle_b")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "failed root save rolls back auto-created parents atomically" {
+    provide { djugular.Host, hemorm.Memory } {
+        setup_sp_tables()?
+        let t = tray()
+        let _ = t.create(SpCounselor { username: "taken", ..t.build<SpCounselor>() })?
+        assert SpCabin.objects().count()? == 1
+        assert SpCounselor.objects().count()? == 1
+
+        // Passing duplicate username with blank cabin fails root save and rolls back new cabin
+        let dup: Result<SpCounselor, hemorm.Error> = try t.create(SpCounselor { username: "taken", ..t.build<SpCounselor>() })
+        assert dup is .Err(hemorm.Error.IntegrityError { .. })
+        assert SpCabin.objects().count()? == 1
+        assert SpCounselor.objects().count()? == 1
+    }
+}
+
+test "graph budget limit refuses oversized auto-parent trees cleanly" {
+    provide { djugular.Host, hemorm.Memory } {
+        setup_sp_tables()?
+        let t = tray()
+        t.limit(1)
+        // SpIncident needs 2 auto-parents (SpCabin + SpCounselor)
+        let too_big: Result<SpIncident, hemorm.Error> = try t.create_one<SpIncident>()
+        match too_big {
+            .Err(hemorm.Error.DatabaseError { message }) => assert message.contains("limit")
+            _ => assert false
+        }
+        assert SpCabin.objects().count()? == 0
+        assert SpCounselor.objects().count()? == 0
+        assert SpIncident.objects().count()? == 0
+
+        t.limit(10)
+        let _ = t.create_one<SpIncident>()?
+        assert t.created() == 3
+    }
+}
+
+test "auth helpers create active users, retry past collisions, and log in with client.login" {
+    provide { djugular.Host, djugular.Config(sp_settings()), hemorm.Memory, templatelet.Memory([]), sp_visitors.Server } {
+        setup_sp_tables()?
+        // Pre-seed User.specimen(1) to verify all auth helpers retry past existing users
+        let _ = djugular.auth.User.create(djugular.auth.User.specimen(1))?
+
+        let t = tray()
+        let camper = t.user()?
+        let staff = t.staff()?
+        let boss = t.superuser()?
+        let with_pw = t.user_with_password("camp-secret")?
+
+        assert camper.is_active && !camper.is_staff && !camper.is_superuser
+        assert staff.is_active && staff.is_staff && !staff.is_superuser
+        assert boss.is_active && boss.is_staff && boss.is_superuser
+        assert with_pw.is_active && with_pw.check_password("camp-secret")
+        assert !with_pw.check_password("wrong")
+
+        let client = djugular.testing.client()
+        assert client.get("/office/").status == 302
+        client.login(staff)?
+        assert client.get("/office/").status == 200
+
+        let other = djugular.testing.client()
+        other.login(camper)?
+        assert other.get("/office/").status == 302
+    }
+}

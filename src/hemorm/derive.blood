@@ -113,6 +113,15 @@ priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let delete_fn = std.meta.declared_use(s, "hemorm.delete")?
     let key_fn = std.meta.declared_use(s, "hemorm.key")?
     let sample_fn = std.meta.declared_use(s, "hemorm.sample")?
+    let sample_str_fn = std.meta.declared_use(s, "hemorm.sample_str")?
+    let parent_def = std.meta.declared_use(s, "hemorm.SpecimenParent")?
+    let node_def = std.meta.declared_use(s, "hemorm.SpecimenNode")?
+    let child_fn = std.meta.declared_use(s, "hemorm.specimen_child")?
+    let push_fn = std.meta.declared_use(s, "hemorm.specimen_push")?
+    let enter_fn = std.meta.declared_use(s, "hemorm.specimen_enter")?
+    let leave_fn = std.meta.declared_use(s, "hemorm.specimen_leave")?
+    let set_key_fn = std.meta.declared_use(s, "hemorm.set_key")?
+    let stored_fn = std.meta.declared_use(s, "hemorm.stored")?
     let tidy_fn = std.meta.declared_use(s, "hemorm.tidy")?
     let cell_fn = std.meta.declared_use(s, "hemorm.cell")?
     let put_fn = std.meta.declared_use(s, "hemorm.put")?
@@ -162,7 +171,11 @@ priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let puts: Vec<std.meta.Expr> = []
     let takes: Vec<std.meta.Expr> = []
     let fills: std.meta.Expr = quote { () }
+    let fk_checks: Vec<std.meta.Expr> = []
+    let set_fk_body: std.meta.Expr = quote { () }
     let own: Vec<std.meta.FieldInit> = []
+    let parents_ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "std.Vec")?, args: [std.meta.push_ty(mut b, .Named { def: parent_def, args: [] })] })
+    let parents_var = std.meta.local(mut b, "__parents")
     // The fields of each struct that's included.
     let included: Vec<(str, Vec<std.meta.FieldInit>)> = []
 
@@ -241,6 +254,13 @@ priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
             if name == "id" || auto_now || auto_add { takes.push(quote { $here = $(cell_fn)::<$(f.ty)>($second, $place, $name)? }) }
         }
         if is_key || is_many { fills = quote { if $second == $at { $(load_fn)::<$(f.ty)>(mut $here, $third)? } else { $fills } } }
+        if is_key && inner.id == f.ty.id {
+            let target_ty = inside_of(s, inner)
+            let check_here = if p.inside.is_empty() { quote { $first.$(name) } } else { quote { $first.$(p.inside).$(name) } }
+            fk_checks.push(quote { if $check_here.id == 0 { $(push_fn)(mut $parents_var, $(child_fn)::<$(target_ty)>($column, $unique, mut $second, $third)?) } })
+            let set_here = if p.inside.is_empty() { quote { $first.$(name) } } else { quote { $first.$(p.inside).$(name) } }
+            set_fk_body = quote { if $second == $column { $(set_key_fn)::<$(target_ty)>(mut $set_here, $third) } else { $set_fk_body } }
+        }
 
         if p.inside.is_empty() {
             own.push(std.meta.FieldInit { name: name.clone(), value: made })
@@ -258,14 +278,55 @@ priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         }
     }
 
-    // A field with a default keeps it.
-    let samples: Vec<std.meta.FieldInit> = []
-    let plain: Vec<std.meta.FieldInit> = []
-    for f in fields { if f.default is .Required { let name = f.name; samples.push(std.meta.FieldInit { name: name.clone(), value: quote { $(sample_fn)::<$(f.ty)>($name, $first) } }); plain.push(std.meta.FieldInit { name: name.clone(), value: quote { $(sample_fn)::<$(f.ty)>($name, 0u64) } }) } }
-    let with_default = std.text.join(defaulted, ",")
-
     let ordering = columns_for(std.meta.attr_str(on_model, "ordering", "")?, "ordering", names, columns)?
     let together = columns_for(std.meta.attr_str(on_model, "unique_together", "")?, "unique_together", names, columns)?
+    let together_cols: Vec<str> = if together.is_empty() { [] } else { [c.clone() for c in together.split(",")] }
+
+    // A field with a default keeps it, unless it is `unique` or part of `unique_together`.
+    let samples: Vec<std.meta.FieldInit> = []
+    let samples_trait: Vec<std.meta.FieldInit> = []
+    let plain: Vec<std.meta.FieldInit> = []
+    for f in fields {
+        let name = f.name
+        let inner = unwrapped(s, f.ty)
+        let kind_path = path_of(s, inner)
+        let is_key = kind_path == "hemorm.ForeignKey"
+        let is_many = kind_path == "hemorm.ManyToMany"
+        let is_opt = inner.id != f.ty.id
+        let is_inc = std.meta.attr_bool(f.attrs, "include")?
+        let unique = std.meta.attr_bool(f.attrs, "unique")?
+        let col = std.meta.attr_str(f.attrs, "column", if is_key { "${name}_id" } else { name.clone() })?
+        let in_together = together_cols.contains(col)
+        let vary_unique = (unique || in_together) && name != "id" && !is_key && !is_many && !is_opt && !is_inc
+        if f.default is .Required || vary_unique {
+            let max_length = std.meta.attr_int(f.attrs, "max_length", 0)?.to_u64()
+            let fk_name = std.meta.attr_variant(f.attrs, "kind")? ?? "Plain"
+            let is_str = s.types[f.ty.id] is .Str
+            if is_str {
+                let fk1 = std.meta.enum_unit(mut b, kind_def, fk_name)
+                let fk2 = std.meta.enum_unit(mut b, kind_def, fk_name)
+                samples.push(std.meta.FieldInit { name: name.clone(), value: quote { $(sample_str_fn)($name, $first, $max_length, $fk1) } })
+                samples_trait.push(std.meta.FieldInit { name: name.clone(), value: quote { $(sample_str_fn)($name, $first, $max_length, $fk2) } })
+            } else {
+                samples.push(std.meta.FieldInit { name: name.clone(), value: quote { $(sample_fn)::<$(f.ty)>($name, $first) } })
+                samples_trait.push(std.meta.FieldInit { name: name.clone(), value: quote { $(sample_fn)::<$(f.ty)>($name, $first) } })
+            }
+        }
+        if f.default is .Required {
+            plain.push(std.meta.FieldInit { name: name.clone(), value: quote { $(sample_fn)::<$(f.ty)>($name, 0u64) } })
+        }
+    }
+    let with_default = std.text.join(defaulted, ",")
+
+    let inner_stmts: Vec<std.meta.Expr> = []
+    inner_stmts.push(quote { $(enter_fn)($table, mut $second)? })
+    for st in fk_checks { inner_stmts.push(st) }
+    inner_stmts.push(quote { $(leave_fn)(mut $second) })
+    let to_row_call = std.meta.trait_call_typed(mut b, s.trait_def, "to_row", [me], [std.meta.read_arg(first), std.meta.read_arg(quote { true })])
+    let node_ret = quote { $(node_def) { table: $table, columns: $(stored_fn)::<$(me)>(), values: $to_row_call, parents: $parents_var } }
+    inner_stmts.push(node_ret)
+    let spec_node_body = std.meta.push_expr(mut b, .Let { name: "__parents", ty: parents_ty, value: quote { [] }, body: std.meta.block_stmts(mut b, inner_stmts) })
+
     let display = std.meta.attr_str(on_model, "display", "")?
     let _ = columns_for(display, "display", names, columns)?
     let plural = std.meta.attr_str(on_model, "plural", "")?
@@ -299,6 +360,9 @@ priv fn model_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
             impl_fn("saved", std.meta.block_stmts(mut b, takes))
             impl_fn("fill", fills)
             impl_fn("tidied", if hooks { quote { $(tidy_fn)::<$(me)>(mut $first)? } } else { quote { () } })
+            impl_fn("specimen_row", quote { $(s.target) { ..$samples_trait } })
+            impl_fn("specimen_node", spec_node_body)
+            impl_fn("set_fk_id", set_fk_body)
         ] }
     ]
     .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
