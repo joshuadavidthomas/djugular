@@ -68,7 +68,7 @@ Josh picked `.env` / secret management next and asked to explore Varlock and run
 
 ## Next: Caching
 
-Vendor-neutral caching with typed `@derive(djugular.cache.Key)` structs, generation-safe tag invalidation, singleflight stampede protection, separate atomic `Counters`, six backends, `{% cache %}` fragments, HTTP `page()` caching, and `vitals` observability. Design in [docs/cache.md](../docs/cache.md).
+Josh flagged `Redis` as vendor lock-in, ran [a blind 2x2 A/B test](sources/2026-12-27-josh-cache.md), and chose `RespStore` alongside five other vendor-neutral backends. Design and notes in [Caching](parts/cache.md) and [docs/cache.md](../docs/cache.md).
 
 - [x] Blind 2x2 A/B test comparing Proposal A (String-Key-First + protocol layers) vs Proposal B (Typed `@derive(djugular.cache.Key)`-First + protocol layers), synthesizing Proposal B + vendor-neutral `RespStore` and all unanimous fixes into [docs/cache.md](../docs/cache.md), [docs/project.md](../docs/project.md), [docs/testing.md](../docs/testing.md), and [docs/templatelet.md](../docs/templatelet.md).
 - [x] `@derive(djugular.cache.Key)` compile-time placeholder validation (`template`, `ttl`, `version`, `tags`), typed operations (`fetch`, `get_key`, `put`, `evict`, `invalidate_tags`, `invalidate_tag`), string-key helpers (`get`, `set`, `delete`, `get_many`, `set_many`, `get_or_set`, tagged variants), generation-safe tag invalidation, schema-change corrupt JSON recovery, and in-process singleflight stampede coalescing.

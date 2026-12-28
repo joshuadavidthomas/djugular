@@ -17,7 +17,7 @@ By something in djugular's docs, or by Blood:
 | django-debug-toolbar, django-silk | [vitals](parts/vitals.md) |
 | factory_boy, model-bakery | [specimens](parts/specimens.md) |
 | Celery, django-tasks, django-celery-beat | [drip](parts/drip.md) (queues, retries, and cron schedules) |
-| django-redis | [`djugular.cache.Redis`](../docs/cache.md) |
+| django-redis, django-valkey, django-memcached | [Caching](parts/cache.md) (`@derive(djugular.cache.Key)`, `Memory`, `Database`, `RespStore`, `Memcached`, `CloudflareKv`, `Disabled`) |
 | django-environ, python-dotenv, dj-database-url, Varlock | [Environment and secrets](parts/env.md) (`@derive(djugular.Env)`, `djugular.Secret`, Varlock `@env-spec`, and Secret Guard) |
 | django-csp | [`csp` in the settings](../docs/middleware.md#content-security-policy), as in Django since 6.0 |
 | django-template-partials | [Any block](parts/templatelet.md#direction), rendered by itself |
