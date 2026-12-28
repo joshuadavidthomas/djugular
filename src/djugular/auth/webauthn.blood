@@ -1,0 +1,654 @@
+namespace djugular.auth
+
+// WebAuthn Level 2 passkey registration & assertion verification:
+// - Strict deterministic RFC 8949 CBOR reader/writer (no indefinite lengths, depth/size limits)
+// - COSE_Key parsing & verification for ES256 (-7), EdDSA (-8), and RS256 (-257)
+// - Full `clientDataJSON`, `rpIdHash`, `UP`/`UV`, `sign_count` (0/0 synced + clone rejection) checks
+// - Offline `FakeAuthenticator` software P-256 passkey for deterministic tests
+// - Embedded CSP-safe browser JS (`static/auth/passkeys.js`)
+
+priv const MAX_CBOR_BYTES: u64 = 65_536
+priv const MAX_CBOR_DEPTH: u64 = 16
+priv const COSE_ALG_ES256: i64 = -7
+priv const COSE_ALG_EDDSA: i64 = -8
+priv const COSE_ALG_RS256: i64 = -257
+
+@derive(Eq, Show)
+pub enum WebAuthnError {
+    InvalidData { message: str }
+    OriginMismatch { message: str }
+    ChallengeMismatch { message: str }
+    RpIdMismatch { message: str }
+    UserVerificationRequired { message: str }
+    BadSignature { message: str }
+    ClonedAuthenticator { message: str }
+}
+
+// ── Strict deterministic CBOR reader & writer (RFC 8949) ────────────────────
+
+priv enum CborVal {
+    Uint { value: u64 }
+    NegInt { value: i64 }
+    Bytes { data: Vec<u8> }
+    Text { value: str }
+    Arr { items: Vec<CborVal> }
+    Map { entries: Vec<(CborVal, CborVal)> }
+    Bool { value: bool }
+    Null
+}
+
+priv fn cbor_decode(raw: [u8]) -> (CborVal, u64) fails { WebAuthnError } {
+    if raw.len == 0 || raw.len > MAX_CBOR_BYTES {
+        fail WebAuthnError.InvalidData { message: "CBOR payload empty or exceeds limit" }
+    }
+    let pos: u64 = 0
+    let val = cbor_read(raw, mut pos, 0)?
+    (val, pos)
+}
+
+priv fn cbor_read_arg(raw: [u8], mut pos: u64, ai: u8) -> u64 fails { WebAuthnError } {
+    if ai < 24u8 { return ai.to_u64() }
+    if ai == 24u8 {
+        if pos + 1 > raw.len { fail WebAuthnError.InvalidData { message: "truncated CBOR uint8" } }
+        let v = raw[pos].to_u64(); pos += 1; return v
+    }
+    if ai == 25u8 {
+        if pos + 2 > raw.len { fail WebAuthnError.InvalidData { message: "truncated CBOR uint16" } }
+        let v = (raw[pos].to_u64() << 8) | raw[pos + 1].to_u64(); pos += 2; return v
+    }
+    if ai == 26u8 {
+        if pos + 4 > raw.len { fail WebAuthnError.InvalidData { message: "truncated CBOR uint32" } }
+        let v = (raw[pos].to_u64() << 24) | (raw[pos + 1].to_u64() << 16) | (raw[pos + 2].to_u64() << 8) | raw[pos + 3].to_u64()
+        pos += 4; return v
+    }
+    if ai == 27u8 {
+        if pos + 8 > raw.len { fail WebAuthnError.InvalidData { message: "truncated CBOR uint64" } }
+        let v: u64 = 0
+        for i in 0..8 { v = (v << 8) | raw[pos + i].to_u64() }
+        pos += 8; return v
+    }
+    // Reject indefinite-length (31) and reserved additional info values
+    fail WebAuthnError.InvalidData { message: "indefinite-length or invalid CBOR header" }
+}
+
+priv fn cbor_read(raw: [u8], mut pos: u64, depth: u64) -> CborVal fails { WebAuthnError } {
+    if depth > MAX_CBOR_DEPTH { fail WebAuthnError.InvalidData { message: "CBOR nesting too deep" } }
+    if pos >= raw.len { fail WebAuthnError.InvalidData { message: "unexpected end of CBOR" } }
+    let ib = raw[pos]
+    pos += 1
+    let major = ib >> 5
+    let ai = ib & 0x1fu8
+
+    if major == 0u8 {
+        return .Uint { value: cbor_read_arg(raw, mut pos, ai)? }
+    }
+    if major == 1u8 {
+        let n = cbor_read_arg(raw, mut pos, ai)?
+        if n > 9_000_000_000_000_000_000u64 { fail WebAuthnError.InvalidData { message: "CBOR negative integer overflow" } }
+        return .NegInt { value: -1 - n.to_i64() }
+    }
+    if major == 2u8 {
+        let len = cbor_read_arg(raw, mut pos, ai)?
+        if len > MAX_CBOR_BYTES || pos + len > raw.len { fail WebAuthnError.InvalidData { message: "truncated CBOR byte string" } }
+        let data = raw[pos..pos + len].to_vec()
+        pos += len
+        return .Bytes { data }
+    }
+    if major == 3u8 {
+        let len = cbor_read_arg(raw, mut pos, ai)?
+        if len > MAX_CBOR_BYTES || pos + len > raw.len { fail WebAuthnError.InvalidData { message: "truncated CBOR text string" } }
+        let text = std.text.from_utf8(raw[pos..pos + len].to_vec()) ?? fail WebAuthnError.InvalidData { message: "invalid UTF-8 in CBOR text" }
+        pos += len
+        return .Text { value: text }
+    }
+    if major == 4u8 {
+        let len = cbor_read_arg(raw, mut pos, ai)?
+        if len > 256 { fail WebAuthnError.InvalidData { message: "CBOR array exceeds limit" } }
+        let items: Vec<CborVal> = []
+        for _ in 0..len { items.push(cbor_read(raw, mut pos, depth + 1)?) }
+        return .Arr { items }
+    }
+    if major == 5u8 {
+        let len = cbor_read_arg(raw, mut pos, ai)?
+        if len > 256 { fail WebAuthnError.InvalidData { message: "CBOR map exceeds limit" } }
+        let entries: Vec<(CborVal, CborVal)> = []
+        for _ in 0..len {
+            let k = cbor_read(raw, mut pos, depth + 1)?
+            let v = cbor_read(raw, mut pos, depth + 1)?
+            entries.push((k, v))
+        }
+        return .Map { entries }
+    }
+    if major == 7u8 {
+        if ai == 20u8 { return .Bool { value: false } }
+        if ai == 21u8 { return .Bool { value: true } }
+        if ai == 22u8 || ai == 23u8 { return .Null }
+    }
+    fail WebAuthnError.InvalidData { message: "unsupported CBOR major type" }
+}
+
+priv fn cbor_int(v: CborVal) -> Option<i64> {
+    match v {
+        .Uint { value } => .Some(value.to_i64())
+        .NegInt { value } => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn cbor_map_text(m: CborVal, key: str) -> Option<CborVal> {
+    if m is .Map { entries } {
+        for (k, v) in entries {
+            if k is .Text { value } && value == key { return .Some(v.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn cbor_map_int(m: CborVal, key: i64) -> Option<CborVal> {
+    if m is .Map { entries } {
+        for (k, v) in entries {
+            if cbor_int(k) == .Some(key) { return .Some(v.clone()) }
+        }
+    }
+    .None
+}
+
+// Deterministic CBOR writer helpers (for `FakeAuthenticator`)
+priv fn cbor_push_head(mut out: Vec<u8>, major: u8, val: u64) {
+    let hi = major << 5
+    if val < 24 {
+        out.push(hi | val.to_u8())
+    } else if val < 256 {
+        out.push(hi | 24u8)
+        out.push(val.to_u8())
+    } else if val < 65536 {
+        out.push(hi | 25u8)
+        out.push(((val >> 8) & 0xff).to_u8())
+        out.push((val & 0xff).to_u8())
+    } else {
+        out.push(hi | 26u8)
+        out.push(((val >> 24) & 0xff).to_u8())
+        out.push(((val >> 16) & 0xff).to_u8())
+        out.push(((val >> 8) & 0xff).to_u8())
+        out.push((val & 0xff).to_u8())
+    }
+}
+
+priv fn cbor_push_int(mut out: Vec<u8>, n: i64) {
+    if n >= 0 { cbor_push_head(mut out, 0u8, n.to_u64()) }
+    else { cbor_push_head(mut out, 1u8, (-1 - n).to_u64()) }
+}
+
+priv fn cbor_push_bytes(mut out: Vec<u8>, bs: [u8]) {
+    cbor_push_head(mut out, 2u8, bs.len)
+    for i in 0..bs.len { out.push(bs[i]) }
+}
+
+priv fn cbor_push_text(mut out: Vec<u8>, s: str) {
+    let bs = std.bytes.of_str(s)
+    cbor_push_head(mut out, 3u8, bs.len())
+    for b in bs { out.push(b) }
+}
+
+// ── Registration & Assertion Verification ───────────────────────────────────
+
+pub struct VerifiedRegistration {
+    pub credential_id: str
+    pub public_key_cose: str
+    pub alg: i64
+    pub sign_count: i64
+    pub backup_eligible: bool
+    pub backup_state: bool
+}
+
+pub struct VerifiedAssertion {
+    pub sign_count: i64
+    pub user_verified: bool
+    pub backup_eligible: bool
+    pub backup_state: bool
+}
+
+priv fn validate_client_data(
+    client_data_b64: str,
+    expected_type: str,
+    expected_challenge: str,
+    allowed_origins: Vec<str>,
+) -> Vec<u8> fails { WebAuthnError } {
+    let raw = try { b64url_decode(client_data_b64)? } catch {
+        _ => fail WebAuthnError.InvalidData { message: "invalid base64url in clientDataJSON" }
+    }
+    let text = std.text.from_utf8(raw.clone()) ?? fail WebAuthnError.InvalidData { message: "clientDataJSON is not UTF-8" }
+    let doc = std.json.Value.parse(text) catch {
+        _ => fail WebAuthnError.InvalidData { message: "clientDataJSON is not valid JSON" }
+    }
+    let got_type = json_str_field(doc, "type") ?? ""
+    if got_type != expected_type {
+        fail WebAuthnError.InvalidData { message: "unexpected clientDataJSON type `$got_type`" }
+    }
+    let got_chal = json_str_field(doc, "challenge") ?? ""
+    if expected_challenge.is_empty() || !std.crypto.ct_eq(got_chal, expected_challenge) {
+        fail WebAuthnError.ChallengeMismatch { message: "WebAuthn challenge mismatch" }
+    }
+    let got_origin = json_str_field(doc, "origin") ?? ""
+    let origin_ok = false
+    for o in allowed_origins {
+        if trim_trailing_slash(o) == trim_trailing_slash(got_origin) { origin_ok = true; break }
+    }
+    if !origin_ok {
+        fail WebAuthnError.OriginMismatch { message: "WebAuthn origin `$got_origin` is not allowed" }
+    }
+    raw
+}
+
+priv fn check_rpid_hash(auth_data: [u8], rp_id: str) fails { WebAuthnError } {
+    if auth_data.len < 37 { fail WebAuthnError.InvalidData { message: "authenticatorData too short" } }
+    let want = std.crypto.sha256(rp_id)
+    if !std.crypto.ct_eq(auth_data[0..32], want) {
+        fail WebAuthnError.RpIdMismatch { message: "authenticatorData rpIdHash mismatch for `$rp_id`" }
+    }
+}
+
+priv fn read_u32_be(bs: [u8], off: u64) -> u64 {
+    (bs[off].to_u64() << 24) | (bs[off + 1].to_u64() << 16) | (bs[off + 2].to_u64() << 8) | bs[off + 3].to_u64()
+}
+
+/// Verifies a WebAuthn Level 2 registration response (`attestationObject` + `clientDataJSON`).
+pub fn webauthn_verify_registration(
+    client_data_b64: str,
+    attestation_object_b64: str,
+    expected_challenge: str,
+    rp_id: str,
+    allowed_origins: Vec<str>,
+) -> VerifiedRegistration fails { WebAuthnError } {
+    let _ = validate_client_data(client_data_b64, "webauthn.create", expected_challenge, allowed_origins)?
+    let att_bytes = try { b64url_decode(attestation_object_b64)? } catch {
+        _ => fail WebAuthnError.InvalidData { message: "invalid base64url in attestationObject" }
+    }
+    let (att_map, _) = cbor_decode(att_bytes)?
+    let .Some(.Bytes { data: auth_data }) = cbor_map_text(att_map, "authData") else {
+        fail WebAuthnError.InvalidData { message: "attestationObject missing `authData`" }
+    }
+    check_rpid_hash(auth_data, rp_id)?
+    let flags = auth_data[32]
+    let up = (flags & 0x01u8) != 0u8
+    let be = (flags & 0x08u8) != 0u8
+    let bs = (flags & 0x10u8) != 0u8
+    let at = (flags & 0x40u8) != 0u8
+    if !up { fail WebAuthnError.InvalidData { message: "authenticator did not assert User Present (UP)" } }
+    if !at { fail WebAuthnError.InvalidData { message: "registration authData missing Attested Credential Data (AT)" } }
+    let sign_count = read_u32_be(auth_data, 33).to_i64()
+
+    // Attested credential data starts at offset 37: 16-byte AAGUID + 2-byte credIdLen + credId + COSE_Key
+    if auth_data.len() < 55 { fail WebAuthnError.InvalidData { message: "attested credential data too short" } }
+    let cred_len = (auth_data[53].to_u64() << 8) | auth_data[54].to_u64()
+    if cred_len == 0 || cred_len > 1023 || 55 + cred_len >= auth_data.len() {
+        fail WebAuthnError.InvalidData { message: "invalid credentialId length" }
+    }
+    let cred_id_bytes = auth_data[55..55 + cred_len]
+    let cose_offset = 55 + cred_len
+    let cose_slice = auth_data[cose_offset..auth_data.len()]
+    let (cose_val, cose_used) = cbor_decode(cose_slice)?
+    let alg = validate_cose_key(cose_val)?
+    let cose_exact = cose_slice[0..cose_used]
+
+    VerifiedRegistration {
+        credential_id: b64url_encode(cred_id_bytes)
+        public_key_cose: b64url_encode(cose_exact)
+        alg
+        sign_count
+        backup_eligible: be
+        backup_state: bs
+    }
+}
+
+priv fn validate_cose_key(cose: CborVal) -> i64 fails { WebAuthnError } {
+    let kty = cbor_int(cbor_map_int(cose.clone(), 1) ?? .Null) ?? 0
+    let alg = cbor_int(cbor_map_int(cose.clone(), 3) ?? .Null) ?? 0
+    if alg == COSE_ALG_ES256 {
+        let crv = cbor_int(cbor_map_int(cose.clone(), -1) ?? .Null) ?? 0
+        if kty != 2 || crv != 1 { fail WebAuthnError.InvalidData { message: "ES256 COSE key requires EC2 / P-256" } }
+        let .Some(.Bytes { data: x }) = cbor_map_int(cose.clone(), -2) else { fail WebAuthnError.InvalidData { message: "ES256 COSE key missing x" } }
+        let .Some(.Bytes { data: y }) = cbor_map_int(cose, -3) else { fail WebAuthnError.InvalidData { message: "ES256 COSE key missing y" } }
+        if x.len() != 32 || y.len() != 32 { fail WebAuthnError.InvalidData { message: "ES256 coordinate must be 32 bytes" } }
+        let pt: Vec<u8> = [0x04u8]
+        for b in x { pt.push(b) }
+        for b in y { pt.push(b) }
+        if !tls.ec_point_valid(.P256, pt) { fail WebAuthnError.InvalidData { message: "ES256 public point is not on P-256" } }
+        return COSE_ALG_ES256
+    }
+    if alg == COSE_ALG_EDDSA {
+        let crv = cbor_int(cbor_map_int(cose.clone(), -1) ?? .Null) ?? 0
+        if kty != 1 || crv != 6 { fail WebAuthnError.InvalidData { message: "EdDSA COSE key requires OKP / Ed25519" } }
+        let .Some(.Bytes { data: x }) = cbor_map_int(cose, -2) else { fail WebAuthnError.InvalidData { message: "EdDSA COSE key missing x" } }
+        if x.len() != 32 { fail WebAuthnError.InvalidData { message: "Ed25519 public key must be 32 bytes" } }
+        return COSE_ALG_EDDSA
+    }
+    if alg == COSE_ALG_RS256 {
+        if kty != 3 { fail WebAuthnError.InvalidData { message: "RS256 COSE key requires RSA" } }
+        let .Some(.Bytes { data: n }) = cbor_map_int(cose.clone(), -1) else { fail WebAuthnError.InvalidData { message: "RS256 COSE key missing n" } }
+        let .Some(.Bytes { data: e }) = cbor_map_int(cose, -2) else { fail WebAuthnError.InvalidData { message: "RS256 COSE key missing e" } }
+        if !tls.rsa_key_ok(n, e) { fail WebAuthnError.InvalidData { message: "invalid RSA COSE public key" } }
+        return COSE_ALG_RS256
+    }
+    fail WebAuthnError.InvalidData { message: "unsupported COSE algorithm `$alg`" }
+}
+
+/// Verifies a WebAuthn Level 2 assertion against a stored `Passkey`.
+/// Enforces `clientDataJSON`, `rpIdHash`, `UP`, optional `UV`, cryptographic signature pinned to `passkey.alg`,
+/// and `sign_count` monotonicity (allowing synced `0 -> 0`, rejecting `new_count <= stored` when `stored > 0`).
+pub fn webauthn_verify_assertion(
+    passkey: Passkey,
+    client_data_b64: str,
+    auth_data_b64: str,
+    signature_b64: str,
+    expected_challenge: str,
+    rp_id: str,
+    allowed_origins: Vec<str>,
+    require_uv: bool,
+) -> VerifiedAssertion fails { WebAuthnError } {
+    let client_data_raw = validate_client_data(client_data_b64, "webauthn.get", expected_challenge, allowed_origins)?
+    let auth_data = try { b64url_decode(auth_data_b64)? } catch {
+        _ => fail WebAuthnError.InvalidData { message: "invalid base64url in authenticatorData" }
+    }
+    let sig_bytes = try { b64url_decode(signature_b64)? } catch {
+        _ => fail WebAuthnError.InvalidData { message: "invalid base64url in signature" }
+    }
+    check_rpid_hash(auth_data, rp_id)?
+    let flags = auth_data[32]
+    let up = (flags & 0x01u8) != 0u8
+    let uv = (flags & 0x04u8) != 0u8
+    let be = (flags & 0x08u8) != 0u8
+    let bs = (flags & 0x10u8) != 0u8
+    if !up { fail WebAuthnError.InvalidData { message: "authenticator did not assert User Present (UP)" } }
+    if require_uv && !uv {
+        fail WebAuthnError.UserVerificationRequired { message: "passkey sign-in requires User Verification (UV)" }
+    }
+
+    let new_count = read_u32_be(auth_data, 33).to_i64()
+    // Synced passkeys legitimately emit 0 on both registration and authentication.
+    // Whenever a non-zero counter has been recorded (or transitions from 0 -> 0 is NOT matched), require strict increase.
+    if passkey.sign_count > 0 && new_count <= passkey.sign_count {
+        fail WebAuthnError.ClonedAuthenticator { message: "passkey sign_count did not advance (possible cloned authenticator)" }
+    }
+
+    // Verify signature over `authenticatorData || SHA256(clientDataJSON)` using stored `passkey.alg`.
+    let cd_hash = std.crypto.sha256(client_data_raw)
+    let signed_msg: Vec<u8> = auth_data.clone()
+    for b in cd_hash { signed_msg.push(b) }
+
+    let cose_bytes = try { b64url_decode(passkey.public_key_cose)? } catch {
+        _ => fail WebAuthnError.InvalidData { message: "stored COSE public key is malformed" }
+    }
+    let (cose_val, _) = cbor_decode(cose_bytes)?
+    verify_cose_signature(passkey.alg, cose_val, signed_msg, sig_bytes)?
+
+    VerifiedAssertion { sign_count: new_count, user_verified: uv, backup_eligible: be, backup_state: bs }
+}
+
+priv fn verify_cose_signature(alg: i64, cose: CborVal, msg: Vec<u8>, sig: Vec<u8>) fails { WebAuthnError } {
+    if alg == COSE_ALG_ES256 {
+        let .Some(.Bytes { data: x }) = cbor_map_int(cose.clone(), -2) else { fail WebAuthnError.InvalidData { message: "COSE key missing x" } }
+        let .Some(.Bytes { data: y }) = cbor_map_int(cose, -3) else { fail WebAuthnError.InvalidData { message: "COSE key missing y" } }
+        let pt: Vec<u8> = [0x04u8]
+        for b in x { pt.push(b) }
+        for b in y { pt.push(b) }
+        let digest = std.crypto.sha256(msg)
+        tls.ecdsa_verify(.P256, pt, digest, sig) catch {
+            _ => fail WebAuthnError.BadSignature { message: "ES256 passkey signature failed verification" }
+        }
+        return
+    }
+    if alg == COSE_ALG_EDDSA {
+        let .Some(.Bytes { data: x }) = cbor_map_int(cose, -2) else { fail WebAuthnError.InvalidData { message: "COSE key missing x" } }
+        if x.len() != 32 || sig.len() != 64 { fail WebAuthnError.BadSignature { message: "invalid EdDSA key or signature" } }
+        let pk: [u8; 32] = [0u8; 32]
+        for i in 0..32 { pk[i] = x[i] }
+        if std.crypto.ed25519_verify_bytes(pk, msg, sig) != .Valid {
+            fail WebAuthnError.BadSignature { message: "EdDSA passkey signature failed verification" }
+        }
+        return
+    }
+    if alg == COSE_ALG_RS256 {
+        let .Some(.Bytes { data: n }) = cbor_map_int(cose.clone(), -1) else { fail WebAuthnError.InvalidData { message: "COSE key missing n" } }
+        let .Some(.Bytes { data: e }) = cbor_map_int(cose, -2) else { fail WebAuthnError.InvalidData { message: "COSE key missing e" } }
+        let digest = std.crypto.sha256(msg)
+        tls.rsa_pkcs1_verify(n, e, .Sha256, digest, sig) catch {
+            _ => fail WebAuthnError.BadSignature { message: "RS256 passkey signature failed verification" }
+        }
+        return
+    }
+    fail WebAuthnError.InvalidData { message: "unsupported stored passkey algorithm `$alg`" }
+}
+
+// ── Offline `FakeAuthenticator` for deterministic WebAuthn tests ────────────
+
+@derive(std.Json)
+priv struct FakeClientData { pub type_name: str, pub challenge: str, pub origin: str }
+
+@derive(std.Json)
+priv struct FakeRegPayload {
+    pub name: str
+    pub id: str
+    pub clientDataJSON: str
+    pub attestationObject: str
+}
+
+@derive(std.Json)
+priv struct FakeAuthPayload {
+    pub id: str
+    pub userHandle: str
+    pub clientDataJSON: str
+    pub authenticatorData: str
+    pub signature: str
+}
+
+/// Deterministic software P-256 WebAuthn authenticator for offline tests.
+/// Produces real CBOR `attestationObject`, COSE P-256 public keys, `authenticatorData`, `clientDataJSON`,
+/// and real `tls.ecdsa_p256_sign` signatures.
+pub struct FakeAuthenticator {
+    pub rp_id: str
+    pub origin: str
+    pub uv: bool = true
+    pub counts: bool = true
+    pub sign_count: u32 = 0
+    pub credential_id: str = ""
+    pub user_handle: str = ""
+    priv priv_scalar: [u8; 32]
+    priv cred_bytes: Vec<u8>
+}
+
+pub fn FakeAuthenticator.new(rp_id: str, origin: str) -> FakeAuthenticator {
+    FakeAuthenticator.from_seed(rp_id, origin, 1)
+}
+
+pub fn FakeAuthenticator.from_seed(rp_id: str, origin: str, seed: u64) -> FakeAuthenticator {
+    let h = std.crypto.sha256("fake-webauthn-key:$rp_id:$origin:$seed")
+    let scalar: [u8; 32] = [0u8; 32]
+    for i in 0..32 { scalar[i] = h[i] }
+    if scalar[0] == 0u8 { scalar[0] = 1u8 }
+    let cid_h = std.crypto.sha256("fake-webauthn-cid:$rp_id:$seed")
+    let cred_bytes = cid_h[0..16].to_vec()
+    FakeAuthenticator {
+        rp_id: rp_id.clone()
+        origin: origin.clone()
+        credential_id: b64url_encode(cred_bytes)
+        priv_scalar: scalar
+        cred_bytes
+    }
+}
+
+/// Simulates `navigator.credentials.create(options)` against the JSON returned by `/passkey/register/begin/`.
+pub fn FakeAuthenticator.create(mut a: FakeAuthenticator, options_json: str, name: str = "Test Passkey") -> str {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(options_json)
+    let chal = match parsed { .Some(doc) => json_str_field(doc, "challenge") ?? "", .None => "" }
+    let uh = match parsed {
+        .Some(doc) => match json_field(doc, "user") { .Some(u) => json_str_field(u, "id") ?? "", .None => "" }
+        .None => ""
+    }
+    a.user_handle = uh
+
+    let cd_json = "{\"type\":\"webauthn.create\",\"challenge\":\"$chal\",\"origin\":\"${a.origin}\"}"
+    let cd_b64 = b64url_encode(std.bytes.of_str(cd_json))
+
+    // Build COSE_Key map for P-256 ES256: { 1: 2, 3: -7, -1: 1, -2: x, -3: y }
+    let pub_pt: [u8; 65] = [0u8; 65]
+    tls.p256_public_into(a.priv_scalar, mut pub_pt)
+    let cose: Vec<u8> = []
+    cbor_push_head(mut cose, 5u8, 5)
+    cbor_push_int(mut cose, 1); cbor_push_int(mut cose, 2)
+    cbor_push_int(mut cose, 3); cbor_push_int(mut cose, -7)
+    cbor_push_int(mut cose, -1); cbor_push_int(mut cose, 1)
+    cbor_push_int(mut cose, -2); cbor_push_bytes(mut cose, pub_pt[1..33])
+    cbor_push_int(mut cose, -3); cbor_push_bytes(mut cose, pub_pt[33..65])
+
+    // Build authData: rpIdHash(32) || flags(1) || signCount(4) || aaguid(16) || credLen(2) || credId || cose
+    let auth_data: Vec<u8> = []
+    for b in std.crypto.sha256(a.rp_id) { auth_data.push(b) }
+    let flags: u8 = 0x41u8 | (if a.uv { 0x04u8 } else { 0u8 }) | (if !a.counts { 0x18u8 } else { 0u8 })
+    auth_data.push(flags)
+    let sc = a.sign_count
+    auth_data.push(((sc >> 24) & 0xff).to_u8())
+    auth_data.push(((sc >> 16) & 0xff).to_u8())
+    auth_data.push(((sc >> 8) & 0xff).to_u8())
+    auth_data.push((sc & 0xff).to_u8())
+    for _ in 0..16 { auth_data.push(0u8) }
+    auth_data.push(((a.cred_bytes.len() >> 8) & 0xff).to_u8())
+    auth_data.push((a.cred_bytes.len() & 0xff).to_u8())
+    for b in a.cred_bytes { auth_data.push(b) }
+    for b in cose { auth_data.push(b) }
+
+    // Build CBOR attestationObject: { "fmt": "none", "authData": auth_data, "attStmt": {} }
+    let att: Vec<u8> = []
+    cbor_push_head(mut att, 5u8, 3)
+    cbor_push_text(mut att, "fmt"); cbor_push_text(mut att, "none")
+    cbor_push_text(mut att, "authData"); cbor_push_bytes(mut att, auth_data)
+    cbor_push_text(mut att, "attStmt"); cbor_push_head(mut att, 5u8, 0)
+
+    std.json.encode(FakeRegPayload {
+        name: name.clone()
+        id: a.credential_id.clone()
+        clientDataJSON: cd_b64
+        attestationObject: b64url_encode(att)
+    })
+}
+
+/// Simulates `navigator.credentials.get(options)` against the JSON returned by `/passkey/verify/begin/`.
+pub fn FakeAuthenticator.get(mut a: FakeAuthenticator, options_json: str) -> str {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(options_json)
+    let chal = match parsed { .Some(doc) => json_str_field(doc, "challenge") ?? "", .None => "" }
+    if a.counts { a.sign_count += 1u32 }
+
+    let cd_json = "{\"type\":\"webauthn.get\",\"challenge\":\"$chal\",\"origin\":\"${a.origin}\"}"
+    let cd_raw = std.bytes.of_str(cd_json)
+    let cd_b64 = b64url_encode(cd_raw)
+
+    let auth_data: Vec<u8> = []
+    for b in std.crypto.sha256(a.rp_id) { auth_data.push(b) }
+    let flags: u8 = 0x01u8 | (if a.uv { 0x04u8 } else { 0u8 }) | (if !a.counts { 0x18u8 } else { 0u8 })
+    auth_data.push(flags)
+    let sc = a.sign_count
+    auth_data.push(((sc >> 24) & 0xff).to_u8())
+    auth_data.push(((sc >> 16) & 0xff).to_u8())
+    auth_data.push(((sc >> 8) & 0xff).to_u8())
+    auth_data.push((sc & 0xff).to_u8())
+
+    let signed_msg: Vec<u8> = auth_data.clone()
+    for b in std.crypto.sha256(cd_raw) { signed_msg.push(b) }
+    let sig_der = tls.ecdsa_p256_sign(a.priv_scalar, std.crypto.sha256(signed_msg))
+
+    std.json.encode(FakeAuthPayload {
+        id: a.credential_id.clone()
+        userHandle: a.user_handle.clone()
+        clientDataJSON: cd_b64
+        authenticatorData: b64url_encode(auth_data)
+        signature: b64url_encode(sig_der)
+    })
+}
+
+// ── CSP-safe embedded browser JS for WebAuthn passkeys ──────────────────────
+
+/// Built-in static assets served under `/static/auth/*` (no inline JS; strict-CSP compatible).
+pub fn static_files() -> Vec<(str, str)> {
+    [("auth/passkeys.js", PASSKEYS_JS)]
+}
+
+priv const PASSKEYS_JS: str = r#"// djugular.auth WebAuthn passkeys helper (CSP-safe, zero inline handlers)
+(function () {
+  function b64uToBuf(s) {
+    var b = s.replace(/-/g, "+").replace(/_/g, "/");
+    while (b.length % 4) b += "=";
+    var bin = atob(b), out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out.buffer;
+  }
+  function bufToB64u(buf) {
+    var bytes = new Uint8Array(buf), s = "";
+    for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  function csrfToken() {
+    var m = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+    return m ? decodeURIComponent(m[1]) : "";
+  }
+  async function postJson(url, body) {
+    var res = await fetch(url, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-CSRFToken": csrfToken() },
+      body: JSON.stringify(body || {})
+    });
+    var data = await res.json().catch(function () { return {}; });
+    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    return data;
+  }
+  async function registerPasskey(btn) {
+    var beginUrl = btn.getAttribute("data-passkey-register-begin");
+    var finishUrl = btn.getAttribute("data-passkey-register-finish");
+    var nameInput = document.querySelector("[data-passkey-name]");
+    var opts = await postJson(beginUrl, {});
+    opts.challenge = b64uToBuf(opts.challenge);
+    opts.user.id = b64uToBuf(opts.user.id);
+    if (opts.excludeCredentials) {
+      opts.excludeCredentials = opts.excludeCredentials.map(function (c) {
+        return { type: c.type, id: b64uToBuf(c.id) };
+      });
+    }
+    var cred = await navigator.credentials.create({ publicKey: opts });
+    var res = await postJson(finishUrl, {
+      name: (nameInput && nameInput.value) ? nameInput.value : "Passkey",
+      id: bufToB64u(cred.rawId),
+      clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+      attestationObject: bufToB64u(cred.response.attestationObject)
+    });
+    if (res.redirect) window.location.assign(res.redirect);
+    else window.location.reload();
+  }
+  async function verifyPasskey(btn) {
+    var beginUrl = btn.getAttribute("data-passkey-verify-begin");
+    var finishUrl = btn.getAttribute("data-passkey-verify-finish");
+    var nextInput = document.querySelector("input[name='next']");
+    var opts = await postJson(beginUrl, { next: nextInput ? nextInput.value : "" });
+    opts.challenge = b64uToBuf(opts.challenge);
+    if (opts.allowCredentials) {
+      opts.allowCredentials = opts.allowCredentials.map(function (c) {
+        return { type: c.type, id: b64uToBuf(c.id) };
+      });
+    }
+    var cred = await navigator.credentials.get({ publicKey: opts });
+    var res = await postJson(finishUrl, {
+      id: bufToB64u(cred.rawId),
+      userHandle: cred.response.userHandle ? bufToB64u(cred.response.userHandle) : "",
+      clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+      authenticatorData: bufToB64u(cred.response.authenticatorData),
+      signature: bufToB64u(cred.response.signature)
+    });
+    window.location.assign(res.redirect || "/");
+  }
+  document.addEventListener("click", function (ev) {
+    var reg = ev.target.closest && ev.target.closest("[data-passkey-register-begin]");
+    if (reg) { ev.preventDefault(); registerPasskey(reg).catch(function (e) { alert(e.message); }); return; }
+    var ver = ev.target.closest && ev.target.closest("[data-passkey-verify-begin]");
+    if (ver) { ev.preventDefault(); verifyPasskey(ver).catch(function (e) { alert(e.message); }); }
+  });
+})();
+"#

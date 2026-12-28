@@ -109,6 +109,14 @@ Josh picked social login next (ahead of 2FA), after [a blind 2x2 A/B test](sourc
 - [x] Added `SocialAccount` model (`provider`, `issuer`, `provider_uid`, `encrypted_tokens`) + `0003_social_account` migration + `morgue` admin + `User.has_usable_password()`, and removed the social login stubs.
 - [x] Built `djugular.auth.Social` (`default NoSocial` on `Host`/`Web`), `SocialProviders` (GitHub `/user/emails` primary+verified, Google, GitLab, Microsoft explicit tenant, Apple ES256 client JWT + `POST -> 303 -> GET` `form_post` handoff, generic OIDC lazy discovery + JWKS caching + RS256/RS384/RS512/PS256/ES256/ES384/EdDSA signature verification), per-provider policy (`allow_signup`, `allowed_domains`, `trust_unverified_email`, `link_verified_email`, opt-in AES-256-GCM + HKDF `store_tokens`), transactional `SocialHook` (`on_signup`, `on_connect`, `on_login`), passwordless `SetPasswordForm` on `/accounts/password_change/`, atomic disconnect lockout guard, and offline `FakeSocial` + `http.Client.Stub` protocol tests.
 
+## Next: Two-factor auth (TOTP, passkeys, recovery codes)
+
+Josh picked two-factor auth next, after [a blind 2x2 A/B test](sources/2026-12-28-josh-two-factor.md). Design and notes in [Auth, social login and two-factor auth](parts/auth.md) and [docs/auth.md](../docs/auth.md#ask-for-a-second-step).
+
+- [x] Blind 2x2 A/B test comparing Proposal A (Minimal TOTP + Passkeys + `second_step_required`) vs Proposal B (`TwoFactorOptions` + Step-Up Freshness + Rate Limits + Discoverable Passkeys + `FakeAuthenticator`), synthesizing Proposal B + all 6 unanimous/critical fixes into [docs/auth.md](../docs/auth.md#ask-for-a-second-step).
+- [x] Added `TotpDevice`, `Passkey`, and `RecoveryCode` models + `0004_two_factor` migration + read-only `morgue` registrations + `User.has_second_step()` + `TwoFactorOptions` / `Settings.admin_second_step` / `Settings.secret_key_fallbacks`, and deleted the remaining `djugular.auth` stubs.
+- [x] Built RFC 6238 TOTP (`totp_code_at`, atomic `last_step` replay prevention, HKDF + AES-256-GCM secret encryption with `secret_key_fallbacks` rotation), pure-Blood ISO/IEC 18004 QR Code SVG generator (Versions 2–10), 80-bit Crockford Base32 single-use recovery codes, strict RFC 8949 CBOR + WebAuthn L2 (`ES256`/`EdDSA`/`RS256`, purpose-bound single-use challenges, `sign_count` clone detection with synced `0/0` support, discoverable login, CSP-safe `/static/auth/passkeys.js`), unified `begin_login` across password/social/admin logins, `second_step_required()` / `fresh_auth_required()` / `auth_required(AuthPolicy)` (Bearer `403` fail-closed), `admin_second_step`, `reset2fa` CLI, `Client.login_2fa`, and offline `FakeAuthenticator`.
+
 ## The docs
 
 Josh wants the API right in the README and docs before any code ([source](sources/2026-12-23-josh-docs-first.md)).
@@ -209,7 +217,7 @@ Josh put them next ([source](sources/2026-12-23-josh-users-next.md)):
 - [x] [The example site](../src/camp) has logins.
 - [x] Resetting a password and confirming an address, with [mail](parts/mail.md).
 - [x] Social login (OAuth2 / OIDC providers, account linking, `SocialHook`, and `FakeSocial`).
-- [ ] A second step (TOTP authenticator apps, passkeys, and recovery codes).
+- [x] A second step (TOTP authenticator apps, passkeys, and recovery codes).
 
 ## Later
 

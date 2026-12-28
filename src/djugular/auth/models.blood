@@ -69,14 +69,61 @@ pub struct SocialAccount {
     pub connected_at: std.time.Timestamp
 }
 
-/// List this in your settings' `apps`, for users, sessions, and social accounts.
+/// An RFC 6238 TOTP authenticator app enrolled for a `User`.
+/// Secret is encrypted at rest with AES-256-GCM + HKDF (with `secret_key_fallbacks` rotation support).
+@derive(hemorm.Model)
+@hemorm.Model(display: "name", ordering: "id")
+pub struct TotpDevice {
+    pub id: i64 = 0
+    @hemorm.Model(on_delete: .Cascade) pub user: hemorm.ForeignKey<User>
+    @hemorm.Model(max_length: 100) pub name: str = "Authenticator"
+    @hemorm.Model(secret: true, editable: false) pub encrypted_secret: str
+    pub confirmed: bool = false
+    /// Highest accepted 30-second time step (`-1` before first use) to prevent code replay.
+    pub last_used_step: i64 = -1
+    pub created_at: std.time.Timestamp
+}
+
+/// A WebAuthn Level 2 passkey / hardware security key enrolled for a `User`.
+@derive(hemorm.Model)
+@hemorm.Model(display: "name", ordering: "id")
+pub struct Passkey {
+    pub id: i64 = 0
+    @hemorm.Model(on_delete: .Cascade) pub user: hemorm.ForeignKey<User>
+    @hemorm.Model(max_length: 100) pub name: str = "Passkey"
+    @hemorm.Model(max_length: 512, unique: true) pub credential_id: str
+    /// Base64url-encoded COSE_Key bytes.
+    @hemorm.Model(editable: false) pub public_key_cose: str
+    /// COSE algorithm identifier (`-7` ES256, `-8` EdDSA, `-257` RS256).
+    pub alg: i64 = -7
+    pub sign_count: i64 = 0
+    pub backup_eligible: bool = false
+    pub backup_state: bool = false
+    @hemorm.Model(max_length: 255, blank: true) pub transports: str = ""
+    pub created_at: std.time.Timestamp
+    pub last_used_at: Option<std.time.Timestamp> = .None
+}
+
+/// One single-use 80-bit Crockford Base32 recovery code (stored as keyed HMAC-SHA256).
+@derive(hemorm.Model)
+@hemorm.Model(ordering: "id")
+pub struct RecoveryCode {
+    pub id: i64 = 0
+    @hemorm.Model(on_delete: .Cascade) pub user: hemorm.ForeignKey<User>
+    @hemorm.Model(max_length: 128, index: true, secret: true, editable: false) pub code_hash: str
+    pub used_at: Option<std.time.Timestamp> = .None
+}
+
+/// List this in your settings' `apps`, for users, sessions, social accounts, and two-factor devices.
 pub fn app() -> djugular.App {
     let u = User.fields()
     let g = Group.fields()
     let s = SocialAccount.fields()
+    let t = TotpDevice.fields()
+    let p = Passkey.fields()
     djugular.App {
         name: "auth"
-        models: [Permission.model(), Group.model(), User.model(), Session.model(), SocialAccount.model()]
+        models: [Permission.model(), Group.model(), User.model(), Session.model(), SocialAccount.model(), TotpDevice.model(), Passkey.model(), RecoveryCode.model()]
         migrations: djugular.auth.migrations.all()
         installed: true
         admin: [
@@ -99,6 +146,27 @@ pub fn app() -> djugular.App {
                 search_fields: [s.provider.name(), s.provider_uid.name(), s.email.name(), s.display_name.name()]
                 readonly_fields: [s.connected_at.name()]
             }
+            // Read-only in morgue so staff cannot tamper with secrets or bypass another user's 2FA;
+            // use `blood run -- reset2fa <username>` for audited lockout recovery.
+            djugular.morgue.ModelAdmin {
+                model: TotpDevice.model()
+                list_display: [t.user.name(), t.name.name(), t.confirmed.name(), t.created_at.name()]
+                list_filter: [t.confirmed.name()]
+                search_fields: [t.name.name()]
+                readonly_fields: [t.user.name(), t.name.name(), t.confirmed.name(), t.last_used_step.name(), t.created_at.name()]
+                can_add: false
+                can_change: false
+                can_delete: false
+            }
+            djugular.morgue.ModelAdmin {
+                model: Passkey.model()
+                list_display: [p.user.name(), p.name.name(), p.alg.name(), p.sign_count.name(), p.last_used_at.name()]
+                search_fields: [p.name.name(), p.credential_id.name()]
+                readonly_fields: [p.user.name(), p.name.name(), p.credential_id.name(), p.alg.name(), p.sign_count.name(), p.backup_eligible.name(), p.backup_state.name(), p.created_at.name(), p.last_used_at.name()]
+                can_add: false
+                can_change: false
+                can_delete: false
+            }
         ]
     }
 }
@@ -108,6 +176,15 @@ pub fn User.full_name(u: User) -> str { "${u.first_name} ${u.last_name}".trim() 
 
 /// Whether this user has a usable local password hash (false for social-only accounts).
 pub fn User.has_usable_password(u: User) -> bool { !u.password.is_empty() && u.password.starts_with("argon2$") }
+
+/// Whether this user has at least one confirmed TOTP device or registered passkey.
+pub fn User.has_second_step(u: User) -> bool needs { hemorm.Db } fails { hemorm.Error } {
+    if !hemorm.table_names()?.contains("auth_totpdevice") { return false }
+    let has_totp = TotpDevice.objects().filter { d => d.user.eq(u.key()).and(d.confirmed.eq(true)) }.exists()?
+    if has_totp { return true }
+    if !hemorm.table_names()?.contains("auth_passkey") { return false }
+    Passkey.objects().filter { p => p.user.eq(u.key()) }.exists()?
+}
 
 /// Whether somebody may do something, such as `camp.change_incident`.
 pub fn User.has_perm(u: User, permission: str) -> bool needs { hemorm.Db } fails { hemorm.Error } {

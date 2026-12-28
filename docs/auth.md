@@ -1,8 +1,5 @@
 # Users, sessions and permissions
 
-> [!WARNING]
-> [A second step](#ask-for-a-second-step) isn't built yet. Everything else on this page is.
-
 > [!CAUTION]
 > Passwords are hashed with Blood's Argon2, and sessions are signed with its other cryptography. Blood says nobody has audited either, and not to use them in production. Don't ask real people for a password yet. Nothing slows down somebody who keeps guessing either.
 
@@ -46,6 +43,10 @@ Mount `djugular.auth.Accounts` at `/accounts`, as [the tutorial](tutorial.md#put
 |---|---|
 | `registration/login.html` | `form`, `next`, `can_reset`, and `providers`: configured social providers (`name`, `label`, `start_url`) |
 | `registration/connections.html` | `accounts`, `connectable`, `has_password`, and `can_disconnect` |
+| `registration/two_factor.html` | `totp_devices`, `passkeys`, `recovery_remaining`, and `setup_url` |
+| `registration/two_factor_setup.html` | `otpauth_uri`, `qr_svg`, `secret_display`, `form`, and `recovery_codes` (shown once after confirmation) |
+| `registration/two_factor_verify.html` | `form`, `next`, `has_totp`, `has_passkey`, and `passkey_begin_url` |
+| `registration/two_factor_reauth.html` | `form`, `next`, `has_second_step`, `has_password`, `has_passkey`, and `passkey_begin_url` |
 | `registration/logged_out.html` | |
 | `registration/password_change_form.html` | `form` (or a set-password form without `old_password` for social-only accounts) |
 | `registration/password_change_done.html` | |
@@ -224,7 +225,7 @@ The mails are `email/confirm_email` and `email/email_changed`, each with a `.txt
 
 ## Ask for a second step
 
-People can add an authenticator app or a passkey from their account page, and get ten recovery codes to print. To insist on it, for one view:
+People can add an authenticator app (TOTP) or a passkey (WebAuthn) from `/accounts/two_factor/`, and get ten single-use recovery codes to print once their first device is confirmed. To insist on a second step for one view:
 
 ```blood
 fn personnel_files() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
@@ -232,7 +233,48 @@ fn personnel_files() -> djugular.auth.User needs { djugular.Web } fails { djugul
 }
 ```
 
-Somebody who hasn't set one up is asked to. Set `admin_second_step: true` to ask it of everyone who opens the admin.
+Somebody who hasn't set up a second step is sent to `/accounts/two_factor/setup/?next=...`; somebody who has one but hasn't verified in this session is sent to `/accounts/two_factor/verify/?next=...`; API requests using `Authorization: Bearer` fail closed with `403 PermissionDenied`.
+
+For sensitive actions that need recent confirmation, use `fresh_auth_required(max_age_secs)` or combine both checks in one `AuthPolicy`:
+
+```blood
+fn shred_personnel_files() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    djugular.auth.auth_required(djugular.auth.AuthPolicy {
+        second_step: true
+        max_age_secs: .Some(300)
+    })?
+}
+```
+
+Set `admin_second_step: true` in your settings to require `second_step_required()` across [morgue](morgue.md), and configure WebAuthn / rate limits in `two_factor`:
+
+```blood
+fn two_factor_settings() -> djugular.Settings {
+    djugular.Settings {
+        admin_second_step: true
+        two_factor: djugular.TwoFactorOptions {
+            issuer: "Camp Redwater"
+            rp_id: "localhost"
+            origins: ["http://localhost:8000"]
+        }
+        ..settings()
+    }
+}
+```
+
+How the factors work:
+
+- **Two-phase login:** When a user with `user.has_second_step()` signs in with a password or [another site](#log-in-with-another-site), djugular rotates the session into a short-lived pending state (`user()` stays `.None`) and redirects to `/accounts/two_factor/verify/`. Completing the second step re-checks `is_active` and the password hash, rotates the session key, and records `_auth_2fa_at` and `_auth_fresh_at`.
+- **TOTP authenticator apps (`TotpDevice`):** RFC 6238 HMAC-SHA1 (6 digits, 30s step, ±1 skew), atomic replay prevention (`last_used_step`), per-user short + daily rate limits (5 / 5m and 25 / 24h), AES-256-GCM + HKDF encryption at rest (with `Settings.secret_key_fallbacks` rotation support), and an offline pure-Blood inline SVG QR code.
+- **Passkeys (`Passkey`):** WebAuthn Level 2 registration and assertion (`ES256`, `EdDSA`, `RS256`, purpose-bound single-use challenges, `origin`, `rpIdHash`, `UP`/`UV`, and atomic `sign_count` clone detection supporting synced `0/0` passkeys) with a CSP-safe static script (`/static/auth/passkeys.js`). When `allow_passkey_login: true` (the default), discoverable passkeys with `UV=true` also sign in directly from `/accounts/login/` and satisfy `second_step_required()`.
+- **Recovery codes (`RecoveryCode`):** Ten 80-bit Crockford Base32 codes (`XXXX-XXXX-XXXX-XXXX`, normalizing `O → 0` and `I`/`L → 1`), stored as keyed HMAC-SHA256 and spent atomically. Deleting a user's last confirmed 2FA device wipes all remaining recovery codes in the same transaction.
+- **Guarded factor changes & lockout recovery:** Enrolling, adding, deleting, or regenerating factors requires fresh authentication (and fresh 2FA if a device already exists) and invalidates the user's other sessions. `TotpDevice` and `Passkey` are read-only in `morgue`; to rescue a locked-out user (or sole superuser), run `blood run -- reset2fa <username>`.
+
+### Test two-factor auth offline
+
+- `djugular.auth.totp_code_at(secret_b32, unix_secs)? -> str` generates deterministic RFC 6238 TOTP codes.
+- `djugular.auth.FakeAuthenticator.new(rp_id, origin)` acts as an offline P-256 WebAuthn authenticator (`create(options_json)`, `get(options_json)`, with configurable `uv`, `origin`, `sign_count`, and `counts`).
+- `client.login(user)?` logs in **without** 2FA verified (so `second_step_required()` redirects); `client.login_2fa(user)?` logs in **with** 2FA and fresh auth verified.
 
 ## Make a user
 

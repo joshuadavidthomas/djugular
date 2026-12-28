@@ -398,7 +398,7 @@ A layer can ask who's logged in, if you provide it for each visitor instead of i
 ```blood
 pub layer OwnSightings(): hemorm.Db needs { hemorm.Db, djugular.Request, djugular.Configuration } {
     fn run(query: hemorm.Query) -> hemorm.Answer fails { hemorm.Error } {
-        if query.is_for(djugular.auth.Session.model()) || query.is_for(djugular.auth.User.model()) { return hemorm.Db.run(query)? }
+        if djugular.auth.is_auth_query(query) { return hemorm.Db.run(query)? }
         let user = djugular.auth.user()? ?? fail hemorm.Error.Refused { message: "Log in first." }
         if user.is_superuser { return hemorm.Db.run(query)? }
 

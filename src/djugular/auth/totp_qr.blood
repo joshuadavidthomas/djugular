@@ -1,0 +1,500 @@
+namespace djugular.auth
+
+// RFC 6238 TOTP (HMAC-SHA1, 6 digits, 30s step), key-rotation-safe AES-256-GCM TOTP secret storage,
+// 80-bit Crockford Base32 recovery codes (keyed HMAC-SHA256), and a pure-Blood ISO/IEC 18004 QR SVG encoder.
+
+priv const TOTP_PERIOD_SECS: i64 = 30
+priv const TOTP_ENC_PREFIX: str = "v1:"
+priv const CROCKFORD: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+// ── RFC 6238 TOTP ───────────────────────────────────────────────────────────
+
+/// Generates a 160-bit random TOTP secret encoded as unpadded RFC 4648 Base32 (32 uppercase chars).
+pub fn totp_generate_secret() -> str needs { djugular.Configuration } {
+    let seed = std.crypto.sha256("totp:${djugular.Configuration.new_secret()}:${djugular.Configuration.new_secret()}")
+    std.enc.base32_str(seed[0..20], .StandardNoPad)
+}
+
+/// Computes the 6-digit RFC 6238 TOTP code (HMAC-SHA1, 30-second step) for `secret_b32` at `unix_secs`.
+pub fn totp_code_at(secret_b32: str, unix_secs: i64) -> str fails { std.Malformed } {
+    if unix_secs < 0 { fail std.Malformed { at: 0 } }
+    let clean = std.text.upper(secret_b32.trim().replace(" ", "").replace("-", "").replace("=", ""))
+    if clean.is_empty() { fail std.Malformed { at: 0 } }
+    let key = std.enc.base32_decode_vec(clean, .StandardNoPad)?
+    if key.is_empty() { fail std.Malformed { at: 0 } }
+    let step = (unix_secs / TOTP_PERIOD_SECS).to_u64()
+    totp_hotp(key, step)
+}
+
+priv fn totp_hotp(key: [u8], counter: u64) -> str {
+    let msg: [u8; 8] = [
+        ((counter >> 56) & 0xff).to_u8(),
+        ((counter >> 48) & 0xff).to_u8(),
+        ((counter >> 40) & 0xff).to_u8(),
+        ((counter >> 32) & 0xff).to_u8(),
+        ((counter >> 24) & 0xff).to_u8(),
+        ((counter >> 16) & 0xff).to_u8(),
+        ((counter >> 8) & 0xff).to_u8(),
+        (counter & 0xff).to_u8(),
+    ]
+    let mac = std.crypto.hmac_sha1(key, msg)
+    let off = (mac[19] & 0x0fu8).to_u64()
+    let bin: u64 = (((mac[off] & 0x7fu8).to_u64()) << 24)
+        | (mac[off + 1].to_u64() << 16)
+        | (mac[off + 2].to_u64() << 8)
+        | mac[off + 3].to_u64()
+    let code = bin % 1_000_000
+    let s = "$code"
+    while s.len() < 6 { s = "0$s" }
+    s
+}
+
+/// Checks `typed` against `step - 1`, `step`, and `step + 1` (accepting only `candidate > last_used_step`).
+/// Returns the matched time step on success so the caller can atomically persist `last_used_step`.
+pub fn totp_verify_step(secret_b32: str, typed: str, unix_secs: i64, last_used_step: i64) -> Option<i64> {
+    let code = typed.trim().replace(" ", "").replace("-", "")
+    if code.len() != 6 { return .None }
+    let base_step = unix_secs / TOTP_PERIOD_SECS
+    for delta in [-1i64, 0i64, 1i64] {
+        let step = base_step + delta
+        if step < 0 || step <= last_used_step { continue }
+        let expected: Option<str> = try totp_code_at(secret_b32, step * TOTP_PERIOD_SECS)
+        if expected is .Some(want) && std.crypto.ct_eq(code, want) {
+            return .Some(step)
+        }
+    }
+    .None
+}
+
+/// Builds a standard `otpauth://totp/<issuer>:<account>?secret=...&issuer=...` provisioning URI.
+pub fn totp_otpauth_uri(issuer: str, account: str, secret_b32: str) -> str {
+    let label = ""
+    if !issuer.is_empty() {
+        std.enc.push_percent(mut label, issuer, .Path)
+        label.push(":")
+    }
+    std.enc.push_percent(mut label, account, .Path)
+    let iss_q = ""
+    std.enc.push_percent(mut iss_q, issuer, .Query)
+    "otpauth://totp/$label?secret=$secret_b32&issuer=$iss_q&algorithm=SHA1&digits=6&period=30"
+}
+
+/// Formats a Base32 secret in readable 4-character groups for manual entry.
+pub fn format_secret_groups(secret_b32: str) -> str {
+    let out = ""
+    for i in 0..secret_b32.len() {
+        if i > 0 && i % 4 == 0 { out.push(" ") }
+        out.push(secret_b32[i..i + 1])
+    }
+    out
+}
+
+// ── Key-rotation-safe AES-256-GCM TOTP secret encryption ────────────────────
+
+priv fn totp_aad(user_id: i64, device_name: str) -> str {
+    "djugular.auth.totp.v1|$user_id|$device_name"
+}
+
+priv fn derive_aes_key(material: str, info: str) -> [u8; 32] fails { djugular.Error } {
+    let prk = std.crypto.hkdf_sha256_extract("djugular-2fa-totp-salt-v1", material)
+    let okm = std.crypto.hkdf_sha256_expand(prk, info, 32) catch {
+        _ => fail djugular.Error.Broken { message: "failed to derive TOTP encryption key" }
+    }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32 { key[i] = okm[i] }
+    key
+}
+
+/// Encrypts a TOTP Base32 secret using the primary `secret_key` (`v1:<kid>:<nonce>.<ciphertext>`),
+/// with AEAD AAD bound to `user_id` and `device_name`.
+pub fn encrypt_totp_secret(user_id: i64, device_name: str, secret_b32: str) -> str needs { djugular.Configuration } fails { djugular.Error } {
+    let keys = djugular.Configuration.signed_keys("totp_master", "v1")
+    let (kid, material) = keys[0]
+    let key = derive_aes_key(material, "djugular-totp-aes256gcm-v1")?
+    let nonce_seed = std.crypto.sha256("${djugular.Configuration.new_secret()}:${djugular.Configuration.now().ns}:$user_id")
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12 { nonce[i] = nonce_seed[i] }
+    let sealed = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(key, nonce, totp_aad(user_id, device_name), secret_b32, mut sealed) catch {
+        _ => fail djugular.Error.Broken { message: "failed to encrypt TOTP secret" }
+    }
+    "$TOTP_ENC_PREFIX$kid:${b64url_encode(nonce)}.${b64url_encode(sealed.view_of())}"
+}
+
+/// Decrypts a TOTP secret trying the primary `secret_key` and all `secret_key_fallbacks`.
+/// Returns `(secret_b32, needs_reencrypt)` so callers can transparently re-encrypt rotated keys.
+pub fn decrypt_totp_secret(user_id: i64, device_name: str, encrypted: str) -> (str, bool) needs { djugular.Configuration } fails { djugular.Error } {
+    if !encrypted.starts_with(TOTP_ENC_PREFIX) {
+        fail djugular.Error.Broken { message: "unsupported TOTP secret format" }
+    }
+    let rest = encrypted[TOTP_ENC_PREFIX.len()..encrypted.len()]
+    let colon = rest.find(":") ?? fail djugular.Error.Broken { message: "malformed TOTP secret header" }
+    let stored_kid = rest[0..colon]
+    let body = rest[colon + 1..rest.len()]
+    let dot = body.find(".") ?? fail djugular.Error.Broken { message: "malformed TOTP secret body" }
+    let nonce = try { b64url_decode(body[0..dot])? } catch { _ => fail djugular.Error.Broken { message: "malformed TOTP nonce" } }
+    let sealed = try { b64url_decode(body[dot + 1..body.len()])? } catch { _ => fail djugular.Error.Broken { message: "malformed TOTP ciphertext" } }
+    if nonce.len() != 12 { fail djugular.Error.Broken { message: "invalid TOTP nonce length" } }
+
+    let keys = djugular.Configuration.signed_keys("totp_master", "v1")
+    let aad = totp_aad(user_id, device_name)
+    // Try matching key ID first, then remaining keys in order.
+    for idx in 0..keys.len() {
+        let (kid, material) = keys[idx]
+        if !stored_kid.is_empty() && kid != stored_kid { continue }
+        let key = derive_aes_key(material, "djugular-totp-aes256gcm-v1")?
+        let plain = std.bytes.Bytes.new()
+        let ok: Option<()> = try std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut plain)
+        if ok.is_some() {
+            let text = plain.to_str() catch { _ => fail djugular.Error.Broken { message: "decrypted TOTP secret is not UTF-8" } }
+            return (text, idx > 0)
+        }
+    }
+    for idx in 0..keys.len() {
+        let (kid, material) = keys[idx]
+        if kid == stored_kid { continue }
+        let key = derive_aes_key(material, "djugular-totp-aes256gcm-v1")?
+        let plain = std.bytes.Bytes.new()
+        let ok: Option<()> = try std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut plain)
+        if ok.is_some() {
+            let text = plain.to_str() catch { _ => fail djugular.Error.Broken { message: "decrypted TOTP secret is not UTF-8" } }
+            return (text, idx > 0)
+        }
+    }
+    fail djugular.Error.Broken { message: "could not decrypt TOTP secret (check secret_key / secret_key_fallbacks)" }
+}
+
+// ── 80-bit Crockford Base32 recovery codes ──────────────────────────────────
+
+/// Normalizes a user-typed recovery code (strips spaces/dashes, uppercases, maps `O -> 0` and `I`/`L -> 1`).
+pub fn normalize_recovery_code(raw: str) -> str {
+    let up = std.text.upper(raw.trim().replace(" ", "").replace("-", ""))
+    let out = ""
+    for i in 0..up.len() {
+        let ch = up[i..i + 1]
+        if ch == "O" { out.push("0") }
+        else if ch == "I" || ch == "L" { out.push("1") }
+        else { out.push(ch) }
+    }
+    out
+}
+
+/// Generates `count` fresh 80-bit Crockford Base32 recovery codes formatted as `XXXX-XXXX-XXXX-XXXX`.
+pub fn generate_recovery_codes(count: u64) -> Vec<str> needs { djugular.Configuration } {
+    let out: Vec<str> = []
+    for n in 0..count {
+        let bytes = std.crypto.sha256("recovery:${djugular.Configuration.new_secret()}:${djugular.Configuration.new_secret()}:$n")
+        let code = ""
+        for i in 0..16 {
+            if i > 0 && i % 4 == 0 { code.push("-") }
+            let idx = (bytes[i] & 0x1fu8).to_u64()
+            code.push(CROCKFORD[idx..idx + 1])
+        }
+        out.push(code)
+    }
+    out
+}
+
+/// Computes the primary keyed HMAC-SHA256 hash of a normalized recovery code for storage.
+pub fn recovery_code_hash_primary(user_id: i64, code: str) -> str needs { djugular.Configuration } {
+    let norm = normalize_recovery_code(code)
+    let keys = djugular.Configuration.signed_keys("recovery_code", "v1")
+    let (kid, mat) = keys[0]
+    let tag = std.enc.hex_32(std.crypto.hmac_sha256(mat, "$user_id:$norm"))
+    "$kid:$tag"
+}
+
+/// Computes all candidate hashes (primary + fallback keys) for constant-time DB lookup during `secret_key` rotation.
+pub fn recovery_code_candidate_hashes(user_id: i64, code: str) -> Vec<str> needs { djugular.Configuration } {
+    let norm = normalize_recovery_code(code)
+    if norm.len() < 12 { return [] }
+    let keys = djugular.Configuration.signed_keys("recovery_code", "v1")
+    [
+        "${k.0}:${std.enc.hex_32(std.crypto.hmac_sha256(k.1, "$user_id:$norm"))}"
+        for k in keys
+    ]
+}
+
+// ── Pure-Blood ISO/IEC 18004 QR Code SVG Generator (Versions 2–10, ECC-L) ───
+// Encodes any `otpauth://totp/...` URI offline with zero external requests.
+
+priv struct QrVersionSpec {
+    pub version: u64
+    pub size: u64
+    pub data_cw: u64
+    pub ec_cw_per_block: u64
+    pub blocks_g1: u64
+    pub cw_g1: u64
+    pub blocks_g2: u64
+    pub cw_g2: u64
+    pub align: Vec<u64>
+}
+
+priv fn qr_spec_for_len(byte_len: u64) -> Option<QrVersionSpec> {
+    // Byte mode capacities at ECC Level L (4-bit mode + 8/16-bit count + payload bytes + terminator):
+    // V2: 32 bytes, V3: 53, V4: 78, V5: 106, V6: 134, V7: 154, V8: 192, V9: 230, V10: 271
+    if byte_len <= 32 { return .Some(QrVersionSpec { version: 2, size: 25, data_cw: 34, ec_cw_per_block: 10, blocks_g1: 1, cw_g1: 34, blocks_g2: 0, cw_g2: 0, align: [6, 18] }) }
+    if byte_len <= 53 { return .Some(QrVersionSpec { version: 3, size: 29, data_cw: 55, ec_cw_per_block: 15, blocks_g1: 1, cw_g1: 55, blocks_g2: 0, cw_g2: 0, align: [6, 22] }) }
+    if byte_len <= 78 { return .Some(QrVersionSpec { version: 4, size: 33, data_cw: 80, ec_cw_per_block: 20, blocks_g1: 1, cw_g1: 80, blocks_g2: 0, cw_g2: 0, align: [6, 26] }) }
+    if byte_len <= 106 { return .Some(QrVersionSpec { version: 5, size: 37, data_cw: 108, ec_cw_per_block: 26, blocks_g1: 1, cw_g1: 108, blocks_g2: 0, cw_g2: 0, align: [6, 30] }) }
+    if byte_len <= 134 { return .Some(QrVersionSpec { version: 6, size: 41, data_cw: 136, ec_cw_per_block: 18, blocks_g1: 2, cw_g1: 68, blocks_g2: 0, cw_g2: 0, align: [6, 34] }) }
+    if byte_len <= 154 { return .Some(QrVersionSpec { version: 7, size: 45, data_cw: 156, ec_cw_per_block: 20, blocks_g1: 2, cw_g1: 78, blocks_g2: 0, cw_g2: 0, align: [6, 22, 38] }) }
+    if byte_len <= 192 { return .Some(QrVersionSpec { version: 8, size: 49, data_cw: 194, ec_cw_per_block: 24, blocks_g1: 2, cw_g1: 97, blocks_g2: 0, cw_g2: 0, align: [6, 24, 42] }) }
+    if byte_len <= 230 { return .Some(QrVersionSpec { version: 9, size: 53, data_cw: 232, ec_cw_per_block: 30, blocks_g1: 2, cw_g1: 116, blocks_g2: 0, cw_g2: 0, align: [6, 26, 46] }) }
+    if byte_len <= 271 { return .Some(QrVersionSpec { version: 10, size: 57, data_cw: 274, ec_cw_per_block: 18, blocks_g1: 2, cw_g1: 68, blocks_g2: 2, cw_g2: 69, align: [6, 28, 50] }) }
+    .None
+}
+
+priv fn gf_mul(a: u8, b: u8) -> u8 {
+    let x = a
+    let y = b
+    let res: u8 = 0u8
+    for _ in 0..8 {
+        if (y & 1u8) != 0u8 { res = res ^ x }
+        let hi = (x & 0x80u8) != 0u8
+        x = (x << 1)
+        if hi { x = x ^ 0x1du8 }
+        y = y >> 1
+    }
+    res
+}
+
+priv fn rs_divisor(degree: u64) -> Vec<u8> {
+    let poly: Vec<u8> = [0u8 for _ in 0..degree]
+    poly[degree - 1] = 1u8
+    let root: u8 = 1u8
+    for _ in 0..degree {
+        for j in 0..degree {
+            poly[j] = gf_mul(poly[j], root)
+            if j + 1 < degree { poly[j] = poly[j] ^ poly[j + 1] }
+        }
+        root = gf_mul(root, 2u8)
+    }
+    poly
+}
+
+priv fn rs_remainder(data: [u8], degree: u64) -> Vec<u8> {
+    let div = rs_divisor(degree)
+    let rem: Vec<u8> = [0u8 for _ in 0..degree]
+    for i in 0..data.len {
+        let factor = data[i] ^ rem[0]
+        for j in 0..degree - 1 { rem[j] = rem[j + 1] }
+        rem[degree - 1] = 0u8
+        for j in 0..degree { rem[j] = rem[j] ^ gf_mul(div[j], factor) }
+    }
+    rem
+}
+
+priv fn push_bits(mut bits: Vec<bool>, val: u64, count: u64) {
+    let i = count
+    while i > 0 {
+        i -= 1
+        bits.push(((val >> i) & 1) == 1)
+    }
+}
+
+priv fn qr_encode_codewords(data: Vec<u8>, spec: QrVersionSpec) -> Vec<u8> {
+    let bits: Vec<bool> = []
+    // Byte mode indicator = 0100
+    push_bits(mut bits, 4, 4)
+    let count_bits: u64 = if spec.version <= 9 { 8 } else { 16 }
+    push_bits(mut bits, data.len(), count_bits)
+    for b in data { push_bits(mut bits, b.to_u64(), 8) }
+    let max_bits = spec.data_cw * 8
+    // Terminator (up to 4 zero bits)
+    let term: u64 = 0
+    while term < 4 && bits.len() < max_bits { bits.push(false); term += 1 }
+    while bits.len() % 8 != 0 { bits.push(false) }
+
+    let cw: Vec<u8> = []
+    let idx: u64 = 0
+    while idx < bits.len() {
+        let b: u8 = 0u8
+        for k in 0..8 {
+            b = (b << 1) | (if bits[idx + k] { 1u8 } else { 0u8 })
+        }
+        cw.push(b)
+        idx += 8
+    }
+    let pad_toggle = false
+    while cw.len() < spec.data_cw {
+        cw.push(if pad_toggle { 0x11u8 } else { 0xecu8 })
+        pad_toggle = !pad_toggle
+    }
+
+    // Split into RS blocks & interleave
+    let data_blocks: Vec<Vec<u8>> = []
+    let ec_blocks: Vec<Vec<u8>> = []
+    let pos: u64 = 0
+    for _ in 0..spec.blocks_g1 {
+        let blk = cw[pos..pos + spec.cw_g1].to_vec()
+        pos += spec.cw_g1
+        ec_blocks.push(rs_remainder(blk, spec.ec_cw_per_block))
+        data_blocks.push(blk)
+    }
+    for _ in 0..spec.blocks_g2 {
+        let blk = cw[pos..pos + spec.cw_g2].to_vec()
+        pos += spec.cw_g2
+        ec_blocks.push(rs_remainder(blk, spec.ec_cw_per_block))
+        data_blocks.push(blk)
+    }
+
+    let out: Vec<u8> = []
+    let max_d = if spec.cw_g2 > spec.cw_g1 { spec.cw_g2 } else { spec.cw_g1 }
+    for i in 0..max_d {
+        for b in data_blocks { if i < b.len() { out.push(b[i]) } }
+    }
+    for i in 0..spec.ec_cw_per_block {
+        for b in ec_blocks { out.push(b[i]) }
+    }
+    out
+}
+
+priv fn qr_set_fn(mut modules: Vec<bool>, mut is_fn: Vec<bool>, size: u64, r: u64, c: u64, dark: bool) {
+    let idx = r * size + c
+    modules[idx] = dark
+    is_fn[idx] = true
+}
+
+priv fn qr_draw_finder(mut modules: Vec<bool>, mut is_fn: Vec<bool>, size: u64, top: u64, left: u64) {
+    for dr in 0..9 {
+        for dc in 0..9 {
+            let rr: i64 = top.to_i64() + dr.to_i64() - 1
+            let cc: i64 = left.to_i64() + dc.to_i64() - 1
+            if rr < 0 || cc < 0 || rr >= size.to_i64() || cc >= size.to_i64() { continue }
+            let y = dr.to_i64() - 1
+            let x = dc.to_i64() - 1
+            let dark = if y < 0 || y > 6 || x < 0 || x > 6 {
+                false
+            } else if y == 0 || y == 6 || x == 0 || x == 6 {
+                true
+            } else if y >= 2 && y <= 4 && x >= 2 && x <= 4 {
+                true
+            } else {
+                false
+            }
+            qr_set_fn(mut modules, mut is_fn, size, rr.to_u64(), cc.to_u64(), dark)
+        }
+    }
+}
+
+priv fn qr_draw_alignment(mut modules: Vec<bool>, mut is_fn: Vec<bool>, size: u64, cr: u64, cc: u64) {
+    for dr in 0..5 {
+        for dc in 0..5 {
+            let r = cr + dr - 2
+            let c = cc + dc - 2
+            let dark = dr == 0 || dr == 4 || dc == 0 || dc == 4 || (dr == 2 && dc == 2)
+            qr_set_fn(mut modules, mut is_fn, size, r, c, dark)
+        }
+    }
+}
+
+priv fn qr_version_bits(version: u64) -> u64 {
+    let rem = version
+    for _ in 0..12 {
+        rem = (rem << 1) ^ (if ((rem >> 11) & 1) == 1 { 0x1f25 } else { 0 })
+    }
+    (version << 12) | rem
+}
+
+/// Renders an ISO/IEC 18004 QR Code (ECC Level L, Byte mode, Versions 2–10) as a compact inline `<svg>`.
+pub fn qr_svg(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let .Some(spec) = qr_spec_for_len(raw.len()) else { return "" }
+    let size = spec.size
+    let total = size * size
+    let modules: Vec<bool> = [false for _ in 0..total]
+    let is_fn: Vec<bool> = [false for _ in 0..total]
+
+    // Timing patterns
+    for i in 0..size {
+        qr_set_fn(mut modules, mut is_fn, size, 6, i, i % 2 == 0)
+        qr_set_fn(mut modules, mut is_fn, size, i, 6, i % 2 == 0)
+    }
+    // Finder patterns + separators
+    qr_draw_finder(mut modules, mut is_fn, size, 0, 0)
+    qr_draw_finder(mut modules, mut is_fn, size, 0, size - 7)
+    qr_draw_finder(mut modules, mut is_fn, size, size - 7, 0)
+
+    // Alignment patterns (skipping corners occupied by finders)
+    for r in spec.align {
+        for c in spec.align {
+            if (r == 6 && c == 6) || (r == 6 && c == size - 7) || (r == size - 7 && c == 6) { continue }
+            qr_draw_alignment(mut modules, mut is_fn, size, r, c)
+        }
+    }
+
+    // Reserve format information areas + dark module
+    for i in 0..9 {
+        if i != 6 {
+            qr_set_fn(mut modules, mut is_fn, size, 8, i, false)
+            qr_set_fn(mut modules, mut is_fn, size, i, 8, false)
+        }
+    }
+    for i in 0..8 {
+        qr_set_fn(mut modules, mut is_fn, size, 8, size - 1 - i, false)
+        qr_set_fn(mut modules, mut is_fn, size, size - 1 - i, 8, false)
+    }
+    qr_set_fn(mut modules, mut is_fn, size, size - 8, 8, true)
+
+    // Version information (versions >= 7)
+    if spec.version >= 7 {
+        let vbits = qr_version_bits(spec.version)
+        for i in 0..18 {
+            let dark = ((vbits >> i) & 1) == 1
+            let a = size - 11 + (i % 3)
+            let b = i / 3
+            qr_set_fn(mut modules, mut is_fn, size, a, b, dark)
+            qr_set_fn(mut modules, mut is_fn, size, b, a, dark)
+        }
+    }
+
+    // Place data + ECC bits in standard upward/downward two-column zigzag, applying mask 0: `(r + c) % 2 == 0`
+    let codewords = qr_encode_codewords(raw, spec)
+    let bit_idx: u64 = 0
+    let total_bits = codewords.len() * 8
+    let right: i64 = size.to_i64() - 1
+    let upward = true
+    while right >= 1 {
+        if right == 6 { right -= 1 }
+        for step in 0..size {
+            let r = if upward { size - 1 - step } else { step }
+            for dx in 0..2 {
+                let c = (right - dx.to_i64()).to_u64()
+                let cell = r * size + c
+                if is_fn[cell] { continue }
+                let bit = if bit_idx < total_bits {
+                    ((codewords[bit_idx / 8] >> (7 - (bit_idx % 8)).to_u8()) & 1u8) == 1u8
+                } else { false }
+                bit_idx += 1
+                let masked = if (r + c) % 2 == 0 { !bit } else { bit }
+                modules[cell] = masked
+            }
+        }
+        upward = !upward
+        right -= 2
+    }
+
+    // Format info for ECC Level L (01) + Mask 0 (000) -> 0b01000 -> BCH+XOR = 0x77c4 (15 bits)
+    let fmt: u64 = 0x77c4
+    for i in 0..6 { qr_set_fn(mut modules, mut is_fn, size, i, 8, ((fmt >> i) & 1) == 1) }
+    qr_set_fn(mut modules, mut is_fn, size, 7, 8, ((fmt >> 6) & 1) == 1)
+    qr_set_fn(mut modules, mut is_fn, size, 8, 8, ((fmt >> 7) & 1) == 1)
+    qr_set_fn(mut modules, mut is_fn, size, 8, 7, ((fmt >> 8) & 1) == 1)
+    for i in 9..15 { qr_set_fn(mut modules, mut is_fn, size, 8, 14 - i, ((fmt >> i) & 1) == 1) }
+    for i in 0..8 { qr_set_fn(mut modules, mut is_fn, size, 8, size - 1 - i, ((fmt >> i) & 1) == 1) }
+    for i in 8..15 { qr_set_fn(mut modules, mut is_fn, size, size - 15 + i, 8, ((fmt >> i) & 1) == 1) }
+
+    // Render SVG with 4-module quiet zone
+    let quiet: u64 = 4
+    let full = size + quiet * 2
+    let d = ""
+    for r in 0..size {
+        for c in 0..size {
+            if modules[r * size + c] {
+                d.push("M${c + quiet},${r + quiet}h1v1h-1z")
+            }
+        }
+    }
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $full $full\" width=\"220\" height=\"220\" role=\"img\" aria-label=\"Authenticator QR code\"><rect width=\"$full\" height=\"$full\" fill=\"#fff\"/><path d=\"$d\" fill=\"#000\"/></svg>"
+}

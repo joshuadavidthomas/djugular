@@ -131,7 +131,7 @@ Then open <http://127.0.0.1:8000/camp/>, and log in to file an incident. Don't u
 - **[APIs](docs/api.md)**: format-agnostic REST (JSON, MessagePack, CBOR, NDJSON), OpenAPI 3.1 + Scalar and generated TypeScript clients.
 - **[pulse](docs/pulse.md)**, real-time and streaming: typed Server-Sent Events (`Topic<T>`), NDJSON streams and WebSockets (`@derive(djugular.pulse.Socket)`).
 - **[React, Vue and Svelte](docs/inertia.md)**, through Inertia and managed Vite: a component where the template was, and no API to write.
-- **[Users, sessions, permissions and social login](docs/auth.md)**, with login, logout, password reset, email confirmation, and OAuth2/OIDC social login (`GitHub`, `Google`, `GitLab`, `Microsoft`, `Apple`, custom `OIDC`, PKCE, JWKS verification, `SocialHook`, and `FakeSocial`).
+- **[Users, sessions, permissions, social login and two-factor auth](docs/auth.md)**, with login, logout, password reset, email confirmation, OAuth2/OIDC social login (`GitHub`, `Google`, `GitLab`, `Microsoft`, `Apple`, custom `OIDC`, `SocialHook`, `FakeSocial`), and two-factor auth (TOTP authenticator apps with inline SVG QR codes, WebAuthn passkeys, single-use recovery codes, step-up freshness, `admin_second_step`, `FakeAuthenticator`, and `reset2fa`).
 - **[morgue](docs/morgue.md)**, the admin: built from your models, and staff only.
 - **[drip](docs/drip.md)**, background tasks and cron schedules: a little at a time, after the response.
 - **[vitals](docs/vitals.md)**, a server-side debug toolbar, request profiler and test query budgets: check it while the page is alive.
@@ -144,7 +144,6 @@ Then open <http://127.0.0.1:8000/camp/>, and log in to file an incident. Don't u
 
 ### Planned
 
-- **[Two-factor auth](docs/auth.md#ask-for-a-second-step)** (TOTP authenticator apps, passkeys, and recovery codes).
 - **[ribosome](docs/ribosome.md)**, translation (`gettext`, `ngettext` and `{% trans %}`).
 - **[Feeds and sitemaps](docs/feeds.md)** (RSS, Atom and XML sitemaps).
 
