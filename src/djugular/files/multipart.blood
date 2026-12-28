@@ -1,0 +1,309 @@
+namespace djugular.files
+
+// Pure-Blood byte-safe RFC 7578 `multipart/form-data` parser and strict magic-byte MIME sniffer.
+
+/// One uploaded file extracted from a `multipart/form-data` request.
+/// `name` and `client_content_type` come directly from the visitor's browser and must NEVER be trusted.
+pub struct Upload {
+    pub field: str = ""
+    /// Raw untrusted filename sent by the browser.
+    pub name: str = ""
+    /// Raw untrusted `Content-Type` header sent by the browser.
+    pub client_content_type: str = ""
+    pub size: u64 = 0
+    priv data: Vec<u8> = []
+}
+
+/// Constructs an `Upload` from raw bytes (handy in tests and programmatic callers).
+pub fn Upload.from_bytes(field: str, name: str, client_content_type: str, data: Vec<u8>) -> Upload {
+    let size = data.len()
+    Upload { field: field.clone(), name: name.clone(), client_content_type: client_content_type.clone(), size, data: data.clone() }
+}
+
+/// Returns a copy of the uploaded file's raw bytes.
+pub fn Upload.bytes(u: Upload) -> Vec<u8> { u.data.clone() }
+
+/// Returns the MIME type detected from the file's magic bytes (never trusts `client_content_type` or `name`).
+pub fn Upload.sniffed_type(u: Upload) -> str { sniff_mime(u.data.view_of()) }
+
+// ── Strict Magic-Byte Sniffing ───────────────────────────────────────────────
+
+priv fn starts_bytes(data: [u8], pat: [u8]) -> bool {
+    if data.len() < pat.len() { return false }
+    for i in 0..pat.len() { if data[i] != pat[i] { return false } }
+    true
+}
+
+priv fn match_at(data: [u8], off: u64, pat: [u8]) -> bool {
+    if off + pat.len() > data.len() { return false }
+    for i in 0..pat.len() { if data[off + i] != pat[i] { return false } }
+    true
+}
+
+priv fn contains_ascii(data: [u8], limit: u64, needle: str) -> bool {
+    let nb = std.bytes.of_str(needle)
+    let max_n = if limit < data.len() { limit } else { data.len() }
+    if nb.is_empty() || max_n < nb.len() { return false }
+    let last = max_n - nb.len()
+    for i in 0..last + 1 {
+        let ok = true
+        for j in 0..nb.len() {
+            if data[i + j] != nb[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+/// Sniffs a file's real MIME type from its leading bytes.
+/// Explicitly distinguishes MP4 brands, WebM DocType, and HTML/SVG markup so spoofing is caught.
+pub fn sniff_mime(data: [u8]) -> str {
+    if data.is_empty() { return "application/octet-stream" }
+
+    // JPEG: FF D8 FF
+    if starts_bytes(data, [0xFFu8, 0xD8u8, 0xFFu8]) { return "image/jpeg" }
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if starts_bytes(data, [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]) { return "image/png" }
+    // GIF87a / GIF89a
+    if starts_bytes(data, [0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x37u8, 0x61u8]) || starts_bytes(data, [0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8]) {
+        return "image/gif"
+    }
+    // WebP: RIFF....WEBP
+    if data.len() >= 12 && starts_bytes(data, [0x52u8, 0x49u8, 0x46u8, 0x46u8]) && match_at(data, 8, [0x57u8, 0x45u8, 0x42u8, 0x50u8]) {
+        return "image/webp"
+    }
+    // ISO BMFF (`....ftyp<brand>`): check brand strictly (AVIF vs MP4; reject MOV/HEIC unless added)
+    if data.len() >= 12 && match_at(data, 4, [0x66u8, 0x74u8, 0x79u8, 0x70u8]) {
+        let brand = std.text.from_utf8_lossy(data[8..12].to_vec())
+        if brand == "avif" || brand == "avis" { return "image/avif" }
+        if brand == "isom" || brand == "iso2" || brand == "mp41" || brand == "mp42" || brand == "avc1" || brand == "M4V " || brand == "dash" {
+            return "video/mp4"
+        }
+        return "application/octet-stream"
+    }
+    // PDF: %PDF-
+    if starts_bytes(data, [0x25u8, 0x50u8, 0x44u8, 0x46u8, 0x2Du8]) { return "application/pdf" }
+    // WebM: EBML header (1A 45 DF A3) AND "webm" DocType inside first 64 bytes (rejects generic Matroska)
+    if starts_bytes(data, [0x1Au8, 0x45u8, 0xDFu8, 0xA3u8]) {
+        if contains_ascii(data, 64, "webm") { return "video/webm" }
+        return "application/octet-stream"
+    }
+    // ZIP: PK\x03\x04 / PK\x05\x06 / PK\x07\x08
+    if starts_bytes(data, [0x50u8, 0x4Bu8, 0x03u8, 0x04u8]) || starts_bytes(data, [0x50u8, 0x4Bu8, 0x05u8, 0x06u8]) || starts_bytes(data, [0x50u8, 0x4Bu8, 0x07u8, 0x08u8]) {
+        return "application/zip"
+    }
+
+    // Check leading text for HTML / SVG / XML active content (never misclassify as text/plain)
+    let sample_len = if data.len() < 512 { data.len() } else { 512 }
+    let has_binary = false
+    for i in 0..sample_len {
+        let b = data[i]
+        if b == 0u8 || (b < 0x09u8) || (b > 0x0Du8 && b < 0x20u8) { has_binary = true; break }
+    }
+    if !has_binary {
+        let low = std.text.lower(std.text.from_utf8_lossy(data[0..sample_len].to_vec())).trim()
+        if low.starts_with("<svg") || (low.starts_with("<?xml") && low.contains("<svg")) { return "image/svg+xml" }
+        if low.starts_with("<!doctype html") || low.starts_with("<html") || low.starts_with("<script") || low.starts_with("<head") || low.starts_with("<body") {
+            return "text/html"
+        }
+        return "text/plain"
+    }
+    "application/octet-stream"
+}
+
+/// Safe canonical extension derived from a verified MIME type (never from the browser's filename).
+pub fn extension_for_mime(mime: str) -> str {
+    match mime {
+        "image/jpeg" => ".jpg"
+        "image/png" => ".png"
+        "image/webp" => ".webp"
+        "image/gif" => ".gif"
+        "image/avif" => ".avif"
+        "application/pdf" => ".pdf"
+        "video/mp4" => ".mp4"
+        "video/webm" => ".webm"
+        "application/zip" => ".zip"
+        "text/plain" => ".txt"
+        _ => ".bin"
+    }
+}
+
+/// Only safe raster image types may be served inline; PDF, SVG, HTML, and everything else force `attachment`.
+pub fn is_safe_inline_mime(mime: str) -> bool {
+    mime == "image/jpeg" || mime == "image/png" || mime == "image/webp" || mime == "image/gif" || mime == "image/avif"
+}
+
+/// Expands a comma-separated allowlist or preset (`"images"`, `"pdf"`, `"videos"`) into canonical MIME types.
+pub fn expand_allow_list(raw: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let tok = std.text.lower(part).trim()
+        if tok.is_empty() { continue }
+        if tok == "images" {
+            for m in ["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"] { push_unique(mut out, m) }
+        } else if tok == "pdf" {
+            push_unique(mut out, "application/pdf")
+        } else if tok == "videos" {
+            for m in ["video/mp4", "video/webm"] { push_unique(mut out, m) }
+        } else if is_known_mime(tok) {
+            push_unique(mut out, tok)
+        } else {
+            return .None
+        }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn push_unique(mut list: Vec<str>, item: str) {
+    for x in list { if x == item { return } }
+    list.push(item.clone())
+}
+
+pub fn is_known_mime(mime: str) -> bool {
+    mime == "image/jpeg" || mime == "image/png" || mime == "image/webp" || mime == "image/gif" || mime == "image/avif"
+        || mime == "application/pdf" || mime == "video/mp4" || mime == "video/webm"
+        || mime == "application/zip" || mime == "text/plain"
+}
+
+// ── Byte-Safe RFC 7578 `multipart/form-data` Parser ──────────────────────────
+
+pub struct ParsedMultipart {
+    pub post: Vec<(str, str)> = []
+    pub files: Vec<Upload> = []
+    pub limit_error: Option<str> = .None
+}
+
+priv fn extract_boundary(content_type: str) -> Option<str> {
+    for part in content_type.split(";") {
+        let p = part.trim()
+        if std.text.lower(p).starts_with("boundary=") {
+            let val = p[9..p.len()].trim()
+            if val.len() >= 2 && val.starts_with("\"") && val.ends_with("\"") {
+                val = val[1..val.len() - 1].clone()
+            }
+            if !val.is_empty() && val.len() <= 200 { return .Some(val) }
+        }
+    }
+    .None
+}
+
+priv fn find_bytes_from(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.is_empty() || start + needle.len() > hay.len() { return .None }
+    let limit = hay.len() - needle.len()
+    let i = start
+    while i <= limit {
+        if hay[i] == needle[0] {
+            let ok = true
+            let j: u64 = 1
+            while j < needle.len() {
+                if hay[i + j] != needle[j] { ok = false; break }
+                j += 1
+            }
+            if ok { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_disposition_param(header_val: str, key: str) -> Option<str> {
+    let want = "${std.text.lower(key)}="
+    for part in header_val.split(";") {
+        let p = part.trim()
+        if std.text.lower(p).starts_with(want) {
+            let v = p[want.len()..p.len()].trim()
+            if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") {
+                v = v[1..v.len() - 1].clone().replace("\\\"", "\"").replace("\\\\", "\\")
+            }
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// Parses a `multipart/form-data` byte buffer into text fields (`post`) and binary files (`files`),
+/// enforcing total body size, file count, header size, and total part count caps.
+pub fn parse_multipart(content_type: str, raw: [u8], max_bytes: u64, max_files: u64) -> ParsedMultipart {
+    let out = ParsedMultipart {}
+    if max_bytes > 0 && raw.len() > max_bytes {
+        out.limit_error = .Some("upload exceeds maximum request size of $max_bytes bytes")
+        return out
+    }
+    let .Some(boundary) = extract_boundary(content_type) else { return out }
+    let dash = std.bytes.of_str("--$boundary")
+    let sep = std.bytes.of_str("\r\n--$boundary")
+    let header_end = std.bytes.of_str("\r\n\r\n")
+
+    let .Some(first) = find_bytes_from(raw, dash.view_of(), 0) else { return out }
+    let pos = first + dash.len()
+    let total_parts: u64 = 0
+
+    loop {
+        if pos + 2 <= raw.len() && raw[pos] == '-' && raw[pos + 1] == '-' { break }
+        if pos + 2 <= raw.len() && raw[pos] == '\r' && raw[pos + 1] == '\n' { pos += 2 }
+        else if pos < raw.len() && raw[pos] == '\n' { pos += 1 }
+        else { break }
+
+        total_parts += 1
+        if total_parts > 1000 {
+            out.limit_error = .Some("too many multipart form parts")
+            return out
+        }
+
+        let .Some(hdr_end) = find_bytes_from(raw, header_end.view_of(), pos) else { break }
+        if hdr_end - pos > 16_384 {
+            out.limit_error = .Some("multipart part headers exceed 16 KB limit")
+            return out
+        }
+        let hdr_text = std.text.from_utf8_lossy(raw[pos..hdr_end].to_vec())
+        let body_start = hdr_end + 4
+
+        let .Some(next_sep) = find_bytes_from(raw, sep.view_of(), body_start) else { break }
+        let body_bytes = raw[body_start..next_sep].to_vec()
+        pos = next_sep + 2 + dash.len()
+
+        let field_name = ""
+        let file_name: Option<str> = .None
+        let part_ct = "application/octet-stream"
+        for line in hdr_text.split("\r\n") {
+            let colon: Option<u64> = try line.find(":")
+            let .Some(c) = colon else { continue }
+            let k = std.text.lower(line[0..c].trim())
+            let v = line[c + 1..line.len()].trim()
+            if k == "content-disposition" {
+                field_name = parse_disposition_param(v, "name") ?? ""
+                file_name = parse_disposition_param(v, "filename")
+            } else if k == "content-type" {
+                part_ct = v
+            }
+        }
+        if field_name.is_empty() { continue }
+
+        match file_name {
+            .Some(fname) => {
+                // Browsers send an empty filename + 0 bytes for unselected `<input type="file">`.
+                if fname.is_empty() && body_bytes.is_empty() { continue }
+                if max_files > 0 && out.files.len() >= max_files {
+                    out.limit_error = .Some("upload exceeds maximum file count of $max_files")
+                    return out
+                }
+                let sz = body_bytes.len()
+                out.files.push(Upload {
+                    field: field_name
+                    name: fname
+                    client_content_type: part_ct
+                    size: sz
+                    data: body_bytes
+                })
+            }
+            .None => {
+                if body_bytes.len() > 1_048_576 {
+                    out.limit_error = .Some("text form field `$field_name` exceeds 1 MB limit")
+                    return out
+                }
+                out.post.push((field_name, std.text.from_utf8_lossy(body_bytes)))
+            }
+        }
+    }
+    out
+}

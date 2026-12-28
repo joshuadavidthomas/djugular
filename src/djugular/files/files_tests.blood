@@ -1,0 +1,431 @@
+namespace djugular.files
+
+// Comprehensive tests for shared `djugular.storage`, byte-safe multipart parsing, magic-byte
+// sniffing, `@derive(djugular.files.Policy)`, staged transactional cleanup, named stores,
+// safe `/media/*` + HMAC-signed `/__files/signed/*`, and two-step direct uploads.
+
+// ── Test Policies & Sample Payloads ──────────────────────────────────────────
+
+@derive(djugular.files.Policy)
+@djugular.files.Policy(
+    folder: "evidence/photos/"
+    max_bytes: 5000000
+    allow: "image/jpeg,image/png,image/webp"
+    visibility: .Public
+    naming: .Uuid
+    store: "public"
+)
+struct TestPhotoPolicy {}
+
+@derive(djugular.files.Policy)
+@djugular.files.Policy(
+    folder: "evidence/reports/"
+    max_bytes: 20000000
+    allow: "pdf"
+    visibility: .Private
+    naming: .SlugWithRandom
+    store: "private"
+)
+struct TestReportPolicy {}
+
+@derive(djugular.files.Policy)
+@djugular.files.Policy(
+    folder: "evidence/videos/"
+    max_bytes: 500000000
+    allow: "videos"
+    visibility: .Private
+    naming: .Uuid
+    store: "private"
+)
+struct TestVideoPolicy {}
+
+@derive(djugular.files.Policy)
+@djugular.files.Policy(
+    folder: "tiny/"
+    max_bytes: 16
+    allow: "images"
+    visibility: .Public
+    naming: .Uuid
+    store: "public"
+)
+struct TinyImagePolicy {}
+
+priv fn png_bytes() -> Vec<u8> {
+    [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x0Du8]
+}
+
+priv fn jpeg_bytes() -> Vec<u8> {
+    [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0x00u8, 0x10u8, 0x4Au8, 0x46u8, 0x49u8, 0x46u8]
+}
+
+priv fn pdf_bytes() -> Vec<u8> {
+    std.bytes.of_str("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n")
+}
+
+priv fn mp4_bytes() -> Vec<u8> {
+    [0x00u8, 0x00u8, 0x00u8, 0x18u8, 0x66u8, 0x74u8, 0x79u8, 0x70u8, 0x69u8, 0x73u8, 0x6Fu8, 0x6Du8, 0x00u8, 0x00u8, 0x02u8, 0x00u8]
+}
+
+priv fn webm_bytes() -> Vec<u8> {
+    let out: Vec<u8> = [0x1Au8, 0x45u8, 0xDFu8, 0xA3u8, 0x01u8, 0x00u8, 0x42u8, 0x82u8, 0x84u8]
+    for b in std.bytes.of_str("webm") { out.push(b) }
+    out
+}
+
+priv fn svg_bytes() -> Vec<u8> {
+    std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>")
+}
+
+priv fn html_bytes() -> Vec<u8> {
+    std.bytes.of_str("<!doctype html><html><body><script>alert(1)</script></body></html>")
+}
+
+// ── 1. Magic-byte sniffing & byte-safe multipart parsing ─────────────────────
+
+test "magic-byte sniffer identifies real formats and catches SVG/HTML/MOV spoofing" {
+    assert sniff_mime(png_bytes().view_of()) == "image/png"
+    assert sniff_mime(jpeg_bytes().view_of()) == "image/jpeg"
+    assert sniff_mime(pdf_bytes().view_of()) == "application/pdf"
+    assert sniff_mime(mp4_bytes().view_of()) == "video/mp4"
+    assert sniff_mime(webm_bytes().view_of()) == "video/webm"
+    assert sniff_mime(svg_bytes().view_of()) == "image/svg+xml"
+    assert sniff_mime(html_bytes().view_of()) == "text/html"
+
+    // QuickTime MOV (`ftypqt  `) must NOT pass as MP4
+    let mov: Vec<u8> = [0x00u8, 0x00u8, 0x00u8, 0x14u8, 0x66u8, 0x74u8, 0x79u8, 0x70u8, 0x71u8, 0x74u8, 0x20u8, 0x20u8]
+    assert sniff_mime(mov.view_of()) == "application/octet-stream"
+
+    // Only safe raster images are inline-allowed
+    assert is_safe_inline_mime("image/png") && is_safe_inline_mime("image/jpeg") && is_safe_inline_mime("image/webp")
+    assert !is_safe_inline_mime("image/svg+xml") && !is_safe_inline_mime("text/html") && !is_safe_inline_mime("application/pdf")
+}
+
+test "multipart parser preserves raw binary bytes alongside text fields and enforces limits" {
+    let bnd = "----RedwaterBoundary7MA4YWxkTrZu0gW"
+    let raw: Vec<u8> = []
+    for b in std.bytes.of_str("--$bnd\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\nFootprints by dock\r\n--$bnd\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"../../evil.png\"\r\nContent-Type: image/png\r\n\r\n") {
+        raw.push(b)
+    }
+    let png = png_bytes()
+    for b in png { raw.push(b) }
+    for b in std.bytes.of_str("\r\n--$bnd\r\nContent-Disposition: form-data; name=\"empty\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--$bnd--\r\n") {
+        raw.push(b)
+    }
+
+    let parsed = parse_multipart("multipart/form-data; boundary=$bnd", raw.view_of(), 1_000_000, 10)
+    assert parsed.limit_error is .None
+    assert parsed.post.len() == 1 && parsed.post[0].0 == "caption" && parsed.post[0].1 == "Footprints by dock"
+    // Unselected empty file input is ignored
+    assert parsed.files.len() == 1
+    assert parsed.files[0].field == "photo"
+    assert parsed.files[0].bytes() == png
+    assert parsed.files[0].sniffed_type() == "image/png"
+
+    // Exceeding max_bytes returns limit_error
+    let over = parse_multipart("multipart/form-data; boundary=$bnd", raw.view_of(), 32, 10)
+    assert over.limit_error.is_some()
+}
+
+// ── 2. Shared `djugular.storage.ObjectStore` (Memory, Local, SigV4 presign, Disabled)
+
+test "djugular.storage ObjectStore works across Memory, Local, S3 presigning, and fails closed when Disabled" {
+    provide { std.sys.Host } {
+        // Disabled fails closed
+        provide { djugular.storage.Disabled } {
+            assert (try djugular.storage.ObjectStore.put("a.txt", [1u8], .{})) is .Err(djugular.storage.Error.Misconfigured { .. })
+        }
+
+        // Memory ObjectStore: put, if_none_match, range, copy, list, multipart
+        provide { djugular.storage.Memory(false) } {
+            djugular.storage.ObjectStore.put("docs/a.bin", [10u8, 20u8, 30u8, 40u8, 50u8], .{ if_none_match: true })?
+            assert (try djugular.storage.ObjectStore.put("docs/a.bin", [99u8], .{ if_none_match: true })) is .Err(djugular.storage.Error.AlreadyExists)
+            assert djugular.storage.ObjectStore.get_range("docs/a.bin", 1, 3)? == [20u8, 30u8, 40u8]
+            djugular.storage.ObjectStore.copy("docs/a.bin", "docs/b.bin", true)?
+            assert djugular.storage.ObjectStore.list("docs/")?.len() == 2
+            let mp = djugular.storage.ObjectStore.begin_multipart("docs/big.bin", .{})?
+            djugular.storage.ObjectStore.put_part(mut mp, [1u8, 2u8])?
+            djugular.storage.ObjectStore.put_part(mut mp, [3u8, 4u8])?
+            djugular.storage.ObjectStore.complete_multipart(mp, 0)?
+            assert djugular.storage.ObjectStore.get("docs/big.bin")? == [1u8, 2u8, 3u8, 4u8]
+            djugular.storage.ObjectStore.delete("docs/b.bin")?
+            assert (try djugular.storage.ObjectStore.head("docs/b.bin")) is .Err(djugular.storage.Error.NotFound)
+        }
+
+        // Local ObjectStore in temp dir
+        let tmp = std.r#test.TempDir.with_prefix("djugular-storage-local")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        provide { djugular.storage.Local(root) } {
+            djugular.storage.ObjectStore.put("nested/item.txt", std.bytes.of_str("hello camp"), .{ if_none_match: true })?
+            assert (try djugular.storage.ObjectStore.put("nested/item.txt", std.bytes.of_str("overwrite"), .{ if_none_match: true })) is .Err(djugular.storage.Error.AlreadyExists)
+            assert djugular.storage.ObjectStore.get_range("nested/item.txt", 6, 4)? == std.bytes.of_str("camp")
+            assert djugular.storage.ObjectStore.list("nested/")?.len() == 1
+        }
+
+        // SigV4 presigned GET/PUT + Bucket.secret_key Secret support + public_url
+        let pub_b = djugular.storage.Bucket {
+            name: "camp-media"
+            location: "auto"
+            key: "AKIAEXAMPLE"
+            secret_key: .Some(djugular.Secret.new("super-secret-r2-key"))
+            endpoint: "https://acct.r2.cloudflarestorage.com"
+            public_url: "https://media.camp.example"
+            private: false
+        }
+        assert djugular.storage.s3_public_url(pub_b, "evidence/a.jpg") == .Some("https://media.camp.example/evidence/a.jpg")
+        let pre_put = djugular.storage.s3_presign(pub_b, "PUT", "pending/123", .{ expires_secs: 900, content_type: "video/mp4", content_length: 1024 }, std.time.Timestamp { ns: 1_798_027_200_000_000_000 })?
+        assert pre_put.method == "PUT"
+        assert pre_put.url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256")
+        assert pre_put.url.contains("X-Amz-Signature=")
+        assert pre_put.url.contains("content-length") && pre_put.url.contains("content-type")
+        let pre_get = djugular.storage.s3_presign(pub_b, "GET", "reports/1.pdf", .{ expires_secs: 3600, filename: "incident.pdf" }, std.time.Timestamp { ns: 1_798_027_200_000_000_000 })?
+        assert pre_get.url.contains("response-content-disposition=") && pre_get.url.contains("X-Amz-Signature=")
+    }
+}
+
+// ── 3. Policy validation, transactional Stage rollback, and privacy guardrails
+
+priv fn fail_after_stage_save(checked_photo: Validated<TestPhotoPolicy>, checked_pdf: Validated<TestReportPolicy>) needs { Storage, djugular.Configuration } fails { djugular.Error } {
+    let s = stage()
+    defer s.cleanup()
+    let _ = s.save(checked_photo)?
+    let _ = s.save(checked_pdf)?
+    // Simulated DB failure before s.commit() -> defer s.cleanup() must remove both objects!
+    fail djugular.Error.Broken { message: "simulated db constraint error" }
+}
+
+test "Policy rejects spoofed MIME/oversize before writing, Stage cleans up on error, and privacy fails closed" {
+    let settings = djugular.Settings {
+        apps: []
+        urls: FilesTestSite.urls()
+        secret_key: "files-test-secret-0123456789abcdef"
+        allowed_hosts: ["localhost"]
+    }
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(settings.clone())
+            Stores([
+                ("public", .Memory { private: false })
+                ("private", .Memory { private: true })
+            ])
+        } {
+            // 1. Spoofed SVG pretending to be photo.jpg is rejected by magic bytes!
+            let bad_svg = Upload.from_bytes("photo", "innocent.jpg", "image/jpeg", svg_bytes())
+            assert (try check_upload<TestPhotoPolicy>(bad_svg)) is .Err(Error.WrongType { detected: "image/svg+xml", .. })
+
+            // 2. Oversized image rejected by TinyImagePolicy (> 16 bytes)
+            let big: Vec<u8> = png_bytes()
+            for _ in 0..32 { big.push(0u8) }
+            let too_big = Upload.from_bytes("photo", "big.png", "image/png", big)
+            assert (try check_upload<TinyImagePolicy>(too_big)) is .Err(Error.TooLarge { .. })
+
+            // 3. Stage rollback on error leaves ZERO orphaned objects in either store!
+            let ok_photo = check_upload<TestPhotoPolicy>(Upload.from_bytes("photo", "../../sneaky.exe", "image/jpeg", png_bytes()))?
+            let ok_pdf = check_upload<TestReportPolicy>(Upload.from_bytes("report_pdf", "Camp Report #1!.pdf", "application/pdf", pdf_bytes()))?
+            let err_r = try fail_after_stage_save(ok_photo, ok_pdf)
+            assert err_r is .Err(_)
+            assert list("", "public")?.is_empty()
+            assert list("", "private")?.is_empty()
+
+            // 4. Committed stage keeps objects with safe extension derived from sniffed MIME (`.png`, not `.exe`!)
+            let p2 = check_upload<TestPhotoPolicy>(Upload.from_bytes("photo", "../../sneaky.exe", "image/jpeg", png_bytes()))?
+            let r2 = check_upload<TestReportPolicy>(Upload.from_bytes("report_pdf", "Camp Report #1!.pdf", "application/pdf", pdf_bytes()))?
+            let st = stage()
+            defer st.cleanup()
+            let saved_p = st.save(p2)?
+            let saved_r = st.save(r2)?
+            st.commit()
+
+            assert saved_p.key.starts_with("evidence/photos/") && saved_p.key.ends_with(".png")
+            assert saved_r.key.starts_with("evidence/reports/camp-report-1-") && saved_r.key.ends_with(".pdf")
+            assert list("", "public")?.len() == 1
+            assert list("", "private")?.len() == 1
+
+            // 5. URLs respect policy visibility: public -> /media/..., private -> signed /__files/signed/...
+            let pub_u = url_for<TestPhotoPolicy>(saved_p.key)?
+            let priv_u = url_for<TestReportPolicy>(saved_r.key, 3600)?
+            assert pub_u == "/media/${saved_p.key}"
+            assert priv_u.starts_with("/__files/signed/")
+
+            // 6. Writing a `.Private` upload to a public store fails closed!
+            assert (try Storage.put("public", "leak.pdf", pdf_bytes(), "application/pdf", true, true)) is .Err(_)
+        }
+
+        // 7. Disabled storage fails loudly on writes instead of dropping uploads
+        provide { djugular.Config(settings), Disabled } {
+            let p = Upload.from_bytes("photo", "a.png", "image/png", png_bytes())
+            assert (try save("evidence/", p)) is .Err(_)
+        }
+    }
+}
+
+// ── 4. End-to-end HTTP multipart upload + CSRF + safe serving + 2-step direct upload
+
+@derive(djugular.Views)
+service FilesTestSite {
+    @http.post(path: "/upload/")
+    fn upload() -> http.Response fails { djugular.Error, Error }
+    @http.post(path: "/presign/begin/")
+    fn presign_begin() -> http.Response fails { djugular.Error, Error }
+    @http.post(path: "/presign/finish/")
+    fn presign_finish() -> http.Response fails { djugular.Error, Error }
+}
+
+layer FilesTestViews: FilesTestSite needs { djugular.Web } {
+    fn upload() -> http.Response fails { djugular.Error, Error } {
+        let checked_p = check<TestPhotoPolicy>("photo")?
+        let checked_r = check_opt<TestReportPolicy>("report_pdf")?
+        let s = stage()
+        defer s.cleanup()
+        let saved_p = s.save(checked_p)?
+        let priv_url = match checked_r {
+            .Some(r) => {
+                let sr = s.save(r)?
+                url_for<TestReportPolicy>(sr.key, 3600, "camp-report.pdf")?
+            }
+            .None => ""
+        }
+        s.commit()
+        let pub_url = url_for<TestPhotoPolicy>(saved_p.key)?
+        http.Response.text(200, "$pub_url|$priv_url")
+    }
+    fn presign_begin() -> http.Response fails { djugular.Error, Error } {
+        let sz: Option<u64> = try std.num.parse_u64(djugular.Request.get("size") ?? "0")
+        let up = begin_upload<TestVideoPolicy>("clip.mp4", sz ?? 0, "video/mp4", "counselor-7", 900)?
+        http.Response.text(200, "${up.upload_url}|${up.ticket}")
+    }
+    fn presign_finish() -> http.Response fails { djugular.Error, Error } {
+        let ticket = djugular.Request.get("ticket") ?? ""
+        let owner = djugular.Request.get("owner") ?? "counselor-7"
+        let stored = finish_upload<TestVideoPolicy>(ticket, owner)?
+        http.Response.text(200, "${stored.key}|${stored.mime}")
+    }
+}
+
+@derive(djugular.Serve)
+fn files_visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    provide { FilesTestViews, FilesTestSite.App } { http.App.handle(mut req) }
+}
+
+priv fn call_bytes(method: http.Method, target: str, headers: str, body: Vec<u8>) -> http.Response needs { djugular.Website } {
+    provide { djugular.Serving } {
+        let router = http.compile_app() catch { _ => return http.Response.status(500) }
+        let rx = std.bytes.Bytes.with_capacity(headers.len() + body.len() + 128)
+        rx.push_str(http.method_name(method))
+        rx.push_byte(' ')
+        rx.push_str(target)
+        rx.push_str(" HTTP/1.1\r\nHost: localhost\r\n")
+        rx.push_str(headers)
+        rx.push_str("Content-Length: ")
+        rx.push_u64(body.len())
+        rx.push_str("\r\n\r\n")
+        for b in body { rx.push_byte(b) }
+        let scan: u64 = 0u64
+        match http.next_request(rx.view_of(), mut scan, rx.len()) {
+            .Whole { req: wire } => {
+                let req = http.Request.from_wire(wire, move rx)
+                http.dispatch(router, mut req)
+            }
+            .Refused { status, .. } => http.Response.status(status)
+            .More => http.Response.status(400)
+        }
+    }
+}
+
+test "End-to-end multipart CSRF upload, safe /media/ & signed private serving, and two-step direct upload" {
+    let settings = djugular.Settings {
+        apps: []
+        urls: FilesTestSite.urls()
+        secret_key: "files-e2e-secret-0123456789abcdef"
+        debug: true
+        allowed_hosts: ["localhost"]
+        csrf_exempt: ["/presign/*"]
+    }
+
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(settings.clone())
+            hemorm.Memory
+            templatelet.Memory([])
+            Stores([
+                ("public", .Memory { private: false })
+                ("private", .Memory { private: true })
+            ])
+            files_visitors.Server
+        } {
+            // 1. Multipart POST with CSRF token in body + binary PNG + private PDF
+            let csrf = "abcdefghijklmnopqrstuvwxyz012345"
+            let bnd = "RedwaterTestBoundary"
+            let body: Vec<u8> = []
+            for b in std.bytes.of_str("--$bnd\r\nContent-Disposition: form-data; name=\"csrfmiddlewaretoken\"\r\n\r\n$csrf\r\n--$bnd\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"dock.png\"\r\nContent-Type: image/png\r\n\r\n") { body.push(b) }
+            for b in png_bytes() { body.push(b) }
+            for b in std.bytes.of_str("\r\n--$bnd\r\nContent-Disposition: form-data; name=\"report_pdf\"; filename=\"report.pdf\"\r\nContent-Type: application/pdf\r\n\r\n") { body.push(b) }
+            for b in pdf_bytes() { body.push(b) }
+            for b in std.bytes.of_str("\r\n--$bnd--\r\n") { body.push(b) }
+
+            let up_res = call_bytes(.Post, "/upload/", "Cookie: csrftoken=$csrf\r\nContent-Type: multipart/form-data; boundary=$bnd\r\n", body)
+            assert up_res.status == 200u16
+            let parts = std.text.from_utf8_lossy(up_res.body.as_bytes().to_vec()).split("|")
+            assert parts.len() == 2
+            let pub_url = parts[0].clone()
+            let priv_url = parts[1].clone()
+
+            // 2. Public raster image served inline with nosniff
+            let img_r = djugular.testing.visit(.Get, pub_url, "Host: localhost\r\n", "")
+            assert img_r.status == 200u16
+            assert img_r.header("X-Content-Type-Options") == .Some("nosniff")
+            assert img_r.body.as_bytes().to_vec() == png_bytes()
+
+            // 3. Private PDF served via signed URL with attachment disposition + private no-store
+            let pdf_r = djugular.testing.visit(.Get, priv_url, "Host: localhost\r\n", "")
+            assert pdf_r.status == 200u16
+            assert pdf_r.header("X-Content-Type-Options") == .Some("nosniff")
+            assert pdf_r.header("Cache-Control") == .Some("private, no-store")
+            assert (pdf_r.header("Content-Disposition") ?? "").starts_with("attachment;")
+            assert pdf_r.body.as_bytes().to_vec() == pdf_bytes()
+
+            // Tampered signed URL is rejected with 403
+            let bad_r = djugular.testing.visit(.Get, "${priv_url}x", "Host: localhost\r\n", "")
+            assert bad_r.status == 403u16
+
+            // 4. Two-step verified direct upload: begin -> PUT /__files/upload/... -> finish
+            let video = mp4_bytes()
+            let beg = djugular.testing.visit(.Post, "/presign/begin/?size=${video.len()}", "Host: localhost\r\n", "")
+            assert beg.status == 200u16
+            let bp = std.text.from_utf8_lossy(beg.body.as_bytes().to_vec()).split("|")
+            assert bp.len() == 2
+            let put_url = bp[0].clone()
+            let ticket = bp[1].clone()
+
+            // Wrong Content-Length rejected by local PUT receiver
+            let wrong_len = call_bytes(.Put, put_url, "Content-Type: video/mp4\r\n", [1u8, 2u8])
+            assert wrong_len.status == 400u16
+
+            // Valid PUT stores into pending/
+            let put_ok = call_bytes(.Put, put_url, "Content-Type: video/mp4\r\n", video.clone())
+            assert put_ok.status == 200u16
+
+            // Wrong owner cannot finish another user's ticket!
+            let wrong_owner = djugular.testing.visit(.Post, "/presign/finish/?ticket=$ticket&owner=evil-99", "Host: localhost\r\n", "")
+            assert wrong_owner.status == 400u16
+
+            // Real owner verifies magic bytes & promotes pending/ -> evidence/videos/<uuid>.mp4
+            let fin_ok = djugular.testing.visit(.Post, "/presign/finish/?ticket=$ticket&owner=counselor-7", "Host: localhost\r\n", "")
+            assert fin_ok.status == 200u16
+            let fp = std.text.from_utf8_lossy(fin_ok.body.as_bytes().to_vec()).split("|")
+            assert fp[0].starts_with("evidence/videos/") && fp[0].ends_with(".mp4") && fp[1] == "video/mp4"
+            // Pending object was cleaned up after promotion
+            assert list("pending/", "private")?.is_empty()
+
+            // 5. Spoofed HTML uploaded via presigned video PUT is caught and deleted by finish_upload!
+            let spoof = html_bytes()
+            let beg2 = djugular.testing.visit(.Post, "/presign/begin/?size=${spoof.len()}", "Host: localhost\r\n", "")
+            let bp2 = std.text.from_utf8_lossy(beg2.body.as_bytes().to_vec()).split("|")
+            let put2 = call_bytes(.Put, bp2[0], "Content-Type: video/mp4\r\n", spoof)
+            assert put2.status == 200u16
+            let fin2 = djugular.testing.visit(.Post, "/presign/finish/?ticket=${bp2[1]}&owner=counselor-7", "Host: localhost\r\n", "")
+            assert fin2.status == 415u16
+            assert list("pending/", "private")?.is_empty()
+        }
+    }
+}

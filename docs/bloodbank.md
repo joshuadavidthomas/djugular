@@ -6,11 +6,11 @@ This is for [SQLite](sqlite.md). Whoever runs your PostgreSQL server should have
 
 ## Turn them on
 
-Say where the copies go, with a [bucket](files.md#keep-them-in-the-cloud) that has nothing else in it. Then provide `djugular.bloodbank.Backups` before the database:
+Say where the copies go, with a [bucket](files.md#configure-stores) that has nothing else in it. Then provide `djugular.bloodbank.Backups` before the database:
 
 ```blood
-fn boathouse() -> djugular.files.Bucket needs { djugular.Host } fails { djugular.Error } {
-    djugular.files.Bucket {
+fn boathouse() -> djugular.storage.Bucket needs { djugular.Host } fails { djugular.Error } {
+    djugular.storage.Bucket {
         name: "redwater-backups"
         location: "us-east-1"
         key: djugular.env("S3_KEY")?

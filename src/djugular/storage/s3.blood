@@ -1,0 +1,388 @@
+namespace djugular.storage
+
+// Pure-Blood S3-compatible protocol implementation (SigV4 header auth, SigV4 query presigning,
+// conditional PutObject, range GetObject, HeadObject, CopyObject, DeleteObject, ListObjectsV2,
+// and Multipart Uploads). Shared by `djugular.files` and `djugular.bloodbank`.
+
+struct S3Ask {
+    method: http.Method
+    key: str = ""
+    query: Vec<(str, str)> = []
+    headers: Vec<(str, str)> = []
+    content_type: str = ""
+    body: Vec<u8> = []
+}
+
+/// Returns `(scheme, host, path_prefix)` for `b`.
+pub fn s3_address(b: Bucket) -> (str, str, str) {
+    if b.endpoint.is_empty() {
+        // Amazon's wildcard TLS cert only matches one subdomain label, so buckets with dots use path style.
+        return if b.name.contains(".") {
+            ("https", "s3.${b.location}.amazonaws.com", "/${b.name}")
+        } else {
+            ("https", "${b.name}.s3.${b.location}.amazonaws.com", "")
+        }
+    }
+    let scheme = if b.endpoint.starts_with("http://") { "http" } else { "https" }
+    let rest = b.endpoint.replace("https://", "").replace("http://", "").trim()
+    while rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    let slash: Option<u64> = try rest.find("/")
+    match slash {
+        .Some(at) => (scheme, rest[0..at].clone(), "${rest[at..rest.len()]}/${b.name}")
+        .None => (scheme, rest, "/${b.name}")
+    }
+}
+
+priv fn s3_escaped(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+
+priv fn s3_escaped_path(s: str) -> str {
+    std.text.join([s3_escaped(part) for part in s.split("/")], "/")
+}
+
+priv fn s3_hashed(b: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(b)[..])
+}
+
+priv fn s3_keyed(key: [u8], text: str) -> Vec<u8> {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(std.bytes.of_str(text).view_of())
+    m.finish()[..].to_vec()
+}
+
+priv fn s3_signing_key(b: Bucket, day: str) -> Vec<u8> {
+    let key = s3_keyed(std.bytes.of_str("AWS4${b.secret_str()}").view_of(), day)
+    for part in [b.location.clone(), "s3", "aws4_request"] {
+        key = s3_keyed(key.view_of(), part)
+    }
+    key
+}
+
+/// Computes an AWS SigV4 `Authorization` header value.
+/// `when` is `YYYYMMDDTHHMMSSZ`; `headers` must be sorted in lower case.
+pub fn s3_signature(b: Bucket, method: str, path: str, query: str, headers: Vec<(str, str)>, hash: str, when: str) -> str {
+    let day = when[0..8].clone()
+    let names = std.text.join([h.0.clone() for h in headers], ";")
+    let lines = std.text.join(["${h.0}:${h.1.trim()}\n" for h in headers], "")
+    let whole = "$method\n$path\n$query\n$lines\n$names\n$hash"
+    let scope = "$day/${b.location}/s3/aws4_request"
+    let text = "AWS4-HMAC-SHA256\n$when\n$scope\n${s3_hashed(std.bytes.of_str(whole).view_of())}"
+    let key = s3_signing_key(b, day)
+    "AWS4-HMAC-SHA256 Credential=${b.key}/$scope,SignedHeaders=$names,Signature=${std.enc.hex_str(s3_keyed(key.view_of(), text).view_of())}"
+}
+
+priv fn s3_stamp(t: std.time.Timestamp) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: t.ns - t.ns % 1_000_000_000 }).replace("-", "").replace(":", "")
+}
+
+/// Generates an AWS SigV4 query-presigned URL for GET or PUT (`X-Amz-Algorithm=AWS4-HMAC-SHA256`).
+pub fn s3_presign(b: Bucket, method: str, key: str, opts: PresignOptions, now: std.time.Timestamp) -> PresignedRequest fails { Error } {
+    let clean = validate_key(key)?
+    if b.key.is_empty() || b.secret_str().is_empty() {
+        fail Error.Misconfigured { message: "S3 bucket `${b.name}` is missing access credentials" }
+    }
+    let exp = if opts.expires_secs == 0 { 3600u64 } else if opts.expires_secs > 604_800u64 { 604_800u64 } else { opts.expires_secs }
+    let (scheme, host, front) = s3_address(b)
+    let path = s3_escaped_path("$front/$clean")
+    let when = s3_stamp(now)
+    let day = when[0..8].clone()
+    let scope = "$day/${b.location}/s3/aws4_request"
+
+    let signed_headers: Vec<(str, str)> = [("host", host.clone())]
+    let out_headers: Vec<HeaderPair> = []
+    if method == "PUT" {
+        if !opts.content_type.is_empty() {
+            signed_headers.push(("content-type", opts.content_type.clone()))
+            out_headers.push(HeaderPair { name: "Content-Type", value: opts.content_type.clone() })
+        }
+        if opts.content_length > 0 {
+            signed_headers.push(("content-length", "${opts.content_length}"))
+            out_headers.push(HeaderPair { name: "Content-Length", value: "${opts.content_length}" })
+        }
+    }
+    signed_headers.sort_by_key() { h => h.0.clone() }
+    let signed_names = std.text.join([h.0.clone() for h in signed_headers], ";")
+
+    let query_pairs: Vec<(str, str)> = [
+        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256")
+        ("X-Amz-Credential", "${b.key}/$scope")
+        ("X-Amz-Date", when.clone())
+        ("X-Amz-Expires", "$exp")
+        ("X-Amz-SignedHeaders", signed_names.clone())
+    ]
+    if method == "GET" && !opts.filename.is_empty() {
+        let disp = if opts.inline { "inline" } else { "attachment" }
+        let safe_name = opts.filename.replace("\"", "").replace("\r", "").replace("\n", "").replace("\\", "")
+        query_pairs.push(("response-content-disposition", "$disp; filename=\"$safe_name\""))
+    }
+    query_pairs.sort_by_key() { q => q.0.clone() }
+    let canonical_query = std.text.join(["${s3_escaped(q.0)}=${s3_escaped(q.1)}" for q in query_pairs], "&")
+
+    let lines = std.text.join(["${h.0}:${h.1.trim()}\n" for h in signed_headers], "")
+    let canonical = "$method\n$path\n$canonical_query\n$lines\n$signed_names\nUNSIGNED-PAYLOAD"
+    let string_to_sign = "AWS4-HMAC-SHA256\n$when\n$scope\n${s3_hashed(std.bytes.of_str(canonical).view_of())}"
+    let sk = s3_signing_key(b, day)
+    let sig = std.enc.hex_str(s3_keyed(sk.view_of(), string_to_sign).view_of())
+
+    PresignedRequest {
+        url: "$scheme://$host$path?$canonical_query&X-Amz-Signature=$sig"
+        method: method.clone()
+        headers: out_headers
+    }
+}
+
+/// Returns the direct public URL for `key` if `b` is non-private, else `.None`.
+pub fn s3_public_url(b: Bucket, key: str) -> Option<str> {
+    if b.private { return .None }
+    let clean = match (try validate_key(key)) { .Ok(k) => k, .Err(_) => return .None }
+    if !b.public_url.is_empty() {
+        let base = b.public_url.strip_suffix("/") ?? b.public_url.clone()
+        return .Some("$base/${s3_escaped_path(clean)}")
+    }
+    if b.endpoint.is_empty() {
+        let (scheme, host, front) = s3_address(b)
+        return .Some("$scheme://$host${s3_escaped_path("$front/$clean")}")
+    }
+    .None
+}
+
+priv fn s3_reason(k: http.RequestError) -> str {
+    match k {
+        .Timeout { .. } => "it took too long"
+        .Dns { .. } => "there's no such name"
+        .Connect { .. } => "nobody answers"
+        .Tls { .. } => "its certificate is wrong"
+        .InvalidUrl { .. } | .BadRedirect { .. } => "that isn't an address"
+        _ => "the connection broke"
+    }
+}
+
+priv fn s3_element(xml: str, name: str, at: u64) -> Option<(str, u64)> {
+    let open = "<$name>"
+    let start: Option<u64> = try xml.find_from(open, at)
+    let .Some(s) = start else { return .None }
+    let from = s + open.len()
+    let end: Option<u64> = try xml.find_from("</$name>", from)
+    let .Some(e) = end else { return .None }
+    let inside = xml[from..e].clone()
+    .Some((inside.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#34;", "\"").replace("&apos;", "'").replace("&amp;", "&"), e))
+}
+
+priv fn s3_text(r: http.ClientResponse) -> str {
+    std.text.from_utf8_lossy(r.body)
+}
+
+priv fn s3_refusal(r: http.ClientResponse) -> Error {
+    let code = match s3_element(s3_text(r), "Code", 0) { .Some((c, _)) => c, .None => "" }
+    let said = if code.is_empty() { "it answered ${r.status}" } else { "it said $code" }
+    if r.status == 412 || r.status == 409 { return Error.AlreadyExists }
+    if r.status == 404 && code != "NoSuchBucket" { return Error.NotFound }
+    if r.status == 403 || r.status == 401 {
+        return Error.Unauthorized { message: match code {
+            "RequestTimeTooSkewed" => "this computer's clock is wrong, so the bucket won't answer"
+            _ => "the bucket won't let us in ($said). Check its `key`, `secret` and `location`, and that the key may list, read, write and delete"
+        } }
+    }
+    if code == "NoSuchBucket" || r.status == 400 || r.status == 404 || r.status == 301 {
+        return Error.Misconfigured { message: "the bucket can't be used ($said). Check its `name`, `location` and `endpoint`" }
+    }
+    Error.Unavailable { message: "the bucket has trouble of its own ($said)" }
+}
+
+priv fn s3_ask(b: Bucket, move a: S3Ask) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Error } {
+    let (scheme, host, front) = s3_address(b)
+    let path = "$front/${a.key}"
+    let safe = s3_escaped_path(path)
+    a.query.sort_by_key() { q => q.0.clone() }
+    let query = std.text.join(["${s3_escaped(q.0)}=${s3_escaped(q.1)}" for q in a.query], "&")
+    let hash = s3_hashed(a.body.view_of())
+    let when = s3_stamp(std.sys.Clock.wall())
+    let signed = a.headers.clone()
+    signed.push(("host", host.clone()))
+    signed.push(("x-amz-content-sha256", hash.clone()))
+    signed.push(("x-amz-date", when.clone()))
+    signed.sort_by_key() { h => h.0.clone() }
+    let size = a.body.len()
+    let req = http.ClientRequest {
+        method: a.method
+        url: "$scheme://$host$safe${if query.is_empty() { "" } else { "?$query" }}"
+        body: if size == 0 { .Empty } else { .Bytes { data: std.mem.replace<Vec<u8>>(mut a.body, []) } }
+        timeout: http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000 + size / 100, total_ms: 90_000 + size / 100, idle_ms: 30_000 }
+        max_response_bytes: 200_000_000
+    }
+    let ct = if !a.content_type.is_empty() { a.content_type.clone() } else if size > 0 { "application/octet-stream" } else { "" }
+    try {
+        for h in signed { if h.0 != "host" { req.headers.append(h.0, h.1)? } }
+        if !ct.is_empty() { req.headers.set("content-type", ct)? }
+        req.headers.append("authorization", s3_signature(b, http.method_name(a.method), safe, query, signed, hash, when))?
+    } catch { _ => fail Error.Misconfigured { message: "the bucket's `key` has something in it that can't go in a header" } }
+    http.Client.execute(req) catch {
+        http.ClientError.Request { kind, .. } => fail Error.Unavailable { message: "couldn't reach $host: ${s3_reason(kind)}" }
+        http.ClientError.Response { .. } => fail Error.Unavailable { message: "$host broke off in the middle" }
+    }
+}
+
+pub fn s3_put(b: Bucket, key: str, data: Vec<u8>, opts: PutOptions) needs { http.Client, std.sys.Clock } fails { Error } {
+    let clean = validate_key(key)?
+    let hdrs: Vec<(str, str)> = []
+    if opts.if_none_match { hdrs.push(("if-none-match", "*")) }
+    for m in opts.metadata { hdrs.push((std.text.lower(m.0), m.1.clone())) }
+    let r = s3_ask(b, S3Ask { method: .Put, key: clean.clone(), headers: hdrs.clone(), content_type: opts.content_type.clone(), body: data.clone() })?
+    // Some S3-compatible servers don't implement conditional `If-None-Match` and answer 501.
+    if r.status == 501 && opts.if_none_match {
+        let plain_hdrs: Vec<(str, str)> = [(std.text.lower(m.0), m.1.clone()) for m in opts.metadata]
+        r = s3_ask(b, S3Ask { method: .Put, key: clean, headers: plain_hdrs, content_type: opts.content_type.clone(), body: data.clone() })?
+    }
+    if !r.is_ok() { fail s3_refusal(r) }
+}
+
+pub fn s3_get(b: Bucket, key: str) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { Error } {
+    let clean = validate_key(key)?
+    let r = s3_ask(b, S3Ask { method: .Get, key: clean })?
+    if r.status == 404 { fail Error.NotFound }
+    if r.status != 200 { fail s3_refusal(r) }
+    r.body
+}
+
+pub fn s3_get_range(b: Bucket, key: str, from: u64, len: u64) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { Error } {
+    if len == 0 { return [] }
+    let clean = validate_key(key)?
+    let r = s3_ask(b, S3Ask { method: .Get, key: clean, headers: [("range", "bytes=$from-${from + len - 1}")] })?
+    if r.status == 404 { fail Error.NotFound }
+    if r.status != 200 && r.status != 206 { fail s3_refusal(r) }
+    r.body
+}
+
+pub fn s3_head(b: Bucket, key: str) -> ObjectMeta needs { http.Client, std.sys.Clock } fails { Error } {
+    let clean = validate_key(key)?
+    let r = s3_ask(b, S3Ask { method: .Head, key: clean.clone() })?
+    if r.status == 404 { fail Error.NotFound }
+    if !r.is_ok() { fail s3_refusal(r) }
+    let sz_opt: Option<u64> = try std.num.parse_u64(r.header("content-length") ?? "0")
+    ObjectMeta {
+        key: clean
+        size: sz_opt ?? 0
+        content_type: r.header("content-type") ?? ""
+        etag: r.header("etag") ?? ""
+    }
+}
+
+pub fn s3_delete(b: Bucket, key: str) needs { http.Client, std.sys.Clock } fails { Error } {
+    let clean = validate_key(key)?
+    let r = s3_ask(b, S3Ask { method: .Delete, key: clean })?
+    if !r.is_ok() && r.status != 404 { fail s3_refusal(r) }
+}
+
+pub fn s3_copy(b: Bucket, src: str, dst: str, if_none_match: bool) needs { http.Client, std.sys.Clock } fails { Error } {
+    let clean_src = validate_key(src)?
+    let clean_dst = validate_key(dst)?
+    let copy_src = s3_escaped_path("/${b.name}/$clean_src")
+    let hdrs: Vec<(str, str)> = [("x-amz-copy-source", copy_src.clone())]
+    if if_none_match { hdrs.push(("if-none-match", "*")) }
+    let r = s3_ask(b, S3Ask { method: .Put, key: clean_dst.clone(), headers: hdrs })?
+    if r.status == 501 && if_none_match {
+        r = s3_ask(b, S3Ask { method: .Put, key: clean_dst, headers: [("x-amz-copy-source", copy_src)] })?
+    }
+    if !r.is_ok() { fail s3_refusal(r) }
+}
+
+pub fn s3_list(b: Bucket, prefix: str) -> Vec<ObjectMeta> needs { http.Client, std.sys.Clock } fails { Error } {
+    let found: Vec<ObjectMeta> = []
+    let more: Option<str> = .None
+    loop {
+        let query: Vec<(str, str)> = [("list-type", "2"), ("prefix", prefix.clone())]
+        if more is .Some(token) { query.push(("continuation-token", token.clone())) }
+        let r = s3_ask(b, S3Ask { method: .Get, query })?
+        if r.status != 200 { fail s3_refusal(r) }
+        let xml = s3_text(r)
+        let at: u64 = 0
+        while s3_element(xml, "Contents", at) is .Some((one, end)) {
+            at = end
+            let key = match s3_element(one, "Key", 0) { .Some((k, _)) => k, .None => continue }
+            let size: Option<u64> = try std.num.parse_u64(match s3_element(one, "Size", 0) { .Some((n, _)) => n, .None => "" })
+            let when: Option<std.time.Timestamp> = try std.time.parse_rfc3339(match s3_element(one, "LastModified", 0) { .Some((t, _)) => t, .None => "" })
+            let etag = match s3_element(one, "ETag", 0) { .Some((e, _)) => e, .None => "" }
+            found.push(ObjectMeta {
+                key
+                size: size ?? 0
+                modified_ms: match when { .Some(t) => t.ns / 1_000_000, .None => 0 }
+                etag
+            })
+        }
+        more = match s3_element(xml, "NextContinuationToken", 0) { .Some((t, _)) => .Some(t), .None => .None }
+        if more is .None { break }
+    }
+    found
+}
+
+pub fn s3_begin_multipart(b: Bucket, key: str, opts: PutOptions) -> MultipartSession needs { http.Client, std.sys.Clock } fails { Error } {
+    let clean = validate_key(key)?
+    let hdrs: Vec<(str, str)> = [(std.text.lower(m.0), m.1.clone()) for m in opts.metadata]
+    let r = s3_ask(b, S3Ask { method: .Post, key: clean.clone(), query: [("uploads", "")], headers: hdrs, content_type: opts.content_type.clone() })?
+    if !r.is_ok() { fail s3_refusal(r) }
+    let id = match s3_element(s3_text(r), "UploadId", 0) { .Some((v, _)) => v, .None => fail s3_refusal(r) }
+    MultipartSession { key: clean, upload_id: id }
+}
+
+pub fn s3_put_part(b: Bucket, mut session: MultipartSession, data: Vec<u8>) needs { http.Client, std.sys.Clock } fails { Error } {
+    let part_num = session.etags.len() + 1
+    let r = s3_ask(b, S3Ask {
+        method: .Put
+        key: session.key.clone()
+        query: [("partNumber", "$part_num"), ("uploadId", session.upload_id.clone())]
+        body: data.clone()
+    })?
+    if !r.is_ok() { fail s3_refusal(r) }
+    session.etags.push(r.header("etag") ?? "")
+    session.sent += data.len()
+}
+
+pub fn s3_complete_multipart(b: Bucket, session: MultipartSession) needs { http.Client, std.sys.Clock } fails { Error } {
+    let parts = ""
+    for i in 0..session.etags.len() {
+        parts.push("<Part><PartNumber>${i + 1}</PartNumber><ETag>${session.etags[i].replace("&", "&amp;")}</ETag></Part>")
+    }
+    let r = s3_ask(b, S3Ask {
+        method: .Post
+        key: session.key.clone()
+        query: [("uploadId", session.upload_id.clone())]
+        body: std.bytes.of_str("<CompleteMultipartUpload>$parts</CompleteMultipartUpload>")
+    })?
+    if r.is_ok() && !s3_text(r).contains("<Error>") { return }
+    fail if r.is_ok() { Error.Unavailable { message: "the bucket couldn't put a big file together" } } else { s3_refusal(r) }
+}
+
+pub fn s3_abort_multipart(b: Bucket, session: MultipartSession) needs { http.Client, std.sys.Clock } {
+    let _: Option<http.ClientResponse> = try s3_ask(b, S3Ask {
+        method: .Delete
+        key: session.key.clone()
+        query: [("uploadId", session.upload_id.clone())]
+    })
+}
+
+/// S3-compatible `ObjectStore` layer (Amazon S3, Cloudflare R2, MinIO, Tigris, Backblaze B2).
+pub layer S3(b: Bucket): ObjectStore needs { http.Client, std.sys.Clock } {
+    fn put(key: str, data: Vec<u8>, opts: PutOptions) fails { Error } { s3_put(b, key, data, opts)? }
+    fn get(key: str) -> Vec<u8> fails { Error } { s3_get(b, key)? }
+    fn get_range(key: str, from: u64, len: u64) -> Vec<u8> fails { Error } { s3_get_range(b, key, from, len)? }
+    fn head(key: str) -> ObjectMeta fails { Error } { s3_head(b, key)? }
+    fn delete(key: str) fails { Error } { s3_delete(b, key)? }
+    fn copy(src: str, dst: str, if_none_match: bool) fails { Error } { s3_copy(b, src, dst, if_none_match)? }
+    fn list(prefix: str) -> Vec<ObjectMeta> fails { Error } { s3_list(b, prefix)? }
+    fn public_url(key: str) -> Option<str> { s3_public_url(b, key) }
+    fn presign_get(key: str, opts: PresignOptions) -> str fails { Error } {
+        s3_presign(b, "GET", key, opts, std.sys.Clock.wall())?.url
+    }
+    fn presign_put(key: str, opts: PresignOptions) -> PresignedRequest fails { Error } {
+        s3_presign(b, "PUT", key, opts, std.sys.Clock.wall())?
+    }
+    fn begin_multipart(key: str, opts: PutOptions) -> MultipartSession fails { Error } { s3_begin_multipart(b, key, opts)? }
+    fn put_part(mut session: MultipartSession, data: Vec<u8>) fails { Error } { s3_put_part(b, mut session, data)? }
+    fn complete_multipart(session: MultipartSession, _modified_ms: i64) fails { Error } { s3_complete_multipart(b, session)? }
+    fn abort_multipart(session: MultipartSession) { s3_abort_multipart(b, session) }
+    fn is_private() -> bool { b.private }
+    fn is_disabled() -> bool { false }
+}

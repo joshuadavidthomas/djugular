@@ -1,0 +1,232 @@
+namespace djugular.storage
+
+// Local filesystem `ObjectStore` backend (`Local`) shared by `djugular.files` and `djugular.bloodbank`.
+
+priv fn local_io(e: std.sys.IoError) -> Error {
+    match e.kind {
+        .NotFound => Error.NotFound
+        .Denied => Error.Unauthorized { message: "we aren't allowed to use ${e.path}" }
+        _ => Error.Unavailable { message: "${e.path}: ${e.kind.message()}" }
+    }
+}
+
+priv fn local_root_ready(dir: str, require_exists: bool) needs { std.sys.Fs } fails { Error } {
+    if require_exists {
+        let ex = std.sys.Fs.exists(dir) catch { e => fail local_io(e) }
+        if !ex { fail Error.Unavailable { message: "the folder $dir isn't there. Make it, or plug in its disk" } }
+    }
+}
+
+priv fn local_parent(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' { return path[0..i].clone() }
+    }
+    ""
+}
+
+priv fn local_full_path(dir: str, key: str) -> str fails { Error } {
+    let clean = validate_key(key)?
+    let base = dir.strip_suffix("/") ?? dir.clone()
+    "$base/$clean"
+}
+
+pub fn local_put(dir: str, require_exists: bool, key: str, data: Vec<u8>, opts: PutOptions) needs { std.sys.Fs } fails { Error } {
+    local_root_ready(dir, require_exists)?
+    let full = local_full_path(dir, key)?
+    if opts.if_none_match {
+        let ex = std.sys.Fs.exists(full) catch { e => fail local_io(e) }
+        if ex { fail Error.AlreadyExists }
+    }
+    try {
+        let par = local_parent(full)
+        if !par.is_empty() { std.sys.Fs.make_dir_all(par)? }
+        let file = std.sys.AtomicFile.create(full.clone(), 0o600)?
+        let written = try file.write_all(data.view_of())
+        if written is .Err(e) { file.abort(); fail e }
+        file.commit_durable(.Ordered)?
+        if opts.modified_ms > 0 {
+            std.sys.Fs.set_times(full, .Now, .At { value: std.time.Timestamp { ns: opts.modified_ms * 1_000_000 } })?
+        }
+    } catch { e => fail local_io(e) }
+}
+
+pub fn local_get(dir: str, require_exists: bool, key: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    local_root_ready(dir, require_exists)?
+    let full = local_full_path(dir, key)?
+    std.sys.Fs.read(full) catch { e => fail local_io(e) }
+}
+
+pub fn local_get_range(dir: str, require_exists: bool, key: str, from: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if len == 0 { return [] }
+    local_root_ready(dir, require_exists)?
+    let full = local_full_path(dir, key)?
+    try {
+        let fd = std.sys.Fs.open(full, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let out = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, from, len, mut out)?
+        std.bytes.Bytes.into_vec(move out)
+    } catch { e => fail local_io(e) }
+}
+
+pub fn local_head(dir: str, require_exists: bool, key: str) -> ObjectMeta needs { std.sys.Fs } fails { Error } {
+    local_root_ready(dir, require_exists)?
+    let clean = validate_key(key)?
+    let full = local_full_path(dir, clean)?
+    let st = std.sys.Fs.stat(full) catch { e => fail local_io(e) }
+    if st.kind != .File { fail Error.NotFound }
+    ObjectMeta {
+        key: clean
+        size: st.len
+        modified_ms: st.modified.ns / 1_000_000
+    }
+}
+
+pub fn local_delete(dir: str, require_exists: bool, key: str) needs { std.sys.Fs } fails { Error } {
+    local_root_ready(dir, require_exists)?
+    let full = local_full_path(dir, key)?
+    std.sys.Fs.remove(full) catch { e => if e.kind is .NotFound { () } else { fail local_io(e) } }
+}
+
+pub fn local_copy(dir: str, require_exists: bool, src: str, dst: str, if_none_match: bool) needs { std.sys.Fs } fails { Error } {
+    let data = local_get(dir, require_exists, src)?
+    local_put(dir, require_exists, dst, data, PutOptions { if_none_match })?
+}
+
+priv fn local_walk(root: str, rel: str, prefix: str, mut out: Vec<ObjectMeta>) needs { std.sys.Fs } fails { Error } {
+    let cur = if rel.is_empty() { root.clone() } else { "$root/$rel" }
+    let entries = std.sys.Fs.list(cur.clone()) catch { e => if e.kind is .NotFound { return } else { fail local_io(e) } }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let child_rel = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        let full = "$root/$child_rel"
+        let st = std.sys.Fs.stat(full) catch { _ => continue }
+        if st.kind == .Dir {
+            if prefix.is_empty() || child_rel.starts_with(prefix) || prefix.starts_with("$child_rel/") {
+                local_walk(root, child_rel, prefix, mut out)?
+            }
+        } else if st.kind == .File {
+            if prefix.is_empty() || child_rel.starts_with(prefix) {
+                out.push(ObjectMeta {
+                    key: child_rel
+                    size: st.len
+                    modified_ms: st.modified.ns / 1_000_000
+                })
+            }
+        }
+    }
+}
+
+pub fn local_list(dir: str, require_exists: bool, prefix: str) -> Vec<ObjectMeta> needs { std.sys.Fs } fails { Error } {
+    local_root_ready(dir, require_exists)?
+    let base = dir.strip_suffix("/") ?? dir.clone()
+    let out: Vec<ObjectMeta> = []
+    local_walk(base, "", prefix, mut out)?
+    out.sort_by_key() { m => m.key.clone() }
+    out
+}
+
+pub fn local_begin_multipart(dir: str, require_exists: bool, key: str) -> MultipartSession needs { std.sys.Fs } fails { Error } {
+    local_root_ready(dir, require_exists)?
+    let clean = validate_key(key)?
+    let full = local_full_path(dir, clean)?
+    try {
+        let par = local_parent(full)
+        if !par.is_empty() { std.sys.Fs.make_dir_all(par)? }
+        std.sys.Fs.write("$full.tmp", [])?
+    } catch { e => fail local_io(e) }
+    MultipartSession { key: clean, upload_id: "local" }
+}
+
+pub fn local_put_part(dir: str, require_exists: bool, mut session: MultipartSession, data: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    local_root_ready(dir, require_exists)?
+    let full = local_full_path(dir, session.key)?
+    try {
+        let fd = std.sys.Fs.open("$full.tmp", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let done: u64 = 0
+        while done < data.len() {
+            done += std.sys.Fs.write_at(fd, session.sent + done, data.view_of()[done..data.len()])?
+        }
+    } catch { e => fail local_io(e) }
+    session.sent += data.len()
+}
+
+pub fn local_complete_multipart(dir: str, require_exists: bool, session: MultipartSession, modified_ms: i64) needs { std.sys.Fs } fails { Error } {
+    local_root_ready(dir, require_exists)?
+    let full = local_full_path(dir, session.key)?
+    let from = "$full.tmp"
+    try {
+        let fd = std.sys.Fs.open(from.clone(), .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Ordered)?
+        if modified_ms > 0 {
+            std.sys.Fs.set_times(from.clone(), .Now, .At { value: std.time.Timestamp { ns: modified_ms * 1_000_000 } })?
+        }
+        std.sys.Fs.rename(from, full)?
+    } catch { e => fail local_io(e) }
+}
+
+pub fn local_abort_multipart(dir: str, session: MultipartSession) needs { std.sys.Fs } {
+    if (try local_full_path(dir, session.key)) is .Ok(full) {
+        let _: Option<()> = try std.sys.Fs.remove("$full.tmp")
+    }
+}
+
+/// Local filesystem `ObjectStore` layer (default `LocalOptions`).
+pub layer Local(dir: str): ObjectStore needs { std.sys.Fs } {
+    fn put(key: str, data: Vec<u8>, po: PutOptions) fails { Error } { local_put(dir, false, key, data, po)? }
+    fn get(key: str) -> Vec<u8> fails { Error } { local_get(dir, false, key)? }
+    fn get_range(key: str, from: u64, len: u64) -> Vec<u8> fails { Error } { local_get_range(dir, false, key, from, len)? }
+    fn head(key: str) -> ObjectMeta fails { Error } { local_head(dir, false, key)? }
+    fn delete(key: str) fails { Error } { local_delete(dir, false, key)? }
+    fn copy(src: str, dst: str, if_none_match: bool) fails { Error } { local_copy(dir, false, src, dst, if_none_match)? }
+    fn list(prefix: str) -> Vec<ObjectMeta> fails { Error } { local_list(dir, false, prefix)? }
+    fn public_url(key: str) -> Option<str> {
+        let clean = match (try validate_key(key)) { .Ok(k) => k, .Err(_) => return .None }
+        .Some("/media/$clean")
+    }
+    fn presign_get(_key: str, _po: PresignOptions) -> str fails { Error } {
+        fail Error.Misconfigured { message: "Local ObjectStore requires `djugular.files.Dir` (with `Settings.secret_key`) for signed URLs" }
+    }
+    fn presign_put(_key: str, _po: PresignOptions) -> PresignedRequest fails { Error } {
+        fail Error.Misconfigured { message: "Local ObjectStore requires `djugular.files.Dir` (with `Settings.secret_key`) for signed uploads" }
+    }
+    fn begin_multipart(key: str, _po: PutOptions) -> MultipartSession fails { Error } { local_begin_multipart(dir, false, key)? }
+    fn put_part(mut session: MultipartSession, data: Vec<u8>) fails { Error } { local_put_part(dir, false, mut session, data)? }
+    fn complete_multipart(session: MultipartSession, modified_ms: i64) fails { Error } { local_complete_multipart(dir, false, session, modified_ms)? }
+    fn abort_multipart(session: MultipartSession) { local_abort_multipart(dir, session) }
+    fn is_private() -> bool { false }
+    fn is_disabled() -> bool { false }
+}
+
+/// Local filesystem `ObjectStore` layer with custom `LocalOptions`.
+pub layer LocalWith(dir: str, opts: LocalOptions): ObjectStore needs { std.sys.Fs } {
+    fn put(key: str, data: Vec<u8>, po: PutOptions) fails { Error } { local_put(dir, opts.require_dir_exists, key, data, po)? }
+    fn get(key: str) -> Vec<u8> fails { Error } { local_get(dir, opts.require_dir_exists, key)? }
+    fn get_range(key: str, from: u64, len: u64) -> Vec<u8> fails { Error } { local_get_range(dir, opts.require_dir_exists, key, from, len)? }
+    fn head(key: str) -> ObjectMeta fails { Error } { local_head(dir, opts.require_dir_exists, key)? }
+    fn delete(key: str) fails { Error } { local_delete(dir, opts.require_dir_exists, key)? }
+    fn copy(src: str, dst: str, if_none_match: bool) fails { Error } { local_copy(dir, opts.require_dir_exists, src, dst, if_none_match)? }
+    fn list(prefix: str) -> Vec<ObjectMeta> fails { Error } { local_list(dir, opts.require_dir_exists, prefix)? }
+    fn public_url(key: str) -> Option<str> {
+        if opts.private { return .None }
+        let clean = match (try validate_key(key)) { .Ok(k) => k, .Err(_) => return .None }
+        let pref = if opts.url_prefix.ends_with("/") { opts.url_prefix.clone() } else { "${opts.url_prefix}/" }
+        .Some("$pref$clean")
+    }
+    fn presign_get(_key: str, _po: PresignOptions) -> str fails { Error } {
+        fail Error.Misconfigured { message: "Local ObjectStore requires `djugular.files.Dir` (with `Settings.secret_key`) for signed URLs" }
+    }
+    fn presign_put(_key: str, _po: PresignOptions) -> PresignedRequest fails { Error } {
+        fail Error.Misconfigured { message: "Local ObjectStore requires `djugular.files.Dir` (with `Settings.secret_key`) for signed uploads" }
+    }
+    fn begin_multipart(key: str, _po: PutOptions) -> MultipartSession fails { Error } { local_begin_multipart(dir, opts.require_dir_exists, key)? }
+    fn put_part(mut session: MultipartSession, data: Vec<u8>) fails { Error } { local_put_part(dir, opts.require_dir_exists, mut session, data)? }
+    fn complete_multipart(session: MultipartSession, modified_ms: i64) fails { Error } { local_complete_multipart(dir, opts.require_dir_exists, session, modified_ms)? }
+    fn abort_multipart(session: MultipartSession) { local_abort_multipart(dir, session) }
+    fn is_private() -> bool { opts.private }
+    fn is_disabled() -> bool { false }
+}

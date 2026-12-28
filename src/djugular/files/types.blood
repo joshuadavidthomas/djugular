@@ -1,0 +1,190 @@
+namespace djugular.files
+
+// Core types, typed `djugular.files.Error`, `@derive(djugular.files.Upload)` policy trait,
+// multi-store configuration, and the `Storage` service (defaulting to fail-closed `Disabled`).
+
+/// Whether uploaded objects are directly readable or require expiring signed URLs.
+@derive(Copy, Eq, Show)
+pub enum Visibility {
+    Public
+    Private
+}
+
+/// Server-generated key naming strategy (both strategies guarantee collision-free keys).
+@derive(Copy, Eq, Show)
+pub enum Naming {
+    /// `<folder><uuid>.<ext>` (extension derived from sniffed magic bytes).
+    Uuid
+    /// `<folder><safe-slug>-<rand8>.<ext>`.
+    SlugWithRandom
+}
+
+/// Typed upload and storage errors so views can attach validation errors to forms cleanly.
+@derive(Eq, Show)
+pub enum Error {
+    Missing { field: str }
+    TooLarge { field: str, size: u64, max_bytes: u64 }
+    WrongType { field: str, detected: str, allowed: str }
+    InvalidTicket { message: str }
+    InvalidKey { message: str }
+    Unavailable { message: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Missing { field } => "No file was uploaded for `$field`."
+        .TooLarge { field, size, max_bytes } => "File `$field` is $size bytes, exceeding the limit of $max_bytes bytes."
+        .WrongType { field, detected, allowed } => "File `$field` has detected type `$detected` (allowed: $allowed)."
+        .InvalidTicket { message } => message.clone()
+        .InvalidKey { message } => message.clone()
+        .Unavailable { message } => message.clone()
+    }
+}
+
+impl djugular.Failure for Error {
+    fn answer(e: Self) -> http.Response {
+        let status: u16 = match e {
+            .Missing { .. } | .InvalidTicket { .. } | .InvalidKey { .. } => 400
+            .TooLarge { .. } => 413
+            .WrongType { .. } => 415
+            .Unavailable { .. } => 503
+        }
+        djugular.unfinished(status, Error.message(e))
+    }
+}
+
+/// Compile-time metadata produced by `@derive(djugular.files.Policy)`.
+@derive(Eq, Show)
+pub struct PolicySpec {
+    pub name: str
+    pub folder: str
+    pub max_bytes: u64
+    pub allow: Vec<str>
+    pub visibility: Visibility
+    pub naming: Naming
+    pub store: str
+}
+
+/// A validated upload ready to be written (checked against `P` in memory, not yet stored).
+pub struct Validated<P> {
+    pub field: str
+    pub name: str
+    pub mime: str
+    pub size: u64
+    priv data: Vec<u8>
+}
+
+pub fn Validated.bytes<P>(v: Validated<P>) -> Vec<u8> { v.data.clone() }
+
+/// Metadata returned once an upload governed by policy `P` has been stored.
+@derive(Eq, Show, std.Json)
+pub struct Stored<P> {
+    pub key: str
+    pub size: u64
+    pub mime: str
+    pub original_name: str
+    pub store: str
+}
+
+/// Options for one-off untyped `djugular.files.save(...)`.
+@derive(Eq, Show)
+pub struct SaveOptions {
+    pub max_bytes: u64 = 25_000_000
+    /// Optional comma-separated MIME types or presets (`"images"`, `"pdf"`, `"videos"`).
+    pub allow: str = ""
+    pub naming: Naming = Naming.SlugWithRandom
+    pub store: str = "default"
+    pub private: bool = false
+}
+
+/// Response from `djugular.files.begin_upload<P>(...)` for direct-to-bucket browser uploads.
+@derive(Eq, Show, std.Json)
+pub struct DirectUpload {
+    pub upload_url: str
+    pub method: str
+    pub headers: Vec<djugular.storage.HeaderPair> = []
+    pub ticket: str
+    pub expires_at: i64
+}
+
+/// Options for `djugular.files.Dir`.
+@derive(Eq, Show)
+pub struct DirOptions {
+    pub url_prefix: str = "/media/"
+    pub private: bool = false
+}
+
+/// Options for `djugular.files.FromStore`.
+@derive(Eq, Show)
+pub struct FromStoreOptions {
+    pub name: str = "default"
+    pub url_prefix: str = "/media/"
+}
+
+/// Configuration for one named store inside `djugular.files.Stores([...])`.
+pub enum StoreConfig {
+    Dir { path: str, private: bool = false, url_prefix: str = "/media/" }
+    S3(djugular.storage.Bucket)
+    Memory { private: bool = false }
+}
+
+/// High-level file storage service wired into `djugular.Host` and `djugular.Web`.
+/// Supports single-store layers (`Dir`, `S3`, `Memory`, `FromStore`) and multi-store routing (`Stores`).
+/// Defaults to fail-closed `Disabled`.
+pub service Storage default Disabled {
+    fn put(store: str, key: str, data: Vec<u8>, content_type: str, if_none_match: bool, require_private: bool) fails { djugular.Error }
+    fn get(store: str, key: str) -> (Vec<u8>, str) fails { djugular.Error }
+    fn get_range(store: str, key: str, from: u64, len: u64) -> Vec<u8> fails { djugular.Error }
+    fn head(store: str, key: str) -> djugular.storage.ObjectMeta fails { djugular.Error }
+    fn delete(store: str, key: str) fails { djugular.Error }
+    fn copy(store: str, src: str, dst: str, if_none_match: bool) fails { djugular.Error }
+    fn list(store: str, prefix: str) -> Vec<djugular.storage.ObjectMeta> fails { djugular.Error }
+    fn url(store: str, key: str, private: bool, expires_secs: u64, filename: str) -> str fails { djugular.Error }
+    fn presign_put(store: str, key: str, content_type: str, content_length: u64, expires_secs: u64) -> djugular.storage.PresignedRequest fails { djugular.Error }
+    fn is_private(store: str) -> bool
+    fn is_disabled() -> bool
+    /// Serves safe public `/media/*` requests when `debug` is on and a local/memory store handles `path`.
+    fn serve_media(path: str) -> Option<http.Response>
+    /// Serves expiring HMAC-signed private files at `/__files/signed/{token}`.
+    fn serve_signed(token: str) -> Option<http.Response>
+    /// Handles local/memory direct uploads at `PUT /__files/upload/{token}`.
+    fn handle_signed_put(token: str, content_type: str, body: Vec<u8>) -> http.Response
+}
+
+/// Fail-closed default layer: refuses writes/reads/URLs instead of silently dropping uploads.
+pub layer Disabled: Storage {
+    fn put(_store: str, _key: str, _data: Vec<u8>, _ct: str, _inm: bool, _req_priv: bool) fails { djugular.Error } {
+        fail djugular.Error.Broken { message: "no file storage configured: provide `djugular.files.Dir`, `S3`, `Stores`, or `Memory`" }
+    }
+    fn get(_store: str, _key: str) -> (Vec<u8>, str) fails { djugular.Error } {
+        fail djugular.Error.Broken { message: "no file storage configured" }
+    }
+    fn get_range(_store: str, _key: str, _from: u64, _len: u64) -> Vec<u8> fails { djugular.Error } {
+        fail djugular.Error.Broken { message: "no file storage configured" }
+    }
+    fn head(_store: str, _key: str) -> djugular.storage.ObjectMeta fails { djugular.Error } {
+        fail djugular.Error.Broken { message: "no file storage configured" }
+    }
+    fn delete(_store: str, _key: str) fails { djugular.Error } {
+        fail djugular.Error.Broken { message: "no file storage configured" }
+    }
+    fn copy(_store: str, _src: str, _dst: str, _inm: bool) fails { djugular.Error } {
+        fail djugular.Error.Broken { message: "no file storage configured" }
+    }
+    fn list(_store: str, _prefix: str) -> Vec<djugular.storage.ObjectMeta> fails { djugular.Error } {
+        fail djugular.Error.Broken { message: "no file storage configured" }
+    }
+    fn url(_store: str, _key: str, _private: bool, _expires_secs: u64, _filename: str) -> str fails { djugular.Error } {
+        fail djugular.Error.Broken { message: "no file storage configured" }
+    }
+    fn presign_put(_store: str, _key: str, _ct: str, _cl: u64, _exp: u64) -> djugular.storage.PresignedRequest fails { djugular.Error } {
+        fail djugular.Error.Broken { message: "no file storage configured" }
+    }
+    fn is_private(_store: str) -> bool { true }
+    fn is_disabled() -> bool { true }
+    fn serve_media(_path: str) -> Option<http.Response> { .None }
+    fn serve_signed(_token: str) -> Option<http.Response> { .None }
+    fn handle_signed_put(_token: str, _ct: str, _body: Vec<u8>) -> http.Response {
+        http.Response.text(503, "No file storage configured.")
+    }
+}

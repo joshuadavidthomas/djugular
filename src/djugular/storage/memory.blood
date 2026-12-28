@@ -1,0 +1,212 @@
+namespace djugular.storage
+
+// Thread-safe in-memory `ObjectStore` backend for fast, isolated tests.
+
+pub struct MemObj {
+    pub key: str
+    pub data: Vec<u8>
+    pub content_type: str = "application/octet-stream"
+    pub modified_ms: i64 = 0
+}
+
+pub struct MemMultipart {
+    pub key: str
+    pub upload_id: str
+    pub content_type: str = "application/octet-stream"
+    pub data: Vec<u8> = []
+}
+
+pub struct MemoryState {
+    pub objects: Vec<MemObj> = []
+    pub multiparts: Vec<MemMultipart> = []
+    pub next_id: u64 = 1
+}
+
+pub fn new_memory_box() -> std.sync.Shared<std.sync.Mutex<MemoryState>> {
+    std.sync.Shared.new_mutex(MemoryState {})
+}
+
+pub fn drop_memory_box(move b: std.sync.Shared<std.sync.Mutex<MemoryState>>) {
+    std.sync.Shared.release_mutex(move b)
+}
+
+pub fn mem_put(box: std.sync.Shared<std.sync.Mutex<MemoryState>>, key: str, data: Vec<u8>, opts: PutOptions, now_ms: i64) fails { Error } {
+    let clean = validate_key(key)?
+    let exists = std.sync.Shared.with_mutex<MemoryState, bool>(box) { mut st =>
+        let idx: Option<u64> = .None
+        for i in 0..st.objects.len() {
+            if st.objects[i].key == clean { idx = .Some(i); break }
+        }
+        if opts.if_none_match && idx.is_some() { return true }
+        let ms = if opts.modified_ms > 0 { opts.modified_ms } else { now_ms }
+        let entry = MemObj { key: clean.clone(), data: data.clone(), content_type: opts.content_type.clone(), modified_ms: ms }
+        match idx {
+            .Some(i) => st.objects[i] = entry
+            .None => st.objects.push(entry)
+        }
+        false
+    }
+    if exists { fail Error.AlreadyExists }
+}
+
+pub fn mem_get(box: std.sync.Shared<std.sync.Mutex<MemoryState>>, key: str) -> Vec<u8> fails { Error } {
+    let clean = validate_key(key)?
+    let found = std.sync.Shared.with_mutex<MemoryState, Option<Vec<u8>>>(box) { mut st =>
+        for o in st.objects {
+            if o.key == clean { return .Some(o.data.clone()) }
+        }
+        .None
+    }
+    match found {
+        .Some(d) => d
+        .None => fail Error.NotFound
+    }
+}
+
+pub fn mem_get_range(box: std.sync.Shared<std.sync.Mutex<MemoryState>>, key: str, from: u64, len: u64) -> Vec<u8> fails { Error } {
+    if len == 0 { return [] }
+    let full = mem_get(box, key)?
+    if from >= full.len() { return [] }
+    let end = if from + len > full.len() { full.len() } else { from + len }
+    full.view_of()[from..end].to_vec()
+}
+
+pub fn mem_head(box: std.sync.Shared<std.sync.Mutex<MemoryState>>, key: str) -> ObjectMeta fails { Error } {
+    let clean = validate_key(key)?
+    let found = std.sync.Shared.with_mutex<MemoryState, Option<ObjectMeta>>(box) { mut st =>
+        for o in st.objects {
+            if o.key == clean {
+                return .Some(ObjectMeta {
+                    key: o.key.clone()
+                    size: o.data.len()
+                    content_type: o.content_type.clone()
+                    modified_ms: o.modified_ms
+                })
+            }
+        }
+        .None
+    }
+    match found {
+        .Some(m) => m
+        .None => fail Error.NotFound
+    }
+}
+
+pub fn mem_delete(box: std.sync.Shared<std.sync.Mutex<MemoryState>>, key: str) fails { Error } {
+    let clean = validate_key(key)?
+    std.sync.Shared.with_mutex(box) { mut st =>
+        let kept: Vec<MemObj> = []
+        for o in st.objects { if o.key != clean { kept.push(o.clone()) } }
+        st.objects = kept
+    }
+}
+
+pub fn mem_copy(box: std.sync.Shared<std.sync.Mutex<MemoryState>>, src: str, dst: str, if_none_match: bool, now_ms: i64) fails { Error } {
+    let meta = mem_head(box, src)?
+    let data = mem_get(box, src)?
+    mem_put(box, dst, data, PutOptions { content_type: meta.content_type, if_none_match }, now_ms)?
+}
+
+pub fn mem_list(box: std.sync.Shared<std.sync.Mutex<MemoryState>>, prefix: str) -> Vec<ObjectMeta> {
+    let out = std.sync.Shared.with_mutex<MemoryState, Vec<ObjectMeta>>(box) { mut st =>
+        let items: Vec<ObjectMeta> = []
+        for o in st.objects {
+            if prefix.is_empty() || o.key.starts_with(prefix) {
+                items.push(ObjectMeta {
+                    key: o.key.clone()
+                    size: o.data.len()
+                    content_type: o.content_type.clone()
+                    modified_ms: o.modified_ms
+                })
+            }
+        }
+        items
+    }
+    out.sort_by_key() { m => m.key.clone() }
+    out
+}
+
+pub fn mem_begin_multipart(box: std.sync.Shared<std.sync.Mutex<MemoryState>>, key: str, opts: PutOptions) -> MultipartSession fails { Error } {
+    let clean = validate_key(key)?
+    let id = std.sync.Shared.with_mutex<MemoryState, str>(box) { mut st =>
+        let n = st.next_id
+        st.next_id = n + 1
+        let uid = "mem-$n"
+        st.multiparts.push(MemMultipart { key: clean.clone(), upload_id: uid.clone(), content_type: opts.content_type.clone() })
+        uid
+    }
+    MultipartSession { key: clean, upload_id: id }
+}
+
+pub fn mem_put_part(box: std.sync.Shared<std.sync.Mutex<MemoryState>>, mut session: MultipartSession, data: Vec<u8>) fails { Error } {
+    let ok = std.sync.Shared.with_mutex<MemoryState, bool>(box) { mut st =>
+        for i in 0..st.multiparts.len() {
+            if st.multiparts[i].upload_id == session.upload_id {
+                for b in data { st.multiparts[i].data.push(b) }
+                return true
+            }
+        }
+        false
+    }
+    if !ok { fail Error.NotFound }
+    session.sent += data.len()
+}
+
+pub fn mem_complete_multipart(box: std.sync.Shared<std.sync.Mutex<MemoryState>>, session: MultipartSession, modified_ms: i64, now_ms: i64) fails { Error } {
+    let found = std.sync.Shared.with_mutex<MemoryState, Option<MemMultipart>>(box) { mut st =>
+        let kept: Vec<MemMultipart> = []
+        let picked: Option<MemMultipart> = .None
+        for m in st.multiparts {
+            if m.upload_id == session.upload_id && picked.is_none() {
+                picked = .Some(m.clone())
+            } else {
+                kept.push(m.clone())
+            }
+        }
+        st.multiparts = kept
+        picked
+    }
+    let .Some(mp) = found else { fail Error.NotFound }
+    mem_put(box, mp.key, mp.data, PutOptions { content_type: mp.content_type, modified_ms }, now_ms)?
+}
+
+pub fn mem_abort_multipart(box: std.sync.Shared<std.sync.Mutex<MemoryState>>, session: MultipartSession) {
+    std.sync.Shared.with_mutex(box) { mut st =>
+        let kept: Vec<MemMultipart> = []
+        for m in st.multiparts {
+            if m.upload_id != session.upload_id { kept.push(m.clone()) }
+        }
+        st.multiparts = kept
+    }
+}
+
+/// In-memory `ObjectStore` layer for tests.
+pub layer Memory(private: bool): ObjectStore needs { std.sys.Clock } {
+    let box: std.sync.Shared<std.sync.Mutex<MemoryState>> = new_memory_box()
+    defer drop_memory_box(move box)
+
+    fn put(key: str, data: Vec<u8>, opts: PutOptions) fails { Error } { mem_put(box, key, data, opts, std.sys.Clock.wall().ns / 1_000_000)? }
+    fn get(key: str) -> Vec<u8> fails { Error } { mem_get(box, key)? }
+    fn get_range(key: str, from: u64, len: u64) -> Vec<u8> fails { Error } { mem_get_range(box, key, from, len)? }
+    fn head(key: str) -> ObjectMeta fails { Error } { mem_head(box, key)? }
+    fn delete(key: str) fails { Error } { mem_delete(box, key)? }
+    fn copy(src: str, dst: str, if_none_match: bool) fails { Error } { mem_copy(box, src, dst, if_none_match, std.sys.Clock.wall().ns / 1_000_000)? }
+    fn list(prefix: str) -> Vec<ObjectMeta> fails { Error } { mem_list(box, prefix) }
+    fn public_url(key: str) -> Option<str> {
+        if private { return .None }
+        let clean = match (try validate_key(key)) { .Ok(k) => k, .Err(_) => return .None }
+        .Some("/media/$clean")
+    }
+    fn presign_get(_key: str, _opts: PresignOptions) -> str fails { Error } {
+        fail Error.Misconfigured { message: "Memory ObjectStore requires `djugular.files.Memory` for signed URLs" }
+    }
+    fn presign_put(_key: str, _opts: PresignOptions) -> PresignedRequest fails { Error } {
+        fail Error.Misconfigured { message: "Memory ObjectStore requires `djugular.files.Memory` for signed uploads" }
+    }
+    fn begin_multipart(key: str, opts: PutOptions) -> MultipartSession fails { Error } { mem_begin_multipart(box, key, opts)? }
+    fn put_part(mut session: MultipartSession, data: Vec<u8>) fails { Error } { mem_put_part(box, mut session, data)? }
+    fn complete_multipart(session: MultipartSession, modified_ms: i64) fails { Error } { mem_complete_multipart(box, session, modified_ms, std.sys.Clock.wall().ns / 1_000_000)? }
+    fn abort_multipart(session: MultipartSession) { mem_abort_multipart(box, session) }
+    fn is_private() -> bool { private }
+    fn is_disabled() -> bool { false }
+}

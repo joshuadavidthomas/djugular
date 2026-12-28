@@ -1,0 +1,101 @@
+namespace djugular.files
+
+// `@derive(djugular.files.Policy)` macro: validates upload policy attributes at compile time
+// (folder safety, non-zero byte limit, known MIME types/presets) and implements `djugular.files.Policy`.
+
+pub struct PolicyAttrs {
+    pub folder: str = ""
+    pub max_bytes: i64 = 10485760
+    pub allow: str = ""
+    pub visibility: Visibility = Visibility.Private
+    pub naming: Naming = Naming.Uuid
+    pub store: str = "default"
+}
+
+pub fn policy_visibility(name: str) -> Visibility {
+    if name == "Public" { .Public } else { .Private }
+}
+
+pub fn policy_naming(name: str) -> Naming {
+    if name == "SlugWithRandom" { .SlugWithRandom } else { .Uuid }
+}
+
+pub fn policy_allow_csv(raw: str) -> Vec<str> {
+    expand_allow_list(raw) ?? []
+}
+
+/// Declarative upload policy trait. Derive with `@derive(djugular.files.Policy)` and `@djugular.files.Policy(...)`.
+@deriver(
+    derive_policy,
+    attrs: PolicyAttrs,
+    outputs: ["default"],
+    uses: [PolicySpec, policy_visibility, policy_naming, policy_allow_csv, std.Vec],
+)
+pub trait Policy {
+    fn spec() -> PolicySpec
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_policy(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { policy_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn policy_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    if !(info.shape is .Struct { .. }) {
+        fail std.meta.Refused { field: "", reason: "`@derive(djugular.files.Policy)` can only be derived on a struct" }
+    }
+    let attrs = std.meta.def_attrs(s, s.target)
+    let folder_raw = std.meta.attr_str(attrs, "folder", "")?
+    let max_i = std.meta.attr_int(attrs, "max_bytes", 10485760)?
+    let allow_raw = std.meta.attr_str(attrs, "allow", "")?
+    let vis_raw = std.meta.attr_variant(attrs, "visibility")? ?? "Private"
+    let nam_raw = std.meta.attr_variant(attrs, "naming")? ?? "Uuid"
+    let store_raw = std.meta.attr_str(attrs, "store", "default")?
+
+    if max_i < 1 {
+        fail std.meta.Refused { field: "max_bytes", reason: "`max_bytes` must be greater than 0" }
+    }
+    let folder = folder_raw.trim()
+    if folder.starts_with("/") || folder.contains("\\") || folder.contains("..") {
+        fail std.meta.Refused { field: "folder", reason: "`folder` must be a safe relative prefix without leading `/` or `..`" }
+    }
+    if !folder.is_empty() && !folder.ends_with("/") {
+        folder.push("/")
+    }
+    if expand_allow_list(allow_raw).is_none() {
+        fail std.meta.Refused { field: "allow", reason: "`allow` must list one or more known MIME types or presets (`images`, `pdf`, `videos`)" }
+    }
+    let store_name = if store_raw.trim().is_empty() { "default" } else { store_raw.trim() }
+
+    let spec_def = std.meta.declared_use(s, "djugular.files.PolicySpec")?
+    let vis_fn = std.meta.declared_use(s, "djugular.files.policy_visibility")?
+    let nam_fn = std.meta.declared_use(s, "djugular.files.policy_naming")?
+    let allow_fn = std.meta.declared_use(s, "djugular.files.policy_allow_csv")?
+
+    let b = std.meta.builder(s)
+    let me = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let name = info.name
+    let max_u = max_i.to_u64()
+
+    let spec_body: std.meta.Expr = quote {
+        $(spec_def) {
+            name: $name
+            folder: $folder
+            max_bytes: $max_u
+            allow: $(allow_fn)($allow_raw)
+            visibility: $(vis_fn)($vis_raw)
+            naming: $(nam_fn)($nam_raw)
+            store: $store_name
+        }
+    }
+
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Impl {
+            trait_def: s.trait_def
+            self_type: me
+            fns: [std.meta.ImplFn { name: "spec", overflow: .Default, body: spec_body }]
+        }
+    ]
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}

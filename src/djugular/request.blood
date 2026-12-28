@@ -6,28 +6,43 @@ pub struct Incoming {
     pub path: str = "/"
     pub query: Vec<(str, str)> = []
     pub post: Vec<(str, str)> = []
+    pub files: Vec<djugular.files.Upload> = []
+    pub upload_error: Option<str> = .None
     pub raw_body: str = ""
     pub headers: Vec<(str, str)> = []
     /// Who's asking, when that's known already.
     signed_in: Option<djugular.auth.User> = .None
 }
 
-pub fn read_request(req: http.Request) -> Incoming {
+pub fn read_request(req: http.Request) -> Incoming needs { Configuration } {
     let headers = header_lines(req)
-    let ct = std.text.lower(named(headers, "Content-Type") ?? "")
-    let raw_body = std.text.from_utf8_lossy(req.body_bytes().to_vec())
-    let post: Vec<(str, str)> = if ct.starts_with("application/x-www-form-urlencoded") {
-        http.Form.parse(raw_body)
-    } else if ct.contains("json") {
-        json_post_pairs(raw_body)
+    let raw_ct = named(headers, "Content-Type") ?? ""
+    let ct = std.text.lower(raw_ct)
+    let body_bytes = req.body_bytes()
+    let post: Vec<(str, str)> = []
+    let files: Vec<djugular.files.Upload> = []
+    let upload_error: Option<str> = .None
+    let raw_body = ""
+    if ct.starts_with("multipart/form-data") {
+        let parsed = djugular.files.parse_multipart(raw_ct, body_bytes, Configuration.max_upload_bytes(), Configuration.max_upload_files())
+        post = parsed.post
+        files = parsed.files
+        upload_error = parsed.limit_error
     } else {
-        []
+        raw_body = std.text.from_utf8_lossy(body_bytes.to_vec())
+        if ct.starts_with("application/x-www-form-urlencoded") {
+            post = http.Form.parse(raw_body)
+        } else if ct.contains("json") {
+            post = json_post_pairs(raw_body)
+        }
     }
     Incoming {
         method: req.method()
         path: decoded_path(req)
         query: http.Form.parse(std.text.from_utf8_lossy(req.query().to_vec()))
         post
+        files
+        upload_error
         raw_body
         headers
     }
@@ -197,4 +212,17 @@ pub fn Request.htmx() -> Option<Htmx> needs { Request } {
         current_url: Request.header("HX-Current-URL") ?? ""
         boosted: Request.header("HX-Boosted") == .Some("true")
     })
+}
+
+/// First uploaded file with form field `name` from a `multipart/form-data` request.
+pub fn Request.file(name: str) -> Option<djugular.files.Upload> needs { Request } {
+    for f in Request.incoming().files {
+        if f.field == name { return .Some(f.clone()) }
+    }
+    .None
+}
+
+/// All uploaded files with form field `name` from a `multipart/form-data` request.
+pub fn Request.files(name: str) -> Vec<djugular.files.Upload> needs { Request } {
+    [f.clone() for f in Request.incoming().files if f.field == name]
 }

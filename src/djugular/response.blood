@@ -39,7 +39,7 @@ fn render_first<C: templatelet.Context>(names: [str], context: C) -> http.Respon
 
 priv const HTML: str = "text/html; charset=utf-8"
 
-priv fn page(name: str, context: templatelet.Value) -> str needs { Request, hemorm.Db, templatelet.Templates, Configuration, djugular.cache.Cache } fails { templatelet.Error } {
+priv fn page(name: str, context: templatelet.Value) -> str needs { Request, hemorm.Db, templatelet.Templates, Configuration, djugular.cache.Cache, djugular.files.Storage } fails { templatelet.Error } {
     if Configuration.debug() { templatelet.Templates.forget() }
     let plain = if name.starts_with("registration/") { djugular.auth.plain_pages() } else if name.starts_with("admin/") { djugular.morgue.plain_pages() } else { [] }
     provide { templatelet.Fallback(plain), ProjectTemplates } {
@@ -48,20 +48,21 @@ priv fn page(name: str, context: templatelet.Value) -> str needs { Request, hemo
 }
 
 /// Renders a template using `ProjectTemplates` (used by Inertia layouts with extra template functions layered outside).
-pub fn render_raw_template(name: str, context: templatelet.Value) -> str needs { Request, hemorm.Db, templatelet.Templates, Configuration, djugular.cache.Cache } fails { templatelet.Error } {
+pub fn render_raw_template(name: str, context: templatelet.Value) -> str needs { Request, hemorm.Db, templatelet.Templates, Configuration, djugular.cache.Cache, djugular.files.Storage } fails { templatelet.Error } {
     page(name, context)?
 }
 
-/// The project's templates, with `url`, `static`, the CSRF token, the user, the messages, and `{% cache %}`.
-priv layer ProjectTemplates: templatelet.Templates needs { templatelet.Templates, Configuration, Request, hemorm.Db, djugular.cache.Cache } {
+/// The project's templates, with `url`, `static`, `file_url`, the CSRF token, the user, the messages, and `{% cache %}`.
+priv layer ProjectTemplates: templatelet.Templates needs { templatelet.Templates, Configuration, Request, hemorm.Db, djugular.cache.Cache, djugular.files.Storage } {
     fn has(kind: templatelet.Kind, name: str) -> bool {
-        (kind == .Function && (name == "url" || name == "static")) || templatelet.Templates.has(kind, name)
+        (kind == .Function && (name == "url" || name == "static" || name == "file_url")) || templatelet.Templates.has(kind, name)
     }
     fn run_function(name: str, args: templatelet.Args) -> templatelet.Value fails { templatelet.Refused } {
         // The project can have its own.
         if templatelet.Templates.has(.Function, name) { return templatelet.Templates.run_function(name, args)? }
         if name == "url" { return templatelet.text(url_for(args)?) }
         if name == "static" { return templatelet.text(static_for(args)?) }
+        if name == "file_url" { return templatelet.text(file_url_for(args)?) }
         templatelet.Templates.run_function(name, args)?
     }
     // Worked out only when a template uses one, because each asks the database something or gives the visitor a cookie.
@@ -93,6 +94,31 @@ fn url_for(args: templatelet.Args) -> str needs { Configuration } fails { templa
 fn static_for(args: templatelet.Args) -> str needs { Configuration } fails { templatelet.Refused } {
     if args.list.len() != 1 || !args.named.is_empty() || args.list[0].to_text().is_empty() { fail templatelet.Refused { message: "static needs the path of one file" } }
     try { Configuration.static_file(args.list[0].to_text())? } catch { NoAddress { reason } => fail templatelet.Refused { message: "static: $reason" } }
+}
+
+/// `file_url(evidence.photo, store="public", private=false, expires=3600, filename="")`
+fn file_url_for(args: templatelet.Args) -> str needs { djugular.files.Storage } fails { templatelet.Refused } {
+    if args.list.len() != 1 { fail templatelet.Refused { message: "file_url needs one stored file key" } }
+    let key = args.list[0].to_text()
+    if key.is_empty() { return "" }
+    let store = "default"
+    let priv_flag = false
+    let expires: u64 = 3600
+    let filename = ""
+    for n in args.named {
+        if n.key == "store" { store = n.value.to_text() }
+        else if n.key == "private" {
+            priv_flag = match n.value { .Bool { value } => value, _ => std.text.lower(n.value.to_text()) == "true" }
+        }
+        else if n.key == "expires" {
+            let p: Option<u64> = try std.num.parse_u64(n.value.to_text())
+            if p is .Some(v) { expires = v }
+        } else if n.key == "filename" { filename = n.value.to_text() }
+    }
+    try { djugular.files.Storage.url(store, key, priv_flag, expires, filename)? } catch {
+        Error.Broken { message } => fail templatelet.Refused { message: "file_url: $message" }
+        _ => fail templatelet.Refused { message: "file_url: could not sign URL for `$key`" }
+    }
 }
 
 pub struct RedirectOptions { pub preserve_fragment: bool = false }

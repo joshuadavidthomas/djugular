@@ -1,7 +1,7 @@
 # Project
 
 > [!WARNING]
-> What works: `djugular.manage()` with `runserver`, `runworker` ([drip](drip.md)), `typescript`, `build`, and the [migration commands](bloodline.md), `createsuperuser`, `changepassword`, `clearsessions`, `sendtestemail`, `collectstatic`, `backups` and `restore`, `djugular.manage_env()`, `@derive(djugular.Env)`, `djugular.Secret`, `djugular.read_env()`, `djugular.env`, [caching](cache.md) (`@derive(djugular.cache.Key)`, `Memory`, `Database`, `RespStore`, `Memcached`, `CloudflareKv`, `Disabled`, `{% cache %}`, `page()`), an app's `name`, `models`, `migrations`, `folder`, `installed`, `admin`, `sse`, `sockets`, `pages`, `jobs` and `schedules`, databases, [the admin](morgue.md), [vitals](vitals.md), static files with `debug` on or off, and the settings `apps`, `urls`, `secret_key`, `env_secrets`, `secret_guard`, `debug`, `allowed_hosts`, `workers`, `https`, `static_url`, `static_dirs`, `static_root`, `x_frame_options`, `csrf_exempt`, `csrf_trusted_origins`, `login_url`, `login_redirect_url`, `session_cookie_age`, `site_url`, `password_reset_timeout`, `confirm_email`, `time_zone`, `drip_retain_days` and `internal_ips`. The rest isn't built. [The example site](../src/camp/main.blood) has a `main` that runs.
+> What works: `djugular.manage()` with `runserver`, `runworker` ([drip](drip.md)), `typescript`, `build`, and the [migration commands](bloodline.md), `createsuperuser`, `changepassword`, `clearsessions`, `sendtestemail`, `collectstatic`, `backups` and `restore`, `djugular.manage_env()`, `@derive(djugular.Env)`, `djugular.Secret`, `djugular.read_env()`, `djugular.env`, [caching](cache.md) (`@derive(djugular.cache.Key)`, `Memory`, `Database`, `RespStore`, `Memcached`, `CloudflareKv`, `Disabled`, `{% cache %}`, `page()`), [uploaded files and object storage](files.md) (`djugular.storage`, `@derive(djugular.files.Policy)`, multipart parsing, `Stores`, `Dir`, `S3`, `Memory`, two-step `begin_upload`/`finish_upload`), an app's `name`, `models`, `migrations`, `folder`, `installed`, `admin`, `sse`, `sockets`, `pages`, `jobs` and `schedules`, databases, [the admin](morgue.md), [vitals](vitals.md), static files with `debug` on or off, and the settings `apps`, `urls`, `secret_key`, `env_secrets`, `secret_guard`, `debug`, `allowed_hosts`, `workers`, `https`, `static_url`, `static_dirs`, `static_root`, `x_frame_options`, `csrf_exempt`, `csrf_trusted_origins`, `login_url`, `login_redirect_url`, `session_cookie_age`, `site_url`, `password_reset_timeout`, `confirm_email`, `time_zone`, `drip_retain_days`, `internal_ips`, `max_upload_bytes` and `max_upload_files`. The rest isn't built. [The example site](../src/camp/main.blood) has a `main` that runs.
 
 A djugular project is a Blood program. Its `main` says what to use, and hands over to `djugular.manage()`:
 
@@ -99,7 +99,7 @@ What Django puts in settings as a class name, you provide:
 | `ADMINS` | [`djugular.mail.ErrorReports(..)`](email.md#hear-about-errors) |
 | `CACHES` | [`djugular.cache.Memory(..)`, `.Database(..)`, `.RespStore(..)`, `.Memcached(..)`, `.CloudflareKv(..)`, `.Disabled`](cache.md#backends) |
 | `TASKS` | `djugular.drip.Database`, `.Immediate` |
-| `STORAGES` | `djugular.files.Dir(..)`, `.S3(..)`, `.Memory` |
+| `STORAGES` | [`djugular.files.Dir(..)`, `.S3(..)`, `.Stores(..)`, `.FromStore(..)`, `.Memory`](files.md#configure-stores) |
 | `DJANGO_VITE` | [`djugular.vite.Assets(..)`, `djugular.vite.Fake`](project.md#build-scripts-and-styles-with-vite) |
 
 If a view needs one and `main` doesn't provide it, the program doesn't compile.

@@ -1,8 +1,9 @@
 namespace djugular.bloodbank
 
 /// Where copies of the database go.
+/// Each backup destination is isolated from app media storage by design.
 pub enum Place {
-    S3(djugular.files.Bucket)
+    S3(djugular.storage.Bucket)
     /// A folder that's already there, such as one on another disk.
     Folder(str)
     /// No copies, and nothing is fetched.
@@ -20,8 +21,8 @@ struct Deposit { level: u64, min: u64, max: u64, size: u64, ms: i64 }
 const WHOLE: u64 = 9
 const LEVELS: [u64; 5] = [0, 1, 2, 3, 9]
 
-/// A big file that's being written a piece at a time.
-struct Upload { d: Deposit, id: str, tags: Vec<str>, sent: u64 }
+/// A big file that's being written a piece at a time (delegates to `djugular.storage.MultipartSession`).
+struct Upload { d: Deposit, session: djugular.storage.MultipartSession }
 
 priv fn hex16(n: u64) -> str { let b = std.bytes.Bytes.new(); b.push_hex(n, 16, .Lower); std.text.from_utf8_lossy(b.view_of()) }
 fn Deposit.file_name(d: Deposit) -> str { "${hex16(d.min)}-${hex16(d.max)}.ltx" }
@@ -44,8 +45,8 @@ priv fn from_hex(s: str) -> Option<u64> {
 fn Shelf.called(s: Shelf) -> str { match s.place { .S3(b) => "the bucket ${b.name}", .Folder(f) => "the folder $f", .Nowhere => "nowhere" } }
 
 /// Litestream has one way to name these in a folder, and another on S3.
-priv fn Shelf.dir(s: Shelf, level: u64) -> str { match s.place { .Folder(f) => "$f/${s.name}/ltx/$level", _ => "${s.name}/000$level" } }
-priv fn Shelf.path(s: Shelf, d: Deposit) -> str { "${s.dir(d.level)}/${d.file_name()}" }
+priv fn Shelf.dir(s: Shelf, level: u64) -> str { match s.place { .Folder(_) => "${s.name}/ltx/$level", _ => "${s.name}/000$level" } }
+priv fn Shelf.key(s: Shelf, d: Deposit) -> str { "${s.dir(d.level)}/${d.file_name()}" }
 
 fn disk(e: std.sys.IoError) -> Trouble {
     match e.kind {
@@ -54,32 +55,35 @@ fn disk(e: std.sys.IoError) -> Trouble {
     }
 }
 
-/// The folder has to be there already. If it's on a disk that isn't plugged in, making it would hide that.
-priv fn folder_is_there(f: str) needs { std.sys.Fs } fails { Trouble } {
-    if !(std.sys.Fs.exists(f) catch { e => fail disk(e) }) { fail Trouble.Away { why: "the folder $f isn't there. Make it, or plug in its disk" } }
+priv fn from_storage(e: djugular.storage.Error) -> Trouble {
+    match e {
+        .AlreadyExists => Trouble.Taken
+        .NotFound => Trouble.Away { why: "one of the copies was gone when we came for it" }
+        .Unauthorized { message } => Trouble.Stuck { why: message.clone() }
+        .Misconfigured { message } => Trouble.Stuck { why: message.clone() }
+        .Unavailable { message } => Trouble.Away { why: message.clone() }
+    }
 }
+
+fn at_ms(ms: i64) -> std.time.Timestamp { std.time.Timestamp { ns: ms * 1_000_000 } }
+/// Litestream looks here for when a copy was made.
+priv fn stamped(d: Deposit) -> (str, str) { ("x-amz-meta-litestream-timestamp", std.time.format_rfc3339(at_ms(d.ms))) }
 
 /// Every file of one level, in order.
 fn Shelf.list(s: Shelf, level: u64) -> Vec<Deposit> needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
     let out: Vec<Deposit> = []
-    match s.place {
-        .Nowhere => ()
-        .Folder(f) => {
-            folder_is_there(f)?
-            let dir = s.dir(level)
-            try {
-                if !std.sys.Fs.exists(dir)? { return out }
-                for e in std.sys.Fs.list(dir)? {
-                    if read_name(level, e.name, 0, 0) is .Some(d) {
-                        let st = std.sys.Fs.stat("$dir/${e.name}")?
-                        out.push(Deposit { size: st.len, ms: st.modified.ns / 1_000_000, ..d })
-                    }
-                }
-            } catch { e => fail disk(e) }
-        }
-        .S3(b) => {
-            let dir = s.dir(level)
-            for (key, size, ms) in list_keys(b, "$dir/")? { if read_name(level, key[dir.len() + 1..key.len()], size, ms) is .Some(d) { out.push(d) } }
+    let dir = s.dir(level)
+    let prefix = "$dir/"
+    let items: Vec<djugular.storage.ObjectMeta> = match s.place {
+        .Nowhere => []
+        .Folder(f) => djugular.storage.local_list(f, true, prefix) catch { e => fail from_storage(e) }
+        .S3(b) => djugular.storage.s3_list(b, prefix) catch { e => fail from_storage(e) }
+    }
+    for m in items {
+        if m.key.len() > prefix.len() && m.key.starts_with(prefix) {
+            if read_name(level, m.key[prefix.len()..m.key.len()], m.size, m.modified_ms) is .Some(d) {
+                out.push(d)
+            }
         }
     }
     out.sort_by_key() { d => (d.max, d.min) }
@@ -89,55 +93,36 @@ fn Shelf.list(s: Shelf, level: u64) -> Vec<Deposit> needs { std.sys.Fs, http.Cli
 /// Writes a new file. It never writes over one.
 fn Shelf.put(s: Shelf, d: Deposit, bytes: Vec<u8>) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
     let taken = false
+    let opts = djugular.storage.PutOptions {
+        metadata: [stamped(d)]
+        if_none_match: true
+        modified_ms: d.ms
+    }
     match s.place {
         .Nowhere => ()
         .Folder(f) => {
-            folder_is_there(f)?
-            try {
-                std.sys.Fs.make_dir_all(s.dir(d.level))?
-                if std.sys.Fs.exists(s.path(d))? { taken = true } else {
-                    let file = std.sys.AtomicFile.create(s.path(d), 0o600)?
-                    let written = try file.write_all(bytes.view_of())
-                    if written is .Err(e) { file.abort(); fail e }
-                    file.commit_durable(.Ordered)?
-                    std.sys.Fs.set_times(s.path(d), .Now, .At { value: at_ms(d.ms) })?
-                }
-            } catch { e => fail disk(e) }
+            try { djugular.storage.local_put(f, true, s.key(d), bytes.clone(), opts)? } catch {
+                djugular.storage.Error.AlreadyExists => taken = true
+                e => fail from_storage(e)
+            }
         }
         .S3(b) => {
-            let r = ask(b, Ask { method: .Put, key: s.path(d), headers: [("if-none-match", "*"), stamped(d)], body: bytes.clone() })?
-            // Some that speak S3 don't know `If-None-Match`.
-            if r.status == 501 { r = ask(b, Ask { method: .Put, key: s.path(d), headers: [stamped(d)], body: bytes.clone() })? }
-            if !r.is_ok() { match refusal(r) { .Taken => taken = true, t => fail t } }
+            try { djugular.storage.s3_put(b, s.key(d), bytes.clone(), opts)? } catch {
+                djugular.storage.Error.AlreadyExists => taken = true
+                e => fail from_storage(e)
+            }
         }
     }
     // If we asked before and never heard back, it could be our own.
     if taken && s.read(d, 0, bytes.len() + 1)? != bytes { fail Trouble.Taken }
 }
-fn at_ms(ms: i64) -> std.time.Timestamp { std.time.Timestamp { ns: ms * 1_000_000 } }
-/// Litestream looks here for when a copy was made.
-priv fn stamped(d: Deposit) -> (str, str) { ("x-amz-meta-litestream-timestamp", std.time.format_rfc3339(at_ms(d.ms))) }
 
 /// Up to `len` bytes of a file, from `from` on.
 fn Shelf.read(s: Shelf, d: Deposit, from: u64, len: u64) -> Vec<u8> needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
     match s.place {
         .Nowhere => []
-        .Folder(f) => {
-            folder_is_there(f)?
-            try {
-                let fd = std.sys.Fs.open(s.path(d), .Read)?
-                defer std.sys.Fs.close_quiet(move fd)
-                let out = std.bytes.Bytes.new()
-                let _ = std.sys.Fs.read_at(fd, from, len, mut out)?
-                std.bytes.Bytes.into_vec(move out)
-            } catch { e => fail disk(e) }
-        }
-        .S3(b) => {
-            let r = ask(b, Ask { method: .Get, key: s.path(d), headers: [("range", "bytes=$from-${from + len - 1}")] })?
-            if r.status == 404 { fail Trouble.Away { why: "one of the copies was gone when we came for it" } }
-            if r.status != 200 && r.status != 206 { fail refusal(r) }
-            r.body
-        }
+        .Folder(f) => djugular.storage.local_get_range(f, true, s.key(d), from, len) catch { e => fail from_storage(e) }
+        .S3(b) => djugular.storage.s3_get_range(b, s.key(d), from, len) catch { e => fail from_storage(e) }
     }
 }
 
@@ -145,79 +130,52 @@ fn Shelf.read(s: Shelf, d: Deposit, from: u64, len: u64) -> Vec<u8> needs { std.
 fn Shelf.remove(s: Shelf, d: Deposit) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
     match s.place {
         .Nowhere => ()
-        .Folder(f) => { folder_is_there(f)?; std.sys.Fs.remove(s.path(d)) catch { e => if e.kind is .NotFound { () } else { fail disk(e) } } }
-        .S3(b) => { let r = ask(b, Ask { method: .Delete, key: s.path(d) })?; if !r.is_ok() && r.status != 404 { fail refusal(r) } }
+        .Folder(f) => djugular.storage.local_delete(f, true, s.key(d)) catch { e => fail from_storage(e) }
+        .S3(b) => djugular.storage.s3_delete(b, s.key(d)) catch { e => fail from_storage(e) }
     }
 }
 
 fn Shelf.start_upload(s: Shelf, d: Deposit) -> Upload needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
-    let u = Upload { d, id: "", tags: [], sent: 0 }
-    match s.place {
-        .Nowhere => ()
-        .Folder(f) => {
-            folder_is_there(f)?
-            try { std.sys.Fs.make_dir_all(s.dir(d.level))?; std.sys.Fs.write("${s.path(d)}.tmp", [])? } catch { e => fail disk(e) }
-        }
-        .S3(b) => {
-            let r = ask(b, Ask { method: .Post, key: s.path(d), query: [("uploads", "")], headers: [stamped(d)] })?
-            if !r.is_ok() { fail refusal(r) }
-            u.id = match element(text_of(r), "UploadId", 0) { .Some((id, _)) => id, .None => fail refusal(r) }
-        }
+    let opts = djugular.storage.PutOptions { metadata: [stamped(d)], modified_ms: d.ms }
+    let session = match s.place {
+        .Nowhere => djugular.storage.MultipartSession { key: "", upload_id: "" }
+        .Folder(f) => djugular.storage.local_begin_multipart(f, true, s.key(d)) catch { e => fail from_storage(e) }
+        .S3(b) => djugular.storage.s3_begin_multipart(b, s.key(d), opts) catch { e => fail from_storage(e) }
     }
-    u
+    Upload { d, session }
 }
+
 /// Adds a piece. If it fails, the same piece can be sent again.
 fn Shelf.add_piece(s: Shelf, mut u: Upload, bytes: Vec<u8>) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
     match s.place {
-        .Nowhere => ()
-        .Folder(f) => {
-            folder_is_there(f)?
-            try {
-                let fd = std.sys.Fs.open("${s.path(u.d)}.tmp", .ReadWrite)?
-                defer std.sys.Fs.close_quiet(move fd)
-                let done: u64 = 0
-                while done < bytes.len() { done += std.sys.Fs.write_at(fd, u.sent + done, bytes.view_of()[done..bytes.len()])? }
-            } catch { e => fail disk(e) }
-        }
-        .S3(b) => {
-            let r = ask(b, Ask { method: .Put, key: s.path(u.d), query: [("partNumber", "${u.tags.len() + 1}"), ("uploadId", u.id.clone())], body: bytes.clone() })?
-            if !r.is_ok() { fail refusal(r) }
-            u.tags.push(r.header("etag") ?? "")
-        }
+        .Nowhere => u.session.sent += bytes.len()
+        .Folder(f) => djugular.storage.local_put_part(f, true, mut u.session, bytes) catch { e => fail from_storage(e) }
+        .S3(b) => djugular.storage.s3_put_part(b, mut u.session, bytes) catch { e => fail from_storage(e) }
     }
-    u.sent += bytes.len()
 }
+
 fn Shelf.finish_upload(s: Shelf, u: Upload) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
     match s.place {
         .Nowhere => ()
-        .Folder(f) => {
-            folder_is_there(f)?
-            try {
-                let from = "${s.path(u.d)}.tmp"
-                let fd = std.sys.Fs.open(from, .ReadWrite)?
-                defer std.sys.Fs.close_quiet(move fd)
-                std.sys.Fs.sync(fd, .Ordered)?
-                std.sys.Fs.set_times(from, .Now, .At { value: at_ms(u.d.ms) })?
-                std.sys.Fs.rename(from, s.path(u.d))?
-            } catch { e => fail disk(e) }
-        }
+        .Folder(f) => djugular.storage.local_complete_multipart(f, true, u.session, u.d.ms) catch { e => fail from_storage(e) }
         .S3(b) => {
-            let parts = ""
-            for i in 0..u.tags.len() { parts.push("<Part><PartNumber>${i + 1}</PartNumber><ETag>${u.tags[i].replace("&", "&amp;")}</ETag></Part>") }
-            let r = ask(b, Ask { method: .Post, key: s.path(u.d), query: [("uploadId", u.id.clone())], body: std.bytes.of_str("<CompleteMultipartUpload>$parts</CompleteMultipartUpload>") })?
-            // It can say 200 first, and that it failed after that.
-            if r.is_ok() && !text_of(r).contains("<Error>") { return }
-            // If we asked before and never heard back, it may be done.
-            if r.status == 404 { for d in s.list(u.d.level)? { if d.min == u.d.min && d.max == u.d.max && d.size == u.sent { return } } }
-            fail if r.is_ok() { Trouble.Away { why: "the bucket couldn't put a big file together" } } else { refusal(r) }
+            try { djugular.storage.s3_complete_multipart(b, u.session)? } catch {
+                djugular.storage.Error.NotFound => {
+                    // If we asked before and never heard back, it may be done already.
+                    for d in s.list(u.d.level)? { if d.min == u.d.min && d.max == u.d.max && d.size == u.session.sent { return } }
+                    fail Trouble.Away { why: "one of the copies was gone when we came for it" }
+                }
+                e => fail from_storage(e)
+            }
         }
     }
 }
+
 /// Gives up on a big file. If this fails too, there's nothing else to do about it.
 fn Shelf.drop_upload(s: Shelf, u: Upload) needs { std.sys.Fs, http.Client, std.sys.Clock } {
     match s.place {
         .Nowhere => ()
-        .Folder(_) => { let _: Option<()> = try std.sys.Fs.remove("${s.path(u.d)}.tmp") }
-        .S3(b) => { let _: Option<http.ClientResponse> = try ask(b, Ask { method: .Delete, key: s.path(u.d), query: [("uploadId", u.id.clone())] }) }
+        .Folder(f) => djugular.storage.local_abort_multipart(f, u.session)
+        .S3(b) => djugular.storage.s3_abort_multipart(b, u.session)
     }
 }

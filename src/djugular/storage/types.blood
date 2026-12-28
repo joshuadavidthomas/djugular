@@ -1,0 +1,225 @@
+namespace djugular.storage
+
+// Vendor-neutral object storage service (`ObjectStore`) and shared types used by
+// both `djugular.files` (user uploads) and `djugular.bloodbank` (SQLite LTX backups),
+// keeping them decoupled with isolated credentials and buckets.
+
+/// An S3-compatible bucket (Amazon S3, Cloudflare R2, MinIO, Tigris, Backblaze B2, GCS interop).
+@derive(Show)
+pub struct Bucket {
+    pub name: str
+    /// Region, such as `us-east-1`. For Cloudflare R2, use `auto`.
+    pub location: str
+    pub key: str
+    /// Plain secret access key (or leave empty and pass `secret_key: .Some(env.s3_secret)`).
+    pub secret: str = ""
+    /// Preferred `djugular.Secret` access key (never logged or serialized).
+    pub secret_key: Option<djugular.Secret> = .None
+    /// Custom S3-compatible API endpoint, such as `https://<account>.r2.cloudflarestorage.com`.
+    pub endpoint: str = ""
+    /// Optional public base URL (CDN or Cloudflare R2 custom domain) for non-private buckets.
+    pub public_url: str = ""
+    /// Whether objects in this bucket require signed expiring URLs to read.
+    pub private: bool = false
+}
+
+pub fn Bucket.secret_str(b: Bucket) -> str {
+    match b.secret_key {
+        .Some(s) => s.expose()
+        .None => b.secret.clone()
+    }
+}
+
+/// Single-hop synchronous HTTP fetch config matching `b` (strict HTTPS + public IPs for AWS; custom endpoints may use loopback/HTTP).
+pub fn Bucket.fetch_config(b: Bucket) -> http.ClientFetchConfig {
+    if !b.endpoint.is_empty() {
+        http.ClientFetchConfig { allow_http: b.endpoint.starts_with("http://"), allow_private_ips: true }
+    } else {
+        http.ClientFetchConfig.default()
+    }
+}
+
+/// Outbound HTTP client config matching `b` (strict HTTPS + public IPs for AWS; custom endpoints may use loopback/HTTP in dev/tests).
+pub fn Bucket.client_config(b: Bucket) -> http.ClientReactorConfig {
+    if !b.endpoint.is_empty() {
+        http.ClientReactorConfig.default().with_allow_http(b.endpoint.starts_with("http://")).with_allow_private_ips(true)
+    } else {
+        http.ClientReactorConfig.default()
+    }
+}
+
+/// Structured object-storage error so callers distinguish missing objects, collisions, misconfiguration, and transient outages.
+@derive(Eq, Show)
+pub enum Error {
+    NotFound
+    AlreadyExists
+    Unauthorized { message: str }
+    Misconfigured { message: str }
+    Unavailable { message: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NotFound => "object not found"
+        .AlreadyExists => "object already exists"
+        .Unauthorized { message } => message.clone()
+        .Misconfigured { message } => message.clone()
+        .Unavailable { message } => message.clone()
+    }
+}
+
+pub fn Error.to_djugular(e: Error) -> djugular.Error {
+    match e {
+        .NotFound => djugular.Error.NotFound
+        _ => djugular.Error.Broken { message: Error.message(e) }
+    }
+}
+
+/// Metadata for a stored object.
+@derive(Eq, Show)
+pub struct ObjectMeta {
+    pub key: str
+    pub size: u64 = 0
+    pub content_type: str = ""
+    pub modified_ms: i64 = 0
+    pub etag: str = ""
+}
+
+/// Options for writing an object.
+@derive(Eq, Show)
+pub struct PutOptions {
+    pub content_type: str = "application/octet-stream"
+    pub metadata: Vec<(str, str)> = []
+    /// Fail with `Error.AlreadyExists` if an object already exists at `key`.
+    pub if_none_match: bool = false
+    /// Optional modification timestamp in milliseconds since Unix epoch (0 leaves backend default).
+    pub modified_ms: i64 = 0
+}
+
+/// Options for generating a presigned GET or PUT URL.
+@derive(Eq, Show)
+pub struct PresignOptions {
+    pub expires_secs: u64 = 3600
+    pub content_type: str = ""
+    pub content_length: u64 = 0
+    pub filename: str = ""
+    pub inline: bool = false
+}
+
+/// One HTTP header pair for presigned requests (JSON-serializable).
+@derive(Eq, Show, std.Json)
+pub struct HeaderPair {
+    pub name: str
+    pub value: str
+}
+
+/// A presigned HTTP request (for direct browser uploads or private downloads).
+@derive(Eq, Show, std.Json)
+pub struct PresignedRequest {
+    pub url: str
+    pub method: str
+    pub headers: Vec<HeaderPair> = []
+}
+
+/// Handle for an in-progress multipart upload (used by `bloodbank` and large object writes).
+@derive(Eq, Show)
+pub struct MultipartSession {
+    pub key: str
+    pub upload_id: str
+    pub etags: Vec<str> = []
+    pub sent: u64 = 0
+}
+
+/// Options for `djugular.storage.Local`.
+@derive(Eq, Show)
+pub struct LocalOptions {
+    pub url_prefix: str = "/media/"
+    pub private: bool = false
+    /// Fail if the root directory does not already exist (used by `bloodbank` so unmounted disks fail loudly).
+    pub require_dir_exists: bool = false
+}
+
+/// Validates and normalizes an object key, rejecting traversal, leading slashes, backslashes, and control bytes.
+pub fn validate_key(key: str) -> str fails { Error } {
+    let trimmed = key.trim()
+    if trimmed.is_empty() || trimmed.starts_with("/") || trimmed.ends_with("/") || trimmed.contains("\\") {
+        fail Error.Misconfigured { message: "invalid object key `$key`" }
+    }
+    for b in std.bytes.of_str(trimmed) {
+        if b < 0x20u8 || b == 0x7Fu8 {
+            fail Error.Misconfigured { message: "object key contains control character" }
+        }
+    }
+    for seg in trimmed.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail Error.Misconfigured { message: "invalid segment in object key `$key`" }
+        }
+    }
+    trimmed
+}
+
+/// Shared vendor-neutral object storage service.
+/// Defaults to `Disabled`, which fails closed on every operation.
+pub service ObjectStore default Disabled {
+    fn put(key: str, data: Vec<u8>, opts: PutOptions) fails { Error }
+    fn get(key: str) -> Vec<u8> fails { Error }
+    fn get_range(key: str, from: u64, len: u64) -> Vec<u8> fails { Error }
+    fn head(key: str) -> ObjectMeta fails { Error }
+    fn delete(key: str) fails { Error }
+    fn copy(src: str, dst: str, if_none_match: bool) fails { Error }
+    fn list(prefix: str) -> Vec<ObjectMeta> fails { Error }
+    /// Direct public URL when this store is public and knows its public base URL; `.None` for private stores.
+    fn public_url(key: str) -> Option<str>
+    fn presign_get(key: str, opts: PresignOptions) -> str fails { Error }
+    fn presign_put(key: str, opts: PresignOptions) -> PresignedRequest fails { Error }
+    fn begin_multipart(key: str, opts: PutOptions) -> MultipartSession fails { Error }
+    fn put_part(mut session: MultipartSession, data: Vec<u8>) fails { Error }
+    fn complete_multipart(session: MultipartSession, modified_ms: i64) fails { Error }
+    fn abort_multipart(session: MultipartSession)
+    fn is_private() -> bool
+    fn is_disabled() -> bool
+}
+
+/// Fail-closed default layer when no storage backend is provided.
+pub layer Disabled: ObjectStore {
+    fn put(_key: str, _data: Vec<u8>, _opts: PutOptions) fails { Error } {
+        fail Error.Misconfigured { message: "no storage backend configured: provide `djugular.files.Dir`, `S3`, `Stores`, or `Memory`" }
+    }
+    fn get(_key: str) -> Vec<u8> fails { Error } {
+        fail Error.Misconfigured { message: "no storage backend configured" }
+    }
+    fn get_range(_key: str, _from: u64, _len: u64) -> Vec<u8> fails { Error } {
+        fail Error.Misconfigured { message: "no storage backend configured" }
+    }
+    fn head(_key: str) -> ObjectMeta fails { Error } {
+        fail Error.Misconfigured { message: "no storage backend configured" }
+    }
+    fn delete(_key: str) fails { Error } {
+        fail Error.Misconfigured { message: "no storage backend configured" }
+    }
+    fn copy(_src: str, _dst: str, _if_none_match: bool) fails { Error } {
+        fail Error.Misconfigured { message: "no storage backend configured" }
+    }
+    fn list(_prefix: str) -> Vec<ObjectMeta> fails { Error } {
+        fail Error.Misconfigured { message: "no storage backend configured" }
+    }
+    fn public_url(_key: str) -> Option<str> { .None }
+    fn presign_get(_key: str, _opts: PresignOptions) -> str fails { Error } {
+        fail Error.Misconfigured { message: "no storage backend configured" }
+    }
+    fn presign_put(_key: str, _opts: PresignOptions) -> PresignedRequest fails { Error } {
+        fail Error.Misconfigured { message: "no storage backend configured" }
+    }
+    fn begin_multipart(_key: str, _opts: PutOptions) -> MultipartSession fails { Error } {
+        fail Error.Misconfigured { message: "no storage backend configured" }
+    }
+    fn put_part(mut _session: MultipartSession, _data: Vec<u8>) fails { Error } {
+        fail Error.Misconfigured { message: "no storage backend configured" }
+    }
+    fn complete_multipart(_session: MultipartSession, _modified_ms: i64) fails { Error } {
+        fail Error.Misconfigured { message: "no storage backend configured" }
+    }
+    fn abort_multipart(_session: MultipartSession) { () }
+    fn is_private() -> bool { true }
+    fn is_disabled() -> bool { true }
+}

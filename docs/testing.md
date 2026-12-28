@@ -1,7 +1,7 @@
 # Testing
 
 > [!WARNING]
-> You can [test a view](#test-a-view) with `djugular.testing.get` and `djugular.testing.post`. `hemorm.Memory`, `create_tables`, `run_migrations`, `djugular.cache.Memory`, `djugular.drip.Immediate`, users, the client, and mail all work. Saving specimens and `djugular.files.Memory` aren't built yet.
+> You can [test a view](#test-a-view) with `djugular.testing.get` and `djugular.testing.post`. `hemorm.Memory`, `create_tables`, `run_migrations`, `djugular.cache.Memory`, `djugular.drip.Immediate`, `djugular.files.Memory`, users, the client, and mail all work. Saving specimens isn't built yet.
 
 Tests are Blood tests, run with `blood test`. There's no test database to set up: provide `hemorm.Memory`, and each test has its own.
 
