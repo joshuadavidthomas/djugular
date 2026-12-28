@@ -1,0 +1,432 @@
+namespace djugular.ribosome
+
+// Comprehensive end-to-end tests for `djugular.ribosome` and `templatelet` `{% trans %}`:
+// - `@derive(djugular.ribosome.Messages)` typed enums (unit, plural, multi-int `count:`, doc comments, brace escapes)
+// - Explicit `Locale` handle (`for_lang`, `find_lang`, `locale()`, `is_rtl`, `dir`), single-pass substitution,
+//   Django `%(name)s` `.po` compatibility, `gettext("") == ""`, 3-form Polish & 6-form Arabic plurals, div-by-zero safety
+// - `templatelet` `{% trans %}`, `{% pluralize %}`, `_()`, `pgettext`, `{{ locale }}`, `{{ LANGUAGE_CODE }}`, `{{ LANGUAGE_BIDI }}`,
+//   and XSS defense against BOTH untrusted user variables AND untrusted translator HTML
+// - RFC 9110 `Accept-Language` (`q`-weights, `q=0`, subtag fallback), `POST /i18n/setlang/` (CSRF + open-redirect guard),
+//   `Content-Language`/`Vary` (zero overhead on single-language sites), and automatic `{% cache %}` + `cache.page()` language isolation
+// - Pure-Blood `.po` merge + binary GNU `.mo` round-trip, corrupt `.mo` bounds checks, AST extraction, `makemessages`/`compilemessages` CLI, and `check()`
+
+@derive(djugular.ribosome.Messages)
+enum CampMsg {
+    /// Heading shown on the counselor watch board.
+    @djugular.ribosome.Messages(text: "Missing counselors")
+    MissingCounselors
+
+    @djugular.ribosome.Messages(one: "{n} counselor is missing", many: "{n} counselors are missing")
+    MissingCount { n: u64 }
+
+    @djugular.ribosome.Messages(one: "{beds} bed open in cabin {cabin_no}", many: "{beds} beds open in cabin {cabin_no}", count: "beds")
+    CabinBeds { beds: i64, cabin_no: i64 }
+
+    @djugular.ribosome.Messages(ctx: "lake shift", text: "Watch")
+    LakeWatch
+
+    @djugular.ribosome.Messages(ctx: "button", text: "Watch")
+    WatchTape
+
+    @djugular.ribosome.Messages(text: "Welcome back, {name} ({cabin})")
+    Welcome { name: str, cabin: str }
+
+    @djugular.ribosome.Messages(text: "Brace check: {{{name}}}")
+    Braced { name: str }
+
+    @djugular.ribosome.Messages(text: "The lake is closed")
+    LakeClosed
+}
+
+@derive(templatelet.Context)
+struct BoardCtx {
+    name: str
+    cabin: str
+    missing: u64
+    typed_watch: str
+}
+
+@derive(djugular.Views)
+service BoardApp {
+    @http.get(path: "/board/")
+    fn board() -> http.Response fails { djugular.Error, hemorm.Error }
+
+    @http.get(path: "/cached-page/")
+    fn cached_page() -> http.Response fails { djugular.Error, hemorm.Error }
+}
+
+layer BoardViews: BoardApp needs { djugular.Web } {
+    fn board() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let name = djugular.Request.get("name") ?? "Ana"
+        let cabin = djugular.Request.get("cabin") ?? "Pino"
+        let raw_n = djugular.Request.get("n") ?? "1"
+        let parsed: Option<u64> = try std.num.parse_u64(raw_n)
+        let missing = parsed ?? 1
+        let t = locale()
+        djugular.render("camp/board.html", BoardCtx {
+            name
+            cabin
+            missing
+            typed_watch: t.say(CampMsg.LakeWatch)
+        })?
+    }
+
+    fn cached_page() -> http.Response fails { djugular.Error, hemorm.Error } {
+        djugular.cache.page(60, djugular.cache.PageOptions {}, || {
+            let t = locale()
+            http.Response.text(200, "${t.code}:${t.say(CampMsg.MissingCounselors)}")
+        })?
+    }
+}
+
+@derive(djugular.Views)
+service RiboSite {
+    @http.mount(path: "/i18n")
+    fn i18n(mut r: http.At<I18n.Routes>) -> http.Response
+    @http.mount(path: "/")
+    fn board(mut r: http.At<BoardApp.Routes>) -> http.Response
+}
+
+layer RiboUrls: RiboSite needs { djugular.Web } {
+    fn i18n(mut r: http.At<I18n.Routes>) -> http.Response { provide { I18nViews } { I18n.handle(mut r) } }
+    fn board(mut r: http.At<BoardApp.Routes>) -> http.Response { provide { BoardViews } { BoardApp.handle(mut r) } }
+}
+
+@derive(djugular.Serve)
+fn ribo_visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    provide { RiboUrls, RiboSite.App } { http.App.handle(mut req) }
+}
+
+fn ribo_settings(single_lang: bool = false, locale_dir: str = "locale") -> djugular.Settings {
+    let langs: Vec<djugular.Language> = if single_lang {
+        [djugular.Language { code: "en", name: "English" }]
+    } else {
+        [
+            djugular.Language { code: "en", name: "English" }
+            djugular.Language { code: "es", name: "Español" }
+            djugular.Language { code: "pl", name: "Polski" }
+            djugular.Language { code: "ar", name: "العربية", rtl: true }
+        ]
+    }
+    djugular.Settings {
+        apps: []
+        urls: RiboSite.urls()
+        secret_key: "ribo-test-secret-key-at-least-fifty-characters-long-1234567890"
+        debug: true
+        allowed_hosts: ["localhost"]
+        i18n: djugular.I18nOptions {
+            default_language: "en"
+            languages: langs
+            locale_dirs: [locale_dir.clone()]
+            messages: CampMsg.entries()
+        }
+    }
+}
+
+const ES_PO: str = r#"msgid ""
+msgstr ""
+"Language: es\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Missing counselors"
+msgstr "Monitores desaparecidos"
+
+msgid "{n} counselor is missing"
+msgid_plural "{n} counselors are missing"
+msgstr[0] "Falta {n} monitor"
+msgstr[1] "Faltan {n} monitores"
+
+msgctxt "lake shift"
+msgid "Watch"
+msgstr "Guardia"
+
+msgctxt "button"
+msgid "Watch"
+msgstr "Ver"
+
+msgid "Welcome back, %(name)s (%(cabin)s)"
+msgstr "{cabin}: ¡hola, {name}!"
+
+msgid "Stay away from the lake."
+msgstr "Mantente lejos del lago."
+
+msgid "XSS catalog test: {name}"
+msgstr "<img src=x onerror=alert(1)> {name}"
+
+#, fuzzy
+msgid "The lake is closed"
+msgstr "NO USAR"
+"#
+
+const PL_PO: str = r#"msgid ""
+msgstr ""
+"Language: pl\n"
+"Plural-Forms: nplurals=3; plural=(n==1 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+msgid "{n} counselor is missing"
+msgid_plural "{n} counselors are missing"
+msgstr[0] "Brakuje {n} opiekuna [form0]"
+msgstr[1] "Brakuje {n} opiekunów [form1]"
+msgstr[2] "Brakuje {n} opiekunów [form2]"
+"#
+
+const AR_PO: str = r#"msgid ""
+msgstr ""
+"Language: ar\n"
+"Plural-Forms: nplurals=6; plural=(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 ? 4 : 5);\n"
+
+msgid "Missing counselors"
+msgstr "المرشدون المفقودون"
+
+msgid "{n} counselor is missing"
+msgid_plural "{n} counselors are missing"
+msgstr[0] "لا يوجد مرشدون مفقودون"
+msgstr[1] "مرشد واحد مفقود"
+msgstr[2] "مرشدان مفقودان"
+msgstr[3] "{n} مرشدين مفقودين"
+msgstr[4] "{n} مرشداً مفقوداً"
+msgstr[5] "{n} مرشد مفقود"
+"#
+
+const BOARD_TPL: str = r#"<!doctype html><html lang="{{ locale.code }}" dir="{{ locale.dir }}" data-lc="{{ LANGUAGE_CODE }}" data-bidi="{{ LANGUAGE_BIDI }}"><body><h1>{{ _("Missing counselors") }}</h1><p id="welcome">{% trans name=name, cabin=cabin %}Welcome back, {{ name }} ({{ cabin }}){% endtrans %}</p><p id="missing">{% trans n=missing %}{{ n }} counselor is missing{% pluralize n %}{{ n }} counselors are missing{% endtrans %}</p><p id="ctx">{{ pgettext("lake shift", "Watch") }}|{% trans "button" %}Watch{% endtrans %}|{{ typed_watch }}</p><p id="xss">{% trans name=name %}XSS catalog test: {{ name }}{% endtrans %}</p>{% cache "lake-tip", 300 %}<div id="tip">{{ _("Stay away from the lake.") }}</div>{% endcache %}</body></html>"#
+
+fn body_str(r: http.Response) -> str {
+    std.text.from_utf8_lossy(r.body.as_bytes().to_vec())
+}
+
+test "ribosome typed messages, single-pass substitution, Django percent compat, 3-form Polish & 6-form Arabic plurals" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(ribo_settings())
+            Memory([("es", ES_PO), ("pl", PL_PO), ("ar", AR_PO)])
+        } {
+            // Doc comment exported into CampMsg.entries()
+            let entries = CampMsg.entries()
+            assert entries[0].comment == "Heading shown on the counselor watch board."
+
+            // Works outside any HTTP request (e.g. drip job or capillary email)
+            let es = for_lang("es")
+            assert es.code == "es" && !es.is_rtl && es.dir == "ltr"
+            assert es.say(CampMsg.MissingCounselors) == "Monitores desaparecidos"
+            assert es.say(CampMsg.LakeWatch) == "Guardia"
+            assert es.say(CampMsg.WatchTape) == "Ver"
+
+            // Django `%(name)s` entry in ES_PO matches `{name}` typed message AND reorders placeholders!
+            assert es.say(CampMsg.Welcome { name: "Ana", cabin: "Pino" }) == "Pino: ¡hola, Ana!"
+
+            // Single-pass substitution: name = "{cabin}" MUST NOT expand into "Pino"!
+            assert es.say(CampMsg.Welcome { name: "{cabin}", cabin: "Pino" }) == "Pino: ¡hola, {cabin}!"
+
+            // Literal brace escaping `{{{name}}}` -> `{Ana}`
+            assert es.say(CampMsg.Braced { name: "Ana" }) == "Brace check: {Ana}"
+
+            // Fuzzy entry is skipped -> falls back cleanly to English source
+            assert es.say(CampMsg.LakeClosed) == "The lake is closed"
+
+            // Empty string never leaks the .po metadata header!
+            assert es.gettext("") == ""
+
+            // Explicit `count: "beds"` with negative i64 count
+            assert es.say(CampMsg.CabinBeds { beds: -1, cabin_no: 7 }) == "-1 bed open in cabin 7"
+            assert es.say(CampMsg.CabinBeds { beds: 3, cabin_no: 7 }) == "3 beds open in cabin 7"
+
+            // find_lang returns None for unknown codes; for_lang falls back to default ("en")
+            assert find_lang("zz").is_none()
+            assert find_lang("es-MX") is .Some(m) && m.code == "es"
+            assert for_lang("zz").code == "en"
+
+            // Polish 3-form plurals: 0, 1, 3, 13, 23
+            let pl = for_lang("pl")
+            assert pl.say(CampMsg.MissingCount { n: 0 }) == "Brakuje 0 opiekunów [form2]"
+            assert pl.say(CampMsg.MissingCount { n: 1 }) == "Brakuje 1 opiekuna [form0]"
+            assert pl.say(CampMsg.MissingCount { n: 3 }) == "Brakuje 3 opiekunów [form1]"
+            assert pl.say(CampMsg.MissingCount { n: 13 }) == "Brakuje 13 opiekunów [form2]"
+            assert pl.say(CampMsg.MissingCount { n: 23 }) == "Brakuje 23 opiekunów [form1]"
+
+            // Arabic 6-form plurals (including forms omitting `{n}`!) + RTL
+            let ar = for_lang("ar")
+            assert ar.is_rtl && ar.dir == "rtl"
+            assert ar.say(CampMsg.MissingCount { n: 0 }) == "لا يوجد مرشدون مفقودون"
+            assert ar.say(CampMsg.MissingCount { n: 1 }) == "مرشد واحد مفقود"
+            assert ar.say(CampMsg.MissingCount { n: 2 }) == "مرشدان مفقودان"
+            assert ar.say(CampMsg.MissingCount { n: 5 }) == "5 مرشدين مفقودين"
+            assert ar.say(CampMsg.MissingCount { n: 15 }) == "15 مرشداً مفقوداً"
+            assert ar.say(CampMsg.MissingCount { n: 100 }) == "100 مرشد مفقود"
+
+            // Malformed / division-by-zero Plural-Forms never trap!
+            let bad_rule = PluralRule { nplurals: 2, expr: "n % 0" }
+            assert validate_plural_rule(bad_rule).is_some()
+            assert eval_plural(bad_rule, 5) == 1
+        }
+    }
+}
+
+test "templatelet trans, negotiation, XSS escaping, setlang switcher, RTL, and cache isolation" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(ribo_settings())
+            hemorm.Memory
+            templatelet.Memory([("camp/board.html", BOARD_TPL)])
+            djugular.cache.Memory(djugular.cache.MemoryOptions {})
+            Memory([("es", ES_PO), ("pl", PL_PO), ("ar", AR_PO)])
+            ribo_visitors.Server
+        } {
+            // 1. Accept-Language negotiation (es-MX subtag fallback + q-weights) & headers
+            let es_res = djugular.testing.visit(.Get, "/board/?n=3&name=%3Cscript%3Ealert(1)%3C/script%3E&cabin=Pino", "Host: localhost\r\nAccept-Language: es-MX,es;q=0.9,en;q=0.5\r\n")
+            assert es_res.status == 200
+            assert es_res.header("Content-Language") == .Some("es")
+            let vary_low = std.text.lower(es_res.headers)
+            assert vary_low.contains("vary: accept-language") && vary_low.contains("vary: cookie")
+            let es_html = body_str(es_res)
+            assert es_html.contains("lang=\"es\" dir=\"ltr\" data-lc=\"es\" data-bidi=\"False\"")
+            assert es_html.contains("<h1>Monitores desaparecidos</h1>")
+            assert es_html.contains("Pino: ¡hola, &lt;script&gt;alert(1)&lt;/script&gt;!")
+            assert es_html.contains("Faltan 3 monitores")
+            assert es_html.contains("Guardia|Ver|Guardia")
+            assert es_html.contains("Mantente lejos del lago.")
+
+            // CRITICAL XSS defense: BOTH malicious translator HTML AND malicious user value are escaped ONCE!
+            assert !es_html.contains("<script>alert(1)")
+            assert !es_html.contains("<img src=x")
+            assert es_html.contains("&lt;img src=x onerror=alert(1)&gt; &lt;script&gt;alert(1)&lt;/script&gt;")
+            assert !es_html.contains("&amp;lt;script")
+
+            // 2. Fragment {% cache %} MUST NOT leak Spanish HTML to an English visitor!
+            let en_res = djugular.testing.visit(.Get, "/board/?n=1", "Host: localhost\r\nAccept-Language: en\r\n")
+            let en_html = body_str(en_res)
+            assert en_res.header("Content-Language") == .Some("en")
+            assert en_html.contains("Stay away from the lake.")
+            assert !en_html.contains("Mantente lejos del lago.")
+
+            // 3. Whole-page djugular.cache.page() MUST NOT leak Spanish to English!
+            let cp_es = djugular.testing.visit(.Get, "/cached-page/", "Host: localhost\r\nAccept-Language: es-MX\r\n")
+            let cp_en = djugular.testing.visit(.Get, "/cached-page/", "Host: localhost\r\nAccept-Language: en\r\n")
+            assert body_str(cp_es) == "es:Monitores desaparecidos"
+            assert body_str(cp_en) == "en:Missing counselors"
+
+            // 4. q=0 exclusion skips Spanish and picks Polish
+            let pl_res = djugular.testing.visit(.Get, "/board/?n=13", "Host: localhost\r\nAccept-Language: es;q=0, pl;q=0.8\r\n")
+            assert pl_res.header("Content-Language") == .Some("pl")
+            assert body_str(pl_res).contains("Brakuje 13 opiekunów [form2]")
+
+            // 5. POST /i18n/setlang/ requires CSRF, blocks open redirects, and sets cookie overriding Accept-Language
+            let no_csrf = djugular.testing.visit(.Post, "/i18n/setlang/", "Host: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\n", "language=ar&next=/board/")
+            assert no_csrf.status == 403
+
+            let c = djugular.testing.client()
+            let switched = c.post("/i18n/setlang/", [("language", "ar"), ("next", "/board/")])
+            assert switched.status == 303 && switched.header("Location") == .Some("/board/")
+            assert c.cookie("django_language") == .Some("ar")
+
+            let ar_res = c.get("/board/?n=2")
+            assert ar_res.header("Content-Language") == .Some("ar")
+            let ar_html = body_str(ar_res)
+            assert ar_html.contains("lang=\"ar\" dir=\"rtl\" data-lc=\"ar\" data-bidi=\"True\"")
+            assert ar_html.contains("مرشدان مفقودان")
+
+            // Open redirect attempt falls back to "/"
+            let evil = c.post("/i18n/setlang/", [("language", "es"), ("next", "//evil.example/steal")])
+            assert evil.status == 303 && evil.header("Location") == .Some("/")
+        }
+    }
+
+    // 6. Single-language site adds ZERO Content-Language and ZERO Vary overhead!
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(ribo_settings(true))
+            hemorm.Memory
+            templatelet.Memory([("camp/board.html", BOARD_TPL)])
+            ribo_visitors.Server
+        } {
+            let plain = djugular.testing.visit(.Get, "/board/", "Host: localhost\r\n")
+            assert plain.status == 200
+            assert plain.header("Content-Language").is_none()
+            assert plain.header("Vary").is_none()
+        }
+    }
+}
+
+test "pure-Blood .po/.mo compiler round-trip, AST extraction, CLI makemessages/compilemessages, Compiled layer, and check()" {
+    // 1. Binary .mo compile -> parse round-trip preserves contexts, plurals, UTF-8, and Plural-Forms, while skipping fuzzy entries
+    let parsed_es = parse_po(ES_PO)
+    let mo_bytes = compile_mo(parsed_es)
+    let decoded = match parse_mo(mo_bytes) {
+        .Ok(cat) => cat
+        .Err(why) => { assert false && why.is_empty(); PoCatalog {} }
+    }
+    assert decoded.plural_rule.nplurals == 2
+    let loaded_es = [LoadedLang { code: "es", catalog: decoded }]
+    assert lookup_in_loaded(loaded_es, "es", "lake shift", "Watch") == .Some("Guardia")
+    assert lookup_in_loaded(loaded_es, "es", "", "The lake is closed").is_none()
+
+    // Corrupt / truncated .mo rejected safely without panicking
+    assert parse_mo([0u8, 1u8, 2u8]).is_err()
+    let bad_hdr: Vec<u8> = [0xdeu8, 0x12u8, 0x04u8, 0x95u8, 0, 0, 0, 0, 0xff, 0, 0, 0, 28, 0, 0, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert parse_mo(bad_hdr).is_err()
+
+    // 2. AST extraction from HTML template finds `_()`, `pgettext()`, and `{% trans %}` (singular, contextual, and plural)
+    let extracted = templatelet.extract_messages("camp/board.html", BOARD_TPL)?
+    let saw_missing = false
+    let saw_welcome = false
+    let saw_watch_btn = false
+    for ex in extracted {
+        if ex.singular == "Missing counselors" { saw_missing = true }
+        if ex.singular == "Welcome back, {name} ({cabin})" { saw_welcome = true }
+        if ex.ctx == "button" && ex.singular == "Watch" { saw_watch_btn = true }
+    }
+    assert saw_missing && saw_welcome && saw_watch_btn
+
+    // 3. Placeholder validation rejects invented placeholders `{nombre}`, allows plural forms omitting `{n}`
+    assert validate_translation_placeholders(["name", "cabin"], "Hola {nombre}", false).is_some()
+    assert validate_translation_placeholders(["name", "cabin"], "{cabin}: ¡hola, {name}!", false).is_none()
+    assert validate_translation_placeholders(["n"], "مرشد واحد مفقود", true).is_none()
+
+    // 4. Full on-disk makemessages -> translate -> compilemessages -> Compiled layer workflow in temp dir
+    provide { djugular.Host } {
+        let tmp = "/tmp/djugular_ribo_test_${std.time.wall_ns()}"
+        let loc_dir = "$tmp/locale"
+        defer { let _: Option<()> = try std.sys.Fs.remove_tree(tmp) }
+
+        provide { std.sys.Stdio.Capture, djugular.Config(ribo_settings(false, loc_dir)) } {
+            makemessages_command(["-l", "es"])?
+            let po_path = "$loc_dir/es/LC_MESSAGES/django.po"
+            let generated = std.sys.Fs.read_text(po_path)?
+            assert generated.contains("Missing counselors") && generated.contains("msgctxt \"lake shift\"")
+
+            // Write translated .po, run compilemessages & compilemessages --check
+            std.sys.Fs.write(po_path, std.bytes.of_str(ES_PO))?
+            compilemessages_command([])?
+            compilemessages_command(["--check"])?
+
+            // Verify `Compiled` layer loads the real `.mo` file from disk!
+            provide { Compiled } {
+                let es = for_lang("es")
+                assert es.say(CampMsg.MissingCounselors) == "Monitores desaparecidos"
+                assert es.say(CampMsg.MissingCount { n: 3 }) == "Faltan 3 monitores"
+                assert es.say(CampMsg.LakeWatch) == "Guardia"
+            }
+
+            // Invented placeholder in `.po` makes `compilemessages` fail loudly!
+            let bad_po = "msgid \"\"\nmsgstr \"Plural-Forms: nplurals=2; plural=(n != 1);\\n\"\n\nmsgid \"Welcome back, {name} ({cabin})\"\nmsgstr \"Hola {nombre}\"\n"
+            std.sys.Fs.write(po_path, std.bytes.of_str(bad_po))?
+            let bad_res: Option<str> = try { compilemessages_command([])?; .None } catch { djugular.Error.Broken { message } => .Some(message), _ => .None }
+            assert bad_res is .Some(msg) && msg.contains("unknown placeholder `{nombre}`")
+        }
+
+        // 5. Startup `check()` catches default_language not in languages and cross-enum singular/plural conflict
+        let bad_cfg = djugular.Settings {
+            apps: []
+            urls: RiboSite.urls()
+            secret_key: "ribo-test-secret-key-at-least-fifty-characters-long-1234567890"
+            i18n: djugular.I18nOptions {
+                default_language: "fr"
+                languages: [djugular.Language { code: "en", name: "English" }]
+            }
+        }
+        provide { djugular.Config(bad_cfg) } {
+            let err = try { check()?; "" } catch { djugular.Error.Broken { message } => message, _ => "" }
+            assert err.contains("default_language")
+        }
+    }
+}

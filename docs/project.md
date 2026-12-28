@@ -83,7 +83,7 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `x_frame_options`, `ssl_redirect`, `hsts_seconds` | `DENY`, `false`, `0` | See [security headers](middleware.md#security-headers) |
 | `csp`, `csp_report_only` | `[]` | See [Content Security Policy](middleware.md#content-security-policy) |
 | `csrf_exempt`, `csrf_trusted_origins` | `[]` | Paths that don't need a [CSRF token](middleware.md#csrf), and other sites that may post to yours |
-| `time_zone`, `language`, `languages`, `locale_dirs` | `UTC`, `en`, `["en"]`, `["locale"]` | See [translation](ribosome.md) |
+| `time_zone`, `i18n` | `UTC`, `I18nOptions` (`en`) | Cron time zone and [translation](ribosome.md) (`default_language`, `languages`, `locale_dirs`, `messages`) |
 | `internal_ips` | `["127.0.0.1", "::1"]` | Who sees [the debug toolbar](vitals.md) when `debug` is on |
 | `site_url` | | Your site's address, such as `https://camp.example.com`. Links in [mail](capillary.md#set-it-up) start with it. If your site sends mail, `runserver` stops when it's empty, unless `debug` is on |
 | `password_reset_timeout` | `3600` | How long a link to [reset a password](auth.md#forgotten-passwords) works. An hour, in seconds |
@@ -101,6 +101,7 @@ What Django puts in settings as a class name, you provide:
 | `TASKS` | `djugular.drip.Database`, `.Immediate` |
 | `STORAGES` | [`djugular.files.Dir(..)`, `.S3(..)`, `.Stores(..)`, `.FromStore(..)`, `.Memory`](files.md#configure-stores) |
 | `DJANGO_VITE` | [`djugular.vite.Assets(..)`, `djugular.vite.Fake`](project.md#build-scripts-and-styles-with-vite) |
+| `LOCALE_PATHS` | [`djugular.ribosome.Compiled`, `djugular.ribosome.Memory(..)`](ribosome.md#set-it-up) |
 
 If a view needs one and `main` doesn't provide it, the program doesn't compile.
 

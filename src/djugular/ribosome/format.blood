@@ -1,0 +1,163 @@
+namespace djugular.ribosome
+
+// Single-pass placeholder interpolation (prevents double-substitution injection), placeholder extraction,
+// Django `%(name)s` compatibility, and plural-aware placeholder validation.
+
+/// Single-pass interpolation supporting `{name}`, `%(name)s`, and `{{`/`}}` literal brace escapes.
+/// Never rescans substituted values, so `name = "{cabin}"` can never expand into another placeholder.
+pub fn format_single_pass(tpl: str, args: [(str, str)]) -> str {
+    let out = ""
+    let i: u64 = 0
+    let len = tpl.len()
+    while i < len {
+        let b = tpl.byte(i)
+        if b == 123u8 { // '{'
+            if i + 1 < len && tpl.byte(i + 1) == 123u8 {
+                out.push("{")
+                i += 2
+                continue
+            }
+            let j = i + 1
+            while j < len && tpl.byte(j) != 125u8 && tpl.byte(j) != 123u8 { j += 1 }
+            if j < len && tpl.byte(j) == 125u8 && j > i + 1 {
+                let key = tpl[i + 1..j].clone()
+                let found: Option<str> = .None
+                for p in args { if p.0 == key { found = .Some(p.1.clone()); break } }
+                match found {
+                    .Some(val) => out.push(val)
+                    .None => out.push(tpl[i..j + 1])
+                }
+                i = j + 1
+                continue
+            }
+        } else if b == 125u8 { // '}'
+            if i + 1 < len && tpl.byte(i + 1) == 125u8 {
+                out.push("}")
+                i += 2
+                continue
+            }
+        } else if b == 37u8 && i + 2 < len && tpl.byte(i + 1) == 40u8 { // "%("
+            let j = i + 2
+            while j < len && tpl.byte(j) != 41u8 { j += 1 }
+            if j + 1 < len && tpl.byte(j) == 41u8 && tpl.byte(j + 1) == 115u8 {
+                let key = tpl[i + 2..j].clone()
+                let found: Option<str> = .None
+                for p in args { if p.0 == key { found = .Some(p.1.clone()); break } }
+                match found {
+                    .Some(val) => { out.push(val); i = j + 2; continue }
+                    .None => ()
+                }
+            }
+        }
+        let step: u64 = if b < 0x80u8 { 1 } else if b < 0xE0u8 { 2 } else if b < 0xF0u8 { 3 } else { 4 }
+        let end = if i + step <= len { i + step } else { len }
+        out.push(tpl[i..end])
+        i = end
+    }
+    out
+}
+
+/// Converts `{name}` placeholders to Django's `%(name)s` format so existing Django `.po`/`.mo` files match seamlessly.
+pub fn to_django_percent(tpl: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let len = tpl.len()
+    while i < len {
+        let b = tpl.byte(i)
+        if b == 123u8 {
+            if i + 1 < len && tpl.byte(i + 1) == 123u8 { out.push("{{"); i += 2; continue }
+            let j = i + 1
+            while j < len && tpl.byte(j) != 125u8 && tpl.byte(j) != 123u8 { j += 1 }
+            if j < len && tpl.byte(j) == 125u8 && j > i + 1 {
+                let key = tpl[i + 1..j].clone()
+                out.push("%($key)s")
+                i = j + 1
+                continue
+            }
+        } else if b == 125u8 {
+            if i + 1 < len && tpl.byte(i + 1) == 125u8 { out.push("}}"); i += 2; continue }
+        }
+        let step: u64 = if b < 0x80u8 { 1 } else if b < 0xE0u8 { 2 } else if b < 0xF0u8 { 3 } else { 4 }
+        let end = if i + step <= len { i + step } else { len }
+        out.push(tpl[i..end])
+        i = end
+    }
+    out
+}
+
+/// Extracts all unique `{name}` and `%(name)s` placeholder identifiers from `tpl`.
+/// Returns an error string if braces are unbalanced or empty (`{}`).
+pub fn extract_placeholders(tpl: str) -> Result<Vec<str>, str> {
+    let names: Vec<str> = []
+    let i: u64 = 0
+    let len = tpl.len()
+    while i < len {
+        let b = tpl.byte(i)
+        if b == 123u8 { // '{'
+            if i + 1 < len && tpl.byte(i + 1) == 123u8 { i += 2; continue }
+            let j = i + 1
+            while j < len && tpl.byte(j) != 125u8 && tpl.byte(j) != 123u8 { j += 1 }
+            if j >= len || tpl.byte(j) != 125u8 {
+                return .Err("unclosed `{` in message `$tpl` (escape literal braces as `{{`)")
+            }
+            let key = tpl[i + 1..j].clone()
+            if !valid_placeholder_ident(key) {
+                return .Err("invalid placeholder `{$key}` in message `$tpl`")
+            }
+            if !names.contains(key) { names.push(key) }
+            i = j + 1
+            continue
+        } else if b == 125u8 { // '}'
+            if i + 1 < len && tpl.byte(i + 1) == 125u8 { i += 2; continue }
+            return .Err("unmatched `}` in message `$tpl` (escape literal braces as `}}`)")
+        } else if b == 37u8 && i + 2 < len && tpl.byte(i + 1) == 40u8 {
+            let j = i + 2
+            while j < len && tpl.byte(j) != 41u8 { j += 1 }
+            if j + 1 < len && tpl.byte(j) == 41u8 && tpl.byte(j + 1) == 115u8 {
+                let key = tpl[i + 2..j].clone()
+                if valid_placeholder_ident(key) && !names.contains(key) { names.push(key) }
+                i = j + 2
+                continue
+            }
+        }
+        let step: u64 = if b < 0x80u8 { 1 } else if b < 0xE0u8 { 2 } else if b < 0xF0u8 { 3 } else { 4 }
+        let end = if i + step <= len { i + step } else { len }
+        i = end
+    }
+    .Ok(names)
+}
+
+pub fn valid_placeholder_ident(s: str) -> bool {
+    if s.is_empty() { return false }
+    let first = s.byte(0)
+    let first_ok = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8
+    if !first_ok { return false }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates that a translated string's placeholders are a valid subset of the source's placeholders:
+/// - Always rejects invented/unknown placeholders (e.g. `{nombre}` when source has `{name}`)
+/// - Allows reordering and repetition
+/// - Allows plural forms to omit the count variable (e.g. "One counselor is missing")
+pub fn validate_translation_placeholders(source_keys: [str], translated: str, is_plural: bool) -> Option<str> {
+    if translated.is_empty() { return .None }
+    match extract_placeholders(translated) {
+        .Err(why) => .Some(why)
+        .Ok(got) => {
+            for k in got {
+                let allowed = false
+                for s in source_keys { if s == k { allowed = true; break } }
+                if !allowed {
+                    return .Some("unknown placeholder `{$k}` (allowed: ${std.text.join(source_keys.to_vec(), ", ")})")
+                }
+            }
+            let _ = is_plural
+            .None
+        }
+    }
+}

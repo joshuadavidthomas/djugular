@@ -17,7 +17,7 @@ priv const MAX_NESTING: u64 = 150
 priv const RESERVED: [str; 8] = ["true", "True", "false", "False", "none", "None", "loop", "self"]
 
 priv fn parse(name: str, source: str) -> Template fails { Error } {
-    let t = Template { name: name.clone(), exprs: [], bodies: [[]], blocks: [], loops: [], macros: [] }
+    let t = Template { name: name.clone(), exprs: [], bodies: [[]], blocks: [], loops: [], macros: [], trans_blocks: [] }
     let p = Parser { spots: tokenize(source), at: 0, last: 1, depth: 0, in_loop: false, in_macro: false, t }
     try {
         let nodes = parse_nodes(mut p, [])?
@@ -568,6 +568,59 @@ priv fn parse_tag(mut p: Parser) -> Node fails { Slip } {
             advance(mut p)
             .Cache { name, ttl, vary, tags, body }
         }
+        "trans" => {
+            let ctx = ""
+            if p.spots[p.at].token is .Str { value } {
+                ctx = value.clone()
+                advance(mut p)
+                let _ = skip_mark(mut p, ",")?
+            }
+            let bindings: Vec<(str, u64)> = []
+            while p.spots[p.at].token is .Name { name } {
+                if p.at + 1 < p.spots.len() && p.spots[p.at + 1].token is .Mark { mark: "=" } {
+                    let bname = name.clone()
+                    advance(mut p)
+                    advance(mut p)
+                    let bexpr = parse_expr(mut p)?
+                    bindings.push((bname, bexpr))
+                    let _ = skip_mark(mut p, ",")?
+                } else {
+                    break
+                }
+            }
+            need_block_end(mut p)?
+            let singular_nodes = parse_nodes(mut p, ["pluralize", "endtrans"])?
+            let vars: Vec<str> = []
+            let singular = trans_body_to_msgid(p, singular_nodes, mut vars)?
+            let plural: Option<str> = .None
+            let count_var = ""
+            if p.spots[p.at].token is .Name { name: "pluralize" } {
+                advance(mut p)
+                if p.spots[p.at].token is .Name { name } {
+                    count_var = name.clone()
+                    advance(mut p)
+                }
+                need_block_end(mut p)?
+                let plural_nodes = parse_nodes(mut p, ["endtrans"])?
+                let many = trans_body_to_msgid(p, plural_nodes, mut vars)?
+                plural = .Some(many)
+                if count_var.is_empty() {
+                    if !bindings.is_empty() { count_var = bindings[0].0.clone() }
+                    else if !vars.is_empty() { count_var = vars[0].clone() }
+                }
+                if !(p.spots[p.at].token is .Name { name: "endtrans" }) {
+                    fail wrong(p, "unclosed `{% trans %}` tag")
+                }
+                advance(mut p)
+            } else if p.spots[p.at].token is .Name { name: "endtrans" } {
+                advance(mut p)
+            } else {
+                fail wrong(p, "unclosed `{% trans %}` tag")
+            }
+            let at = p.t.trans_blocks.len()
+            p.t.trans_blocks.push(TransBlock { ctx, bindings, vars, singular, plural, count_var })
+            .Trans { at }
+        }
         "break" => {
             if !p.in_loop { fail wrong(p, "'break' must be placed inside a loop") }
             .Break
@@ -580,6 +633,71 @@ priv fn parse_tag(mut p: Parser) -> Node fails { Slip } {
     }
     p.depth -= 1
     Node { kind, line }
+}
+
+/// Extracts every translatable message from a template AST (`{% trans %}` blocks and `_`, `gettext`,
+/// `ngettext`, `pgettext`, `npgettext` calls with string-literal keys).
+pub fn extract_messages(name: str, source: str) -> Vec<ExtractedMessage> fails { Error } {
+    let t = parse(name, source)?
+    let out: Vec<ExtractedMessage> = []
+    for body in t.bodies {
+        for node in body {
+            if node.kind is .Trans { at } {
+                let tb = t.trans_blocks[at]
+                if !tb.singular.is_empty() {
+                    out.push(ExtractedMessage { ctx: tb.ctx.clone(), singular: tb.singular.clone(), plural: tb.plural.clone(), line: node.line })
+                }
+            }
+        }
+    }
+    for e in t.exprs {
+        if e.kind is .Call { what, args } {
+            if t.exprs[what].kind is .Name { name: fname } {
+                let pos: Vec<str> = []
+                let all_str = true
+                for a in args {
+                    if a.how != .Place { all_str = false; break }
+                    match t.exprs[a.value].kind {
+                        .Constant { value: .Str { value: text } } => pos.push(text.clone())
+                        _ => pos.push("")
+                    }
+                }
+                if !all_str { continue }
+                if (fname == "_" || fname == "gettext") && pos.len() >= 1 && !pos[0].is_empty() {
+                    out.push(ExtractedMessage { ctx: "", singular: pos[0].clone(), plural: .None, line: e.line })
+                } else if fname == "ngettext" && pos.len() >= 2 && !pos[0].is_empty() && !pos[1].is_empty() {
+                    out.push(ExtractedMessage { ctx: "", singular: pos[0].clone(), plural: .Some(pos[1].clone()), line: e.line })
+                } else if fname == "pgettext" && pos.len() >= 2 && !pos[1].is_empty() {
+                    out.push(ExtractedMessage { ctx: pos[0].clone(), singular: pos[1].clone(), plural: .None, line: e.line })
+                } else if fname == "npgettext" && pos.len() >= 3 && !pos[1].is_empty() && !pos[2].is_empty() {
+                    out.push(ExtractedMessage { ctx: pos[0].clone(), singular: pos[1].clone(), plural: .Some(pos[2].clone()), line: e.line })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn trans_body_to_msgid(p: Parser, nodes: Vec<Node>, mut vars: Vec<str>) -> str fails { Slip } {
+    let out = ""
+    for n in nodes {
+        match n.kind {
+            .Text { text } => {
+                out.push(text.replace("{", "{{").replace("}", "}}"))
+            }
+            .Print { value } => {
+                match p.t.exprs[value].kind {
+                    .Name { name } => {
+                        out.push("{$name}")
+                        if !vars.contains(name) { vars.push(name.clone()) }
+                    }
+                    _ => fail wrong(p, "only plain text and simple variable names are allowed inside `{% trans %}`; bind expressions in the `{% trans var=expr %}` header")
+                }
+            }
+            _ => fail wrong(p, "tags are not allowed inside `{% trans %}`")
+        }
+    }
+    out
 }
 
 /// `with context` and `without context` are allowed, and change nothing.

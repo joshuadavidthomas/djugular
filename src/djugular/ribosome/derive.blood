@@ -1,0 +1,225 @@
+namespace djugular.ribosome
+
+// `@derive(djugular.ribosome.Messages)` — compile-time checked translation message enums.
+// Validates placeholders against variant fields, restricts field types to text/numbers,
+// enforces unambiguous plural count fields, rejects duplicate `(ctx, text)` entries,
+// and exports `///` doc comments into `.po` translator comments.
+
+@budget(max_steps: 6000000)
+pub fn derive_messages(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { messages_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn msg_refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+@derive(Copy, Eq)
+priv enum MsgFieldKind { Str, I64, U64, F64 }
+
+priv fn classify_msg_field(s: std.meta.Schema, vname: str, fname: str, ty: std.meta.Ty) -> MsgFieldKind fails { std.meta.Refused } {
+    match s.types[ty.id] {
+        .Str => .Str
+        .Scalar { kind: .I64 } => .I64
+        .Scalar { kind: .U64 } => .U64
+        .Scalar { kind: .F64 } => .F64
+        _ => fail msg_refuse("$vname.$fname", "message field `$fname` must be `str`, `i64`, `u64`, or `f64`")
+    }
+}
+
+priv fn messages_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let variants = match info.shape {
+        .Enum { variants, .. } => variants.clone()
+        _ => fail msg_refuse("", "derive `djugular.ribosome.Messages` on an enum")
+    }
+    if variants.is_empty() {
+        fail msg_refuse("", "a `djugular.ribosome.Messages` enum needs at least one variant")
+    }
+
+    let entry_def = std.meta.declared_use(s, "djugular.ribosome.MsgEntry")?
+    let call_def = std.meta.declared_use(s, "djugular.ribosome.MsgCall")?
+    let fmt_str_fn = std.meta.declared_use(s, "djugular.ribosome.msg_fmt_str")?
+    let fmt_i64_fn = std.meta.declared_use(s, "djugular.ribosome.msg_fmt_i64")?
+    let fmt_u64_fn = std.meta.declared_use(s, "djugular.ribosome.msg_fmt_u64")?
+    let fmt_f64_fn = std.meta.declared_use(s, "djugular.ribosome.msg_fmt_f64")?
+    let cnt_i64_fn = std.meta.declared_use(s, "djugular.ribosome.msg_count_i64")?
+    let cnt_u64_fn = std.meta.declared_use(s, "djugular.ribosome.msg_count_u64")?
+    let opt_def = std.meta.declared_use(s, "std.Option")?
+
+    let b = std.meta.builder(s)
+    let me = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let val_param = std.meta.param(mut b, 0)
+    let unit_expr = std.meta.push_expr(mut b, .Unit)
+
+    let seen_keys: Vec<str> = []
+    let entry_exprs: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+
+    for vi in 0..variants.len() {
+        let v = variants[vi]
+        let vname = v.name.clone()
+        let text_attr = std.meta.attr_str(v.attrs, "text", "")?
+        let ctx_attr = std.meta.attr_str(v.attrs, "ctx", "")?
+        let one_attr = std.meta.attr_str(v.attrs, "one", "")?
+        let many_attr = std.meta.attr_str(v.attrs, "many", "")?
+        let count_attr = std.meta.attr_str(v.attrs, "count", "")?
+
+        let is_plural = !one_attr.is_empty() || !many_attr.is_empty()
+        if is_plural {
+            if one_attr.is_empty() || many_attr.is_empty() {
+                fail msg_refuse(vname, "plural message variant `$vname` must provide both `one` and `many`")
+            }
+            if !text_attr.is_empty() {
+                fail msg_refuse(vname, "message variant `$vname` cannot specify both `text` and `one`/`many`")
+            }
+        } else if text_attr.is_empty() {
+            fail msg_refuse(vname, "message variant `$vname` requires `@djugular.ribosome.Messages(text: \"...\")` or `(one: \"...\", many: \"...\")`")
+        }
+
+        let singular = if is_plural { one_attr.clone() } else { text_attr.clone() }
+        let dup_key = "$ctx_attr\x04$singular"
+        if seen_keys.contains(dup_key) {
+            fail msg_refuse(vname, "duplicate message key (`$singular`, ctx=`$ctx_attr`) in `${info.name}`")
+        }
+        seen_keys.push(dup_key)
+
+        // Classify variant fields
+        let fnames: Vec<str> = []
+        let fkinds: Vec<MsgFieldKind> = []
+        let int_fields: Vec<u64> = []
+        for fi in 0..v.fields.len() {
+            let f = v.fields[fi]
+            let kind = classify_msg_field(s, vname, f.name, f.ty)?
+            fnames.push(f.name.clone())
+            fkinds.push(kind)
+            if kind is .I64 | .U64 { int_fields.push(fi) }
+        }
+
+        // Validate placeholders in singular (and plural if present)
+        let ph_list: Vec<str> = match extract_placeholders(singular) {
+            .Ok(ps) => ps
+            .Err(why) => fail msg_refuse(vname, why)
+        }
+        if is_plural {
+            match extract_placeholders(many_attr) {
+                .Ok(ps) => {
+                    for p in ps { if !ph_list.contains(p) { ph_list.push(p.clone()) } }
+                }
+                .Err(why) => fail msg_refuse(vname, why)
+            }
+        }
+        for ph in ph_list {
+            if !fnames.contains(ph) {
+                fail msg_refuse(vname, "placeholder `{$ph}` does not match any field on `$vname`")
+            }
+        }
+
+        // Determine plural count field
+        let count_field_idx: Option<u64> = .None
+        let count_var_name = ""
+        if is_plural {
+            if !count_attr.is_empty() {
+                let matched: Option<u64> = .None
+                for fi in 0..fnames.len() {
+                    if fnames[fi] == count_attr { matched = .Some(fi); break }
+                }
+                match matched {
+                    .Some(fi) if fkinds[fi] is .I64 | .U64 => {
+                        count_field_idx = .Some(fi)
+                        count_var_name = fnames[fi].clone()
+                    }
+                    .Some(_) => fail msg_refuse(vname, "`count: \"$count_attr\"` on `$vname` must name a `u64` or `i64` field")
+                    .None => fail msg_refuse(vname, "`count: \"$count_attr\"` does not match any field on `$vname`")
+                }
+            } else if int_fields.len() == 1 {
+                let fi = int_fields[0]
+                count_field_idx = .Some(fi)
+                count_var_name = fnames[fi].clone()
+            } else if int_fields.is_empty() {
+                fail msg_refuse(vname, "plural message variant `$vname` needs a `u64` or `i64` count field")
+            } else {
+                fail msg_refuse(vname, "plural message variant `$vname` has multiple integer fields; specify `count: \"field_name\"`")
+            }
+        } else if !count_attr.is_empty() {
+            fail msg_refuse(vname, "`count` attribute is only valid on plural (`one`/`many`) variants")
+        }
+
+        // Emit MsgEntry literal for `entries()`
+        let ph_exprs: Vec<std.meta.Expr> = [quote { $ph } for ph in ph_list]
+        let comment = v.doc.trim()
+        let plural_opt_entry: std.meta.Expr = if is_plural {
+            quote { $(opt_def).Some { value: $many_attr } }
+        } else {
+            std.meta.enum_unit(mut b, opt_def, "None")
+        }
+        entry_exprs.push(quote {
+            $(entry_def) {
+                ctx: $ctx_attr
+                singular: $singular
+                plural: $plural_opt_entry
+                placeholders: [..$ph_exprs]
+                count_var: $count_var_name
+                comment: $comment
+            }
+        })
+
+        // Emit match arm for `msg_call(value)`
+        let pat_fields: Vec<std.meta.PatField> = []
+        let arg_exprs: Vec<std.meta.Expr> = []
+        let count_opt_expr: std.meta.Expr = std.meta.enum_unit(mut b, opt_def, "None")
+
+        for fi in 0..v.fields.len() {
+            let fname = fnames[fi]
+            let bind_name = "__mv_${vi}_$fi"
+            let bind_pat = std.meta.push_pat(mut b, .Bind { name: bind_name.clone() })
+            pat_fields.push(std.meta.PatField { name: fname.clone(), pat: bind_pat })
+            let bind_var = std.meta.local(mut b, bind_name)
+            let formatted: std.meta.Expr = match fkinds[fi] {
+                .Str => quote { $(fmt_str_fn)($bind_var) }
+                .I64 => quote { $(fmt_i64_fn)($bind_var) }
+                .U64 => quote { $(fmt_u64_fn)($bind_var) }
+                .F64 => quote { $(fmt_f64_fn)($bind_var) }
+            }
+            arg_exprs.push(quote { ($fname, $formatted) })
+
+            if count_field_idx == .Some(fi) {
+                let cnt_val: std.meta.Expr = match fkinds[fi] {
+                    .I64 => quote { $(cnt_i64_fn)($bind_var) }
+                    _ => quote { $(cnt_u64_fn)($bind_var) }
+                }
+                count_opt_expr = quote { $(opt_def).Some { value: $cnt_val } }
+            }
+        }
+
+        let pat = std.meta.push_pat(mut b, .Variant { ty: s.target, variant: vname, fields: pat_fields })
+        let plural_opt_call: std.meta.Expr = if is_plural {
+            quote { $(opt_def).Some { value: $many_attr } }
+        } else {
+            std.meta.enum_unit(mut b, opt_def, "None")
+        }
+        let arm_body = quote {
+            $(call_def) {
+                ctx: $ctx_attr
+                singular: $singular
+                plural: $plural_opt_call
+                count: $count_opt_expr
+                args: [..$arg_exprs]
+            }
+        }
+        arms.push(std.meta.MatchArm { pat, has_guard: false, guard: unit_expr, body: arm_body })
+    }
+
+    let entries_body = quote { [..$entry_exprs] }
+    let msg_call_body = std.meta.match_expr(mut b, val_param, arms)
+
+    let item = std.meta.Item.Impl {
+        trait_def: s.trait_def
+        self_type: me
+        fns: [
+            std.meta.ImplFn { name: "entries", overflow: .Default, body: entries_body }
+            std.meta.ImplFn { name: "msg_call", overflow: .Default, body: msg_call_body }
+        ]
+    }
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items: [item] }
+}

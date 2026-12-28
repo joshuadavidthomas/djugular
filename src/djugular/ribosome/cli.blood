@@ -1,0 +1,264 @@
+namespace djugular.ribosome
+
+// Startup validation (`djugular.ribosome.check`) and pure-Blood CLI commands:
+// - `blood run -- makemessages [-l <lang> | --all] [--check]`
+// - `blood run -- compilemessages [--check]`
+
+/// Validates i18n configuration, cross-enum singular/plural conflicts, placeholder integrity,
+/// and production `.mo` catalog presence for non-default languages.
+pub fn check() needs { djugular.Configuration, Catalog } fails { djugular.Error } {
+    let opts = djugular.Configuration.i18n()
+    if opts.languages.is_empty() {
+        fail djugular.Error.Broken { message: "`Settings.i18n.languages` must list at least one language." }
+    }
+    let def_ok = match_supported_language(opts.default_language, opts.languages).is_some()
+    if !def_ok {
+        fail djugular.Error.Broken { message: "`Settings.i18n.default_language` (`${opts.default_language}`) is not listed in `Settings.i18n.languages`." }
+    }
+    // Check cross-enum duplicate keys with conflicting singular/plural signatures
+    let n = opts.messages.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let a = opts.messages[i]
+            let b = opts.messages[j]
+            if a.ctx == b.ctx && a.singular == b.singular {
+                if a.plural != b.plural {
+                    fail djugular.Error.Broken { message: "Conflicting singular/plural message definitions for `${a.singular}` (ctx=`${a.ctx}`)." }
+                }
+            }
+        }
+    }
+    // Validate loaded catalogs (plural expressions and placeholder subsets)
+    let cat_errs = Catalog.check_errors(opts.messages)
+    if !cat_errs.is_empty() {
+        fail djugular.Error.Broken { message: std.text.join(cat_errs, "\n") }
+    }
+    // In production (`debug: false`), when a real Catalog is wired and multiple languages exist,
+    // verify non-default languages have a compiled catalog loaded.
+    if !djugular.Configuration.debug() && !Catalog.is_disabled() && opts.languages.len() > 1 {
+        let def_norm = norm_lang_tag(opts.default_language)
+        for l in opts.languages {
+            if norm_lang_tag(l.code) != def_norm && !Catalog.has_lang(l.code) {
+                fail djugular.Error.Broken { message: "Missing compiled `.mo` catalog for language `${l.code}`. Run `blood run -- compilemessages`." }
+            }
+        }
+    }
+}
+
+// ── Extraction (compiled Messages + templatelet AST + hemorm model labels) ──
+
+priv fn add_unique_entry(mut out: Vec<MsgEntry>, item: MsgEntry) {
+    for i in 0..out.len() {
+        if out[i].ctx == item.ctx && out[i].singular == item.singular {
+            if out[i].plural.is_none() && item.plural.is_some() { out[i].plural = item.plural.clone() }
+            if out[i].comment.is_empty() && !item.comment.is_empty() { out[i].comment = item.comment.clone() }
+            for ph in item.placeholders {
+                if !out[i].placeholders.contains(ph) { out[i].placeholders.push(ph.clone()) }
+            }
+            return
+        }
+    }
+    out.push(item.clone())
+}
+
+priv fn collect_html_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let .Some(list) = entries else { return }
+    for ent in list {
+        let full = "$dir/${ent.name}"
+        if ent.kind is .Dir {
+            collect_html_files(full, mut out)
+        } else if ent.name.ends_with(".html") || ent.name.ends_with(".txt") {
+            out.push(full)
+        }
+    }
+}
+
+/// Collects all translatable entries from `Settings.i18n.messages`, parsed `.html` template ASTs,
+/// and `hemorm` model field `label` / `help_text` metadata.
+pub fn extract_all_entries(template_dirs: [str]) -> Vec<MsgEntry> needs { djugular.Configuration, std.sys.Fs } fails { djugular.Error } {
+    let opts = djugular.Configuration.i18n()
+    let out: Vec<MsgEntry> = []
+    for m in opts.messages { add_unique_entry(mut out, m) }
+
+    // Model field labels and help texts
+    for m in djugular.Configuration.models() {
+        for f in m.fields {
+            if !f.options.label.is_empty() {
+                add_unique_entry(mut out, MsgEntry { singular: f.options.label.clone() })
+            }
+            if !f.options.help_text.is_empty() {
+                add_unique_entry(mut out, MsgEntry { singular: f.options.help_text.clone() })
+            }
+        }
+    }
+
+    // Parsed templatelet ASTs
+    let html_files: Vec<str> = []
+    for d in template_dirs { collect_html_files(d, mut html_files) }
+    for path in html_files {
+        let src_opt: Option<str> = try std.sys.Fs.read_text(path)
+        let .Some(src) = src_opt else { continue }
+        let extracted = try { templatelet.extract_messages(path, src)? } catch {
+            e => fail djugular.Error.Broken { message: "Template extraction failed in `$path`: ${templatelet.Error.message(e)}" }
+        }
+        for ex in extracted {
+            let phs = match extract_placeholders(ex.singular) { .Ok(ps) => ps, .Err(_) => [] }
+            if ex.plural is .Some(pl) {
+                if extract_placeholders(pl) is .Ok(ps) {
+                    for p in ps { if !phs.contains(p) { phs.push(p.clone()) } }
+                }
+            }
+            add_unique_entry(mut out, MsgEntry {
+                ctx: ex.ctx.clone()
+                singular: ex.singular.clone()
+                plural: ex.plural.clone()
+                placeholders: phs
+            })
+        }
+    }
+    out
+}
+
+/// `blood run -- makemessages [-l <lang> | --all] [--check]`
+pub fn makemessages_command(args: [str]) needs { djugular.Configuration, std.sys.Fs, std.sys.Stdio } fails { djugular.Error } {
+    let opts = djugular.Configuration.i18n()
+    let langs: Vec<str> = []
+    let all = false
+    let check_only = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-l" || a == "--locale" {
+            if i + 1 >= args.len() { fail djugular.Error.Broken { message: "`makemessages -l` requires a language code" } }
+            langs.push(args[i + 1].clone())
+            i += 2
+        } else if a == "--all" || a == "-a" {
+            all = true
+            i += 1
+        } else if a == "--check" {
+            check_only = true
+            i += 1
+        } else {
+            fail djugular.Error.Broken { message: "unknown `makemessages` option `$a`" }
+        }
+    }
+    if all || langs.is_empty() {
+        let def_norm = norm_lang_tag(opts.default_language)
+        for l in opts.languages {
+            if norm_lang_tag(l.code) != def_norm && !langs.contains(l.code) {
+                langs.push(l.code.clone())
+            }
+        }
+    }
+    if langs.is_empty() {
+        std.sys.Stdio.eprintln("No non-default languages configured in `Settings.i18n.languages`. Pass `-l <lang>` to generate one.")
+        return
+    }
+
+    let base_dir = if opts.locale_dirs.is_empty() { "locale" } else { opts.locale_dirs[0].clone() }
+    let tpl_dirs: Vec<str> = ["templates"]
+    for m in djugular.Configuration.migrations() {
+        if !m.folder.is_empty() {
+            let td = "${m.folder}/templates"
+            if !tpl_dirs.contains(td) { tpl_dirs.push(td) }
+        }
+    }
+    let extracted = extract_all_entries(tpl_dirs)?
+
+    let stale: Vec<str> = []
+    for lang in langs {
+        let po_dir = "$base_dir/$lang/LC_MESSAGES"
+        let po_path = "$po_dir/django.po"
+        let prev_text: Option<str> = try std.sys.Fs.read_text(po_path)
+        let prev_cat: Option<PoCatalog> = match prev_text.clone() {
+            .Some(src) => .Some(parse_po(src))
+            .None => .None
+        }
+        let merged = merge_po(prev_cat, lang, extracted.clone())
+        let rendered = format_po(merged)
+        if check_only {
+            let matches = match prev_text {
+                .Some(src) => src.trim() == rendered.trim()
+                .None => false
+            }
+            if !matches { stale.push(po_path) }
+        } else {
+            std.sys.Fs.make_dir_all(po_dir) catch { e => fail djugular.Error.Broken { message: "could not create `$po_dir`: ${e.kind.message()}" } }
+            std.sys.Fs.write(po_path, std.bytes.of_str(rendered)) catch { e => fail djugular.Error.Broken { message: "could not write `$po_path`: ${e.kind.message()}" } }
+            std.sys.Stdio.eprintln("Updated $po_path (${extracted.len()} messages).")
+        }
+    }
+    if check_only && !stale.is_empty() {
+        fail djugular.Error.Broken { message: "Stale or missing `.po` catalog(s): ${std.text.join(stale, ", ")}. Run `blood run -- makemessages --all`." }
+    }
+}
+
+/// `blood run -- compilemessages [--check]`
+pub fn compilemessages_command(args: [str]) needs { djugular.Configuration, std.sys.Fs, std.sys.Stdio } fails { djugular.Error } {
+    let check_only = false
+    for a in args {
+        if a == "--check" { check_only = true }
+        else { fail djugular.Error.Broken { message: "unknown `compilemessages` option `$a`" } }
+    }
+
+    let opts = djugular.Configuration.i18n()
+    let compiled_count: u64 = 0
+    let problems: Vec<str> = []
+
+    for dir in opts.locale_dirs {
+        let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+        let .Some(lang_dirs) = entries_opt else { continue }
+        for ent in lang_dirs {
+            if !(ent.kind is .Dir) { continue }
+            let po_path = "$dir/${ent.name}/LC_MESSAGES/django.po"
+            let mo_path = "$dir/${ent.name}/LC_MESSAGES/django.mo"
+            let po_src_opt: Option<str> = try std.sys.Fs.read_text(po_path)
+            let .Some(po_src) = po_src_opt else { continue }
+
+            let cat = parse_po(po_src)
+            if validate_plural_rule(cat.plural_rule) is .Some(why) {
+                problems.push("$po_path: invalid Plural-Forms: $why")
+                continue
+            }
+            for e in cat.entries {
+                if e.fuzzy || e.obsolete { continue }
+                let src_ph = match extract_placeholders(e.singular) {
+                    .Ok(ps) => ps
+                    .Err(why) => { problems.push("$po_path: $why"); [] }
+                }
+                if e.plural is .Some(pl) {
+                    if extract_placeholders(pl) is .Ok(ps) {
+                        for p in ps { if !src_ph.contains(p) { src_ph.push(p.clone()) } }
+                    }
+                }
+                for idx in 0..e.translations.len() {
+                    if validate_translation_placeholders(src_ph, e.translations[idx], e.plural.is_some()) is .Some(why) {
+                        problems.push("$po_path (`${e.singular}`, form $idx): $why")
+                    }
+                }
+            }
+            if !problems.is_empty() { continue }
+
+            let mo_bytes = compile_mo(cat)
+            if check_only {
+                let existing: Option<Vec<u8>> = try std.sys.Fs.read(mo_path)
+                match existing {
+                    .Some(prev) if prev == mo_bytes => compiled_count += 1
+                    _ => problems.push("$mo_path is missing or out of date; run `blood run -- compilemessages`")
+                }
+            } else {
+                std.sys.Fs.write(mo_path, mo_bytes) catch { e => fail djugular.Error.Broken { message: "could not write `$mo_path`: ${e.kind.message()}" } }
+                compiled_count += 1
+                std.sys.Stdio.eprintln("Compiled $mo_path.")
+            }
+        }
+    }
+
+    if !problems.is_empty() {
+        fail djugular.Error.Broken { message: std.text.join(problems, "\n") }
+    }
+    if compiled_count == 0 {
+        std.sys.Stdio.eprintln("No `.po` files found in `locale_dirs`.")
+    }
+}

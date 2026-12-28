@@ -39,7 +39,7 @@ fn render_first<C: templatelet.Context>(names: [str], context: C) -> http.Respon
 
 priv const HTML: str = "text/html; charset=utf-8"
 
-priv fn page(name: str, context: templatelet.Value) -> str needs { Request, hemorm.Db, templatelet.Templates, Configuration, djugular.cache.Cache, djugular.files.Storage } fails { templatelet.Error } {
+priv fn page(name: str, context: templatelet.Value) -> str needs { Request, hemorm.Db, templatelet.Templates, Configuration, djugular.cache.Cache, djugular.files.Storage, djugular.ribosome.Catalog } fails { templatelet.Error } {
     if Configuration.debug() { templatelet.Templates.forget() }
     let plain = if name.starts_with("registration/") { djugular.auth.plain_pages() } else if name.starts_with("admin/") { djugular.morgue.plain_pages() } else { [] }
     provide { templatelet.Fallback(plain), ProjectTemplates } {
@@ -48,14 +48,14 @@ priv fn page(name: str, context: templatelet.Value) -> str needs { Request, hemo
 }
 
 /// Renders a template using `ProjectTemplates` (used by Inertia layouts with extra template functions layered outside).
-pub fn render_raw_template(name: str, context: templatelet.Value) -> str needs { Request, hemorm.Db, templatelet.Templates, Configuration, djugular.cache.Cache, djugular.files.Storage } fails { templatelet.Error } {
+pub fn render_raw_template(name: str, context: templatelet.Value) -> str needs { Request, hemorm.Db, templatelet.Templates, Configuration, djugular.cache.Cache, djugular.files.Storage, djugular.ribosome.Catalog } fails { templatelet.Error } {
     page(name, context)?
 }
 
-/// The project's templates, with `url`, `static`, `file_url`, the CSRF token, the user, the messages, and `{% cache %}`.
-priv layer ProjectTemplates: templatelet.Templates needs { templatelet.Templates, Configuration, Request, hemorm.Db, djugular.cache.Cache, djugular.files.Storage } {
+/// The project's templates, with `url`, `static`, `file_url`, translation functions & `{% trans %}`, CSRF, user, messages, and `{% cache %}`.
+priv layer ProjectTemplates: templatelet.Templates needs { templatelet.Templates, Configuration, Request, hemorm.Db, djugular.cache.Cache, djugular.files.Storage, djugular.ribosome.Catalog } {
     fn has(kind: templatelet.Kind, name: str) -> bool {
-        (kind == .Function && (name == "url" || name == "static" || name == "file_url")) || templatelet.Templates.has(kind, name)
+        (kind == .Function && (name == "url" || name == "static" || name == "file_url" || name == "_" || name == "gettext" || name == "ngettext" || name == "pgettext" || name == "npgettext")) || templatelet.Templates.has(kind, name)
     }
     fn run_function(name: str, args: templatelet.Args) -> templatelet.Value fails { templatelet.Refused } {
         // The project can have its own.
@@ -63,6 +63,10 @@ priv layer ProjectTemplates: templatelet.Templates needs { templatelet.Templates
         if name == "url" { return templatelet.text(url_for(args)?) }
         if name == "static" { return templatelet.text(static_for(args)?) }
         if name == "file_url" { return templatelet.text(file_url_for(args)?) }
+        if name == "_" || name == "gettext" { return templatelet.text(gettext_for_tpl(args)?) }
+        if name == "ngettext" { return templatelet.text(ngettext_for_tpl(args)?) }
+        if name == "pgettext" { return templatelet.text(pgettext_for_tpl(args)?) }
+        if name == "npgettext" { return templatelet.text(npgettext_for_tpl(args)?) }
         templatelet.Templates.run_function(name, args)?
     }
     // Worked out only when a template uses one, because each asks the database something or gives the visitor a cookie.
@@ -73,11 +77,17 @@ priv layer ProjectTemplates: templatelet.Templates needs { templatelet.Templates
             "user" => .Some(try { djugular.auth.user_value(djugular.auth.user()?) } catch { e => unavailable("user", e) })
             "impersonation" => .Some(try { djugular.auth.impersonation_value()? } catch { e => unavailable("impersonation", e) })
             "messages" => .Some(try { templatelet.Context.to_value(djugular.messages.take()?) } catch { e => unavailable("messages", e) })
+            "locale" => .Some(templatelet.Context.to_value(djugular.ribosome.locale()))
+            "LANGUAGE_CODE" => .Some(templatelet.text(djugular.ribosome.locale().code))
+            "LANGUAGE_BIDI" => .Some(templatelet.Context.to_value(djugular.ribosome.locale().is_rtl))
             _ => templatelet.Templates.variable(name)
         }
     }
     fn cache_get(key: str, tags: Vec<str>) -> Option<str> { djugular.cache.fragment_get(key, tags) }
     fn cache_set(key: str, value: str, ttl_secs: u64, tags: Vec<str>) { djugular.cache.fragment_set(key, value, ttl_secs, tags) }
+    fn translate(ctx: str, msg: str) -> str { djugular.ribosome.locale().pgettext(ctx, msg) }
+    fn ntranslate(ctx: str, one: str, many: str, n: u64) -> str { djugular.ribosome.locale().npgettext(ctx, one, many, n) }
+    fn language() -> str { djugular.ribosome.active_cache_lang() }
     ..
 }
 
@@ -120,6 +130,40 @@ fn file_url_for(args: templatelet.Args) -> str needs { djugular.files.Storage } 
         Error.Broken { message } => fail templatelet.Refused { message: "file_url: $message" }
         _ => fail templatelet.Refused { message: "file_url: could not sign URL for `$key`" }
     }
+}
+
+priv fn tpl_count_arg(v: templatelet.Value) -> u64 {
+    match v {
+        .Int { value } => if value < 0 { (0 - value).to_u64() } else { value.to_u64() }
+        .Float { value } => { let iv = value.to_i64(); if iv < 0 { (0 - iv).to_u64() } else { iv.to_u64() } }
+        other => {
+            let parsed: Option<i64> = try std.num.parse_i64(other.to_text().trim())
+            match parsed {
+                .Some(iv) => if iv < 0 { (0 - iv).to_u64() } else { iv.to_u64() }
+                .None => 0
+            }
+        }
+    }
+}
+
+fn gettext_for_tpl(args: templatelet.Args) -> str needs { Request, Configuration, djugular.ribosome.Catalog } fails { templatelet.Refused } {
+    if args.list.len() != 1 { fail templatelet.Refused { message: "gettext / `_` needs one message string" } }
+    djugular.ribosome.locale().gettext(args.list[0].to_text())
+}
+
+fn ngettext_for_tpl(args: templatelet.Args) -> str needs { Request, Configuration, djugular.ribosome.Catalog } fails { templatelet.Refused } {
+    if args.list.len() != 3 { fail templatelet.Refused { message: "ngettext needs (singular, plural, count)" } }
+    djugular.ribosome.locale().ngettext(args.list[0].to_text(), args.list[1].to_text(), tpl_count_arg(args.list[2]))
+}
+
+fn pgettext_for_tpl(args: templatelet.Args) -> str needs { Request, Configuration, djugular.ribosome.Catalog } fails { templatelet.Refused } {
+    if args.list.len() != 2 { fail templatelet.Refused { message: "pgettext needs (context, message)" } }
+    djugular.ribosome.locale().pgettext(args.list[0].to_text(), args.list[1].to_text())
+}
+
+fn npgettext_for_tpl(args: templatelet.Args) -> str needs { Request, Configuration, djugular.ribosome.Catalog } fails { templatelet.Refused } {
+    if args.list.len() != 4 { fail templatelet.Refused { message: "npgettext needs (context, singular, plural, count)" } }
+    djugular.ribosome.locale().npgettext(args.list[0].to_text(), args.list[1].to_text(), args.list[2].to_text(), tpl_count_arg(args.list[3]))
 }
 
 pub struct RedirectOptions { pub preserve_fragment: bool = false }

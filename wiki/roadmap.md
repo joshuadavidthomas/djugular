@@ -133,6 +133,14 @@ Josh approved Auth Pack #2 after [a blind 2x2 A/B test](sources/2026-12-28-josh-
 - [x] `@derive(djugular.api.Scopes)` unit-enum derive (`ScopeSpec`, compile-time key/duplicate validation), `ApiToken` migration `0002_scoped_tokens` (`is_scoped`, `scopes`, `expires_at`, `last_used_ip`, `created_ip`), read-only `morgue` `ApiToken` admin with bulk "Revoke selected", `create_pat`/`create_pat_keys`, atomic conditional `rotate_token` preserving remaining expiry, `user_tokens`/`revoke_user_token`/`revoke_all_tokens`/`prune_expired_tokens`, fail-closed `djugular.api.login_required()` on scoped PATs, `require_scope`/`require_all_scopes`/`require_token_scope`/`has_scope`, strict Bearer `403` refusal on `/admin/*` and `/accounts/*`, and fresh-auth self-service `/accounts/tokens/` UI with security alert emails.
 - [x] Staff impersonation (`ImpersonationOptions`, `ImpersonationLog` migration `0006_impersonation`, `auth.impersonate_user` permission, non-superuser permission-superset guard, `AccountHook.before_impersonate` default method, `ModelAdmin.superuser_only`, read-only default with opt-in `allow_writes`, actor-owned session isolation with fresh 2FA preservation, central `impersonation_intercept` auto-termination, CSP-safe `auto_banner` injection on full HTML responses, `{{ impersonation }}` template context, `morgue` "View site as user" card + `/accounts/impersonate/stop/`, and `djugular.auth.check()` validation).
 
+## Next: ribosome (translation)
+
+Josh picked translation (`ribosome`) next, after [a blind 2x2 A/B test](sources/2026-12-28-josh-ribosome.md). Design and notes in [ribosome](parts/ribosome.md) and [docs/ribosome.md](../docs/ribosome.md).
+
+- [x] Blind 2x2 A/B test comparing Proposal A (String Gettext + Ambient `Language`) vs Proposal B (`@derive(djugular.ribosome.Messages)` + Explicit `Locale` + `.po`/`.mo` interop), synthesizing Proposal B + all committee security/Blood 0.0.21 fixes into [docs/ribosome.md](../docs/ribosome.md) and [docs/project.md](../docs/project.md).
+- [x] `@derive(djugular.ribosome.Messages)` (compile-time placeholder/field validation, `str`/`i64`/`u64`/`f64` field checks, literal `{{`/`}}` escapes, `count:` disambiguation, duplicate `(ctx, text)` rejection, doc comments exported to `.po`), explicit `Locale` (`code`, `name`, `is_rtl`, `dir`, `say`, `gettext`, `ngettext`, `pgettext`, `npgettext`), `Catalog` (`default Disabled`, `Compiled`, `Memory`), single-pass interpolation with Django `%(name)s` fallback, bounded GNU `Plural-Forms` evaluator, pure-Blood `.po` parser/merger/formatter and bounds-checked binary `.mo` compiler/reader.
+- [x] `templatelet` `{% trans %}` / `{% pluralize %}` (stored out-of-line in `Template.trans_blocks` + `run_trans` to keep `run_node` stack frames lean), `_()`/`gettext`/`ngettext`/`pgettext`/`npgettext` with plain-text single-escape XSS defense, `{{ locale }}`/`{{ LANGUAGE_CODE }}`/`{{ LANGUAGE_BIDI }}`, automatic language isolation in `{% cache %}` and `djugular.cache.page()`, RFC 9110 `Accept-Language` negotiation, `Content-Language`/merged `Vary` (only when multi-language), `djugular.ribosome.I18n` (`POST /i18n/setlang/`), `templatelet.extract_messages` AST extractor, `makemessages` / `compilemessages` CLI (with `--check`), `djugular.ribosome.check()`, and removal of the `djugular.ribosome` stub.
+
 ## The docs
 
 Josh wants the API right in the README and docs before any code ([source](sources/2026-12-23-josh-docs-first.md)).
@@ -172,7 +180,7 @@ Josh agreed to start here ([source](sources/2026-12-23-josh-port-shape.md)). The
 - [x] `url` and `static`.
 - [x] `csrf_input` and `csrf_token`.
 - [x] `{% cache %}` (with vary expressions, `tags=[...]`, and CSRF refusal).
-- [ ] `{% trans %}`, once the parts of djugular it needs are there.
+- [x] `{% trans %}` and `_()` / `gettext` / `ngettext` / `pgettext` / `npgettext`, wired to `djugular.ribosome`.
 
 ## Then: serve a page
 

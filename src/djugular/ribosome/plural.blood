@@ -1,0 +1,297 @@
+namespace djugular.ribosome
+
+// Bounded recursive-descent parser & evaluator for GNU gettext `Plural-Forms` C expressions.
+// Supports 1-, 2-, 3-, and 6-form languages (Japanese, English, Spanish, French, Polish, Russian, Arabic, etc.).
+// Never traps on division/modulo by zero, bounds expression depth, and clamps results to `< nplurals`.
+
+/// Parsed `Plural-Forms` header (`nplurals=N; plural=EXPR;`).
+@derive(Eq, Show)
+pub struct PluralRule {
+    pub nplurals: u64 = 2
+    pub expr: str = "n != 1"
+}
+
+priv const MAX_PLURAL_DEPTH: u64 = 32
+
+/// Extracts `Plural-Forms: nplurals=N; plural=...;` from a `.po`/`.mo` metadata header.
+pub fn parse_plural_header(header: str) -> PluralRule {
+    for raw_line in header.split("\n") {
+        let line = raw_line.trim()
+        let low = std.text.lower("$line")
+        if low.starts_with("plural-forms:") {
+            let body = line[13..line.len()].trim()
+            let nplurals: u64 = 2
+            let expr = "n != 1"
+            for part in body.split(";") {
+                let p = part.trim()
+                if p.starts_with("nplurals=") {
+                    let num_str = p[9..p.len()].trim()
+                    let parsed: Option<u64> = try std.num.parse_u64("$num_str")
+                    if parsed is .Some(v) && v >= 1 && v <= 16 { nplurals = v }
+                } else if p.starts_with("plural=") {
+                    let ex = p[7..p.len()].trim()
+                    if !ex.is_empty() { expr = "$ex" }
+                }
+            }
+            return PluralRule { nplurals, expr }
+        }
+    }
+    PluralRule {}
+}
+
+/// Sensible default `Plural-Forms` header line for common language codes when creating a new `.po` file.
+pub fn default_plural_header_for(lang: str) -> str {
+    let base = primary_subtag(lang)
+    match base {
+        "ja" | "ko" | "zh" | "vi" | "th" | "id" => "nplurals=1; plural=0;"
+        "fr" | "pt" | "hi" => "nplurals=2; plural=(n > 1);"
+        "pl" => "nplurals=3; plural=(n==1 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);"
+        "ru" | "uk" | "sr" | "hr" | "bs" => "nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);"
+        "cs" | "sk" => "nplurals=3; plural=(n==1 ? 0 : (n>=2 && n<=4) ? 1 : 2);"
+        "ar" => "nplurals=6; plural=(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 ? 4 : 5);"
+        _ => "nplurals=2; plural=(n != 1);"
+    }
+}
+
+priv fn primary_subtag(code: str) -> str {
+    let norm = std.text.lower(code.trim().replace("_", "-"))
+    let dash: Option<u64> = try norm.find("-")
+    match dash {
+        .Some(pos) => norm[0..pos].clone()
+        .None => norm
+    }
+}
+
+priv struct PParser {
+    src: str
+    pos: u64
+    n: u64
+    depth: u64
+    err: Option<str>
+}
+
+/// Validates a `PluralRule` syntax, depth, and absence of zero divisors.
+pub fn validate_plural_rule(rule: PluralRule) -> Option<str> {
+    if rule.nplurals == 0 || rule.nplurals > 16 {
+        return .Some("`nplurals` must be between 1 and 16")
+    }
+    for sample in [0u64, 1, 2, 3, 5, 11, 21, 100] {
+        let p = PParser { src: rule.expr.clone(), pos: 0, n: sample, depth: 0, err: .None }
+        let _ = parse_ternary(mut p)
+        skip_ws(mut p)
+        if p.err is .Some(e) { return .Some(e) }
+        if p.pos < p.src.len() {
+            return .Some("unexpected token at byte ${p.pos} in plural formula `${rule.expr}`")
+        }
+    }
+    .None
+}
+
+/// Evaluates `rule` for count `n`, safely clamped to `[0, rule.nplurals - 1]`.
+pub fn eval_plural(rule: PluralRule, n: u64) -> u64 {
+    if rule.nplurals <= 1 { return 0 }
+    let p = PParser { src: rule.expr.clone(), pos: 0, n, depth: 0, err: .None }
+    let raw = parse_ternary(mut p)
+    if p.err.is_some() { return if n == 1 { 0 } else { 1 } }
+    if raw >= rule.nplurals { rule.nplurals - 1 } else { raw }
+}
+
+priv fn skip_ws(mut p: PParser) {
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { p.pos += 1 } else { break }
+    }
+}
+
+priv fn peek2(p: PParser, a: u8, b: u8) -> bool {
+    p.pos + 1 < p.src.len() && p.src.byte(p.pos) == a && p.src.byte(p.pos + 1) == b
+}
+
+priv fn peek1(p: PParser, a: u8) -> bool {
+    p.pos < p.src.len() && p.src.byte(p.pos) == a
+}
+
+priv fn fail_p(mut p: PParser, msg: str) -> u64 {
+    if p.err.is_none() { p.err = .Some(msg.clone()) }
+    0
+}
+
+priv fn parse_ternary(mut p: PParser) -> u64 {
+    if p.err.is_some() { return 0 }
+    if p.depth >= MAX_PLURAL_DEPTH { return fail_p(mut p, "plural formula nesting too deep") }
+    p.depth += 1
+    let cond = parse_or(mut p)
+    skip_ws(mut p)
+    let res = if peek1(p, 63u8) { // '?'
+        p.pos += 1
+        let yes = parse_ternary(mut p)
+        skip_ws(mut p)
+        if !peek1(p, 58u8) { // ':'
+            fail_p(mut p, "expected `:` in ternary plural expression")
+        } else {
+            p.pos += 1
+            let no = parse_ternary(mut p)
+            if cond != 0 { yes } else { no }
+        }
+    } else {
+        cond
+    }
+    p.depth -= 1
+    res
+}
+
+priv fn parse_or(mut p: PParser) -> u64 {
+    let left = parse_and(mut p)
+    while p.err.is_none() {
+        skip_ws(mut p)
+        if peek2(p, 124u8, 124u8) { // '||'
+            p.pos += 2
+            let right = parse_and(mut p)
+            left = if left != 0 || right != 0 { 1 } else { 0 }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_and(mut p: PParser) -> u64 {
+    let left = parse_eq(mut p)
+    while p.err.is_none() {
+        skip_ws(mut p)
+        if peek2(p, 38u8, 38u8) { // '&&'
+            p.pos += 2
+            let right = parse_eq(mut p)
+            left = if left != 0 && right != 0 { 1 } else { 0 }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_eq(mut p: PParser) -> u64 {
+    let left = parse_rel(mut p)
+    while p.err.is_none() {
+        skip_ws(mut p)
+        if peek2(p, 61u8, 61u8) { // '=='
+            p.pos += 2
+            let right = parse_rel(mut p)
+            left = if left == right { 1 } else { 0 }
+        } else if peek2(p, 33u8, 61u8) { // '!='
+            p.pos += 2
+            let right = parse_rel(mut p)
+            left = if left != right { 1 } else { 0 }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_rel(mut p: PParser) -> u64 {
+    let left = parse_add(mut p)
+    while p.err.is_none() {
+        skip_ws(mut p)
+        if peek2(p, 60u8, 61u8) { // '<='
+            p.pos += 2
+            let right = parse_add(mut p)
+            left = if left <= right { 1 } else { 0 }
+        } else if peek2(p, 62u8, 61u8) { // '>='
+            p.pos += 2
+            let right = parse_add(mut p)
+            left = if left >= right { 1 } else { 0 }
+        } else if peek1(p, 60u8) { // '<'
+            p.pos += 1
+            let right = parse_add(mut p)
+            left = if left < right { 1 } else { 0 }
+        } else if peek1(p, 62u8) { // '>'
+            p.pos += 1
+            let right = parse_add(mut p)
+            left = if left > right { 1 } else { 0 }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_add(mut p: PParser) -> u64 {
+    let left = parse_mul(mut p)
+    while p.err.is_none() {
+        skip_ws(mut p)
+        if peek1(p, 43u8) { // '+'
+            p.pos += 1
+            let right = parse_mul(mut p)
+            left = left + right
+        } else if peek1(p, 45u8) { // '-'
+            p.pos += 1
+            let right = parse_mul(mut p)
+            left = if left >= right { left - right } else { 0 }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_mul(mut p: PParser) -> u64 {
+    let left = parse_unary(mut p)
+    while p.err.is_none() {
+        skip_ws(mut p)
+        if peek1(p, 42u8) { // '*'
+            p.pos += 1
+            let right = parse_unary(mut p)
+            left = left * right
+        } else if peek1(p, 47u8) { // '/'
+            p.pos += 1
+            let right = parse_unary(mut p)
+            if right == 0 { return fail_p(mut p, "division by zero in plural formula") }
+            left = left / right
+        } else if peek1(p, 37u8) { // '%'
+            p.pos += 1
+            let right = parse_unary(mut p)
+            if right == 0 { return fail_p(mut p, "modulo by zero in plural formula") }
+            left = left % right
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_unary(mut p: PParser) -> u64 {
+    skip_ws(mut p)
+    if p.err.is_some() { return 0 }
+    if peek1(p, 33u8) && !peek2(p, 33u8, 61u8) { // '!'
+        p.pos += 1
+        let v = parse_unary(mut p)
+        return if v == 0 { 1 } else { 0 }
+    }
+    if peek1(p, 40u8) { // '('
+        p.pos += 1
+        let v = parse_ternary(mut p)
+        skip_ws(mut p)
+        if !peek1(p, 41u8) { return fail_p(mut p, "unclosed `(` in plural formula") }
+        p.pos += 1
+        return v
+    }
+    if peek1(p, 110u8) { // 'n'
+        p.pos += 1
+        return p.n
+    }
+    let start = p.pos
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b >= 48u8 && b <= 57u8 { p.pos += 1 } else { break }
+    }
+    if p.pos == start {
+        return fail_p(mut p, "expected `n`, number, or `(` at byte ${p.pos} in plural formula")
+    }
+    let num_s = p.src[start..p.pos].clone()
+    let parsed: Option<u64> = try std.num.parse_u64(num_s)
+    match parsed {
+        .Some(v) => v
+        .None => fail_p(mut p, "invalid integer `$num_s` in plural formula")
+    }
+}

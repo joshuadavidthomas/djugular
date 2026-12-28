@@ -125,7 +125,7 @@ Then open <http://127.0.0.1:8000/camp/>, and log in to file an incident. Don't u
 - **[hemorm](docs/hemorm.md)**, the ORM: models, typed queries, relations, transactions and database layers, checked when you compile.
 - **[bloodline](docs/bloodline.md)**, migrations: change a model, and it writes the migration.
 - **[bloodbank](docs/bloodbank.md)**, backups: SQLite copied somewhere safe as it changes, in Litestream's format—with `transfusion` to restore.
-- **[templatelet](docs/templatelet.md)**, templates: Jinja, without the Python, plus Django's filters and `{% cache %}`.
+- **[templatelet](docs/templatelet.md)**, templates: Jinja, without the Python, plus Django's filters, `{% cache %}` and `{% trans %}`.
 - **[intake](docs/intake.md)**, forms and schemas: HTML forms and format-agnostic API validation (`intake.Schema`).
 - **[Views](docs/views.md)**, **[middleware](docs/middleware.md)** and **[static files](docs/project.md#static-files)**, on Blood's own HTTP server.
 - **[APIs](docs/api.md)**: format-agnostic REST (JSON, MessagePack, CBOR, NDJSON), `@derive(djugular.api.Scopes)` scoped/expiring Personal Access Tokens (`/accounts/tokens/`), OpenAPI 3.1 + Scalar and generated TypeScript clients.
@@ -141,10 +141,10 @@ Then open <http://127.0.0.1:8000/camp/>, and log in to file an incident. Don't u
 - **[capillary](docs/capillary.md)**, email and error reporting (`djugular.Coroner`): transactional SMTP/console/memory delivery with background outbox.
 - **[tourniquet](docs/tourniquet.md)**, feature flags: `@derive(djugular.tourniquet.Flags)` unit enums, emergency kill-switch, user/group/staff/percentage rollouts, `morgue` admin, `vitals` notes, CLI, and deterministic `Rules(...)` test layer.
 - **[specimens](docs/specimens.md)**, sample rows for tests: deterministic `M.specimen(n)`, local `Tray`, atomic recursive blank-FK creation with cycle detection, `share`/`share_column`, `attach`, and auth user helpers.
+- **[ribosome](docs/ribosome.md)**, translation: `@derive(djugular.ribosome.Messages)` compile-time checked message enums, explicit `Locale`, pure-Blood GNU `.po`/`.mo` compiler & plural evaluator, Jinja `{% trans %}`/`_()`, automatic `{% cache %}`/`page()` language isolation, `/i18n/setlang/`, and `makemessages`/`compilemessages` CLI.
 
 ### Planned
 
-- **[ribosome](docs/ribosome.md)**, translation (`gettext`, `ngettext` and `{% trans %}`).
 - **[Feeds and sitemaps](docs/feeds.md)** (RSS, Atom and XML sitemaps).
 
 Start with [the docs](docs/README.md), or go straight to [coming from Django](docs/README.md#coming-from-django).

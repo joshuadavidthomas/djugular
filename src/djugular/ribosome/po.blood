@@ -1,0 +1,515 @@
+namespace djugular.ribosome
+
+// Pure-Blood GNU gettext `.po` parser/merger/serializer AND binary `.mo` compiler/reader.
+// Supports `msgctxt`, `msgid_plural`, `msgstr[N]`, multiline strings, fuzzy flags, translator comments,
+// obsolete entries (`#~`), little-endian and big-endian `.mo` files, and strict bounds validation.
+
+/// One entry in a `.po` or `.mo` catalog.
+@derive(Eq, Show)
+pub struct PoEntry {
+    pub ctx: str = ""
+    pub singular: str
+    pub plural: Option<str> = .None
+    pub translations: Vec<str> = []
+    pub comments: Vec<str> = []
+    pub references: Vec<str> = []
+    pub fuzzy: bool = false
+    pub obsolete: bool = false
+}
+
+/// Parsed `.po` or `.mo` catalog for one language.
+pub struct PoCatalog {
+    pub header: str = ""
+    pub plural_rule: PluralRule = PluralRule {}
+    pub entries: Vec<PoEntry> = []
+}
+
+priv const MO_MAGIC_LE: u32 = 0x950412deu32
+priv const MO_MAGIC_BE: u32 = 0xde120495u32
+
+// ── .po parsing ─────────────────────────────────────────────────────────────
+
+priv fn unescape_po_quoted(line: str) -> Option<str> {
+    let t = line.trim()
+    if t.len() < 2 || t.byte(0) != 34u8 || t.byte(t.len() - 1) != 34u8 { return .None }
+    let inner = t[1..t.len() - 1].clone()
+    let out = ""
+    let i: u64 = 0
+    let len = inner.len()
+    while i < len {
+        let b = inner.byte(i)
+        if b == 92u8 && i + 1 < len {
+            let nxt = inner.byte(i + 1)
+            if nxt == 110u8 { out.push("\n") }
+            else if nxt == 114u8 { out.push("\r") }
+            else if nxt == 116u8 { out.push("\t") }
+            else if nxt == 34u8 { out.push("\"") }
+            else if nxt == 92u8 { out.push("\\") }
+            else { out.push(inner[i + 1..i + 2]) }
+            i += 2
+            continue
+        }
+        let step: u64 = if b < 0x80u8 { 1 } else if b < 0xE0u8 { 2 } else if b < 0xF0u8 { 3 } else { 4 }
+        let end = if i + step <= len { i + step } else { len }
+        out.push(inner[i..end])
+        i = end
+    }
+    .Some(out)
+}
+
+priv fn escape_po_str(s: str) -> str {
+    let out = "\""
+    let i: u64 = 0
+    let len = s.len()
+    while i < len {
+        let b = s.byte(i)
+        if b == 92u8 { out.push("\\\\"); i += 1; continue }
+        if b == 34u8 { out.push("\\\""); i += 1; continue }
+        if b == 10u8 { out.push("\\n"); i += 1; continue }
+        if b == 13u8 { out.push("\\r"); i += 1; continue }
+        if b == 9u8 { out.push("\\t"); i += 1; continue }
+        let step: u64 = if b < 0x80u8 { 1 } else if b < 0xE0u8 { 2 } else if b < 0xF0u8 { 3 } else { 4 }
+        let end = if i + step <= len { i + step } else { len }
+        out.push(s[i..end])
+        i = end
+    }
+    out.push("\"")
+    out
+}
+
+priv enum PoTarget { None, Ctx, Id, Plural, Str { idx: u64 } }
+
+/// Parses GNU gettext `.po` source text into a `PoCatalog`.
+pub fn parse_po(src: str) -> PoCatalog {
+    let header = ""
+    let entries: Vec<PoEntry> = []
+
+    let has_entry = false
+    let ctx = ""
+    let singular = ""
+    let plural: Option<str> = .None
+    let translations: Vec<str> = []
+    let comments: Vec<str> = []
+    let references: Vec<str> = []
+    let fuzzy = false
+    let obsolete = false
+    let target = PoTarget.None
+
+    for raw in src.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() {
+            if has_entry {
+                if singular.is_empty() && ctx.is_empty() && !translations.is_empty() {
+                    header = translations[0].clone()
+                } else if !singular.is_empty() {
+                    entries.push(PoEntry { ctx, singular, plural, translations, comments, references, fuzzy, obsolete })
+                }
+                has_entry = false
+                ctx = ""; singular = ""; plural = .None; translations = []; comments = []; references = []; fuzzy = false; obsolete = false
+                target = .None
+            }
+            continue
+        }
+        if line.starts_with("#~") {
+            obsolete = true
+            line = line[2..line.len()].trim()
+            if line.is_empty() { continue }
+        } else if line.starts_with("#") {
+            if line.starts_with("#.") {
+                let c = line[2..line.len()].trim()
+                if !c.is_empty() { comments.push("$c") }
+            } else if line.starts_with("#:") {
+                let r = line[2..line.len()].trim()
+                if !r.is_empty() { references.push("$r") }
+            } else if line.starts_with("#,") {
+                let flags_str = line[2..line.len()].clone()
+                for fl in flags_str.split(",") {
+                    if fl.trim() == "fuzzy" { fuzzy = true }
+                }
+            }
+            continue
+        }
+
+        if line.starts_with("msgctxt ") {
+            if has_entry && !singular.is_empty() {
+                entries.push(PoEntry { ctx, singular, plural, translations, comments, references, fuzzy, obsolete })
+                ctx = ""; singular = ""; plural = .None; translations = []; comments = []; references = []; fuzzy = false; obsolete = false
+            }
+            has_entry = true
+            ctx = unescape_po_quoted(line[8..line.len()]) ?? ""
+            target = .Ctx
+        } else if line.starts_with("msgid_plural ") {
+            has_entry = true
+            plural = .Some(unescape_po_quoted(line[13..line.len()]) ?? "")
+            target = .Plural
+        } else if line.starts_with("msgid ") {
+            if has_entry && !singular.is_empty() {
+                entries.push(PoEntry { ctx, singular, plural, translations, comments, references, fuzzy, obsolete })
+                ctx = ""; singular = ""; plural = .None; translations = []; comments = []; references = []; fuzzy = false; obsolete = false
+            }
+            has_entry = true
+            singular = unescape_po_quoted(line[6..line.len()]) ?? ""
+            target = .Id
+        } else if line.starts_with("msgstr[") {
+            let close: Option<u64> = try line.find("]")
+            if close is .Some(cpos) {
+                let idx_s = line[7..cpos].trim()
+                let idx_opt: Option<u64> = try std.num.parse_u64("$idx_s")
+                let idx = idx_opt ?? 0
+                let rest = if cpos + 1 < line.len() { line[cpos + 1..line.len()].trim() } else { "" }
+                let val = unescape_po_quoted("$rest") ?? ""
+                while translations.len() <= idx { translations.push("") }
+                translations[idx] = val
+                has_entry = true
+                target = .Str { idx }
+            }
+        } else if line.starts_with("msgstr ") {
+            let val = unescape_po_quoted(line[7..line.len()]) ?? ""
+            if translations.is_empty() { translations.push(val) } else { translations[0] = val }
+            has_entry = true
+            target = .Str { idx: 0 }
+        } else if line.starts_with("\"") {
+            if unescape_po_quoted("$line") is .Some(chunk) {
+                match target {
+                    .Ctx => ctx.push(chunk)
+                    .Id => singular.push(chunk)
+                    .Plural => {
+                        let cur = plural ?? ""
+                        cur.push(chunk)
+                        plural = .Some(cur)
+                    }
+                    .Str { idx } => {
+                        while translations.len() <= idx { translations.push("") }
+                        translations[idx].push(chunk)
+                    }
+                    .None => ()
+                }
+            }
+        }
+    }
+    if has_entry {
+        if singular.is_empty() && ctx.is_empty() && !translations.is_empty() {
+            header = translations[0].clone()
+        } else if !singular.is_empty() {
+            entries.push(PoEntry { ctx, singular, plural, translations, comments, references, fuzzy, obsolete })
+        }
+    }
+
+    let plural_rule = parse_plural_header(header)
+    PoCatalog { header, plural_rule, entries }
+}
+
+/// Formats a `PoCatalog` back into canonical GNU `.po` text.
+pub fn format_po(cat: PoCatalog) -> str {
+    let out = ""
+    out.push("msgid \"\"\n")
+    out.push("msgstr \"\"\n")
+    for line in cat.header.split("\n") {
+        if !line.is_empty() {
+            out.push(escape_po_str("$line\n"))
+            out.push("\n")
+        }
+    }
+    for e in cat.entries {
+        out.push("\n")
+        let pre = if e.obsolete { "#~ " } else { "" }
+        for c in e.comments { out.push("#. $c\n") }
+        for r in e.references { out.push("#: $r\n") }
+        if e.fuzzy { out.push("#, fuzzy\n") }
+        if !e.ctx.is_empty() { out.push("${pre}msgctxt ${escape_po_str(e.ctx)}\n") }
+        out.push("${pre}msgid ${escape_po_str(e.singular)}\n")
+        match e.plural {
+            .Some(pl) => {
+                out.push("${pre}msgid_plural ${escape_po_str(pl)}\n")
+                let n = if e.translations.len() >= cat.plural_rule.nplurals { e.translations.len() } else { cat.plural_rule.nplurals }
+                for idx in 0..n {
+                    let tr = if idx < e.translations.len() { e.translations[idx].clone() } else { "" }
+                    out.push("${pre}msgstr[$idx] ${escape_po_str(tr)}\n")
+                }
+            }
+            .None => {
+                let tr = if !e.translations.is_empty() { e.translations[0].clone() } else { "" }
+                out.push("${pre}msgstr ${escape_po_str(tr)}\n")
+            }
+        }
+    }
+    out
+}
+
+/// Merges newly extracted `MsgEntry` items with an existing `PoCatalog`, preserving translations and marking removed entries obsolete.
+pub fn merge_po(existing: Option<PoCatalog>, lang: str, extracted: Vec<MsgEntry>) -> PoCatalog {
+    let default_hdr = "Language: $lang\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\nPlural-Forms: ${default_plural_header_for(lang)}\n"
+    let header = match existing {
+        .Some(ex) if !ex.header.is_empty() => ex.header.clone()
+        _ => default_hdr
+    }
+    let plural_rule = parse_plural_header(header)
+    let old_entries: Vec<PoEntry> = match existing {
+        .Some(ex) => ex.entries
+        .None => []
+    }
+    let used_old: Vec<bool> = [false for _ in old_entries]
+    let merged: Vec<PoEntry> = []
+
+    for item in extracted {
+        let found_idx: Option<u64> = .None
+        for i in 0..old_entries.len() {
+            if !used_old[i] && old_entries[i].ctx == item.ctx && old_entries[i].singular == item.singular {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        let comments: Vec<str> = if item.comment.is_empty() { [] } else { [item.comment.clone()] }
+        match found_idx {
+            .Some(i) => {
+                used_old[i] = true
+                let prev = old_entries[i].clone()
+                let trs = prev.translations.clone()
+                if item.plural.is_some() {
+                    while trs.len() < plural_rule.nplurals { trs.push("") }
+                } else if trs.is_empty() {
+                    trs.push("")
+                }
+                merged.push(PoEntry {
+                    ctx: item.ctx.clone()
+                    singular: item.singular.clone()
+                    plural: item.plural.clone()
+                    translations: trs
+                    comments
+                    references: prev.references
+                    fuzzy: prev.fuzzy
+                    obsolete: false
+                })
+            }
+            .None => {
+                let trs: Vec<str> = if item.plural.is_some() {
+                    ["" for _ in 0..plural_rule.nplurals]
+                } else {
+                    [""]
+                }
+                merged.push(PoEntry {
+                    ctx: item.ctx.clone()
+                    singular: item.singular.clone()
+                    plural: item.plural.clone()
+                    translations: trs
+                    comments
+                    references: []
+                    fuzzy: false
+                    obsolete: false
+                })
+            }
+        }
+    }
+
+    // Preserve previously translated entries that were removed as obsolete `#~` entries.
+    for i in 0..old_entries.len() {
+        if !used_old[i] {
+            let prev = old_entries[i].clone()
+            let has_text = false
+            for t in prev.translations { if !t.is_empty() { has_text = true; break } }
+            if has_text {
+                prev.obsolete = true
+                merged.push(prev)
+            }
+        }
+    }
+
+    PoCatalog { header, plural_rule, entries: merged }
+}
+
+// ── Binary GNU .mo compiler & bounds-checked reader ─────────────────────────
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn read_u32(bytes: [u8], at: u64, le: bool) -> u32 {
+    let b0 = bytes[at].to_u32()
+    let b1 = bytes[at + 1].to_u32()
+    let b2 = bytes[at + 2].to_u32()
+    let b3 = bytes[at + 3].to_u32()
+    if le { b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32) }
+    else { (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3 }
+}
+
+priv fn mo_wire_key(ctx: str, singular: str, plural: Option<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if !ctx.is_empty() {
+        for b in std.bytes.of_str(ctx) { out.push(b) }
+        out.push(4u8) // EOT (\x04) separates msgctxt from msgid in GNU .mo
+    }
+    for b in std.bytes.of_str(singular) { out.push(b) }
+    if plural is .Some(pl) {
+        out.push(0u8)
+        for b in std.bytes.of_str(pl) { out.push(b) }
+    }
+    out
+}
+
+priv fn mo_wire_val(translations: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for idx in 0..translations.len() {
+        if idx > 0 { out.push(0u8) }
+        for b in std.bytes.of_str(translations[idx]) { out.push(b) }
+    }
+    out
+}
+
+priv fn bytes_lt(a: [u8], b: [u8]) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len() < b.len()
+}
+
+/// Compiles a `PoCatalog` into a standard little-endian binary GNU `.mo` file.
+/// Skips fuzzy, obsolete, and empty untranslated entries.
+pub fn compile_mo(cat: PoCatalog) -> Vec<u8> {
+    let pairs: Vec<(Vec<u8>, Vec<u8>)> = []
+    if !cat.header.is_empty() {
+        pairs.push(([], std.bytes.of_str(cat.header)))
+    }
+    for e in cat.entries {
+        if e.fuzzy || e.obsolete || e.singular.is_empty() { continue }
+        let any_nonempty = false
+        for t in e.translations { if !t.is_empty() { any_nonempty = true; break } }
+        if !any_nonempty { continue }
+        pairs.push((mo_wire_key(e.ctx, e.singular, e.plural), mo_wire_val(e.translations)))
+    }
+    // Sort keys lexicographically by raw bytes (required by GNU gettext .mo binary search!)
+    let n = pairs.len()
+    for i in 0..n {
+        let min_j = i
+        for j in (i + 1)..n {
+            if bytes_lt(pairs[j].0, pairs[min_j].0) { min_j = j }
+        }
+        if min_j != i {
+            let tmp = pairs[i].clone()
+            pairs[i] = pairs[min_j].clone()
+            pairs[min_j] = tmp
+        }
+    }
+
+    let orig_table_off: u32 = 28u32
+    let trans_table_off: u32 = orig_table_off + (n.to_u32() * 8u32)
+    let data_off: u32 = trans_table_off + (n.to_u32() * 8u32)
+
+    let out: Vec<u8> = []
+    push_u32_le(mut out, MO_MAGIC_LE)
+    push_u32_le(mut out, 0u32) // revision 0
+    push_u32_le(mut out, n.to_u32())
+    push_u32_le(mut out, orig_table_off)
+    push_u32_le(mut out, trans_table_off)
+    push_u32_le(mut out, 0u32) // hash table size
+    push_u32_le(mut out, 0u32) // hash table offset
+
+    let cur = data_off
+    let orig_offs: Vec<(u32, u32)> = []
+    for p in pairs {
+        let l = p.0.len().to_u32()
+        orig_offs.push((l, cur))
+        cur = cur + l + 1u32
+    }
+    let trans_offs: Vec<(u32, u32)> = []
+    for p in pairs {
+        let l = p.1.len().to_u32()
+        trans_offs.push((l, cur))
+        cur = cur + l + 1u32
+    }
+
+    for oo in orig_offs { push_u32_le(mut out, oo.0); push_u32_le(mut out, oo.1) }
+    for to in trans_offs { push_u32_le(mut out, to.0); push_u32_le(mut out, to.1) }
+    for p in pairs {
+        for b in p.0 { out.push(b) }
+        out.push(0u8)
+    }
+    for p in pairs {
+        for b in p.1 { out.push(b) }
+        out.push(0u8)
+    }
+    out
+}
+
+/// Decodes a binary GNU `.mo` file (LE or BE) with strict bounds validation on every table entry.
+pub fn parse_mo(bytes: [u8]) -> Result<PoCatalog, str> {
+    if bytes.len() < 28 { return .Err("truncated .mo file (< 28 bytes)") }
+    let magic_le = read_u32(bytes, 0, true)
+    let le = if magic_le == MO_MAGIC_LE { true }
+        else if magic_le == MO_MAGIC_BE { false }
+        else { return .Err("invalid .mo magic bytes") }
+
+    let rev = read_u32(bytes, 4, le)
+    if (rev >> 16u32) > 1u32 { return .Err("unsupported .mo major revision") }
+    let count = read_u32(bytes, 8, le).to_u64()
+    if count > 500_000 { return .Err("unreasonably large .mo string count") }
+    let orig_off = read_u32(bytes, 12, le).to_u64()
+    let trans_off = read_u32(bytes, 16, le).to_u64()
+
+    let blen = bytes.len()
+    if orig_off + count * 8 > blen || trans_off + count * 8 > blen {
+        return .Err(".mo offset table exceeds file size")
+    }
+
+    let header = ""
+    let entries: Vec<PoEntry> = []
+    for i in 0..count {
+        let olen = read_u32(bytes, orig_off + i * 8, le).to_u64()
+        let ooff = read_u32(bytes, orig_off + i * 8 + 4, le).to_u64()
+        let tlen = read_u32(bytes, trans_off + i * 8, le).to_u64()
+        let toff = read_u32(bytes, trans_off + i * 8 + 4, le).to_u64()
+        if ooff + olen > blen || toff + tlen > blen {
+            return .Err(".mo entry $i string slice exceeds file size")
+        }
+        let obytes: Vec<u8> = [bytes[ooff + k] for k in 0..olen]
+        let tbytes: Vec<u8> = [bytes[toff + k] for k in 0..tlen]
+
+        if olen == 0 {
+            header = std.text.from_utf8_lossy(tbytes)
+            continue
+        }
+
+        // Split optional msgctxt (\x04) and optional plural (\x00)
+        let eot: Option<u64> = .None
+        for k in 0..obytes.len() { if obytes[k] == 4u8 { eot = .Some(k); break } }
+        let (ctx, rest_bytes): (str, Vec<u8>) = match eot {
+            .Some(pos) => {
+                let cbytes: Vec<u8> = [obytes[k] for k in 0..pos]
+                let rbytes: Vec<u8> = [obytes[k] for k in (pos + 1)..obytes.len()]
+                (std.text.from_utf8_lossy(cbytes), rbytes)
+            }
+            .None => ("", obytes)
+        }
+        let nul: Option<u64> = .None
+        for k in 0..rest_bytes.len() { if rest_bytes[k] == 0u8 { nul = .Some(k); break } }
+        let (singular, plural): (str, Option<str>) = match nul {
+            .Some(pos) => {
+                let sbytes: Vec<u8> = [rest_bytes[k] for k in 0..pos]
+                let pbytes: Vec<u8> = [rest_bytes[k] for k in (pos + 1)..rest_bytes.len()]
+                (std.text.from_utf8_lossy(sbytes), .Some(std.text.from_utf8_lossy(pbytes)))
+            }
+            .None => (std.text.from_utf8_lossy(rest_bytes), .None)
+        }
+
+        // Split translated plural forms on \x00
+        let translations: Vec<str> = []
+        let seg: Vec<u8> = []
+        for b in tbytes {
+            if b == 0u8 {
+                translations.push(std.text.from_utf8_lossy(seg))
+                seg = []
+            } else {
+                seg.push(b)
+            }
+        }
+        translations.push(std.text.from_utf8_lossy(seg))
+
+        entries.push(PoEntry { ctx, singular, plural, translations })
+    }
+
+    let plural_rule = parse_plural_header(header)
+    .Ok(PoCatalog { header, plural_rule, entries })
+}
