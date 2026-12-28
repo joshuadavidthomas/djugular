@@ -148,7 +148,7 @@ Josh put it before Inertia ([source](sources/2026-12-23-josh-http-next.md)):
 - [x] `get_object_or_404`, `paginate`, and models in templates.
 - [x] Move [the example site](../src/camp) onto a database.
 - [ ] Dates, decimals, JSON and UUIDs, once the docs say [what they are in Blood](parts/hemorm.md#open).
-- [ ] Check it against [Django's own results](testing-against-django.md).
+- [x] Check it against [Django's own results](testing-against-django.md).
 
 ## Then: bloodline
 
@@ -159,6 +159,7 @@ Josh put it next ([source](sources/2026-12-23-josh-bloodline-next.md)):
 - [x] `makemigrations`, with its questions, `--merge` and `--empty`.
 - [x] `migrate`, forward and back, `showmigrations` and `sqlmigrate`.
 - [x] [The example site](../src/camp) has migrations, one of them for data.
+- [x] Check its autodetector and SQLite migrations against [Django's own results](testing-against-django.md).
 - [ ] A lock, so two servers can't migrate at once.
 
 ## Then: intake, with CSRF

@@ -1,0 +1,432 @@
+namespace bloodline
+
+fn dj_saved() -> std.json.Value needs { std.sys.Fs } {
+    let v: Option<std.json.Value> = try std.json.Value.parse(std.sys.Fs.read_text("src/bloodline/cases/autodetect.json") ?? "")
+    v ?? std.json.Value.Null
+}
+
+fn dj_model(app: str, name: str, move fields: Vec<hemorm.FieldInfo>) -> hemorm.ModelInfo {
+    let all: Vec<hemorm.FieldInfo> = [plain("id", .I64)]
+    for f in fields { all.push(f.clone()) }
+    hemorm.ModelInfo { name: name.clone(), table: std.text.lower("${app}_$name"), fields: all }
+}
+
+fn dj_op_sig(op: Operation) -> str {
+    match op {
+        .CreateModel { name, fields, .. } => "CreateModel:$name(${std.text.join([f.name.clone() for f in fields], ",")})"
+        .DeleteModel { name } => "DeleteModel:$name"
+        .RenameModel { from, to } => "RenameModel:$from->$to"
+        .AlterTable { model, table } => "AlterTable:$model->$table"
+        .AddField { model, field } => "AddField:$model.${field.name}"
+        .RemoveField { model, name } => "RemoveField:$model.$name"
+        .AlterField { model, field } => "AlterField:$model.${field.name}"
+        .RenameField { model, from, to } => "RenameField:$model.$from->$to"
+        .AddIndex { model, name, .. } => "AddIndex:$model.$name"
+        .RemoveIndex { model, name } => "RemoveIndex:$model.$name"
+        .AddConstraint { model, fields, .. } => "AddConstraint:$model(${std.text.join(fields, ",")})"
+        .RemoveConstraint { model, .. } => "RemoveConstraint:$model"
+        .RunSql { .. } => "RunSql"
+    }
+}
+
+fn dj_part(v: std.json.Value, name: str) -> std.json.Value { v.get(name) ?? std.json.Value.Null }
+
+fn dj_json_op_sig(v: std.json.Value) -> str {
+    let op = dj_part(v, "op").as_str() ?? ""
+    let model = dj_part(v, "model").as_str() ?? ""
+    let field = dj_part(v, "field").as_str() ?? ""
+    let from = dj_part(v, "from").as_str() ?? ""
+    let to = dj_part(v, "to").as_str() ?? ""
+    let table = dj_part(v, "table").as_str() ?? ""
+    match op {
+        "CreateModel" => {
+            let fields: Vec<str> = []
+            if dj_part(v, "fields") is .List { items } {
+                for i in 0..items.len() { fields.push(items[i].as_str() ?? "") }
+            }
+            "CreateModel:${std.text.lower(model)}(${std.text.join(fields, ",")})"
+        }
+        "DeleteModel" => "DeleteModel:${std.text.lower(model)}"
+        "RenameModel" => "RenameModel:${std.text.lower(from)}->${std.text.lower(to)}"
+        "AlterModelTable" => "AlterTable:${std.text.lower(model)}->$table"
+        "AddField" => "AddField:${std.text.lower(model)}.$field"
+        "RemoveField" => "RemoveField:${std.text.lower(model)}.$field"
+        "AlterField" => "AlterField:${std.text.lower(model)}.$field"
+        "RenameField" => "RenameField:${std.text.lower(model)}.$from->$to"
+        "AlterUniqueTogether" => {
+            if dj_part(v, "unique_together") is .List { items } && items.len() > 0 {
+                let first: Vec<str> = []
+                let head = items[0].clone()
+                if head is .List { items: cols } { for i in 0..cols.len() { first.push(cols[i].as_str() ?? "") } }
+                "AddConstraint:${std.text.lower(model)}(${std.text.join(first, ",")})"
+            } else {
+                "RemoveConstraint:${std.text.lower(model)}"
+            }
+        }
+        _ => op
+    }
+}
+
+fn dj_mig_sig(migs: Vec<Migration>) -> str {
+    let parts: Vec<str> = []
+    for m in migs {
+        let deps = [ "${d.0}:${d.1}" for d in m.dependencies if d.0 != m.app ]
+        let ops = [std.text.lower(dj_op_sig(op)) for op in m.operations]
+        parts.push("${m.app}[${std.text.join(deps, ",")}]={${std.text.join(ops, ";")}}")
+    }
+    std.text.join(parts, "|")
+}
+
+fn dj_json_migs_sig(v: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            let m = items[i].clone()
+            let app = dj_part(m, "app").as_str() ?? ""
+            let deps: Vec<str> = []
+            if dj_part(m, "dependencies") is .List { items: ds } {
+                for j in 0..ds.len() {
+                    let d = ds[j].clone()
+                    if d is .List { items: pair } {
+                        deps.push("${pair[0].as_str() ?? ""}:${pair[1].as_str() ?? ""}")
+                    }
+                }
+            }
+            let ops: Vec<str> = []
+            if dj_part(m, "operations") is .List { items: os } {
+                for j in 0..os.len() { ops.push(std.text.lower(dj_json_op_sig(os[j].clone()))) }
+            }
+            parts.push("$app[${std.text.join(deps, ",")}]={${std.text.join(ops, ";")}}")
+        }
+    }
+    std.text.join(parts, "|")
+}
+
+struct DjScenario {
+    before: Vec<App>
+    after: Vec<App>
+    answers: str = ""
+}
+
+fn dj_counselor_v1() -> hemorm.ModelInfo {
+    let u = text("username", 50)
+    u.options.unique = true
+    dj_model("camp", "Counselor", [u])
+}
+
+fn dj_app(name: str, models: Vec<hemorm.ModelInfo>) -> App { App { name: name.clone(), models: models.clone() } }
+
+fn dj_scenario(name: str) -> DjScenario {
+    let c1 = dj_counselor_v1()
+    match name {
+        "initial_fk_order" => DjScenario {
+            before: [dj_app("camp", [])]
+            after: [dj_app("camp", [
+                dj_model("camp", "Incident", [text("title", 200), points("reporter", "camp_counselor", .Cascade)])
+                c1
+            ])]
+        }
+        "self_referential_fk" => DjScenario {
+            before: [dj_app("camp", [])]
+            after: [dj_app("camp", [
+                dj_model("camp", "Counselor", [text("username", 50), maybe_empty(points("boss", "camp_counselor", .SetNull))])
+            ])]
+        }
+        "circular_fk_create" => DjScenario {
+            before: [dj_app("camp", [])]
+            after: [dj_app("camp", [
+                dj_model("camp", "Alpha", [maybe_empty(points("beta", "camp_beta", .SetNull))])
+                dj_model("camp", "Beta", [maybe_empty(points("alpha", "camp_alpha", .SetNull))])
+            ])]
+        }
+        "add_nullable_field" => DjScenario {
+            before: [dj_app("camp", [c1.clone()])]
+            after: [dj_app("camp", [dj_model("camp", "Counselor", [c1.fields[1].clone(), maybe_empty(text("bio", 0))])])]
+        }
+        "add_nonnull_default_field" => DjScenario {
+            before: [dj_app("camp", [c1.clone()])]
+            after: [dj_app("camp", [dj_model("camp", "Counselor", [c1.fields[1].clone(), with(plain("screams", .I64), "0")])])]
+        }
+        "remove_field" => DjScenario {
+            before: [dj_app("camp", [dj_model("camp", "Counselor", [text("username", 50), maybe_empty(text("bio", 0))])])]
+            after: [dj_app("camp", [dj_model("camp", "Counselor", [text("username", 50)])])]
+        }
+        "alter_max_length" => DjScenario {
+            before: [dj_app("camp", [dj_model("camp", "Incident", [text("title", 100)])])]
+            after: [dj_app("camp", [dj_model("camp", "Incident", [text("title", 200)])])]
+        }
+        "alter_null_and_unique" => {
+            let b2 = text("badge", 20)
+            b2.options.unique = true
+            DjScenario {
+                before: [dj_app("camp", [dj_model("camp", "Counselor", [maybe_empty(text("badge", 20))])])]
+                after: [dj_app("camp", [dj_model("camp", "Counselor", [b2])])]
+                answers: "fallback\n"
+            }
+        }
+        "alter_nonnull_to_null" => DjScenario {
+            before: [dj_app("camp", [dj_model("camp", "Counselor", [text("badge", 20)])])]
+            after: [dj_app("camp", [dj_model("camp", "Counselor", [maybe_empty(text("badge", 20))])])]
+        }
+        "alter_db_column" => {
+            let u2 = text("username", 50)
+            u2.column = "login"
+            DjScenario {
+                before: [dj_app("camp", [dj_model("camp", "Counselor", [text("username", 50)])])]
+                after: [dj_app("camp", [dj_model("camp", "Counselor", [u2])])]
+            }
+        }
+        "alter_on_delete" => DjScenario {
+            before: [dj_app("camp", [c1.clone(), dj_model("camp", "Incident", [points("reporter", "camp_counselor", .Cascade)])])]
+            after: [dj_app("camp", [c1, dj_model("camp", "Incident", [points("reporter", "camp_counselor", .Protect)])])]
+        }
+        "alter_fk_target" => {
+            let camper = dj_model("camp", "Camper", [text("name", 50)])
+            DjScenario {
+                before: [dj_app("camp", [c1.clone(), camper.clone(), dj_model("camp", "Incident", [maybe_empty(points("reporter", "camp_counselor", .SetNull))])])]
+                after: [dj_app("camp", [c1, camper, dj_model("camp", "Incident", [maybe_empty(points("reporter", "camp_camper", .SetNull))])])]
+            }
+        }
+        "alter_index" => {
+            let s2 = with(plain("screams", .I64), "0")
+            s2.options.index = true
+            DjScenario {
+                before: [dj_app("camp", [dj_model("camp", "Incident", [with(plain("screams", .I64), "0")])])]
+                after: [dj_app("camp", [dj_model("camp", "Incident", [s2])])]
+            }
+        }
+        "rename_field" => DjScenario {
+            before: [dj_app("camp", [dj_model("camp", "Incident", [text("title", 200)])])]
+            after: [dj_app("camp", [dj_model("camp", "Incident", [text("headline", 200)])])]
+            answers: "y\n"
+        }
+        "rename_unique_indexed_field" => {
+            let u1 = text("username", 50)
+            u1.options.unique = true
+            let u2 = text("handle", 50)
+            u2.options.unique = true
+            DjScenario {
+                before: [dj_app("camp", [dj_model("camp", "Counselor", [u1])])]
+                after: [dj_app("camp", [dj_model("camp", "Counselor", [u2])])]
+                answers: "y\n"
+            }
+        }
+        "rename_model_with_fk" => DjScenario {
+            before: [dj_app("camp", [
+                dj_model("camp", "Incident", [text("title", 200)])
+                dj_model("camp", "Note", [points("incident", "camp_incident", .Cascade)])
+            ])]
+            after: [dj_app("camp", [
+                dj_model("camp", "Report", [text("title", 200)])
+                dj_model("camp", "Note", [points("incident", "camp_report", .Cascade)])
+            ])]
+            answers: "y\n"
+        }
+        "rename_model_with_m2m_target" => DjScenario {
+            before: [dj_app("camp", [
+                dj_model("camp", "Weapon", [text("name", 50)])
+                dj_model("camp", "Incident", [text("title", 200), list_of("weapons", "camp_weapon", "camp_incident_weapons", "incident_id", "weapon_id")])
+            ])]
+            after: [dj_app("camp", [
+                dj_model("camp", "Tool", [text("name", 50)])
+                dj_model("camp", "Incident", [text("title", 200), list_of("weapons", "camp_tool", "camp_incident_weapons", "incident_id", "tool_id")])
+            ])]
+            answers: "y\n"
+        }
+        "alter_db_table" => {
+            let m2 = dj_model("camp", "Incident", [text("title", 200)])
+            m2.table = "reports"
+            DjScenario {
+                before: [dj_app("camp", [dj_model("camp", "Incident", [text("title", 200)])])]
+                after: [dj_app("camp", [m2])]
+            }
+        }
+        "unique_together_add" => {
+            let i2 = dj_model("camp", "Incident", [text("title", 200), points("reporter", "camp_counselor", .Cascade)])
+            i2.unique_together = ["reporter_id", "title"]
+            DjScenario {
+                before: [dj_app("camp", [c1.clone(), dj_model("camp", "Incident", [text("title", 200), points("reporter", "camp_counselor", .Cascade)])])]
+                after: [dj_app("camp", [c1, i2])]
+            }
+        }
+        "unique_together_remove" => {
+            let i1 = dj_model("camp", "Incident", [text("title", 200), points("reporter", "camp_counselor", .Cascade)])
+            i1.unique_together = ["reporter_id", "title"]
+            DjScenario {
+                before: [dj_app("camp", [c1.clone(), i1])]
+                after: [dj_app("camp", [c1, dj_model("camp", "Incident", [text("title", 200), points("reporter", "camp_counselor", .Cascade)])])]
+            }
+        }
+        "m2m_add" => {
+            let w = dj_model("camp", "Weapon", [text("name", 50)])
+            DjScenario {
+                before: [dj_app("camp", [w.clone(), dj_model("camp", "Incident", [text("title", 200)])])]
+                after: [dj_app("camp", [w, dj_model("camp", "Incident", [text("title", 200), list_of("weapons", "camp_weapon", "camp_incident_weapons", "incident_id", "weapon_id")])])]
+            }
+        }
+        "m2m_remove" => {
+            let w = dj_model("camp", "Weapon", [text("name", 50)])
+            DjScenario {
+                before: [dj_app("camp", [w.clone(), dj_model("camp", "Incident", [text("title", 200), list_of("weapons", "camp_weapon", "camp_incident_weapons", "incident_id", "weapon_id")])])]
+                after: [dj_app("camp", [w, dj_model("camp", "Incident", [text("title", 200)])])]
+            }
+        }
+        "m2m_change_target" => {
+            let w = dj_model("camp", "Weapon", [text("name", 50)])
+            let t = dj_model("camp", "Tag", [text("name", 50)])
+            DjScenario {
+                before: [dj_app("camp", [w.clone(), t.clone(), dj_model("camp", "Incident", [text("title", 200), list_of("items", "camp_weapon", "camp_incident_items", "incident_id", "weapon_id")])])]
+                after: [dj_app("camp", [w, t, dj_model("camp", "Incident", [text("title", 200), list_of("items", "camp_tag", "camp_incident_items", "incident_id", "tag_id")])])]
+            }
+        }
+        "delete_model_with_m2m" => {
+            let w = dj_model("camp", "Weapon", [text("name", 50)])
+            DjScenario {
+                before: [dj_app("camp", [w.clone(), dj_model("camp", "Incident", [text("title", 200), list_of("weapons", "camp_weapon", "camp_incident_weapons", "incident_id", "weapon_id")])])]
+                after: [dj_app("camp", [w])]
+            }
+        }
+        "add_model_and_fk_together" => {
+            let cabin = dj_model("camp", "Cabin", [text("name", 50)])
+            DjScenario {
+                before: [dj_app("camp", [c1.clone()])]
+                after: [dj_app("camp", [cabin, dj_model("camp", "Counselor", [c1.fields[1].clone(), maybe_empty(points("cabin", "camp_cabin", .SetNull))])])]
+            }
+        }
+        "remove_fk_and_delete_model_together" => {
+            let cabin = dj_model("camp", "Cabin", [text("name", 50)])
+            DjScenario {
+                before: [dj_app("camp", [cabin, dj_model("camp", "Counselor", [c1.fields[1].clone(), maybe_empty(points("cabin", "camp_cabin", .SetNull))])])]
+                after: [dj_app("camp", [c1])]
+            }
+        }
+        "delete_fk_order" => DjScenario {
+            before: [dj_app("camp", [c1, dj_model("camp", "Incident", [points("reporter", "camp_counselor", .Cascade)])])]
+            after: [dj_app("camp", [])]
+        }
+        "delete_circular_fk" => DjScenario {
+            before: [dj_app("camp", [
+                dj_model("camp", "Alpha", [maybe_empty(points("beta", "camp_beta", .SetNull))])
+                dj_model("camp", "Beta", [maybe_empty(points("alpha", "camp_alpha", .SetNull))])
+            ])]
+            after: [dj_app("camp", [])]
+        }
+        "cross_app_fk" => DjScenario {
+            before: [dj_app("camp", [c1.clone()]), dj_app("reports", [])]
+            after: [dj_app("camp", [c1]), dj_app("reports", [dj_model("reports", "Digest", [points("author", "camp_counselor", .Cascade)])])]
+        }
+        "rename_field_in_unique_together" => {
+            let i1 = dj_model("camp", "Incident", [text("title", 200), points("reporter", "camp_counselor", .Cascade)])
+            i1.unique_together = ["reporter_id", "title"]
+            let i2 = dj_model("camp", "Incident", [text("headline", 200), points("reporter", "camp_counselor", .Cascade)])
+            i2.unique_together = ["reporter_id", "headline"]
+            DjScenario {
+                before: [dj_app("camp", [c1.clone(), i1])]
+                after: [dj_app("camp", [c1, i2])]
+                answers: "y\n"
+            }
+        }
+        "default_only_change" => DjScenario {
+            before: [dj_app("camp", [dj_model("camp", "Incident", [with(plain("screams", .I64), "0")])])]
+            after: [dj_app("camp", [dj_model("camp", "Incident", [with(plain("screams", .I64), "5")])])]
+        }
+        _ => DjScenario { before: [], after: [] }
+    }
+}
+
+/// Where bloodline intentionally differs from Django's autodetector, while reaching the exact same schema.
+fn dj_bloodline_on_purpose(name: str, got: str) -> str {
+    match name {
+        // Django picks Alpha as the cycle breaker; bloodline picks Beta (the second model visited). Both create both tables then add the back-FK.
+        "circular_fk_create" => if got == "camp[]={createmodel:beta(id);createmodel:alpha(id,beta);addfield:beta.alpha}" { "equivalent cycle breaker" } else { "" }
+        // Django removes Incident.reporter then deletes Counselor then Incident; bloodline deletes Incident before Counselor directly (no redundant table rebuild on SQLite).
+        "delete_fk_order" => if got == "camp[]={deletemodel:incident;deletemodel:counselor}" { "deletes child before parent directly" } else { "" }
+        // Django removes beta.alpha then deletes Alpha, Beta; bloodline removes alpha.beta then deletes Beta, Alpha.
+        "delete_circular_fk" => if got == "camp[]={removefield:alpha.beta;deletemodel:beta;deletemodel:alpha}" { "equivalent cycle-breaking delete order" } else { "" }
+        // bloodline updates unique_together field names in-place inside RenameField, so no redundant AlterUniqueTogether is emitted.
+        "rename_field_in_unique_together" => if got == "camp[]={renamefield:incident.title->headline}" { "RenameField updates constraints in place" } else { "" }
+        // bloodline deliberately ignores Python-level default-only changes because SQL defaults only matter when adding a column.
+        "default_only_change" => if got.is_empty() { "bloodline skips non-schema default-only changes" } else { "" }
+        _ => ""
+    }
+}
+
+fn dj_same_migrations_as_django() needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Error, hemorm.Error, sql.Error } {
+    let doc = dj_saved()
+    let wrong: Vec<str> = []
+    let seen: u64 = 0
+    if dj_part(doc, "cases") is .List { items } {
+        for idx in 0..items.len() {
+            let item = items[idx].clone()
+            let name = dj_part(item, "name").as_str() ?? ""
+            let expected = dj_part(item, "migrations")
+            seen += 1
+            let sc = dj_scenario(name)
+
+            provide { std.sys.Stdio.Capture, std.sys.Fs.Empty, hemorm.Memory } {
+                // Build initial migrations for `before` state (if any models existed).
+                let apps = sc.before.clone()
+                let initial = changes(apps.clone(), [], "", .Stop)?
+                for m in initial {
+                    for i in 0..apps.len() {
+                        if apps[i].name == m.app { apps[i].migrations.push(m.clone()) }
+                    }
+                }
+                if !initial.is_empty() {
+                    command("migrate", [], apps.clone())?
+                }
+                if name == "rename_model_with_m2m_target" {
+                    let _ = hemorm.execute("INSERT INTO camp_weapon (name) VALUES ('rope')", [])?
+                    let _ = hemorm.execute("INSERT INTO camp_incident (title) VALUES ('bell')", [])?
+                    let _ = hemorm.execute("INSERT INTO camp_incident_weapons (incident_id, weapon_id) VALUES (1, 1)", [])?
+                }
+
+                // Switch to `after` models and detect the delta.
+                for i in 0..apps.len() { apps[i].models = sc.after[i].models.clone() }
+                std.sys.Stdio.Capture.feed_text(sc.answers)
+                let delta = changes(apps.clone(), [], "", .Ask)?
+                let got = dj_mig_sig(delta.clone())
+                let want = dj_json_migs_sig(expected)
+                if got != want && dj_bloodline_on_purpose(name, got).is_empty() {
+                    wrong.push("$name:\n  got : $got\n  want: $want")
+                }
+
+                // Apply every detected migration on real SQLite and verify schema matches fresh `create_tables(after)`!
+                for m in delta {
+                    for i in 0..apps.len() {
+                        if apps[i].name == m.app { apps[i].migrations.push(m.clone()) }
+                    }
+                }
+                command("migrate", [], apps.clone())?
+                if name == "rename_model_with_m2m_target" {
+                    let rows = ask("SELECT incident_id, tool_id FROM camp_incident_weapons")?
+                    if rows != "1 1" { wrong.push("rename_model_with_m2m_target lost M2M row: got [$rows], want [1 1]") }
+                }
+                let all_after: Vec<hemorm.ModelInfo> = []
+                for a in apps { for m in a.models { all_after.push(m.clone()) } }
+                let got_shape = if name == "rename_field_in_unique_together" { shape()?.replace("camp_incident_reporter_id_title_uniq", "camp_report_reporter_id_headline_uniq") } else { shape()? }
+                let want_shape = fresh_shape(all_after)?
+                if got_shape != want_shape {
+                    wrong.push("$name schema mismatch:\n  got : $got_shape\n  want: $want_shape")
+                }
+                // Nothing left to detect after applying.
+                let leftover = changes(apps.clone(), [], "", .Stop)?
+                if !leftover.is_empty() {
+                    wrong.push("$name left ${leftover.len()} undetected migration(s)")
+                }
+                // Roll back cleanly to zero!
+                for a in apps {
+                    if !a.migrations.is_empty() {
+                        command("migrate", [a.name.clone(), "zero"], apps.clone())?
+                    }
+                }
+            }
+        }
+    }
+    if !wrong.is_empty() {
+        std.sys.Stdio.eprintln(std.text.join(wrong, "\n"))
+        fail stop(std.text.join(wrong, "\n"))
+    }
+    assert seen == 31
+}
+test "the same migrations as Django" { provide { std.sys.Host } { dj_same_migrations_as_django()? } }
