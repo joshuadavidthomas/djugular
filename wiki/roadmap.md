@@ -46,7 +46,7 @@ Josh picked `drip` (background tasks and cron scheduling) next, and asked for [a
 
 ## Next: vitals
 
-Josh picked `vitals` (debug toolbar, request profiler, and test query budgets) next, after a blind 2x2 A/B test. Design and notes in [vitals](parts/vitals.md) and [docs/vitals.md](../docs/vitals.md).
+Josh picked `vitals` (debug toolbar, request profiler, and test query budgets) next, after [a blind 2x2 A/B test](sources/2026-12-27-josh-vitals.md). Design and notes in [vitals](parts/vitals.md) and [docs/vitals.md](../docs/vitals.md).
 
 - [x] Blind 2x2 A/B test comparing Zero-Wiring Ambient Observer (`Monitor`) vs Explicit Composable Instrumentation (`Store` + `watch` + `Dashboard` + `Profile.assert_budget`), synthesizing Proposal B's unified `Profile`/budgets with Proposal A's one-line `Monitor(.{ ... })` setup and all unanimous fixes into [docs/vitals.md](../docs/vitals.md).
 - [x] `hemorm.Query.describe()` (parameterized SQL, normalized structural fingerprint, FNV-1a param hash, automatic PK-lookup detection) and `Answer.row_count()`.
