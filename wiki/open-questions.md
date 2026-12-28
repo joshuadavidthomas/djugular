@@ -93,7 +93,5 @@ Everything unanswered across the project, and every contradiction, by area, with
 
 ## Deployment
 
-- **Package name:** keep plain `djugular.deploy` or adopt a themed name. → [Deployment](parts/deploy.md#open)
-- **First-party plugin lineup:** which targets ship in the first pass of `djugular.deploy`. Proposed: VPS (`systemd` + Caddy), Docker/Fly.io/Kamal, Cloudflare Containers, and AWS Lambda/Cloud Run first, with Cloudflare Workers Wasm right behind once the async bridge is prototyped. → [Deployment](parts/deploy.md#open)
-- **Cloudflare Workers async binding bridge:** JSPI vs Binaryen Asyncify vs a pure-Blood request/effect trampoline for `D1`/`KV`/`R2`/`fetch`. → [Deployment](parts/deploy.md#open)
-- **Password hashing on edge Wasm isolates:** WebCrypto PBKDF2 fallback / host-delegated hashing vs requiring passkeys/magic-links/OAuth or Cloudflare Containers for Argon2id password auth. → [Deployment](parts/deploy.md#open)
+- **Cloudflare Workers async binding bridge (Pass 3):** JSPI in a deployed `workerd` Worker vs per-request isolate locking and D1 transaction semantics. → [Deployment](parts/deploy.md#open)
+- **Password hashing on edge Wasm isolates (Pass 3):** WebCrypto PBKDF2 fallback / host-delegated hashing vs requiring passkeys/magic-links/OAuth or Cloudflare Containers for Argon2id password auth. → [Deployment](parts/deploy.md#open)

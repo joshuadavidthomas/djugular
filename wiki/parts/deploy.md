@@ -4,13 +4,17 @@ Deployment is **#1 on the v2 horizon** ([source](../sources/2026-12-28-josh-depl
 
 ## In the framework today
 
-Several pieces that production deployment relies on are already built:
+**Pass 1 of `djugular.deploy` is built** ([docs/deploy.md](../../docs/deploy.md), [A/B test synthesis](../sources/2026-12-28-josh-deploy-ab.md)):
 
-- **Single-binary compilation:** Blood compiles a djugular project to one native binary (no virtualenv, no Python runtime, no WSGI/ASGI server mismatch, and `djugular.Workers` handles concurrent requests in-process).
-- **Pre-flight & security checks:** `blood run -- check --deploy` audits `debug`, `secret_key`, `allowed_hosts`, `https`, `ssl_redirect`, `hsts_seconds`, `csp`, `djugular.auth.check()`, `djugular.drip.check()`, `djugular.tourniquet.check()`, and `djugular.ribosome.check()`.
-- **Typed environment & secrets:** `@derive(djugular.Env)`, Varlock `@env-spec` `.env.schema`, `djugular.Secret`, and runtime Secret Guard ([Environment and secrets](env.md)).
-- **Static assets, storage, backups, and workers:** `collectstatic` with hashed filenames + Vite manifests ([Inertia](inertia.md)), shared `djugular.storage` S3/R2/local buckets ([Uploaded files and storage](files.md)), `djugular.cache.CloudflareKv` / `RespStore` / `Memcached` ([Caching](cache.md)), Litestream-compatible SQLite backups ([bloodbank](bloodbank.md)), and `runworker` ([drip](drip.md)).
-- **Algebraic I/O boundaries:** Every side effect (`hemorm.Db`, `djugular.cache.Cache`, `djugular.storage.ObjectStore`, `templatelet.Templates`, `djugular.ribosome.Catalog`, `djugular.drip.Queue`, `djugular.Website`) is already a swappable Blood service, which makes targeting serverless and edge runtimes structurally feasible rather than a bolt-on hack.
+- **Pre-boot `djugular.deploy` engine:** `Manifest` (plain Blood data with `location`, `DbTopology`, `AssetMode`, `env_schema`, `options`), `djugular.deploy.manage(manifest)` running before `read_env()` and before opening a database (`deploy list`, `doctor`, `init`, `diff`, `env push`, `up`, `verify`), `check_manifest(manifest)` drift checker, 3-way SHA-256 managed-file reconciliation (`.djugular/deploy.state.json`) with path-traversal protection and `--overwrite-modified`, stdin-only secret delivery via `std.sys.spawn_stdin` (`SecretStdin.RawValue` / `.KeyValue`), redacted `.djugular/deploy.log`, and pure in-memory testing (`dry_run`, `reconcile_files`, `run_plan_in_memory`).
+- **Stacked `djugular.deploy.Platforms` plugin service (`default Builtins` on `djugular.Host`):** pure `probe -> plan` contract where third-party plugins are Blood layers wrapping `Platforms` with typed config arguments. Ships with five Pass 1 adapters: **`vps`** (`systemd` + Caddy + `transfusion --if-missing`), **`docker`**, **`fly`** (`fly.toml` + `release_command` + SQLite volume + `fly secrets import`), **`kamal`**, and **`cloudflare-containers`** (`wrangler.jsonc` + `worker/index.ts` Container router).
+- **Hardened runtime primitives:**
+  - Exact-match `/healthz` and `/readyz` (`Settings.health: HealthOptions`) running before `allowed_hosts`, `ssl_redirect`, CSRF, and auth, backed by composable `djugular.health.Readiness` (`default Healthy`), short-lived caching (`cache_ms`), `SIGTERM` drain flipping `/readyz` to `503`, and generic public JSON bodies (failure details sent to `Coroner` only).
+  - Pre-open fail-closed `djugular.bloodbank.restore_if_missing(path, options)` and `transfusion <file> --if-missing`.
+  - Supervised single-binary `runserver [addr:port] --with-worker [--queues a,b] [--worker-concurrency N]` shutting down HTTP -> `drip` / `capillary` -> `bloodbank` in order.
+- **Supporting production pieces already in place:** single-binary compilation, `blood run -- check --deploy`, `@derive(djugular.Env)` + Secret Guard ([Environment and secrets](env.md)), `collectstatic` + Vite manifests ([Inertia](inertia.md)), `djugular.storage` S3/R2 ([Uploaded files and storage](files.md)), `djugular.cache.CloudflareKv` / `RespStore` ([Caching](cache.md)), and `bloodbank` ([bloodbank](bloodbank.md)).
+
+**Remaining passes:** Pass 2 (Tier 3: `djugular.lambda.serve()`, build-time `deploy embed`, `lambda` and `cloud-run` plugins) and Pass 3 (Tier 4: `djugular.edge.EdgeHost` + JSPI Worker shim + `cloudflare-workers` plugin).
 
 ## Direction
 
@@ -65,7 +69,5 @@ To verify Tier 4 empirically before designing around it, we ran three `--target 
 
 ## Open
 
-- **Package name:** keep plain `djugular.deploy` (matching security/clarity conventions), or adopt a themed name.
-- **First-party plugin lineup:** which targets ship in the first pass of `djugular.deploy` (proposed: VPS `systemd`+Caddy, Docker/Fly.io/Kamal, Cloudflare Containers, and AWS Lambda/Cloud Run first, with Cloudflare Workers Wasm right behind once the async bridge is prototyped).
-- **Cloudflare Workers async binding bridge:** JSPI (once supported in `workerd`) vs Binaryen Asyncify vs a pure-Blood request/effect trampoline for `D1`/`KV`/`R2`/`fetch`.
-- **Password hashing on edge Wasm isolates:** WebCrypto PBKDF2 fallback / host-delegated hashing vs requiring passkeys/magic-links/OAuth or Cloudflare Containers for Argon2id password auth.
+- **Cloudflare Workers async binding bridge (Pass 3):** JSPI (proven working on a Blood `wasm32` build under Node 24 in [the blind A/B test](../sources/2026-12-28-josh-deploy-ab.md)) in a deployed `workerd` Worker vs per-request isolate locking and D1 transaction semantics.
+- **Password hashing on edge Wasm isolates (Pass 3):** WebCrypto PBKDF2 fallback / host-delegated hashing vs requiring passkeys/magic-links/OAuth or Cloudflare Containers for Argon2id password auth.
