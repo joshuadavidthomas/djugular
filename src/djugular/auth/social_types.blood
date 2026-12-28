@@ -1,0 +1,329 @@
+namespace djugular.auth
+
+/// Protocol flavor of a configured social login provider.
+@derive(Copy, Eq, Show)
+pub enum ProviderKind {
+    GitHub
+    Google
+    GitLab
+    Microsoft
+    Apple
+    Oidc
+}
+
+/// Public display metadata for one configured social provider (safe for templates).
+@derive(templatelet.Context)
+pub struct ProviderInfo {
+    pub name: str
+    pub label: str
+    pub start_url: str
+    pub connect_url: str
+}
+
+/// Policy settings evaluated by the framework for one configured social provider.
+pub struct ProviderPolicy {
+    pub name: str
+    pub label: str
+    pub kind: ProviderKind
+    pub issuer: str
+    pub allow_signup: bool = true
+    pub allowed_domains: Vec<str> = []
+    pub trust_unverified_email: bool = false
+    pub link_verified_email: bool = false
+    pub store_tokens: bool = false
+    pub form_post: bool = false
+}
+
+/// Configuration for one OAuth2 / OpenID Connect login provider.
+pub struct Provider {
+    pub name: str
+    pub label: str
+    pub kind: ProviderKind
+    pub issuer: str
+    pub client_id: str
+    pub client_secret: djugular.Secret
+    /// Apple Sign In Team ID (10-char) and Key ID (used only for `ProviderKind.Apple`).
+    pub team_id: str = ""
+    pub key_id: str = ""
+    /// Optional explicit endpoint overrides (for OAuth2 providers or test fixtures).
+    pub authorize_endpoint: str = ""
+    pub token_endpoint: str = ""
+    pub userinfo_endpoint: str = ""
+    pub jwks_uri: str = ""
+    pub scopes: Vec<str> = []
+    pub allow_signup: bool = true
+    pub allowed_domains: Vec<str> = []
+    pub trust_unverified_email: bool = false
+    pub link_verified_email: bool = false
+    pub store_tokens: bool = false
+    /// Allow `http://` endpoints only when explicitly opted in (for offline/local protocol tests).
+    pub allow_insecure_http: bool = false
+}
+
+/// Creates a GitHub OAuth2 provider (`read:user`, `user:email`, numeric ID, primary verified email).
+pub fn Provider.github(client_id: str, client_secret: djugular.Secret) -> Provider {
+    Provider {
+        name: "github"
+        label: "GitHub"
+        kind: .GitHub
+        issuer: "https://github.com"
+        client_id: client_id.clone()
+        client_secret: client_secret.clone()
+        authorize_endpoint: "https://github.com/login/oauth/authorize"
+        token_endpoint: "https://github.com/login/oauth/access_token"
+        userinfo_endpoint: "https://api.github.com"
+        scopes: ["read:user", "user:email"]
+    }
+}
+
+/// Creates a Google OpenID Connect provider (`https://accounts.google.com`).
+pub fn Provider.google(client_id: str, client_secret: djugular.Secret) -> Provider {
+    Provider {
+        name: "google"
+        label: "Google"
+        kind: .Google
+        issuer: "https://accounts.google.com"
+        client_id: client_id.clone()
+        client_secret: client_secret.clone()
+        scopes: ["openid", "email", "profile"]
+    }
+}
+
+/// Creates a GitLab.com OpenID Connect provider (`https://gitlab.com`).
+pub fn Provider.gitlab(client_id: str, client_secret: djugular.Secret) -> Provider {
+    Provider.gitlab_at("https://gitlab.com", client_id, client_secret)
+}
+
+/// Creates a self-hosted GitLab OpenID Connect provider at `issuer`.
+pub fn Provider.gitlab_at(issuer: str, client_id: str, client_secret: djugular.Secret) -> Provider {
+    Provider {
+        name: "gitlab"
+        label: "GitLab"
+        kind: .GitLab
+        issuer: trim_trailing_slash(issuer)
+        client_id: client_id.clone()
+        client_secret: client_secret.clone()
+        scopes: ["openid", "email", "profile"]
+    }
+}
+
+/// Creates a Microsoft Entra ID OpenID Connect provider for an explicit `tenant`
+/// (`"common"`, `"organizations"`, or a tenant UUID). Does not treat `email` as verified unless opted in.
+pub fn Provider.microsoft(tenant: str, client_id: str, client_secret: djugular.Secret) -> Provider {
+    let t = tenant.trim()
+    Provider {
+        name: "microsoft"
+        label: "Microsoft"
+        kind: .Microsoft
+        issuer: "https://login.microsoftonline.com/$t/v2.0"
+        client_id: client_id.clone()
+        client_secret: client_secret.clone()
+        scopes: ["openid", "email", "profile"]
+    }
+}
+
+/// Creates a Sign in with Apple OpenID Connect provider using ES256 client-secret JWTs
+/// and `response_mode=form_post` with a `POST -> 303 -> GET` session handoff.
+pub fn Provider.apple(service_id: str, team_id: str, key_id: str, private_key: djugular.Secret) -> Provider {
+    Provider {
+        name: "apple"
+        label: "Apple"
+        kind: .Apple
+        issuer: "https://appleid.apple.com"
+        client_id: service_id.clone()
+        client_secret: private_key.clone()
+        team_id: team_id.clone()
+        key_id: key_id.clone()
+        authorize_endpoint: "https://appleid.apple.com/auth/authorize"
+        token_endpoint: "https://appleid.apple.com/auth/token"
+        jwks_uri: "https://appleid.apple.com/auth/keys"
+        scopes: ["openid", "name", "email"]
+    }
+}
+
+/// Creates a generic OpenID Connect provider using lazy `/.well-known/openid-configuration` discovery.
+pub fn Provider.oidc(name: str, issuer: str, client_id: str, client_secret: djugular.Secret) -> Provider {
+    Provider {
+        name: std.text.lower(name.trim())
+        label: name.trim()
+        kind: .Oidc
+        issuer: trim_trailing_slash(issuer)
+        client_id: client_id.clone()
+        client_secret: client_secret.clone()
+        scopes: ["openid", "email", "profile"]
+    }
+}
+
+pub fn Provider.with_label(p: Provider, label: str) -> Provider { Provider { label: label.clone(), ..p.clone() } }
+
+/// Appends additional scopes without dropping the provider's defaults.
+pub fn Provider.add_scopes(p: Provider, extra: Vec<str>) -> Provider {
+    let scopes = p.scopes.clone()
+    for s in extra { if !scopes.contains(s) { scopes.push(s.clone()) } }
+    Provider { scopes, ..p.clone() }
+}
+
+/// Replaces the provider's scopes (always retaining `"openid"` for OpenID Connect providers).
+pub fn Provider.with_scopes(p: Provider, scopes: Vec<str>) -> Provider {
+    let out: Vec<str> = []
+    if p.kind != .GitHub { out.push("openid") }
+    for s in scopes { if !out.contains(s) { out.push(s.clone()) } }
+    Provider { scopes: out, ..p.clone() }
+}
+
+pub fn Provider.allow_signup(p: Provider, allow: bool) -> Provider { Provider { allow_signup: allow, ..p.clone() } }
+
+/// Restricts signup, login, and linking to exact case-insensitive email domains (no subdomains).
+pub fn Provider.allowed_domains(p: Provider, domains: Vec<str>) -> Provider {
+    let norm = [std.text.lower(d.trim()) for d in domains if !d.trim().is_empty()]
+    Provider { allowed_domains: norm, ..p.clone() }
+}
+
+/// Opts in to trusting provider emails even when `email_verified` is absent (for closed enterprise IdPs).
+pub fn Provider.trust_unverified_email(p: Provider, trust: bool) -> Provider {
+    Provider { trust_unverified_email: trust, ..p.clone() }
+}
+
+/// Opts in to auto-linking a pre-provisioned user when this trusted issuer returns a verified matching email.
+pub fn Provider.link_verified_email(p: Provider, allow: bool) -> Provider {
+    Provider { link_verified_email: allow, ..p.clone() }
+}
+
+/// Opts in to AEAD-encrypting and storing OAuth tokens on `SocialAccount` (off by default).
+pub fn Provider.store_tokens(p: Provider, store: bool) -> Provider {
+    Provider { store_tokens: store, ..p.clone() }
+}
+
+/// Explicit test/dev override allowing `http://` provider endpoints (refused by default).
+pub fn Provider.allow_insecure_http(p: Provider, allow: bool) -> Provider {
+    Provider { allow_insecure_http: allow, ..p.clone() }
+}
+
+/// Explicit endpoint override (for self-hosted endpoints or offline HTTP fixture tests).
+pub fn Provider.with_endpoints(p: Provider, authorize: str, token: str, userinfo: str, jwks: str) -> Provider {
+    Provider {
+        authorize_endpoint: authorize.clone()
+        token_endpoint: token.clone()
+        userinfo_endpoint: userinfo.clone()
+        jwks_uri: jwks.clone()
+        ..p.clone()
+    }
+}
+
+pub fn Provider.policy(p: Provider) -> ProviderPolicy {
+    ProviderPolicy {
+        name: p.name.clone()
+        label: p.label.clone()
+        kind: p.kind
+        issuer: p.issuer.clone()
+        allow_signup: p.allow_signup
+        allowed_domains: p.allowed_domains.clone()
+        trust_unverified_email: p.trust_unverified_email
+        link_verified_email: p.link_verified_email
+        store_tokens: p.store_tokens
+        form_post: p.kind == .Apple
+    }
+}
+
+pub fn Provider.info(p: Provider, mount_prefix: str) -> ProviderInfo {
+    let base = trim_trailing_slash(mount_prefix)
+    ProviderInfo {
+        name: p.name.clone()
+        label: p.label.clone()
+        start_url: "$base/social/${p.name}/"
+        connect_url: "$base/connections/connect/${p.name}/"
+    }
+}
+
+/// Verified identity returned by a social login provider after exchanging a callback code.
+pub struct SocialIdentity {
+    pub provider: str
+    pub issuer: str = ""
+    pub uid: str
+    pub email: str = ""
+    pub email_verified: bool = false
+    pub name: str = ""
+    pub username: str = ""
+    /// Raw provider claims / userinfo JSON object (for custom claims such as `"cabin"` or `"groups"`).
+    pub claims: std.json.Value = std.json.Value.Null
+}
+
+/// Result of exchanging a callback authorization code.
+pub struct SocialGrant {
+    pub identity: SocialIdentity
+    pub access_token: Option<djugular.Secret> = .None
+    pub refresh_token: Option<djugular.Secret> = .None
+    pub expires_in_secs: Option<i64> = .None
+}
+
+/// One canned response for `djugular.auth.FakeSocial` offline tests (single-use per `code`).
+pub struct FakeExchange {
+    pub provider: str
+    pub code: str
+    pub identity: SocialIdentity
+    pub access_token: Option<djugular.Secret> = .None
+    pub refresh_token: Option<djugular.Secret> = .None
+    pub expires_in_secs: Option<i64> = .None
+    pub error: str = ""
+}
+
+/// Failure during OAuth2 / OIDC discovery, token exchange, or token verification.
+@derive(Eq, Show)
+pub enum SocialError {
+    UnknownProvider { name: str }
+    InvalidRequest { message: str }
+    ProviderRejected { code: str, message: str }
+    InvalidToken { message: str }
+    Transport { message: str }
+    Config { message: str }
+}
+
+/// Narrow service contract shared by `SocialProviders`, `FakeSocial`, and `NoSocial`.
+/// All routing, CSRF, session state, policy enforcement, account matching, and hooks live once in `djugular.auth`.
+pub service Social default NoSocial {
+    /// Configured providers visible on login and connections pages.
+    fn providers() -> Vec<ProviderPolicy>
+    /// Lookup one configured provider's policy by name.
+    fn provider(name: str) -> Option<ProviderPolicy>
+    /// Builds the provider authorization URL for a pending flow (fetches OIDC discovery lazily when needed).
+    fn authorize_url(provider: str, redirect_uri: str, state: str, code_challenge: str, nonce: str) -> str fails { SocialError }
+    /// Exchanges a callback `code` (+ PKCE `code_verifier`, `nonce`, `redirect_uri`) for a verified identity and optional tokens.
+    fn exchange(provider: str, code: str, redirect_uri: str, code_verifier: str, nonce: str) -> SocialGrant fails { SocialError }
+}
+
+/// Default disabled layer (included on `djugular.Host` and `djugular.Web`).
+pub layer NoSocial: Social {
+    fn providers() -> Vec<ProviderPolicy> { [] }
+    fn provider(_name: str) -> Option<ProviderPolicy> { .None }
+    fn authorize_url(provider: str, _redirect_uri: str, _state: str, _code_challenge: str, _nonce: str) -> str fails { SocialError } {
+        fail SocialError.UnknownProvider { name: provider.clone() }
+    }
+    fn exchange(provider: str, _code: str, _redirect_uri: str, _code_verifier: str, _nonce: str) -> SocialGrant fails { SocialError } {
+        fail SocialError.UnknownProvider { name: provider.clone() }
+    }
+}
+
+/// Application lifecycle hook invoked inside `hemorm.atomic` before a social session is created.
+/// Failing from any hook rolls back the `User` and `SocialAccount` changes and rejects the sign-in.
+pub service SocialHook default DefaultSocialHook {
+    /// Runs once inside the signup transaction right after a brand-new `User` and `SocialAccount` are created.
+    fn on_signup(user: User, account: SocialAccount, identity: SocialIdentity) fails { djugular.Error, hemorm.Error }
+    /// Runs inside the link transaction right after an existing user connects a new `SocialAccount`.
+    fn on_connect(user: User, account: SocialAccount, identity: SocialIdentity) fails { djugular.Error, hemorm.Error }
+    /// Runs on every social sign-in (including right after `on_signup`) before session rotation.
+    fn on_login(user: User, account: SocialAccount, identity: SocialIdentity) fails { djugular.Error, hemorm.Error }
+}
+
+pub layer DefaultSocialHook: SocialHook {
+    fn on_signup(_user: User, _account: SocialAccount, _identity: SocialIdentity) fails { djugular.Error, hemorm.Error } {}
+    fn on_connect(_user: User, _account: SocialAccount, _identity: SocialIdentity) fails { djugular.Error, hemorm.Error } {}
+    fn on_login(_user: User, _account: SocialAccount, _identity: SocialIdentity) fails { djugular.Error, hemorm.Error } {}
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let out = s.trim()
+    while out.len() > 1 && out.ends_with("/") {
+        out = out[0..out.len() - 1].clone()
+    }
+    out
+}

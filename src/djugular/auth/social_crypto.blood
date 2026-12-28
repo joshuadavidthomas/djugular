@@ -1,0 +1,585 @@
+namespace djugular.auth
+
+// Cryptographic primitives for Social Login (OAuth2 / OIDC):
+// - PKCE S256 verifier & challenge
+// - Base64url encoding/decoding
+// - Versioned AES-256-GCM + HKDF-SHA256 encryption for opt-in stored OAuth tokens (AAD bound to provider+issuer+uid)
+// - Full OIDC ID-token JWT verification (RS256/RS384/RS512, PS256/PS384/PS512, ES256/ES384, EdDSA)
+// - Apple ES256 client-secret JWT generation (P-256 PKCS#8 / SEC1 PEM key)
+
+priv const TOKEN_ENC_VERSION: str = "v1:"
+priv const CLOCK_LEEWAY_SECS: i64 = 60
+
+/// URL-safe Base64 encoding without `=` padding (RFC 4648 §5).
+pub fn b64url_encode(data: [u8]) -> str {
+    std.enc.base64_str(data, .UrlNoPad)
+}
+
+/// URL-safe Base64 decoding accepting unpadded or padded input.
+pub fn b64url_decode(text: str) -> Vec<u8> fails { SocialError } {
+    let clean = text.trim().replace("=", "")
+    std.enc.base64_decode_vec(clean, .UrlNoPad) catch {
+        _ => fail SocialError.InvalidToken { message: "invalid base64url encoding" }
+    }
+}
+
+/// Computes the PKCE `S256` code challenge (`BASE64URL(SHA256(verifier))`, RFC 7636 §4.2).
+pub fn pkce_s256_challenge(verifier: str) -> str {
+    let digest = std.crypto.sha256(verifier)
+    b64url_encode(digest)
+}
+
+/// Generates a 43-character URL-safe PKCE verifier (32 random bytes, RFC 7636 §4.1).
+pub fn new_pkce_verifier() -> str needs { djugular.Configuration } {
+    let a = djugular.Configuration.new_secret()
+    let b = djugular.Configuration.new_secret()
+    "${a}${b[0..16]}"
+}
+
+// ── Opt-in AEAD-encrypted OAuth token storage ───────────────────────────────
+
+@derive(std.Json)
+priv struct StoredTokens {
+    pub access_token: str = ""
+    pub refresh_token: str = ""
+    pub expires_at: i64 = 0
+}
+
+priv fn token_aad(provider: str, issuer: str, uid: str) -> str {
+    "djugular.auth.social.tokens.v1|$provider|$issuer|$uid"
+}
+
+priv fn derive_token_key(secret_key: str) -> [u8; 32] fails { SocialError } {
+    let prk = std.crypto.hkdf_sha256_extract("djugular-social-tokens-salt-v1", secret_key)
+    let okm = std.crypto.hkdf_sha256_expand(prk, "djugular-social-tokens-aes256gcm-v1", 32) catch {
+        _ => fail SocialError.Config { message: "failed to derive token encryption key" }
+    }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32 { key[i] = okm[i] }
+    key
+}
+
+/// Encrypts optional OAuth tokens with AES-256-GCM (HKDF-SHA256 derived from `secret_key`,
+/// versioned `v1:<nonce>.<ciphertext>`, AAD bound to `provider + issuer + uid`).
+pub fn encrypt_social_tokens(
+    provider: str,
+    issuer: str,
+    uid: str,
+    access_token: Option<djugular.Secret>,
+    refresh_token: Option<djugular.Secret>,
+    expires_at: i64,
+) -> str needs { djugular.Configuration } fails { SocialError } {
+    let access = match access_token { .Some(s) => s.expose(), .None => "" }
+    let refresh = match refresh_token { .Some(s) => s.expose(), .None => "" }
+    if access.is_empty() && refresh.is_empty() { return "" }
+
+    let key = derive_token_key(djugular.Configuration.signed("social_token_master", "v1"))?
+    let nonce_seed = std.crypto.sha256("${djugular.Configuration.new_secret()}:${djugular.Configuration.now().ns}")
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12 { nonce[i] = nonce_seed[i] }
+
+    let payload = std.json.encode(StoredTokens {
+        access_token: access
+        refresh_token: refresh
+        expires_at
+    })
+    let aad = token_aad(provider, issuer, uid)
+    let sealed = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(key, nonce, aad, payload, mut sealed) catch {
+        _ => fail SocialError.Config { message: "failed to encrypt social tokens" }
+    }
+    "$TOKEN_ENC_VERSION${b64url_encode(nonce)}.${b64url_encode(sealed.view_of())}"
+}
+
+priv fn decrypt_social_tokens(account: SocialAccount) -> Option<StoredTokens> needs { djugular.Configuration } fails { djugular.Error } {
+    if account.encrypted_tokens.is_empty() { return .None }
+    if !account.encrypted_tokens.starts_with(TOKEN_ENC_VERSION) {
+        fail djugular.Error.Broken { message: "unsupported encrypted social token version" }
+    }
+    let body = account.encrypted_tokens[TOKEN_ENC_VERSION.len()..account.encrypted_tokens.len()]
+    let dot = body.find(".") ?? fail djugular.Error.Broken { message: "malformed encrypted social token payload" }
+    let nonce = try { b64url_decode(body[0..dot])? } catch { _ => fail djugular.Error.Broken { message: "malformed social token nonce" } }
+    let sealed = try { b64url_decode(body[dot + 1..body.len()])? } catch { _ => fail djugular.Error.Broken { message: "malformed social token ciphertext" } }
+    if nonce.len() != 12 { fail djugular.Error.Broken { message: "invalid social token nonce length" } }
+
+    let key = try { derive_token_key(djugular.Configuration.signed("social_token_master", "v1"))? } catch {
+        _ => fail djugular.Error.Broken { message: "failed to derive social token key" }
+    }
+    let aad = token_aad(account.provider, account.issuer, account.provider_uid)
+    let plain = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut plain) catch {
+        _ => fail djugular.Error.Broken { message: "social token decryption failed (secret_key rotated or ciphertext tampered)" }
+    }
+    let text = plain.to_str() catch { _ => fail djugular.Error.Broken { message: "social token payload is not UTF-8" } }
+    let tok = std.json.decode<StoredTokens>(text) catch { _ => fail djugular.Error.Broken { message: "social token payload is not valid JSON" } }
+    .Some(tok)
+}
+
+/// Explicitly decrypts the stored OAuth access token for a `SocialAccount` (returns `.None` if not stored).
+pub fn social_access_token(account: SocialAccount) -> Option<djugular.Secret> needs { djugular.Configuration } fails { djugular.Error } {
+    let .Some(tok) = decrypt_social_tokens(account)? else { return .None }
+    if tok.access_token.is_empty() { .None } else { .Some(djugular.Secret.new(tok.access_token)) }
+}
+
+/// Explicitly decrypts the stored OAuth refresh token for a `SocialAccount` (returns `.None` if not stored).
+pub fn social_refresh_token(account: SocialAccount) -> Option<djugular.Secret> needs { djugular.Configuration } fails { djugular.Error } {
+    let .Some(tok) = decrypt_social_tokens(account)? else { return .None }
+    if tok.refresh_token.is_empty() { .None } else { .Some(djugular.Secret.new(tok.refresh_token)) }
+}
+
+// ── OIDC ID-token JWT verification (RS256/384/512, PS256/384/512, ES256/384, EdDSA) ──
+
+/// Verified claims extracted from an OIDC ID token.
+pub struct VerifiedIdToken {
+    pub issuer: str
+    pub subject: str
+    pub email: str
+    pub email_verified: bool
+    pub name: str
+    pub username: str
+    pub claims: std.json.Value
+}
+
+/// Parsed JWK entry from an OIDC provider's JWKS document.
+pub struct JwkKey {
+    pub kid: str
+    pub kty: str
+    pub alg: str
+    pub key_use: str
+    pub crv: str
+    pub n: str
+    pub e: str
+    pub x: str
+    pub y: str
+}
+
+/// Parses a JWKS JSON body (`{ "keys": [ ... ] }`) into typed `JwkKey` entries.
+pub fn parse_jwks(body: str) -> Vec<JwkKey> fails { SocialError } {
+    let doc = std.json.Value.parse(body) catch { _ => fail SocialError.InvalidToken { message: "invalid JWKS JSON" } }
+    let .Some(keys_val) = json_field(doc, "keys") else {
+        fail SocialError.InvalidToken { message: "JWKS missing `keys` array" }
+    }
+    let .List { items } = keys_val else {
+        fail SocialError.InvalidToken { message: "JWKS `keys` is not an array" }
+    }
+    let out: Vec<JwkKey> = []
+    for idx in 0..items.len() {
+        let item = items[idx]
+        let key_use = json_str_field(item, "use") ?? ""
+        // Skip encryption-only keys (`use: "enc"`).
+        if !key_use.is_empty() && key_use != "sig" { continue }
+        out.push(JwkKey {
+            kid: json_str_field(item, "kid") ?? ""
+            kty: json_str_field(item, "kty") ?? ""
+            alg: json_str_field(item, "alg") ?? ""
+            key_use
+            crv: json_str_field(item, "crv") ?? ""
+            n: json_str_field(item, "n") ?? ""
+            e: json_str_field(item, "e") ?? ""
+            x: json_str_field(item, "x") ?? ""
+            y: json_str_field(item, "y") ?? ""
+        })
+    }
+    out
+}
+
+/// Reads the `kid` header field of a JWT without trusting its claims (for unknown-`kid` JWKS refresh).
+pub fn jwt_header_kid(jwt: str) -> Option<str> {
+    let parts = jwt.split(".")
+    if parts.len() != 3 { return .None }
+    let raw = try { b64url_decode(parts[0])? } catch { _ => return .None }
+    let text = std.text.from_utf8(raw) ?? return .None
+    let hdr = std.json.Value.parse(text) ?? return .None
+    json_str_field(hdr, "kid")
+}
+
+/// Fully verifies an OIDC ID token:
+/// 1. Rejects `alg: "none"`, symmetric `HS*` algorithms (key-confusion attack), and malformed JWTs.
+/// 2. Verifies cryptographic signature against matching JWK (`RS256/384/512`, `PS256/384/512`, `ES256/384`, `EdDSA`).
+/// 3. Validates `iss` (exact match, or tenant-templated Microsoft issuer), `aud`, `azp` (when multi-audience),
+///    `exp`, `iat` (with 60s leeway), `nonce` (constant-time when expected), and non-empty `sub`.
+pub fn verify_id_token(
+    jwt: str,
+    jwks: Vec<JwkKey>,
+    expected_issuer: str,
+    expected_client_id: str,
+    expected_nonce: str,
+    now_secs: i64,
+    provider_kind: ProviderKind,
+) -> VerifiedIdToken fails { SocialError } {
+    let parts = jwt.split(".")
+    if parts.len() != 3 || parts[0].is_empty() || parts[1].is_empty() || parts[2].is_empty() {
+        fail SocialError.InvalidToken { message: "malformed JWT structure" }
+    }
+    let hdr_bytes = b64url_decode(parts[0])?
+    let pay_bytes = b64url_decode(parts[1])?
+    let sig_bytes = b64url_decode(parts[2])?
+
+    let hdr_text = std.text.from_utf8(hdr_bytes) ?? fail SocialError.InvalidToken { message: "JWT header is not UTF-8" }
+    let pay_text = std.text.from_utf8(pay_bytes) ?? fail SocialError.InvalidToken { message: "JWT payload is not UTF-8" }
+    let hdr = std.json.Value.parse(hdr_text) catch { _ => fail SocialError.InvalidToken { message: "JWT header is not valid JSON" } }
+    let claims = std.json.Value.parse(pay_text) catch { _ => fail SocialError.InvalidToken { message: "JWT payload is not valid JSON" } }
+
+    let alg = json_str_field(hdr, "alg") ?? fail SocialError.InvalidToken { message: "JWT missing `alg`" }
+    if !is_allowed_asymmetric_alg(alg) {
+        fail SocialError.InvalidToken { message: "disallowed JWT algorithm `$alg`" }
+    }
+    let kid = json_str_field(hdr, "kid") ?? ""
+    let signing_input = "${parts[0]}.${parts[1]}"
+
+    let matched = find_matching_jwks(jwks, kid, alg)
+    if matched.is_empty() {
+        fail SocialError.InvalidToken { message: "no matching signing key found in JWKS for alg `$alg` kid `$kid`" }
+    }
+    let verified_sig = false
+    for k in matched {
+        let ok: Option<()> = try verify_jwt_signature(alg, k, signing_input, sig_bytes)
+        if ok.is_some() { verified_sig = true; break }
+    }
+    if !verified_sig {
+        fail SocialError.InvalidToken { message: "JWT signature verification failed" }
+    }
+
+    // Validate standard OIDC claims
+    let iss = json_str_field(claims, "iss") ?? fail SocialError.InvalidToken { message: "ID token missing `iss`" }
+    if !issuer_matches(expected_issuer, iss, provider_kind, claims) {
+        fail SocialError.InvalidToken { message: "ID token `iss` mismatch: got `$iss`, expected `$expected_issuer`" }
+    }
+    let sub = json_str_field(claims, "sub") ?? fail SocialError.InvalidToken { message: "ID token missing `sub`" }
+    if sub.is_empty() { fail SocialError.InvalidToken { message: "ID token `sub` is empty" } }
+
+    validate_audience(claims, expected_client_id)?
+
+    let exp = json_i64_field(claims, "exp") ?? fail SocialError.InvalidToken { message: "ID token missing `exp`" }
+    if now_secs > exp + CLOCK_LEEWAY_SECS {
+        fail SocialError.InvalidToken { message: "ID token has expired" }
+    }
+    if json_i64_field(claims, "nbf") is .Some(nbf) && now_secs + CLOCK_LEEWAY_SECS < nbf {
+        fail SocialError.InvalidToken { message: "ID token is not valid yet (`nbf`)" }
+    }
+    if json_i64_field(claims, "iat") is .Some(iat) && iat > now_secs + CLOCK_LEEWAY_SECS * 5 {
+        fail SocialError.InvalidToken { message: "ID token `iat` is too far in the future" }
+    }
+    if !expected_nonce.is_empty() {
+        let got_nonce = json_str_field(claims, "nonce") ?? fail SocialError.InvalidToken { message: "ID token missing `nonce`" }
+        if !std.crypto.ct_eq(got_nonce, expected_nonce) {
+            fail SocialError.InvalidToken { message: "ID token `nonce` mismatch" }
+        }
+    }
+
+    let email = json_str_field(claims, "email") ?? ""
+    // Apple sends `email_verified` as either boolean `true` or string `"true"`.
+    // Microsoft Entra `email` is NOT treated as verified by default.
+    let email_verified = if provider_kind == .Microsoft {
+        false
+    } else {
+        json_bool_or_str_true(claims, "email_verified")
+    }
+    let name = json_str_field(claims, "name") ?? ""
+    let username = json_str_field(claims, "preferred_username") ?? json_str_field(claims, "nickname") ?? ""
+
+    VerifiedIdToken { issuer: iss, subject: sub, email, email_verified, name, username, claims }
+}
+
+priv fn is_allowed_asymmetric_alg(alg: str) -> bool {
+    alg == "RS256" || alg == "RS384" || alg == "RS512"
+        || alg == "PS256" || alg == "PS384" || alg == "PS512"
+        || alg == "ES256" || alg == "ES384"
+        || alg == "EdDSA"
+}
+
+priv fn find_matching_jwks(jwks: Vec<JwkKey>, kid: str, alg: str) -> Vec<JwkKey> {
+    let want_kty = if alg.starts_with("RS") || alg.starts_with("PS") { "RSA" }
+        else if alg.starts_with("ES") { "EC" }
+        else { "OKP" }
+    let out: Vec<JwkKey> = []
+    for k in jwks {
+        if k.kty != want_kty { continue }
+        if !k.alg.is_empty() && k.alg != alg { continue }
+        if !kid.is_empty() && !k.kid.is_empty() && k.kid != kid { continue }
+        out.push(k.clone())
+    }
+    out
+}
+
+priv fn verify_jwt_signature(alg: str, key: JwkKey, signing_input: str, sig: Vec<u8>) fails { SocialError } {
+    if alg == "RS256" || alg == "RS384" || alg == "RS512" {
+        let n = b64url_decode(key.n)?
+        let e = b64url_decode(key.e)?
+        if alg == "RS256" {
+            let d = std.crypto.sha256(signing_input)
+            tls.rsa_pkcs1_verify(n, e, .Sha256, d, sig) catch { _ => fail SocialError.InvalidToken { message: "RS256 verification failed" } }
+        } else if alg == "RS384" {
+            let d = std.crypto.sha384(signing_input)
+            tls.rsa_pkcs1_verify(n, e, .Sha384, d, sig) catch { _ => fail SocialError.InvalidToken { message: "RS384 verification failed" } }
+        } else {
+            let d = std.crypto.sha512(signing_input)
+            tls.rsa_pkcs1_verify(n, e, .Sha512, d, sig) catch { _ => fail SocialError.InvalidToken { message: "RS512 verification failed" } }
+        }
+        return
+    }
+    if alg == "PS256" || alg == "PS384" || alg == "PS512" {
+        let n = b64url_decode(key.n)?
+        let e = b64url_decode(key.e)?
+        if alg == "PS256" {
+            let d = std.crypto.sha256(signing_input)
+            tls.rsa_pss_verify(n, e, .Sha256, d, sig) catch { _ => fail SocialError.InvalidToken { message: "PS256 verification failed" } }
+        } else if alg == "PS384" {
+            let d = std.crypto.sha384(signing_input)
+            tls.rsa_pss_verify(n, e, .Sha384, d, sig) catch { _ => fail SocialError.InvalidToken { message: "PS384 verification failed" } }
+        } else {
+            let d = std.crypto.sha512(signing_input)
+            tls.rsa_pss_verify(n, e, .Sha512, d, sig) catch { _ => fail SocialError.InvalidToken { message: "PS512 verification failed" } }
+        }
+        return
+    }
+    if alg == "ES256" || alg == "ES384" {
+        let coord_len: u64 = if alg == "ES256" { 32 } else { 48 }
+        let want_crv = if alg == "ES256" { "P-256" } else { "P-384" }
+        if !key.crv.is_empty() && key.crv != want_crv {
+            fail SocialError.InvalidToken { message: "EC JWK curve mismatch" }
+        }
+        if sig.len() != coord_len * 2 {
+            fail SocialError.InvalidToken { message: "invalid ECDSA JWT signature length" }
+        }
+        let x = b64url_decode(key.x)?
+        let y = b64url_decode(key.y)?
+        if x.len() != coord_len || y.len() != coord_len {
+            fail SocialError.InvalidToken { message: "invalid EC JWK coordinate length" }
+        }
+        let point: Vec<u8> = [0x04u8]
+        for b in x { point.push(b) }
+        for b in y { point.push(b) }
+        let der_sig = raw_ecdsa_to_der(sig[0..coord_len], sig[coord_len..coord_len * 2])
+        if alg == "ES256" {
+            let d = std.crypto.sha256(signing_input)
+            tls.ecdsa_verify(.P256, point, d, der_sig) catch { _ => fail SocialError.InvalidToken { message: "ES256 verification failed" } }
+        } else {
+            let d = std.crypto.sha384(signing_input)
+            tls.ecdsa_verify(.P384, point, d, der_sig) catch { _ => fail SocialError.InvalidToken { message: "ES384 verification failed" } }
+        }
+        return
+    }
+    if alg == "EdDSA" {
+        if !key.crv.is_empty() && key.crv != "Ed25519" {
+            fail SocialError.InvalidToken { message: "unsupported EdDSA curve `${key.crv}`" }
+        }
+        let raw_pk = b64url_decode(key.x)?
+        if raw_pk.len() != 32 || sig.len() != 64 {
+            fail SocialError.InvalidToken { message: "invalid Ed25519 key or signature length" }
+        }
+        let pk: [u8; 32] = [0u8; 32]
+        for i in 0..32 { pk[i] = raw_pk[i] }
+        let check = std.crypto.ed25519_verify_bytes(pk, signing_input, sig)
+        if check != .Valid {
+            fail SocialError.InvalidToken { message: "EdDSA verification failed" }
+        }
+        return
+    }
+    fail SocialError.InvalidToken { message: "unsupported JWT algorithm `$alg`" }
+}
+
+/// Converts raw JWT ECDSA signature (`r || s`, fixed width) into strict minimal ASN.1 DER
+/// `SEQUENCE { r INTEGER, s INTEGER }` expected by `tls.ecdsa_verify`.
+pub fn raw_ecdsa_to_der(r: [u8], s: [u8]) -> Vec<u8> {
+    let r_int = der_uint(r)
+    let s_int = der_uint(s)
+    let body_len = r_int.len() + s_int.len()
+    let out: Vec<u8> = [0x30u8]
+    push_der_len(mut out, body_len)
+    for b in r_int { out.push(b) }
+    for b in s_int { out.push(b) }
+    out
+}
+
+priv fn der_uint(raw: [u8]) -> Vec<u8> {
+    let start: u64 = 0
+    while start + 1 < raw.len && raw[start] == 0u8 { start += 1 }
+    let need_zero = raw[start] >= 0x80u8
+    let len = (raw.len - start) + (if need_zero { 1 } else { 0 })
+    let out: Vec<u8> = [0x02u8]
+    push_der_len(mut out, len)
+    if need_zero { out.push(0x00u8) }
+    for i in start..raw.len { out.push(raw[i]) }
+    out
+}
+
+priv fn push_der_len(mut out: Vec<u8>, len: u64) {
+    if len < 128 {
+        out.push(len.to_u8())
+    } else {
+        out.push(0x81u8)
+        out.push(len.to_u8())
+    }
+}
+
+/// Converts a DER `Ecdsa-Sig-Value` (produced by `tls.ecdsa_p256_sign`) into raw 64-byte `r || s` for JWT `ES256`.
+pub fn der_ecdsa_to_raw_p256(der: [u8]) -> Vec<u8> fails { SocialError } {
+    if der.len < 8 || der[0] != 0x30u8 {
+        fail SocialError.InvalidToken { message: "invalid DER ECDSA signature" }
+    }
+    let pos: u64 = if der[1] < 0x80u8 { 2 } else { 3 }
+    let (r_slice, next_pos) = read_der_int(der, pos)?
+    let (s_slice, _) = read_der_int(der, next_pos)?
+    let out: Vec<u8> = [0u8 for _ in 0..64]
+    copy_right_aligned(r_slice, mut out, 0, 32)?
+    copy_right_aligned(s_slice, mut out, 32, 32)?
+    out
+}
+
+priv fn read_der_int(der: [u8], pos: u64) -> (Vec<u8>, u64) fails { SocialError } {
+    if pos + 2 >= der.len || der[pos] != 0x02u8 {
+        fail SocialError.InvalidToken { message: "expected DER INTEGER in ECDSA signature" }
+    }
+    let len = der[pos + 1].to_u64()
+    let start = pos + 2
+    if start + len > der.len { fail SocialError.InvalidToken { message: "truncated DER INTEGER" } }
+    let s = start
+    if len > 0 && der[s] == 0x00u8 { s += 1 }
+    (der[s..start + len].to_vec(), start + len)
+}
+
+priv fn copy_right_aligned(src: Vec<u8>, mut dst: Vec<u8>, offset: u64, width: u64) fails { SocialError } {
+    if src.len() > width { fail SocialError.InvalidToken { message: "ECDSA integer exceeds curve width" } }
+    let pad = width - src.len()
+    for i in 0..src.len() { dst[offset + pad + i] = src[i] }
+}
+
+/// Generates an Apple Sign In ES256 client-secret JWT (valid 5 minutes) from a P-256 private key
+/// (accepts raw 32-byte base64/hex scalar OR standard PKCS#8 / SEC1 PEM).
+pub fn apple_client_secret(
+    service_id: str,
+    team_id: str,
+    key_id: str,
+    private_key_pem: str,
+    now_secs: i64,
+) -> str fails { SocialError } {
+    if team_id.is_empty() || key_id.is_empty() || service_id.is_empty() {
+        fail SocialError.Config { message: "Apple provider requires non-empty service_id, team_id, and key_id" }
+    }
+    let scalar = parse_p256_private_scalar(private_key_pem)?
+    let header = std.json.encode(AppleJwtHeader { alg: "ES256", kid: key_id.clone(), typ: "JWT" })
+    let payload = std.json.encode(AppleJwtPayload {
+        iss: team_id.clone()
+        iat: now_secs
+        exp: now_secs + 300
+        aud: "https://appleid.apple.com"
+        sub: service_id.clone()
+    })
+    let signing_input = "${b64url_encode(header)}.${b64url_encode(payload)}"
+    let digest = std.crypto.sha256(signing_input)
+    let der = tls.ecdsa_p256_sign(scalar, digest)
+    let raw_sig = der_ecdsa_to_raw_p256(der)?
+    "$signing_input.${b64url_encode(raw_sig)}"
+}
+
+/// Extracts a 32-byte P-256 private scalar from PKCS#8 PEM, SEC1 PEM, or raw 32-byte base64/hex.
+pub fn parse_p256_private_scalar(pem: str) -> [u8; 32] fails { SocialError } {
+    let trimmed = pem.trim()
+    // Strip PEM header/footer lines if present
+    let b64 = ""
+    if trimmed.contains("-----BEGIN") {
+        for line in trimmed.split("\n") {
+            let l = line.trim()
+            if l.starts_with("-----") || l.is_empty() { continue }
+            b64.push(l)
+        }
+    } else {
+        b64 = trimmed.clone()
+    }
+    let der = std.enc.base64_decode_vec(b64, .Standard) catch {
+        _ => fail SocialError.Config { message: "Apple private key must be valid P-256 PEM or base64 scalar" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    if der.len() == 32 {
+        for i in 0..32 { out[i] = der[i] }
+        if !tls.p256_scalar_valid(out) { fail SocialError.Config { message: "invalid P-256 private scalar" } }
+        return out
+    }
+    // Locate the SEC1 ECPrivateKey octet string (`04 20 <32 bytes>`) inside PKCS#8 or SEC1 DER
+    for i in 0..der.len() {
+        if i + 34 <= der.len() && der[i] == 0x04u8 && der[i + 1] == 0x20u8 {
+            // In SEC1 ECPrivateKey, version INTEGER 1 (`02 01 01`) precedes `04 20`
+            if i >= 3 && der[i - 3] == 0x02u8 && der[i - 2] == 0x01u8 && der[i - 1] == 0x01u8 {
+                for j in 0..32 { out[j] = der[i + 2 + j] }
+                if tls.p256_scalar_valid(out) { return out }
+            }
+        }
+    }
+    fail SocialError.Config { message: "could not locate P-256 private scalar in PEM key" }
+}
+
+priv fn issuer_matches(expected: str, got: str, kind: ProviderKind, claims: std.json.Value) -> bool {
+    let e = trim_trailing_slash(expected)
+    let g = trim_trailing_slash(got)
+    if e == g { return true }
+    // Microsoft multi-tenant (`common` / `organizations`) replaces the tenant segment with the token's `tid` claim.
+    if kind == .Microsoft && (e.contains("/common/") || e.contains("/organizations/")) {
+        if json_str_field(claims, "tid") is .Some(tid) && !tid.is_empty() {
+            return g == "https://login.microsoftonline.com/$tid/v2.0"
+        }
+    }
+    false
+}
+
+priv fn validate_audience(claims: std.json.Value, client_id: str) fails { SocialError } {
+    let .Some(aud_val) = json_field(claims, "aud") else {
+        fail SocialError.InvalidToken { message: "ID token missing `aud`" }
+    }
+    match aud_val {
+        .Str { value } => {
+            if value != client_id { fail SocialError.InvalidToken { message: "ID token `aud` mismatch" } }
+        }
+        .List { items } => {
+            let found = false
+            for idx in 0..items.len() {
+                if items[idx] is .Str { value } && value == client_id { found = true }
+            }
+            if !found { fail SocialError.InvalidToken { message: "ID token `aud` array does not include client_id" } }
+            if items.len() > 1 {
+                let azp = json_str_field(claims, "azp") ?? fail SocialError.InvalidToken { message: "multi-audience ID token missing `azp`" }
+                if azp != client_id { fail SocialError.InvalidToken { message: "ID token `azp` mismatch" } }
+            }
+        }
+        _ => fail SocialError.InvalidToken { message: "ID token `aud` has invalid type" }
+    }
+}
+
+@derive(std.Json)
+priv struct AppleJwtHeader { pub alg: str, pub kid: str, pub typ: str }
+
+@derive(std.Json)
+priv struct AppleJwtPayload { pub iss: str, pub iat: i64, pub exp: i64, pub aud: str, pub sub: str }
+
+// ── JSON helpers shared across social modules ───────────────────────────────
+
+pub fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key { return .Some(values[i].clone()) }
+        }
+    }
+    .None
+}
+
+pub fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match json_field(v, key) {
+        .Some(.Str { value }) => .Some(value.clone())
+        _ => .None
+    }
+}
+
+pub fn json_i64_field(v: std.json.Value, key: str) -> Option<i64> {
+    match json_field(v, key) {
+        .Some(.Number { value }) => try std.num.parse_i64(value.text)
+        _ => .None
+    }
+}
+
+pub fn json_bool_or_str_true(v: std.json.Value, key: str) -> bool {
+    match json_field(v, key) {
+        .Some(.Bool { value }) => value
+        .Some(.Str { value }) => std.text.lower(value) == "true"
+        _ => false
+    }
+}

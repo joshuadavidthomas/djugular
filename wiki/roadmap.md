@@ -101,6 +101,14 @@ Josh picked `specimens` (test factories / sample rows) next, after [a blind 2x2 
 - [x] Upgraded `@derive(hemorm.Model)` (`sample_str` with `max_length` truncation and `.Email`/`.Url`/`.Slug` kinds, `n`-varying `unique` and `unique_together` fields even when defaulted, pure `specimen_row`/`specimen_node`/`set_fk_id` trait methods with active-path cycle detection).
 - [x] Built `djugular.specimens` (`Tray`, `tray`, `tray_from`, `next`, `limit`, `created`, `build`, `share`, `share_column`, `unshare`, atomic `create`/`create_one`/`create_many`/`create_many_with`, `attach`, auth helpers `user`/`staff`/`superuser`/`user_with_password`, and one-shot `create` starting at `1001`) and removed the `djugular.specimens` stub.
 
+## Next: Social login (OAuth2 / OIDC)
+
+Josh picked social login next (ahead of 2FA), after [a blind 2x2 A/B test](sources/2026-12-28-josh-social-login.md). Design and notes in [Social login and auth](parts/auth.md) and [docs/auth.md](../docs/auth.md#log-in-with-another-site).
+
+- [x] Blind 2x2 A/B test comparing Proposal A (Settings-First + `hemorm.Db` hook) vs Proposal B (Service-First + Policy + `SocialHook`), synthesizing Proposal B + all security/Blood 0.0.21 fixes into [docs/auth.md](../docs/auth.md#log-in-with-another-site).
+- [x] Added `SocialAccount` model (`provider`, `issuer`, `provider_uid`, `encrypted_tokens`) + `0003_social_account` migration + `morgue` admin + `User.has_usable_password()`, and removed the social login stubs.
+- [x] Built `djugular.auth.Social` (`default NoSocial` on `Host`/`Web`), `SocialProviders` (GitHub `/user/emails` primary+verified, Google, GitLab, Microsoft explicit tenant, Apple ES256 client JWT + `POST -> 303 -> GET` `form_post` handoff, generic OIDC lazy discovery + JWKS caching + RS256/RS384/RS512/PS256/ES256/ES384/EdDSA signature verification), per-provider policy (`allow_signup`, `allowed_domains`, `trust_unverified_email`, `link_verified_email`, opt-in AES-256-GCM + HKDF `store_tokens`), transactional `SocialHook` (`on_signup`, `on_connect`, `on_login`), passwordless `SetPasswordForm` on `/accounts/password_change/`, atomic disconnect lockout guard, and offline `FakeSocial` + `http.Client.Stub` protocol tests.
+
 ## The docs
 
 Josh wants the API right in the README and docs before any code ([source](sources/2026-12-23-josh-docs-first.md)).
@@ -200,7 +208,8 @@ Josh put them next ([source](sources/2026-12-23-josh-users-next.md)):
 - [x] `as_user` and `client.login`, for tests.
 - [x] [The example site](../src/camp) has logins.
 - [x] Resetting a password and confirming an address, with [mail](parts/mail.md).
-- [ ] Other sites' logins, and a second step.
+- [x] Social login (OAuth2 / OIDC providers, account linking, `SocialHook`, and `FakeSocial`).
+- [ ] A second step (TOTP authenticator apps, passkeys, and recovery codes).
 
 ## Later
 

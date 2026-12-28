@@ -51,13 +51,32 @@ pub struct Session {
     @hemorm.Model(index: true) pub expires_at: std.time.Timestamp
 }
 
-/// List this in your settings' `apps`, for users and sessions.
+/// A linked external OAuth2 / OpenID Connect identity for a `User`.
+/// Uniqueness includes `issuer` so repointing a provider name at a different issuer never matches old subject IDs.
+@derive(hemorm.Model)
+@hemorm.Model(display: "provider", ordering: "provider,id", unique_together: "provider,issuer,provider_uid")
+pub struct SocialAccount {
+    pub id: i64 = 0
+    @hemorm.Model(on_delete: .Cascade) pub user: hemorm.ForeignKey<User>
+    @hemorm.Model(max_length: 64) pub provider: str
+    @hemorm.Model(max_length: 255) pub issuer: str
+    @hemorm.Model(max_length: 255) pub provider_uid: str
+    @hemorm.Model(max_length: 254, blank: true) pub email: str = ""
+    pub email_verified: bool = false
+    @hemorm.Model(max_length: 255, blank: true) pub display_name: str = ""
+    /// Optional AEAD-encrypted OAuth tokens (only populated when the provider sets `.store_tokens(true)`).
+    @hemorm.Model(secret: true, blank: true, editable: false) pub encrypted_tokens: str = ""
+    pub connected_at: std.time.Timestamp
+}
+
+/// List this in your settings' `apps`, for users, sessions, and social accounts.
 pub fn app() -> djugular.App {
     let u = User.fields()
     let g = Group.fields()
+    let s = SocialAccount.fields()
     djugular.App {
         name: "auth"
-        models: [Permission.model(), Group.model(), User.model(), Session.model()]
+        models: [Permission.model(), Group.model(), User.model(), Session.model(), SocialAccount.model()]
         migrations: djugular.auth.migrations.all()
         installed: true
         admin: [
@@ -73,12 +92,22 @@ pub fn app() -> djugular.App {
                 list_display: [g.name.name()]
                 search_fields: [g.name.name()]
             }
+            djugular.morgue.ModelAdmin {
+                model: SocialAccount.model()
+                list_display: [s.user.name(), s.provider.name(), s.email.name(), s.email_verified.name(), s.connected_at.name()]
+                list_filter: [s.provider.name(), s.email_verified.name()]
+                search_fields: [s.provider.name(), s.provider_uid.name(), s.email.name(), s.display_name.name()]
+                readonly_fields: [s.connected_at.name()]
+            }
         ]
     }
 }
 
 /// Their first and last names, or nothing.
 pub fn User.full_name(u: User) -> str { "${u.first_name} ${u.last_name}".trim() }
+
+/// Whether this user has a usable local password hash (false for social-only accounts).
+pub fn User.has_usable_password(u: User) -> bool { !u.password.is_empty() && u.password.starts_with("argon2$") }
 
 /// Whether somebody may do something, such as `camp.change_incident`.
 pub fn User.has_perm(u: User, permission: str) -> bool needs { hemorm.Db } fails { hemorm.Error } {

@@ -1,0 +1,597 @@
+namespace djugular.auth
+
+// Live `SocialProviders` layer (OAuth2 / OIDC over `http.Client`) and offline `FakeSocial` test layer.
+
+priv const MAX_RESPONSE_BYTES: u64 = 524_288
+priv const JWKS_REFETCH_COOLDOWN_SECS: i64 = 60
+priv const OIDC_CACHE_TTL_SECS: i64 = 3600
+
+priv struct DiscoveryDoc {
+    pub issuer: str
+    pub authorize_endpoint: str
+    pub token_endpoint: str
+    pub userinfo_endpoint: str
+    pub jwks_uri: str
+    pub fetched_at: i64
+}
+
+priv struct JwksEntry {
+    pub uri: str
+    pub keys: Vec<JwkKey>
+    pub fetched_at: i64
+}
+
+priv struct OidcCache {
+    pub discoveries: Vec<(str, DiscoveryDoc)> = []
+    pub jwks: Vec<JwksEntry> = []
+}
+
+priv fn new_oidc_cache() -> std.sync.Shared<std.sync.Mutex<OidcCache>> {
+    std.sync.Shared.new_mutex(OidcCache {})
+}
+priv fn drop_oidc_cache(move c: std.sync.Shared<std.sync.Mutex<OidcCache>>) {
+    std.sync.Shared.release_mutex(move c)
+}
+
+/// Production social-login layer speaking real OAuth2 / OpenID Connect over `http.Client`.
+/// Performs lazy `/.well-known/openid-configuration` discovery, JWKS caching with unknown-`kid` refresh,
+/// PKCE `S256`, ID-token signature/claim verification, GitHub `/user/emails` primary+verified lookup,
+/// and Apple ES256 client-secret JWT generation.
+pub layer SocialProviders(providers: Vec<Provider>): Social needs { http.Client, std.sys.Clock } {
+    let cache: std.sync.Shared<std.sync.Mutex<OidcCache>> = new_oidc_cache()
+    defer drop_oidc_cache(move cache)
+
+    fn providers() -> Vec<ProviderPolicy> {
+        [p.policy() for p in providers]
+    }
+
+    fn provider(name: str) -> Option<ProviderPolicy> {
+        match find_provider(providers, name) {
+            .Some(p) => .Some(p.policy())
+            .None => .None
+        }
+    }
+
+    fn authorize_url(provider_name: str, redirect_uri: str, state: str, code_challenge: str, nonce: str) -> str fails { SocialError } {
+        let p = find_provider(providers, provider_name) ?? fail SocialError.UnknownProvider { name: provider_name.clone() }
+        let disc = resolve_discovery(cache, p)?
+        require_https(p, disc.authorize_endpoint)?
+        let scope_str = join_spaces(p.scopes)
+        let params: Vec<(str, str)> = [
+            ("response_type", "code")
+            ("client_id", p.client_id.clone())
+            ("redirect_uri", redirect_uri.clone())
+            ("scope", scope_str)
+            ("state", state.clone())
+            ("code_challenge", code_challenge.clone())
+            ("code_challenge_method", "S256")
+        ]
+        if p.kind != .GitHub && !nonce.is_empty() {
+            params.push(("nonce", nonce.clone()))
+        }
+        if p.kind == .Apple {
+            params.push(("response_mode", "form_post"))
+        }
+        let sep = if disc.authorize_endpoint.contains("?") { "&" } else { "?" }
+        "${disc.authorize_endpoint}$sep${encode_form_pairs(params)}"
+    }
+
+    fn exchange(provider_name: str, code: str, redirect_uri: str, code_verifier: str, nonce: str) -> SocialGrant fails { SocialError } {
+        let p = find_provider(providers, provider_name) ?? fail SocialError.UnknownProvider { name: provider_name.clone() }
+        let disc = resolve_discovery(cache, p)?
+        require_https(p, disc.token_endpoint)?
+        let now_secs = std.time.wall_ns() / 1_000_000_000
+
+        let client_secret = if p.kind == .Apple {
+            apple_client_secret(p.client_id, p.team_id, p.key_id, p.client_secret.expose(), now_secs)?
+        } else {
+            p.client_secret.expose()
+        }
+
+        let form_body = encode_form_pairs([
+            ("grant_type", "authorization_code")
+            ("code", code.clone())
+            ("redirect_uri", redirect_uri.clone())
+            ("client_id", p.client_id.clone())
+            ("client_secret", client_secret)
+            ("code_verifier", code_verifier.clone())
+        ])
+
+        let tok_resp = social_http_post(p, disc.token_endpoint, form_body)?
+        let tok_json = std.json.Value.parse(tok_resp) catch {
+            _ => fail SocialError.InvalidToken { message: "provider token response is not valid JSON" }
+        }
+        if json_str_field(tok_json, "error") is .Some(err_code) && !err_code.is_empty() {
+            let desc = json_str_field(tok_json, "error_description") ?? err_code.clone()
+            fail SocialError.ProviderRejected { code: err_code, message: desc }
+        }
+        let access_raw = json_str_field(tok_json, "access_token") ?? ""
+        let refresh_raw = json_str_field(tok_json, "refresh_token") ?? ""
+        let expires_in = json_i64_field(tok_json, "expires_in")
+        let access_sec: Option<djugular.Secret> = if access_raw.is_empty() { .None } else { .Some(djugular.Secret.new(access_raw.clone())) }
+        let refresh_sec: Option<djugular.Secret> = if refresh_raw.is_empty() { .None } else { .Some(djugular.Secret.new(refresh_raw)) }
+
+        if p.kind == .GitHub {
+            if access_raw.is_empty() {
+                fail SocialError.InvalidToken { message: "GitHub token response missing `access_token`" }
+            }
+            let identity = fetch_github_identity(p, disc.userinfo_endpoint, access_raw)?
+            return SocialGrant { identity, access_token: access_sec, refresh_token: refresh_sec, expires_in_secs: expires_in }
+        }
+
+        // OpenID Connect flow: verify `id_token` signature & claims against JWKS.
+        let id_token = json_str_field(tok_json, "id_token") ?? fail SocialError.InvalidToken { message: "OIDC token response missing `id_token`" }
+        let kid = jwt_header_kid(id_token) ?? ""
+        let jwks = load_jwks(cache, p, disc.jwks_uri, kid, now_secs)?
+        let verified = verify_id_token(id_token, jwks, disc.issuer, p.client_id, nonce, now_secs, p.kind)?
+
+        let email = verified.email.clone()
+        let email_verified = verified.email_verified
+        let name = verified.name.clone()
+        let username = verified.username.clone()
+        let claims = verified.claims.clone()
+
+        // Optionally enrich from OIDC `userinfo` endpoint and enforce `userinfo.sub == id_token.sub`.
+        if !disc.userinfo_endpoint.is_empty() && !access_raw.is_empty() && p.kind != .Apple {
+            let ui_res: Option<str> = try social_http_get_bearer(p, disc.userinfo_endpoint, access_raw)
+            if ui_res is .Some(ui_body) {
+                let parsed_ui: Option<std.json.Value> = try std.json.Value.parse(ui_body)
+                if parsed_ui is .Some(ui_json) {
+                    let ui_sub = json_str_field(ui_json, "sub") ?? ""
+                    if !ui_sub.is_empty() && ui_sub != verified.subject {
+                        fail SocialError.InvalidToken { message: "OIDC userinfo `sub` does not match ID token `sub`" }
+                    }
+                    if email.is_empty() {
+                        if json_str_field(ui_json, "email") is .Some(e) && !e.is_empty() {
+                            email = e
+                            email_verified = if p.kind == .Microsoft { false } else { json_bool_or_str_true(ui_json, "email_verified") }
+                        }
+                    }
+                    if name.is_empty() {
+                        if json_str_field(ui_json, "name") is .Some(n) { name = n }
+                    }
+                    if username.is_empty() {
+                        if json_str_field(ui_json, "preferred_username") is .Some(u) { username = u }
+                    }
+                    claims = merge_json_objects(claims, ui_json)
+                }
+            }
+        }
+
+        let identity = SocialIdentity {
+            provider: p.name.clone()
+            issuer: verified.issuer
+            uid: verified.subject
+            email
+            email_verified
+            name
+            username
+            claims
+        }
+        SocialGrant { identity, access_token: access_sec, refresh_token: refresh_sec, expires_in_secs: expires_in }
+    }
+}
+
+priv fn find_provider(providers: Vec<Provider>, name: str) -> Option<Provider> {
+    let want = std.text.lower(name.trim())
+    for p in providers {
+        if std.text.lower(p.name) == want { return .Some(p.clone()) }
+    }
+    .None
+}
+
+priv fn require_https(p: Provider, url: str) fails { SocialError } {
+    if url.starts_with("https://") { return }
+    if p.allow_insecure_http && url.starts_with("http://") { return }
+    fail SocialError.Config { message: "provider `${p.name}` endpoint must use HTTPS: `$url`" }
+}
+
+priv fn resolve_discovery(cache: std.sync.Shared<std.sync.Mutex<OidcCache>>, p: Provider) -> DiscoveryDoc needs { http.Client, std.sys.Clock } fails { SocialError } {
+    let now_secs = std.time.wall_ns() / 1_000_000_000
+    // Static endpoints configured (GitHub, Apple, or explicit overrides)
+    if !p.authorize_endpoint.is_empty() && !p.token_endpoint.is_empty() && (p.kind == .GitHub || !p.jwks_uri.is_empty()) {
+        return DiscoveryDoc {
+            issuer: p.issuer.clone()
+            authorize_endpoint: p.authorize_endpoint.clone()
+            token_endpoint: p.token_endpoint.clone()
+            userinfo_endpoint: p.userinfo_endpoint.clone()
+            jwks_uri: p.jwks_uri.clone()
+            fetched_at: now_secs
+        }
+    }
+    // Check cached discovery document
+    let cached_doc: Option<DiscoveryDoc> = std.sync.Shared.with_mutex(cache) { mut g =>
+        let found: Option<DiscoveryDoc> = .None
+        for (key, doc) in g.discoveries {
+            if key == p.issuer && now_secs - doc.fetched_at < OIDC_CACHE_TTL_SECS {
+                found = .Some(doc.clone())
+                break
+            }
+        }
+        found
+    }
+    if cached_doc is .Some(doc) { return doc }
+    let disc_url = "${trim_trailing_slash(p.issuer)}/.well-known/openid-configuration"
+    require_https(p, disc_url)?
+    let body = social_http_get(p, disc_url)?
+    let doc_json = std.json.Value.parse(body) catch {
+        _ => fail SocialError.InvalidToken { message: "invalid OIDC discovery document JSON" }
+    }
+    let got_iss = json_str_field(doc_json, "issuer") ?? fail SocialError.InvalidToken { message: "OIDC discovery missing `issuer`" }
+    if trim_trailing_slash(got_iss) != trim_trailing_slash(p.issuer) {
+        // Microsoft multi-tenant discovery returns `https://login.microsoftonline.com/{tenantid}/v2.0`
+        let ms_multi = p.kind == .Microsoft && got_iss.contains("{tenantid}")
+        if !ms_multi {
+            fail SocialError.InvalidToken { message: "OIDC discovery `issuer` `$got_iss` does not match configured `${p.issuer}`" }
+        }
+    }
+    let authorize_endpoint = if !p.authorize_endpoint.is_empty() { p.authorize_endpoint.clone() }
+        else { json_str_field(doc_json, "authorization_endpoint") ?? fail SocialError.InvalidToken { message: "OIDC discovery missing `authorization_endpoint`" } }
+    let token_endpoint = if !p.token_endpoint.is_empty() { p.token_endpoint.clone() }
+        else { json_str_field(doc_json, "token_endpoint") ?? fail SocialError.InvalidToken { message: "OIDC discovery missing `token_endpoint`" } }
+    let userinfo_endpoint = if !p.userinfo_endpoint.is_empty() { p.userinfo_endpoint.clone() }
+        else { json_str_field(doc_json, "userinfo_endpoint") ?? "" }
+    let jwks_uri = if !p.jwks_uri.is_empty() { p.jwks_uri.clone() }
+        else { json_str_field(doc_json, "jwks_uri") ?? fail SocialError.InvalidToken { message: "OIDC discovery missing `jwks_uri`" } }
+
+    require_https(p, authorize_endpoint)?
+    require_https(p, token_endpoint)?
+    require_https(p, jwks_uri)?
+    if !userinfo_endpoint.is_empty() { require_https(p, userinfo_endpoint)? }
+
+    let out = DiscoveryDoc {
+        issuer: p.issuer.clone()
+        authorize_endpoint
+        token_endpoint
+        userinfo_endpoint
+        jwks_uri
+        fetched_at: now_secs
+    }
+    std.sync.Shared.with_mutex(cache) { mut g =>
+        let updated = false
+        for i in 0..g.discoveries.len() {
+            if g.discoveries[i].0 == p.issuer {
+                g.discoveries[i] = (p.issuer.clone(), out.clone())
+                updated = true
+                break
+            }
+        }
+        if !updated { g.discoveries.push((p.issuer.clone(), out.clone())) }
+    }
+    out
+}
+
+priv fn load_jwks(
+    cache: std.sync.Shared<std.sync.Mutex<OidcCache>>,
+    p: Provider,
+    jwks_uri: str,
+    want_kid: str,
+    now_secs: i64,
+) -> Vec<JwkKey> needs { http.Client } fails { SocialError } {
+    require_https(p, jwks_uri)?
+    let cached_keys: Option<(Vec<JwkKey>, i64)> = std.sync.Shared.with_mutex(cache) { mut g =>
+        let found: Option<(Vec<JwkKey>, i64)> = .None
+        for entry in g.jwks {
+            if entry.uri == jwks_uri {
+                found = .Some((entry.keys.clone(), entry.fetched_at))
+                break
+            }
+        }
+        found
+    }
+    if cached_keys is .Some((keys, fetched_at)) {
+        let fresh = now_secs - fetched_at < OIDC_CACHE_TTL_SECS
+        let has_kid = want_kid.is_empty() || jwks_has_kid(keys, want_kid)
+        let cooldown = now_secs - fetched_at < JWKS_REFETCH_COOLDOWN_SECS
+        if fresh && (has_kid || cooldown) {
+            return keys
+        }
+    }
+    let body = social_http_get(p, jwks_uri)?
+    let keys = parse_jwks(body)?
+    std.sync.Shared.with_mutex(cache) { mut g =>
+        let updated = false
+        for i in 0..g.jwks.len() {
+            if g.jwks[i].uri == jwks_uri {
+                g.jwks[i] = JwksEntry { uri: jwks_uri.clone(), keys: keys.clone(), fetched_at: now_secs }
+                updated = true
+                break
+            }
+        }
+        if !updated {
+            g.jwks.push(JwksEntry { uri: jwks_uri.clone(), keys: keys.clone(), fetched_at: now_secs })
+        }
+    }
+    keys
+}
+
+priv fn jwks_has_kid(keys: Vec<JwkKey>, kid: str) -> bool {
+    for k in keys { if k.kid == kid { return true } }
+    false
+}
+
+priv fn fetch_github_identity(p: Provider, api_base: str, access_token: str) -> SocialIdentity needs { http.Client } fails { SocialError } {
+    let base = trim_trailing_slash(if api_base.is_empty() { "https://api.github.com" } else { api_base })
+    require_https(p, "$base/user")?
+    let user_body = social_http_get_bearer(p, "$base/user", access_token)?
+    let user_json = std.json.Value.parse(user_body) catch {
+        _ => fail SocialError.InvalidToken { message: "invalid GitHub `/user` JSON" }
+    }
+    let uid = match json_field(user_json, "id") {
+        .Some(.Number { value }) => value.text.clone()
+        .Some(.Str { value }) => value.clone()
+        _ => fail SocialError.InvalidToken { message: "GitHub `/user` missing numeric `id`" }
+    }
+    if uid.is_empty() { fail SocialError.InvalidToken { message: "GitHub `/user` `id` is empty" } }
+    let username = json_str_field(user_json, "login") ?? ""
+    let name = json_str_field(user_json, "name") ?? ""
+
+    // GitHub `/user` email can be null or unverified; query `/user/emails` for primary verified address.
+    let email = ""
+    let email_verified = false
+    let emails_res: Option<str> = try social_http_get_bearer(p, "$base/user/emails", access_token)
+    if emails_res is .Some(ebody) {
+        let parsed_emails: Option<std.json.Value> = try std.json.Value.parse(ebody)
+        if parsed_emails is .Some(.List { items }) {
+            for idx in 0..items.len() {
+                let item = items[idx]
+                let primary = json_bool_or_str_true(item, "primary")
+                let verified = json_bool_or_str_true(item, "verified")
+                if primary && verified {
+                    if json_str_field(item, "email") is .Some(addr) && !addr.is_empty() {
+                        email = addr
+                        email_verified = true
+                        break
+                    }
+                }
+            }
+            // Fallback: any verified email if no primary verified one was returned
+            if !email_verified {
+                for idx in 0..items.len() {
+                    let item = items[idx]
+                    if json_bool_or_str_true(item, "verified") {
+                        if json_str_field(item, "email") is .Some(addr) && !addr.is_empty() {
+                            email = addr
+                            email_verified = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if email.is_empty() {
+        // Public profile email without `/user/emails` verification stays `email_verified = false`.
+        email = json_str_field(user_json, "email") ?? ""
+    }
+
+    SocialIdentity {
+        provider: p.name.clone()
+        issuer: p.issuer.clone()
+        uid
+        email
+        email_verified
+        name
+        username
+        claims: user_json
+    }
+}
+
+priv fn social_http_timeout() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 }
+}
+
+priv fn social_http_get(p: Provider, url: str) -> str needs { http.Client } fails { SocialError } {
+    require_https(p, url)?
+    let req = http.ClientRequest {
+        method: .Get
+        url: url.clone()
+        body: .Empty
+        timeout: social_http_timeout()
+        max_response_bytes: MAX_RESPONSE_BYTES
+    }
+    try {
+        req.headers.append("accept", "application/json")?
+        req.headers.append("user-agent", "djugular-auth")?
+    } catch { _ => fail SocialError.Config { message: "invalid HTTP header" } }
+    let resp = http.Client.execute(req) catch {
+        _ => fail SocialError.Transport { message: "failed to reach `$url`" }
+    }
+    read_client_body(resp, url)?
+}
+
+priv fn social_http_get_bearer(p: Provider, url: str, token: str) -> str needs { http.Client } fails { SocialError } {
+    require_https(p, url)?
+    let req = http.ClientRequest {
+        method: .Get
+        url: url.clone()
+        body: .Empty
+        timeout: social_http_timeout()
+        max_response_bytes: MAX_RESPONSE_BYTES
+    }
+    try {
+        req.headers.append("accept", "application/json")?
+        req.headers.append("authorization", "Bearer $token")?
+        req.headers.append("user-agent", "djugular-auth")?
+    } catch { _ => fail SocialError.Config { message: "invalid HTTP header" } }
+    let resp = http.Client.execute(req) catch {
+        _ => fail SocialError.Transport { message: "failed to reach `$url`" }
+    }
+    read_client_body(resp, url)?
+}
+
+priv fn social_http_post(p: Provider, url: str, form_body: str) -> str needs { http.Client } fails { SocialError } {
+    require_https(p, url)?
+    let bytes = std.bytes.of_str(form_body)
+    let req = http.ClientRequest {
+        method: .Post
+        url: url.clone()
+        body: if bytes.is_empty() { .Empty } else { .Bytes { data: bytes } }
+        timeout: social_http_timeout()
+        max_response_bytes: MAX_RESPONSE_BYTES
+    }
+    try {
+        req.headers.append("accept", "application/json")?
+        req.headers.append("content-type", "application/x-www-form-urlencoded")?
+        req.headers.append("user-agent", "djugular-auth")?
+    } catch { _ => fail SocialError.Config { message: "invalid HTTP header" } }
+    let resp = http.Client.execute(req) catch {
+        _ => fail SocialError.Transport { message: "failed to POST to `$url`" }
+    }
+    read_client_body(resp, url)?
+}
+
+priv fn read_client_body(resp: http.ClientResponse, url: str) -> str fails { SocialError } {
+    if resp.body.len() > MAX_RESPONSE_BYTES {
+        fail SocialError.Transport { message: "provider response from `$url` exceeded size limit" }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail SocialError.Transport { message: "provider `$url` returned HTTP ${resp.status}" }
+    }
+    std.text.from_utf8(resp.body.view_of().to_vec()) ?? fail SocialError.Transport { message: "provider response from `$url` is not UTF-8" }
+}
+
+priv fn merge_json_objects(base: std.json.Value, extra: std.json.Value) -> std.json.Value {
+    let empty: Option<std.json.Value> = try std.json.Value.parse("{}")
+    let seed = if base is .Object { .. } { base.clone() } else { empty ?? return extra.clone() }
+    if seed is .Object { keys, values } {
+        let out_keys = keys.clone()
+        let out_vals = values.clone()
+        if extra is .Object { keys: ekeys, values: evals } {
+            for i in 0..ekeys.len() {
+                let exists = false
+                for j in 0..out_keys.len() {
+                    if out_keys[j] == ekeys[i] { exists = true; break }
+                }
+                if !exists {
+                    out_keys.push(ekeys[i].clone())
+                    out_vals.push(evals[i].clone())
+                }
+            }
+        }
+        return .Object { keys: out_keys, values: out_vals }
+    }
+    seed
+}
+
+// ── Offline testing layer (`FakeSocial`) ────────────────────────────────────
+
+priv struct FakeSocialState {
+    /// Records `(provider, code_challenge)` issued by `authorize_url` so `exchange` verifies PKCE S256.
+    pub challenges: Vec<(str, str)> = []
+    /// Records consumed `(provider, code)` pairs so replaying a code fails just like a real provider.
+    pub spent_codes: Vec<(str, str)> = []
+}
+
+priv fn new_fake_state() -> std.sync.Shared<std.sync.Mutex<FakeSocialState>> {
+    std.sync.Shared.new_mutex(FakeSocialState {})
+}
+priv fn drop_fake_state(move s: std.sync.Shared<std.sync.Mutex<FakeSocialState>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+/// Offline test layer for `djugular.auth.Social`.
+/// Runs all real routes, CSRF, state/TTL, PKCE `S256` verification, single-use code enforcement,
+/// domain/signup policies, account matching, lockout checks, and `SocialHook` without network access.
+/// Note: bypasses outbound HTTP discovery and JWKS signature verification (test protocol layers via `SocialProviders` + stub `http.Client`).
+pub layer FakeSocial(providers: Vec<Provider>, exchanges: Vec<FakeExchange>): Social {
+    let state: std.sync.Shared<std.sync.Mutex<FakeSocialState>> = new_fake_state()
+    defer drop_fake_state(move state)
+
+    fn providers() -> Vec<ProviderPolicy> {
+        [p.policy() for p in providers]
+    }
+
+    fn provider(name: str) -> Option<ProviderPolicy> {
+        match find_provider(providers, name) {
+            .Some(p) => .Some(p.policy())
+            .None => .None
+        }
+    }
+
+    fn authorize_url(provider_name: str, redirect_uri: str, st: str, code_challenge: str, nonce: str) -> str fails { SocialError } {
+        let p = find_provider(providers, provider_name) ?? fail SocialError.UnknownProvider { name: provider_name.clone() }
+        std.sync.Shared.with_mutex(state) { mut g =>
+            g.challenges.push((p.name.clone(), code_challenge.clone()))
+        }
+        let params: Vec<(str, str)> = [
+            ("response_type", "code")
+            ("client_id", p.client_id.clone())
+            ("redirect_uri", redirect_uri.clone())
+            ("scope", join_spaces(p.scopes))
+            ("state", st.clone())
+            ("code_challenge", code_challenge.clone())
+            ("code_challenge_method", "S256")
+        ]
+        if p.kind != .GitHub && !nonce.is_empty() {
+            params.push(("nonce", nonce.clone()))
+        }
+        if p.kind == .Apple { params.push(("response_mode", "form_post")) }
+        "${trim_trailing_slash(p.issuer)}/oauth/authorize?${encode_form_pairs(params)}"
+    }
+
+    fn exchange(provider_name: str, code: str, _redirect_uri: str, code_verifier: str, _nonce: str) -> SocialGrant fails { SocialError } {
+        let p = find_provider(providers, provider_name) ?? fail SocialError.UnknownProvider { name: provider_name.clone() }
+        let expected_challenge = pkce_s256_challenge(code_verifier)
+        let check_err: str = std.sync.Shared.with_mutex(state) { mut g =>
+            let already_used = false
+            for (sp, sc) in g.spent_codes {
+                if sp == p.name && sc == code { already_used = true; break }
+            }
+            if already_used {
+                "authorization code already used"
+            } else {
+                let pkce_ok = false
+                for (cp, cc) in g.challenges {
+                    if cp == p.name && cc == expected_challenge { pkce_ok = true; break }
+                }
+                if !pkce_ok {
+                    "PKCE code_verifier mismatch"
+                } else {
+                    g.spent_codes.push((p.name.clone(), code.clone()))
+                    ""
+                }
+            }
+        }
+        if !check_err.is_empty() {
+            fail SocialError.ProviderRejected { code: "invalid_grant", message: check_err }
+        }
+        for ex in exchanges {
+            if std.text.lower(ex.provider) == p.name && ex.code == code {
+                if !ex.error.is_empty() {
+                    fail SocialError.ProviderRejected { code: ex.error.clone(), message: ex.error.clone() }
+                }
+                let id = ex.identity.clone()
+                if id.provider.is_empty() { id.provider = p.name.clone() }
+                if id.issuer.is_empty() { id.issuer = p.issuer.clone() }
+                return SocialGrant {
+                    identity: id
+                    access_token: ex.access_token.clone()
+                    refresh_token: ex.refresh_token.clone()
+                    expires_in_secs: ex.expires_in_secs
+                }
+            }
+        }
+        fail SocialError.ProviderRejected { code: "invalid_grant", message: "unknown fake authorization code `$code`" }
+    }
+}
+
+priv fn join_spaces(items: Vec<str>) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(" ") }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn encode_form_pairs(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for i in 0..pairs.len() {
+        if i > 0 { out.push("&") }
+        std.enc.push_percent(mut out, pairs[i].0, .Form)
+        out.push("=")
+        std.enc.push_percent(mut out, pairs[i].1, .Form)
+    }
+    out
+}

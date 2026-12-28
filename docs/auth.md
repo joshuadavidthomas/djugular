@@ -1,7 +1,7 @@
 # Users, sessions and permissions
 
 > [!WARNING]
-> [Logging in with another site](#log-in-with-another-site) and [a second step](#ask-for-a-second-step) aren't built. Everything else on this page is.
+> [A second step](#ask-for-a-second-step) isn't built yet. Everything else on this page is.
 
 > [!CAUTION]
 > Passwords are hashed with Blood's Argon2, and sessions are signed with its other cryptography. Blood says nobody has audited either, and not to use them in production. Don't ask real people for a password yet. Nothing slows down somebody who keeps guessing either.
@@ -44,9 +44,10 @@ Mount `djugular.auth.Accounts` at `/accounts`, as [the tutorial](tutorial.md#put
 
 | Template | Gets |
 |---|---|
-| `registration/login.html` | `form`, `next`, and `can_reset`: whether the site has the page for a forgotten password |
+| `registration/login.html` | `form`, `next`, `can_reset`, and `providers`: configured social providers (`name`, `label`, `start_url`) |
+| `registration/connections.html` | `accounts`, `connectable`, `has_password`, and `can_disconnect` |
 | `registration/logged_out.html` | |
-| `registration/password_change_form.html` | `form` |
+| `registration/password_change_form.html` | `form` (or a set-password form without `old_password` for social-only accounts) |
 | `registration/password_change_done.html` | |
 | `registration/password_reset_form.html` | `form` |
 | `registration/password_reset_done.html` | |
@@ -106,20 +107,84 @@ Django keeps these in `registration/`, next to the pages. Here all mail is in `e
 
 ## Log in with another site
 
-List the sites in your settings, and the login page gets a button for each:
+Provide `djugular.auth.SocialProviders([...])` in `main` (alongside `http.Client`), and the login page on `djugular.auth.Accounts` or `Logins` gets a button for each provider:
 
 ```blood
-fn with_github() -> djugular.Settings needs { djugular.Host } fails { djugular.Error } {
-    djugular.Settings {
-        login_with: [djugular.auth.github(djugular.env("GITHUB_ID")?, djugular.env("GITHUB_SECRET")?)]
-        ..settings()
-    }
+fn camp_providers(github_id: str, github_secret: djugular.Secret, sso_id: str, sso_secret: djugular.Secret) -> Vec<djugular.auth.Provider> {
+    [
+        djugular.auth.Provider.github(github_id, github_secret)
+            .with_label("Continue with GitHub")
+        djugular.auth.Provider.oidc("headquarters", "https://sso.campredwater.org", sso_id, sso_secret)
+            .with_label("Camp HQ")
+            .allowed_domains(["campredwater.org"])
+    ]
 }
 ```
 
-There's `github`, `google`, `gitlab`, `apple` and `microsoft`, and `openid(name, url, id, secret)` for any other that speaks OpenID Connect. Give the site this address to send people back to: `/accounts/github/callback/`.
+Built-in presets (all taking a [`djugular.Secret`](env.md#typed-secrets) so the Secret Guard keeps client secrets out of responses and logs):
 
-A newcomer gets an account. Somebody whose address already has one has to log in the old way first and connect the two from their account page. Otherwise, anybody who could claim that address on another site could take the account.
+- `Provider.github(id, secret)` — OAuth2 using numeric user IDs and primary verified emails from `/user/emails`
+- `Provider.google(id, secret)` — OpenID Connect (`https://accounts.google.com`)
+- `Provider.gitlab(id, secret)` and `Provider.gitlab_at(issuer, id, secret)` — OpenID Connect
+- `Provider.microsoft(tenant, id, secret)` — OpenID Connect with an explicit tenant (`"common"`, `"organizations"`, or a tenant ID; emails aren't trusted as verified unless you opt in)
+- `Provider.apple(service_id, team_id, key_id, private_key)` — OpenID Connect with ES256 client-secret JWTs and a `POST → 303 → GET` `form_post` handoff so `SameSite=Lax` sessions still work
+- `Provider.oidc(name, issuer, id, secret)` — any OpenID Connect provider with lazy `/.well-known/openid-configuration` discovery and JWKS signature verification (`RS256`/`RS384`/`RS512`, `PS256`, `ES256`/`ES384`, `EdDSA`)
+
+Register this callback URL with the provider: `/accounts/social/{provider}/callback/` (for example, `https://camp.example.com/accounts/social/github/callback/`). Set `site_url` in your settings when running behind a proxy so callback URLs never trust an arbitrary `Host` header.
+
+### Policy and account matching
+
+Every provider starts fail-closed:
+
+- **No silent account takeover:** a brand-new `(provider, issuer, provider_uid)` creates an active `User` with an unusable password (`!user.has_usable_password()`). If the email already belongs to an existing `User`, djugular refuses to auto-link and tells verified callers to log in the old way first and connect the provider from `/accounts/connections/`.
+- **Unverified emails never claim an account:** `User.email` and `confirmed_email` are only populated from a provider-verified email.
+- **No self-lockout:** `/accounts/connections/` lists linked `SocialAccount` rows and refuses disconnecting the user's last remaining configured login method until they set a password (on `/accounts/password_change/`, which skips the old-password prompt for passwordless accounts) or link another configured provider.
+- **Protocol checks:** initiation is a CSRF-protected `POST /accounts/social/{provider}/` with PKCE (`S256`), single-use session-bound `state` (10-minute TTL, up to 5 open tabs, consumed before exchanging the code), OIDC `nonce`, `iss`/`aud`/`azp`/`exp`/`iat` checks, and local-only `next` validation.
+
+Per-provider builder options:
+
+- `.with_label("...")` — button label shown on the login and connections pages
+- `.add_scopes([...])` / `.with_scopes([...])` — append to or replace default scopes (OIDC always retains `"openid"`)
+- `.allow_signup(false)` — reject unknown accounts (existing or pre-provisioned users only)
+- `.allowed_domains(["campredwater.org"])` — exact case-insensitive domain match applied to signup, login, and linking (requires verified email unless `.trust_unverified_email(true)` is also set)
+- `.link_verified_email(true)` — explicit opt-in for trusted corporate SSO issuers to link pre-provisioned users on first verified sign-in
+- `.store_tokens(true)` — off by default; encrypts `access_token` / `refresh_token` at rest with AES-256-GCM (HKDF-SHA256 from `secret_key`, versioned, AAD bound to `provider + issuer + uid`), decrypted explicitly via `djugular.auth.social_access_token(account)? -> Option<djugular.Secret>`
+
+### Provision profiles and enforce custom rules
+
+Provide a `djugular.auth.SocialHook` layer to create app profiles, read provider claims (`identity.claims: std.json.Value`), sync roles, or reject sign-ins with `djugular.Error.PermissionDenied`. All three hooks run inside `hemorm.atomic` before the session is rotated—a failure rolls back the `User` and `SocialAccount`:
+
+```blood
+pub layer CampSocialHook: djugular.auth.SocialHook needs { hemorm.Db } {
+    fn on_signup(user: djugular.auth.User, _account: djugular.auth.SocialAccount, _identity: djugular.auth.SocialIdentity) fails { djugular.Error, hemorm.Error } {
+        let _ = user
+    }
+    fn on_connect(_user: djugular.auth.User, _account: djugular.auth.SocialAccount, _identity: djugular.auth.SocialIdentity) fails { djugular.Error, hemorm.Error } {}
+    fn on_login(_user: djugular.auth.User, _account: djugular.auth.SocialAccount, _identity: djugular.auth.SocialIdentity) fails { djugular.Error, hemorm.Error } {}
+}
+```
+
+### Test social login offline
+
+Swap `SocialProviders` for `djugular.auth.FakeSocial(providers, exchanges)` in tests to run the full HTTP routes, CSRF, state, single-use authorization codes, PKCE `S256` verification, domain/signup policies, account matching, lockout guard, and `SocialHook` without network access:
+
+```blood
+fn fake_github() -> djugular.auth.FakeExchange {
+    djugular.auth.FakeExchange {
+        provider: "github"
+        code: "gh-code-1"
+        identity: djugular.auth.SocialIdentity {
+            provider: "github"
+            issuer: "https://github.com"
+            uid: "101"
+            email: "robin@example.com"
+            email_verified: true
+            name: "Robin"
+            username: "robin"
+        }
+    }
+}
+```
 
 ## Confirm an email address
 

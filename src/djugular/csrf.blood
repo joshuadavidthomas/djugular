@@ -91,7 +91,7 @@ priv fn by_https(proto: Option<str>) -> bool needs { Configuration } { Configura
 
 /// Why a request can't be trusted, if it can't. `r` is the whole of it, with what the form sent.
 priv fn csrf_problem(r: Incoming) -> Option<str> needs { Configuration } {
-    if r.method is .Get | .Head | .Options | .Trace || Configuration.csrf_exempt(r.path) { return .None }
+    if r.method is .Get | .Head | .Options | .Trace || Configuration.csrf_exempt(r.path) || is_social_form_post_callback(r.path) { return .None }
     // Programmatic API calls authenticating with an Authorization: Bearer token don't use cookies for auth and skip CSRF.
     if djugular.api.bearer_from_header(named(r.headers, "Authorization")).is_some() { return .None }
     let host = std.text.lower(named(r.headers, "Host") ?? "")
@@ -118,6 +118,16 @@ priv fn csrf_problem(r: Incoming) -> Option<str> needs { Configuration } {
     if token.is_empty() { return .Some("The CSRF token is missing. Put `{{ csrf_input }}` in the form, or send `{{ csrf_token }}` in an `X-CSRFToken` header.") }
     if !std.crypto.ct_eq(unmasked(token) ?? "", secret) { return .Some("The CSRF token is wrong. The page may have been open since before you logged in, or in another browser. Load it again.") }
     .None
+}
+
+priv fn is_social_form_post_callback(path: str) -> bool {
+    // Narrow exemption solely for cross-site OIDC `response_mode=form_post` callbacks (e.g. Apple),
+    // which immediately hand off via a single-use token + 303 GET redirect without mutating auth state.
+    if !path.ends_with("/callback/") { return false }
+    let before_cb = path[0..path.len() - 10]
+    let slash = before_cb.rfind("/") ?? return false
+    let provider = before_cb[slash + 1..before_cb.len()]
+    !provider.is_empty() && before_cb[0..slash].ends_with("/social")
 }
 
 priv fn last_cookie(headers: [(str, str)]) -> Option<str> { http.Cookie.get(named(headers, "Cookie") ?? "", COOKIE) }
