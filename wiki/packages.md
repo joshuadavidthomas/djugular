@@ -20,7 +20,7 @@ By something in djugular's docs, or by Blood:
 | django-redis, django-valkey, django-memcached | [Caching](parts/cache.md) (`@derive(djugular.cache.Key)`, `Memory`, `Database`, `RespStore`, `Memcached`, `CloudflareKv`, `Disabled`) |
 | django-storages | [Uploaded files and storage](parts/files.md) (`djugular.storage` `ObjectStore` + `djugular.files` `Stores`, `Dir`, `S3`, `Memory`, `@derive(djugular.files.Policy)`) |
 | django-waffle, plain.flags | [tourniquet](parts/tourniquet.md) (`@derive(djugular.tourniquet.Flags)`, emergency kill-switch, user/group/staff/percentage rollouts, `morgue` admin, `vitals` notes, CLI, and `Rules(...)` test layer) |
-| django-allauth, django-otp (social login, email confirmation & two-factor auth) | [Auth, social login and two-factor auth](parts/auth.md) (`SocialProviders`, `GitHub`/`Google`/`GitLab`/`Microsoft`/`Apple`/`OIDC`, JWKS verification, `SocialHook`, `FakeSocial`, TOTP with SVG QR, WebAuthn passkeys, recovery codes, `FakeAuthenticator`, and `reset2fa`) |
+| django-allauth, django-otp, django-axes (social login, email confirmation, 2FA, passkeys, magic links, lockout & account lifecycle) | [Auth, social login and two-factor auth](parts/auth.md) (`SocialProviders`, `SocialHook`, `FakeSocial`, TOTP + SVG QR, WebAuthn passkeys + Conditional UI + passkey-first signup, recovery codes, magic links/email OTP, progressive lockout + `unlock`, active sessions, security alerts, and `AccountHook`) |
 | django-environ, python-dotenv, dj-database-url, Varlock | [Environment and secrets](parts/env.md) (`@derive(djugular.Env)`, `djugular.Secret`, Varlock `@env-spec`, and Secret Guard) |
 | django-csp | [`csp` in the settings](../docs/middleware.md#content-security-policy), as in Django since 6.0 |
 | django-template-partials | [Any block](parts/templatelet.md#direction), rendered by itself |
@@ -71,7 +71,6 @@ An agent's proposals, in no order. Each is something people add to most sites th
 | **A better admin** | django-unfold, django-import-export, django-hijack | Not an add-on: morgue looks good from the start, imports and exports CSV, and lets staff see the site as somebody else, on the record |
 | **Pages that update themselves** | channels | WebSockets and server-sent events are in Blood's `http`. A view that sends a partial whenever a row changes would go well with htmx, and Inertia's [live props](parts/inertia.md#next) need it |
 | **Permissions on one row** | django-guardian, django-rules | "The person who reported it can edit it". Mostly [a rule around the database](parts/hemorm.md#what-replaces-inheritance) already. What's left is granting it to somebody in the admin |
-| **Slowing down guesses** | django-axes, django-ratelimit | On for the login page from the start. Blood has `ratelimit` |
 | **Watching a live site** | django-health-check, django-prometheus, Sentry's SDK | A health page, metrics, traces, and errors grouped in the admin. vitals, for a site that's running. Blood has `metrics` and `otel` |
 | **Mail services** | django-anymail | Send through their APIs, and hear about bounces |
 | **Pictures** | sorl-thumbnail, easy-thumbnails | The right size for each place, made once. Blood has `image`. A CMS needs it |

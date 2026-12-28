@@ -60,5 +60,4 @@ On 2026-12-25:
 - **Letters outside ASCII before the `@`** need `SMTPUTF8`, which isn't there. Proposed: wait until somebody asks.
 - **Bounces:** should djugular hear about them? Each mail service has its own way. Proposed: leave it to [a package](../packages.md).
 - **Pictures inside a message** need a `Content-ID` on an attachment. Proposed: wait until somebody asks.
-- **A page to change your address:** Django has none, and there's only `change_email`. Proposed: leave it to the project.
 - **Guessing who has an account by signing up:** a form that says an address is taken gives it away. The docs' `sign_up` does.

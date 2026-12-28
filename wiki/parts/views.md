@@ -80,5 +80,4 @@ What building it settled:
 ## Open
 
 - **Two sites in one program:** if the settings have one `Site`'s URLs and `visitors` serves another, nothing notices. Nobody has tried it.
-- **Guessing passwords:** should djugular slow somebody down who keeps getting it wrong? Django leaves it to packages such as django-axes. Here each guess also keeps a worker busy for 14 ms.
 - **Asking Blood for a default status:** if `http.Api` answered 500 for an error without a status, `djugular.Views` could shrink, but it would still have to fix `/camp/` and the names. Nobody has asked.

@@ -61,13 +61,11 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **Letters outside ASCII before the `@`.** Proposed: wait until somebody asks. → [Mail](parts/mail.md#open)
 - **Bounces:** whether djugular hears about them. Proposed: leave it to a package. → [Mail](parts/mail.md#open)
 - **Pictures inside a message.** Proposed: wait until somebody asks. → [Mail](parts/mail.md#open)
-- **A page to change your address,** or only `change_email`. Proposed: leave it to the project. → [Mail](parts/mail.md#open)
 - **Guessing who has an account by signing up.** → [Mail](parts/mail.md#open)
 
 ## The other parts
 
 - **Two sites in one program:** nothing notices if the settings and `visitors` disagree about which one it is. → [Views](parts/views.md#open)
-- **Guessing passwords:** whether djugular slows somebody down. → [Views](parts/views.md#open)
 - **Asking Blood for a default error status,** which could replace part of `djugular.Views`. → [Views](parts/views.md#open)
 - **A form field its model doesn't have:** whether `check` reports it. → [intake](parts/intake.md#open)
 - **Login pages as components.** Proposed: templates, and a guide to replacing them. → [Inertia](parts/inertia.md#open)
@@ -89,4 +87,6 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **Explicit deny lists in tourniquet:** per-user or per-entity exclusions alongside allowlists. → [tourniquet](parts/tourniquet.md#open)
 - **A command that fills a site with specimens.** → [specimens](parts/specimens.md#open)
 - **OAuth token refresh and provider-side revocation:** automatic refresh and calling provider revocation endpoints on disconnect for `store_tokens(true)` accounts. → [Auth, social login and two-factor auth](parts/auth.md#open)
-- **2FA security alert emails and WebAuthn attestation:** sending email alerts via `capillary` when 2FA devices or recovery codes change, and optional WebAuthn attestation statement verification beyond `"none"` / self-attestation. → [Auth, social login and two-factor auth](parts/auth.md#open)
+- **WebAuthn attestation statement verification:** verifying enterprise hardware attestation statements beyond `"none"` / self-attestation. → [Auth, social login and two-factor auth](parts/auth.md#open)
+- **Raw TCP peer IP on `http.Request`:** Blood 0.0.21's `http.Request` does not expose peer socket addresses yet, so per-IP flood caps apply behind trusted proxies (`trust_proxy_headers: true`) or `Client.from_ip`. → [Auth, social login and two-factor auth](parts/auth.md#open)
+- **Identity Provider & enterprise SSO (Pack #3, deferred):** OAuth2/OIDC Provider and SAML 2.0 SP are left open for later. → [Auth, social login and two-factor auth](parts/auth.md#open)
