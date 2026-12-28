@@ -1,7 +1,7 @@
 # Testing
 
 > [!WARNING]
-> You can [test a view](#test-a-view) with `djugular.testing.get` and `djugular.testing.post`. `hemorm.Memory`, `create_tables` and `run_migrations` work too. So do users, the client and mail. Saving specimens isn't built, and neither are the cache, tasks and files to [provide](#test-what-a-view-does-elsewhere).
+> You can [test a view](#test-a-view) with `djugular.testing.get` and `djugular.testing.post`. `hemorm.Memory`, `create_tables`, `run_migrations`, `djugular.cache.Memory`, `djugular.drip.Immediate`, users, the client, and mail all work. Saving specimens and `djugular.files.Memory` aren't built yet.
 
 Tests are Blood tests, run with `blood test`. There's no test database to set up: provide `hemorm.Memory`, and each test has its own.
 
@@ -76,7 +76,7 @@ Provide something that remembers instead of acting:
 | Provide | Then look at |
 |---|---|
 | `djugular.mail.Memory` | `djugular.mail.outbox()` |
-| `djugular.cache.Memory` | `djugular.cache.get(..)?` |
+| `djugular.cache.Memory(.{})` | `djugular.cache.get(..)?` / `fetch(..)?` |
 | `djugular.drip.Immediate` | What the task did. It runs right away |
 | `djugular.files.Memory` | The name you got back |
 

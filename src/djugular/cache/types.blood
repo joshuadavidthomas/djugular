@@ -1,0 +1,277 @@
+namespace djugular.cache
+
+// Core services (`Cache` with `default Disabled`, atomic `Counters` with NO default),
+// option structs, key canonicalization, and in-process singleflight coordination.
+
+/// Portable key-value cache service implemented by all six backends.
+/// Defaults to `Disabled` so projects and tests that do not configure a cache keep working.
+pub service Cache default Disabled {
+    fn raw_read(key: str) -> Option<str> fails { djugular.Error }
+    fn raw_write(key: str, value: str, ttl_secs: u64) fails { djugular.Error }
+    fn raw_delete(key: str) fails { djugular.Error }
+    fn raw_read_many(keys: [str]) -> Vec<(str, str)> fails { djugular.Error }
+    fn raw_write_many(entries: [(str, str)], ttl_secs: u64) fails { djugular.Error }
+    /// Returns the current non-zero generation counter for `tag` (initializes if missing).
+    fn tag_gen(tag: str) -> u64 fails { djugular.Error }
+    /// Advances `tag`'s generation counter to a strictly larger value and returns it.
+    fn bump_tag(tag: str) -> u64 fails { djugular.Error }
+    /// True when the active backend is `Disabled`.
+    fn is_disabled() -> bool
+    /// Whether `fetch` / reads should fall back to recomputing if the backend is unavailable.
+    fn fail_open() -> bool
+    /// Removes all entries from this cache backend (useful in tests and maintenance commands).
+    fn clear() fails { djugular.Error }
+    /// Enters in-process singleflight coordination for `key`.
+    /// If another fiber is already computing `key`, waits until it completes and returns `FlightTicket { id: 0, is_leader: false }`.
+    fn flight_enter(key: str) -> FlightTicket
+    /// Completes in-process singleflight coordination for `key` and wakes waiting fibers.
+    fn flight_finish(key: str, ticket_id: u64)
+}
+
+/// Atomic counter and set-if-absent capability.
+/// Provided by `Memory`, `Database`, `RespStore`, and `Memcached`.
+/// Intentionally NOT provided by `CloudflareKv` (eventually consistent) or `Disabled`,
+/// so atomic locks and counters fail at compile time on unsupported backends.
+pub service Counters {
+    /// Atomically inserts `value` only if `key` does not exist or has expired. Returns `true` if inserted.
+    fn raw_add(key: str, value: str, ttl_secs: u64) -> bool fails { djugular.Error }
+    /// Atomically adds `delta` to an integer key (initializing to `delta` with `ttl_secs` if absent/expired).
+    fn raw_incr(key: str, delta: i64, ttl_secs: u64) -> i64 fails { djugular.Error }
+}
+
+/// No-op cache layer (`default` for `Cache`). Does NOT provide `Counters`.
+pub layer Disabled: Cache {
+    fn raw_read(_key: str) -> Option<str> fails { djugular.Error } { .None }
+    fn raw_write(_key: str, _value: str, _ttl_secs: u64) fails { djugular.Error } { () }
+    fn raw_delete(_key: str) fails { djugular.Error } { () }
+    fn raw_read_many(_keys: [str]) -> Vec<(str, str)> fails { djugular.Error } { [] }
+    fn raw_write_many(_entries: [(str, str)], _ttl_secs: u64) fails { djugular.Error } { () }
+    fn tag_gen(_tag: str) -> u64 fails { djugular.Error } { 1u64 }
+    fn bump_tag(_tag: str) -> u64 fails { djugular.Error } { 1u64 }
+    fn is_disabled() -> bool { true }
+    fn fail_open() -> bool { true }
+    fn clear() fails { djugular.Error } { () }
+    fn flight_enter(_key: str) -> FlightTicket { FlightTicket { id: 0, is_leader: true } }
+    fn flight_finish(_key: str, _ticket_id: u64) { () }
+}
+
+// ── Options Structs ──────────────────────────────────────────────────────────
+
+/// Options for `djugular.cache.Memory(opts)`.
+@derive(Eq, Show)
+pub struct MemoryOptions {
+    /// Maximum number of cached entries before LRU eviction (default `10_000`).
+    pub max_entries: u64 = 10_000
+    /// Maximum total bytes of cached keys + values before LRU eviction (default `64 MB`).
+    pub max_bytes: u64 = 67_108_864
+    /// Optional namespace prefix prepended to every key.
+    pub key_prefix: str = ""
+    /// Default TTL in seconds when a caller passes `0` (default `300`).
+    pub default_ttl: u64 = 300
+    /// Whether `fetch` falls back to recomputing on backend errors.
+    pub fail_open: bool = true
+}
+
+/// Options for `djugular.cache.Database(opts)`.
+@derive(Eq, Show)
+pub struct DatabaseOptions {
+    pub key_prefix: str = ""
+    pub default_ttl: u64 = 300
+    pub fail_open: bool = true
+}
+
+/// Options for `djugular.cache.RespStore(url, opts)` (RESP2/3: Valkey, Redis, Dragonfly, KeyDB, Garnet).
+@derive(Eq, Show)
+pub struct RespOptions {
+    pub key_prefix: str = ""
+    pub default_ttl: u64 = 300
+    pub timeout_ms: u64 = 5_000
+    pub fail_open: bool = true
+}
+
+/// Options for `djugular.cache.Memcached(url, opts)`.
+@derive(Eq, Show)
+pub struct MemcachedOptions {
+    pub key_prefix: str = ""
+    pub default_ttl: u64 = 300
+    pub timeout_ms: u64 = 5_000
+    pub fail_open: bool = true
+}
+
+/// Options for `djugular.cache.CloudflareKv(opts)`.
+@derive(Eq, Show)
+pub struct CloudflareKvOptions {
+    pub account_id: str
+    pub namespace_id: str
+    pub api_token: djugular.Secret
+    pub key_prefix: str = ""
+    pub default_ttl: u64 = 300
+    pub fail_open: bool = true
+    /// Override API base URL (defaults to `"https://api.cloudflare.com/client/v4"`; handy for tests).
+    pub base_url: str = "https://api.cloudflare.com/client/v4"
+}
+
+/// Options for `djugular.cache.page(ttl_secs, opts, render)`.
+@derive(Eq, Show)
+pub struct PageOptions {
+    /// Invalidation tags attached to the cached HTTP response.
+    pub tags: Vec<str> = []
+    /// Request header names to include in both the cache key and the outgoing `Vary` header.
+    pub vary: Vec<str> = []
+    /// Compute and serve `ETag` / `304 Not Modified` on matching `If-None-Match` (`true` by default).
+    pub etag: bool = true
+    /// Optional `Cache-Control` header value applied to cacheable public responses (never sent on private bypasses).
+    pub cache_control: str = ""
+    /// Pre-lookup bypass flag (e.g. `bypass: needs_consent_cookie()`).
+    pub bypass: bool = false
+}
+
+// ── Key Attributes & Spec ────────────────────────────────────────────────────
+
+/// Attribute schema for `@djugular.cache.Key(...)` on typed key structs.
+pub struct KeyAttrs {
+    /// Key template with `{field}` placeholders validated against the struct's fields.
+    pub template: str = ""
+    /// Default time-to-live in seconds (must be >= 1).
+    pub ttl: i64 = 300
+    /// Schema version prefix (must be >= 1; bump when cached representation changes meaning).
+    pub version: i64 = 1
+    /// Comma-separated tag templates, e.g. `"incidents,incident:{id}"`.
+    pub tags: str = ""
+}
+
+/// Compile-time metadata for one `@derive(djugular.cache.Key)` struct.
+@derive(Eq, Show)
+pub struct KeySpec {
+    pub name: str
+    pub template: str
+    pub ttl: u64 = 300
+    pub version: u64 = 1
+    pub tag_templates: Vec<str> = []
+}
+
+// ── Safe Key Normalization ───────────────────────────────────────────────────
+
+/// Produces a safe wire key: prepends `prefix`, and SHA-256 hashes any key containing
+/// whitespace/control characters or exceeding 200 bytes (blocks Memcached command injection
+/// and key-length errors across all backends).
+pub fn safe_wire_key(prefix: str, key: str) -> str {
+    let full = if prefix.is_empty() { key.clone() } else { "$prefix:$key" }
+    let unsafe_char = false
+    for i in 0..full.len() {
+        let b = full.byte(i)
+        if b <= 32u8 || b >= 127u8 {
+            unsafe_char = true
+            break
+        }
+    }
+    if unsafe_char || full.len() > 200u64 {
+        let digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(full).view_of())[..])
+        if prefix.is_empty() { "h:$digest" } else { "${sanitize_prefix(prefix)}:h:$digest" }
+    } else {
+        full
+    }
+}
+
+priv fn sanitize_prefix(p: str) -> str {
+    let out = ""
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b > 32u8 && b < 127u8 { out.push(p[i..i + 1].clone()) }
+    }
+    if out.is_empty() { "c" } else { out }
+}
+
+/// Escapes a dynamic placeholder value so separators like `:` or `|` cannot collide across keys.
+pub fn escape_key_part(v: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, v, .Component)
+    out
+}
+
+/// Builds a non-zero initial tag generation from wall-clock nanoseconds (never 0, so
+/// eviction or restart cannot reuse generation 0 and resurrect stale entries).
+pub fn initial_tag_gen(now_ns: i64) -> u64 {
+    let base = if now_ns <= 0 { 1u64 } else { now_ns.to_u64() }
+    let mixed = std.rand.splitmix_mix(base)
+    if mixed == 0u64 { 1u64 } else { mixed }
+}
+
+// ── In-Process Singleflight Coordination ─────────────────────────────────────
+
+/// Ticket returned by `Cache.flight_enter(key)`.
+/// Leaders (`is_leader == true`) compute and populate the cache, then call `Cache.flight_finish(key, ticket.id)`.
+/// Waiters block inside `flight_enter` until the leader finishes and then receive `is_leader == false`.
+@derive(Eq, Show)
+pub struct FlightTicket {
+    pub id: u64 = 0
+    pub is_leader: bool = true
+}
+
+/// Shared singleflight registry embedded in backend layers.
+pub linear struct FlightTable {
+    next_id: u64
+    ids: Vec<u64>
+    keys: Vec<str>
+    latches: Vec<std.sync.Shared<std.sync.Latch>>
+}
+
+pub fn new_flight_table() -> std.sync.Shared<std.sync.Mutex<FlightTable>> {
+    std.sync.Shared.new_mutex(FlightTable { next_id: 1, ids: [], keys: [], latches: Vec.new_linear<std.sync.Shared<std.sync.Latch>>() })
+}
+
+pub fn drop_flight_table(move tbl: std.sync.Shared<std.sync.Mutex<FlightTable>>) {
+    std.sync.Shared.release_mutex_with(move tbl) { move ft =>
+        let FlightTable { latches, .. } = move ft
+        latches.drain_with { move l => std.sync.Shared.release(move l) }
+    }
+}
+
+pub fn flight_table_enter(tbl: std.sync.Shared<std.sync.Mutex<FlightTable>>, key: str) -> FlightTicket {
+    let (id, existing): (u64, Option<std.sync.Shared<std.sync.Latch>>) = std.sync.Shared.with_mutex(tbl) { mut ft =>
+        for i in 0..ft.keys.len() {
+            if ft.keys[i] == key {
+                let copy = ft.latches.view_linear()[i].share()
+                return (0u64, std.Option.Some(move copy))
+            }
+        }
+        let assigned = ft.next_id
+        ft.next_id = assigned + 1
+        let gate = std.sync.Shared.new(std.sync.Latch.new(1))
+        ft.ids.push(assigned)
+        ft.keys.push(key.clone())
+        ft.latches.push_linear(move gate)
+        (assigned, std.Option.None)
+    }
+    match move existing {
+        .Some(l) => {
+            std.sync.Shared.with(l) { gate => gate.wait() }
+            std.sync.Shared.release(move l)
+            FlightTicket { id: 0, is_leader: false }
+        }
+        .None => FlightTicket { id, is_leader: true }
+    }
+}
+
+pub fn flight_table_finish(tbl: std.sync.Shared<std.sync.Mutex<FlightTable>>, key: str, ticket_id: u64) {
+    if ticket_id == 0u64 { return }
+    std.sync.Shared.with_mutex(tbl) { mut ft =>
+        let next_id = ft.next_id
+        let old = std.mem.replace(mut ft, FlightTable { next_id, ids: [], keys: [], latches: Vec.new_linear<std.sync.Shared<std.sync.Latch>>() })
+        let FlightTable { ids, keys, latches, .. } = move old
+        let idx: u64 = 0
+        latches.drain_with { move l =>
+            let id = ids[idx]
+            let k = keys[idx].clone()
+            idx += 1
+            if id == ticket_id && k == key {
+                std.sync.Shared.with(l) { gate => gate.count_down() }
+                std.sync.Shared.release(move l)
+            } else {
+                ft.ids.push(id)
+                ft.keys.push(k)
+                ft.latches.push_linear(move l)
+            }
+        }
+    }
+}

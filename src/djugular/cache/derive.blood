@@ -1,0 +1,241 @@
+namespace djugular.cache
+
+// `@derive(djugular.cache.Key)` — validates `{field}` placeholders in `template` and `tags`
+// against the struct's fields at compile time, and implements `Key` (`spec`, `format_key`, `format_tags`).
+
+pub fn join_key_parts(parts: Vec<str>) -> str { std.text.join(parts, "") }
+pub fn key_part_str(v: str) -> str { escape_key_part(v) }
+pub fn key_part_i64(v: i64) -> str { "$v" }
+pub fn key_part_u64(v: u64) -> str { "$v" }
+pub fn key_part_i32(v: i32) -> str { "$v" }
+pub fn key_part_u32(v: u32) -> str { "$v" }
+pub fn key_part_bool(v: bool) -> str { if v { "true" } else { "false" } }
+pub fn split_tag_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() { return out }
+    for part in raw.split(",") {
+        let t = part.trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+/// Typed cache key trait derived via `@derive(djugular.cache.Key)`.
+@deriver(
+    derive_key,
+    attrs: KeyAttrs,
+    outputs: ["default"],
+    uses: [
+        KeySpec,
+        join_key_parts,
+        key_part_str,
+        key_part_i64,
+        key_part_u64,
+        key_part_i32,
+        key_part_u32,
+        key_part_bool,
+        split_tag_csv,
+        std.Vec,
+    ],
+)
+pub trait Key {
+    fn spec() -> KeySpec
+    fn format_key(value: Self) -> str
+    fn format_tags(value: Self) -> Vec<str>
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_key(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { key_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn key_refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv enum TplSeg {
+    Lit { text: str }
+    Field { name: str }
+}
+
+priv fn parse_tpl(attr_name: str, tpl: str) -> Vec<TplSeg> fails { std.meta.Refused } {
+    let out: Vec<TplSeg> = []
+    let i: u64 = 0
+    let cur = ""
+    while i < tpl.len() {
+        let ch = tpl.byte(i)
+        if ch == 123u8 {
+            if !cur.is_empty() { out.push(.Lit { text: cur }); cur = "" }
+            i += 1
+            let start = i
+            while i < tpl.len() && tpl.byte(i) != 125u8 { i += 1 }
+            if i >= tpl.len() { fail key_refuse(attr_name, "unclosed `{` in template `$tpl`") }
+            let fname = tpl[start..i].trim()
+            if fname.is_empty() { fail key_refuse(attr_name, "empty `{}` placeholder in template `$tpl`") }
+            out.push(.Field { name: fname })
+            i += 1
+        } else if ch == 125u8 {
+            fail key_refuse(attr_name, "stray `}` in template `$tpl`")
+        } else {
+            cur = "$cur${tpl[i..i + 1]}"
+            i += 1
+        }
+    }
+    if !cur.is_empty() { out.push(.Lit { text: cur }) }
+    out
+}
+
+priv fn find_key_field(fields: [std.meta.Field], name: str) -> Option<std.meta.Field> {
+    for f in fields {
+        if f.name == name { return .Some(f.clone()) }
+    }
+    .None
+}
+
+priv fn field_to_key_expr(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    p0: std.meta.Expr,
+    f: std.meta.Field,
+    attr_name: str,
+    p_str: std.meta.Def,
+    p_i64: std.meta.Def,
+    p_u64: std.meta.Def,
+    p_i32: std.meta.Def,
+    p_u32: std.meta.Def,
+    p_bool: std.meta.Def,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let fname = f.name
+    match s.types[f.ty.id] {
+        .Str => quote { $(p_str)($p0.$(fname)) }
+        .Bool | .Scalar { kind: .Bool } => quote { $(p_bool)($p0.$(fname)) }
+        .Scalar { kind: .I64 } => quote { $(p_i64)($p0.$(fname)) }
+        .Scalar { kind: .U64 } => quote { $(p_u64)($p0.$(fname)) }
+        .Scalar { kind: .I32 } => quote { $(p_i32)($p0.$(fname)) }
+        .Scalar { kind: .U32 } => quote { $(p_u32)($p0.$(fname)) }
+        .Named { def, .. } => {
+            let info = std.meta.def_info(s, def)
+            match info.shape {
+                .Enum { variants, .. } => {
+                    let unit_expr: std.meta.Expr = quote { () }
+                    let arms: Vec<std.meta.MatchArm> = []
+                    for v in variants {
+                        if !v.fields.is_empty() {
+                            fail key_refuse(attr_name, "enum field `{$fname}` in `djugular.cache.Key` must be a unit enum")
+                        }
+                        let pat = std.meta.push_pat(mut b, .Variant { ty: def, variant: v.name.clone(), fields: [] })
+                        let low = std.text.lower(v.name)
+                        arms.push(std.meta.MatchArm { pat, has_guard: false, guard: unit_expr, body: quote { $low } })
+                    }
+                    std.meta.push_expr(mut b, .Match { scrutinee: quote { $p0.$(fname) }, arms })
+                }
+                _ => fail key_refuse(attr_name, "placeholder field `{$fname}` must be `str`, `i64`, `u64`, `i32`, `u32`, `bool`, or a unit enum")
+            }
+        }
+        _ => fail key_refuse(attr_name, "placeholder field `{$fname}` must be `str`, `i64`, `u64`, `i32`, `u32`, `bool`, or a unit enum")
+    }
+}
+
+priv fn build_tpl_expr(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    p0: std.meta.Expr,
+    fields: [std.meta.Field],
+    attr_name: str,
+    prefix: str,
+    tpl: str,
+    join_fn: std.meta.Def,
+    p_str: std.meta.Def,
+    p_i64: std.meta.Def,
+    p_u64: std.meta.Def,
+    p_i32: std.meta.Def,
+    p_u32: std.meta.Def,
+    p_bool: std.meta.Def,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let segs = parse_tpl(attr_name, tpl)?
+    let parts: Vec<std.meta.Expr> = []
+    if !prefix.is_empty() {
+        parts.push(quote { $prefix })
+    }
+    for seg in segs {
+        match seg {
+            .Lit { text } => parts.push(quote { $text })
+            .Field { name } => {
+                let .Some(f) = find_key_field(fields, name) else {
+                    fail key_refuse(attr_name, "placeholder `{$name}` does not match any field on this key struct")
+                }
+                parts.push(field_to_key_expr(s, mut b, p0, f, attr_name, p_str, p_i64, p_u64, p_i32, p_u32, p_bool)?)
+            }
+        }
+    }
+    quote { $(join_fn)([..$parts]) }
+}
+
+priv fn key_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields: Vec<std.meta.Field> = match info.shape {
+        .Struct { fields, .. } => fields
+        _ => fail key_refuse("", "derive `djugular.cache.Key` on a struct")
+    }
+    let attrs = std.meta.def_attrs(s, s.target)
+    let tpl_raw = std.meta.attr_str(attrs, "template", "")?
+    let tpl = if tpl_raw.trim().is_empty() {
+        if !info.path.is_empty() { info.path.clone() } else { info.name.clone() }
+    } else {
+        tpl_raw.trim()
+    }
+    let ttl_i = std.meta.attr_int(attrs, "ttl", 300)?
+    if ttl_i < 1 { fail key_refuse("ttl", "`ttl` must be at least 1 second") }
+    let ver_i = std.meta.attr_int(attrs, "version", 1)?
+    if ver_i < 1 { fail key_refuse("version", "`version` must be at least 1") }
+    let tags_raw = std.meta.attr_str(attrs, "tags", "")?
+
+    let spec_def = std.meta.declared_use(s, "djugular.cache.KeySpec")?
+    let join_fn = std.meta.declared_use(s, "djugular.cache.join_key_parts")?
+    let split_fn = std.meta.declared_use(s, "djugular.cache.split_tag_csv")?
+    let p_str = std.meta.declared_use(s, "djugular.cache.key_part_str")?
+    let p_i64 = std.meta.declared_use(s, "djugular.cache.key_part_i64")?
+    let p_u64 = std.meta.declared_use(s, "djugular.cache.key_part_u64")?
+    let p_i32 = std.meta.declared_use(s, "djugular.cache.key_part_i32")?
+    let p_u32 = std.meta.declared_use(s, "djugular.cache.key_part_u32")?
+    let p_bool = std.meta.declared_use(s, "djugular.cache.key_part_bool")?
+
+    let b = std.meta.builder(s)
+    let me = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let p0 = std.meta.param(mut b, 0)
+
+    let ttl_u = ttl_i.to_u64()
+    let ver_u = ver_i.to_u64()
+    let name = info.name
+    let spec_body: std.meta.Expr = quote {
+        $(spec_def) {
+            name: $name
+            template: $tpl
+            ttl: $ttl_u
+            version: $ver_u
+            tag_templates: $(split_fn)($tags_raw)
+        }
+    }
+
+    let ver_prefix = "v$ver_u:"
+    let format_key_body = build_tpl_expr(s, mut b, p0, fields, "template", ver_prefix, tpl, join_fn, p_str, p_i64, p_u64, p_i32, p_u32, p_bool)?
+
+    let tag_exprs: Vec<std.meta.Expr> = []
+    for t_tpl in split_tag_csv(tags_raw) {
+        tag_exprs.push(build_tpl_expr(s, mut b, p0, fields, "tags", "", t_tpl, join_fn, p_str, p_i64, p_u64, p_i32, p_u32, p_bool)?)
+    }
+    let format_tags_body: std.meta.Expr = quote { [..$tag_exprs] }
+
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Impl {
+            trait_def: s.trait_def
+            self_type: me
+            fns: [
+                std.meta.ImplFn { name: "spec", overflow: .Default, body: spec_body }
+                std.meta.ImplFn { name: "format_key", overflow: .Default, body: format_key_body }
+                std.meta.ImplFn { name: "format_tags", overflow: .Default, body: format_tags_body }
+            ]
+        }
+    ]
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}

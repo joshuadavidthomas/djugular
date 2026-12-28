@@ -112,6 +112,7 @@ pub struct TraceState {
     pub next_span_id: u64 = 1
     pub notes: Vec<NoteEntry> = []
     pub drip_jobs: Vec<DripEntry> = []
+    pub cache_ops: Vec<CacheEntry> = []
 }
 
 /// Opaque handle to one per-request or per-block trace slot.
@@ -140,6 +141,7 @@ pub fn trace_snapshot(slot: TraceSlot) -> Profile needs { std.sys.Clock } {
             spans: st.spans.clone()
             notes: st.notes.clone()
             drip_jobs: st.drip_jobs.clone()
+            cache_ops: st.cache_ops.clone()
             slow_query_ms: st.opts.slow_query_ms
         }
     }
@@ -158,6 +160,7 @@ pub service Trace default NoTrace {
     fn push_template(t: TemplateEntry)
     fn push_note(category: str, detail: str)
     fn push_drip(kind: str, queue: str)
+    fn push_cache(entry: CacheEntry)
     fn snapshot() -> Profile
     fn capture_params() -> bool
 }
@@ -174,6 +177,7 @@ pub layer NoTrace: Trace {
     fn push_template(_t: TemplateEntry) { () }
     fn push_note(_category: str, _detail: str) { () }
     fn push_drip(_kind: str, _queue: str) { () }
+    fn push_cache(_entry: CacheEntry) { () }
     fn snapshot() -> Profile { Profile {} }
     fn capture_params() -> bool { false }
 }
@@ -242,6 +246,10 @@ priv fn state_push_drip(mut st: TraceState, kind: str, queue: str) {
     st.drip_jobs.push(DripEntry { kind: kind.clone(), queue: queue.clone() })
 }
 
+priv fn state_push_cache(mut st: TraceState, entry: CacheEntry) {
+    st.cache_ops.push(entry.clone())
+}
+
 priv fn state_profile(st: TraceState, end_ns: i64) -> Profile {
     let elapsed_us = (end_ns - st.started_ns) / 1000
     Profile {
@@ -251,6 +259,7 @@ priv fn state_profile(st: TraceState, end_ns: i64) -> Profile {
         spans: st.spans.clone()
         notes: st.notes.clone()
         drip_jobs: st.drip_jobs.clone()
+        cache_ops: st.cache_ops.clone()
         slow_query_ms: st.opts.slow_query_ms
     }
 }
@@ -355,6 +364,15 @@ pub layer Recording: Trace needs { std.sys.Clock } {
             }
         }
     }
+    fn push_cache(entry: CacheEntry) {
+        std.sync.Shared.with_mutex(rec) { mut rs =>
+            for i in 0..rs.stack.len() {
+                let s = rs.stack[i].clone()
+                state_push_cache(mut s, entry)
+                rs.stack[i] = s
+            }
+        }
+    }
     fn snapshot() -> Profile {
         let now = std.sys.Clock.now().to_i64()
         std.sync.Shared.with_mutex<RecordingStack, Profile>(rec) { mut rs =>
@@ -400,6 +418,9 @@ pub layer LiveTrace(slot: TraceSlot): Trace needs { std.sys.Clock } {
     }
     fn push_drip(kind: str, queue: str) {
         std.sync.Shared.with_mutex(slot.inner) { mut st => state_push_drip(mut st, kind, queue) }
+    }
+    fn push_cache(entry: CacheEntry) {
+        std.sync.Shared.with_mutex(slot.inner) { mut st => state_push_cache(mut st, entry) }
     }
     fn snapshot() -> Profile { trace_snapshot(slot) }
     fn capture_params() -> bool {
@@ -466,6 +487,56 @@ pub layer ObserveTemplates: templatelet.Templates needs { templatelet.Templates,
     fn strict() -> bool { templatelet.Templates.strict() }
     fn now() -> std.time.Timestamp { templatelet.Templates.now() }
     fn seed() -> u64 { templatelet.Templates.seed() }
+    fn cache_get(key: str, tags: Vec<str>) -> Option<str> { templatelet.Templates.cache_get(key, tags) }
+    fn cache_set(key: str, value: str, ttl_secs: u64, tags: Vec<str>) { templatelet.Templates.cache_set(key, value, ttl_secs, tags) }
+}
+
+/// Thin observer layer wrapping `djugular.cache.Cache` so hits, misses, writes, and tag bumps appear in vitals.
+pub layer ObserveCache: djugular.cache.Cache needs { djugular.cache.Cache, Trace, std.sys.Clock } {
+    fn raw_read(key: str) -> Option<str> fails { djugular.Error } {
+        if !Trace.active() { return djugular.cache.Cache.raw_read(key)? }
+        let t0 = std.sys.Clock.now().to_i64()
+        let res = djugular.cache.Cache.raw_read(key)?
+        let dt_us = (std.sys.Clock.now().to_i64() - t0) / 1000
+        Trace.push_cache(CacheEntry { op: "get", key: key.clone(), hit: res.is_some(), duration_us: if dt_us < 0 { 0 } else { dt_us } })
+        res
+    }
+    fn raw_write(key: str, value: str, ttl_secs: u64) fails { djugular.Error } {
+        if !Trace.active() { djugular.cache.Cache.raw_write(key, value, ttl_secs)?; return }
+        let t0 = std.sys.Clock.now().to_i64()
+        djugular.cache.Cache.raw_write(key, value, ttl_secs)?
+        let dt_us = (std.sys.Clock.now().to_i64() - t0) / 1000
+        Trace.push_cache(CacheEntry { op: "set", key: key.clone(), hit: false, duration_us: if dt_us < 0 { 0 } else { dt_us } })
+    }
+    fn raw_delete(key: str) fails { djugular.Error } {
+        if !Trace.active() { djugular.cache.Cache.raw_delete(key)?; return }
+        let t0 = std.sys.Clock.now().to_i64()
+        djugular.cache.Cache.raw_delete(key)?
+        let dt_us = (std.sys.Clock.now().to_i64() - t0) / 1000
+        Trace.push_cache(CacheEntry { op: "delete", key: key.clone(), hit: false, duration_us: if dt_us < 0 { 0 } else { dt_us } })
+    }
+    fn raw_read_many(keys: [str]) -> Vec<(str, str)> fails { djugular.Error } {
+        djugular.cache.Cache.raw_read_many(keys)?
+    }
+    fn raw_write_many(entries: [(str, str)], ttl_secs: u64) fails { djugular.Error } {
+        djugular.cache.Cache.raw_write_many(entries, ttl_secs)?
+    }
+    fn tag_gen(tag: str) -> u64 fails { djugular.Error } {
+        djugular.cache.Cache.tag_gen(tag)?
+    }
+    fn bump_tag(tag: str) -> u64 fails { djugular.Error } {
+        if !Trace.active() { return djugular.cache.Cache.bump_tag(tag)? }
+        let t0 = std.sys.Clock.now().to_i64()
+        let g = djugular.cache.Cache.bump_tag(tag)?
+        let dt_us = (std.sys.Clock.now().to_i64() - t0) / 1000
+        Trace.push_cache(CacheEntry { op: "invalidate_tag", key: tag.clone(), hit: false, duration_us: if dt_us < 0 { 0 } else { dt_us } })
+        g
+    }
+    fn is_disabled() -> bool { djugular.cache.Cache.is_disabled() }
+    fn fail_open() -> bool { djugular.cache.Cache.fail_open() }
+    fn clear() fails { djugular.Error } { djugular.cache.Cache.clear()? }
+    fn flight_enter(key: str) -> djugular.cache.FlightTicket { djugular.cache.Cache.flight_enter(key) }
+    fn flight_finish(key: str, ticket_id: u64) { djugular.cache.Cache.flight_finish(key, ticket_id) }
 }
 
 /// Thin observer layer wrapping `djugular.drip.Queue` so enqueued jobs appear in the Drip panel.

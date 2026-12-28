@@ -39,7 +39,7 @@ priv fn render_value(name: str, context: Value, autoescape: bool) -> str needs {
         templates: Vec.new_linear<Shared<Template>>(), names: [], current: 0, parent: .None
         root, frames: [new_frame()], floor: 0, extra: 0, closures: [], loops: [], macros: [], spaces: [], turns: []
         blocks: [], block: .None, extended: [], piped: .Null
-        autoescape, strict: Templates.strict(), discarding: block.is_some(), out: ""
+        autoescape, strict: Templates.strict(), discarding: block.is_some(), cache_depth: 0u64, out: ""
     }
     let done = try render_file(mut run, file, block)
     let Run { templates, out, .. } = move run
@@ -96,6 +96,8 @@ priv linear struct Run {
     strict: bool
     /// Whether what's rendered is thrown away, so that blocks don't need to run.
     discarding: bool
+    /// Nesting depth inside `{% cache %} ... {% endcache %}` (blocks `csrf_input` / `csrf_token`).
+    cache_depth: u64
     out: str
 }
 
@@ -302,6 +304,57 @@ priv fn run_node(mut run: Run, t: Template, node: Node) -> Flow needs { Template
             print(mut run, v)?
         }
         .Do { call } => { let _ = eval(mut run, t, call)? }
+        .Cache { name, ttl, vary, tags, body } => {
+            let name_v = eval(mut run, t, name)?
+            check_defined(name_v, run.strict)?
+            let frag_name = name_v.to_text()
+            let ttl_v = eval(mut run, t, ttl)?
+            check_defined(ttl_v, run.strict)?
+            let ttl_i = match ttl_v {
+                .Int { value } => value
+                .Float { value } => value.to_i64()
+                _ => fail problem("`{% cache %}` timeout must be a positive number of seconds")
+            }
+            if ttl_i <= 0 { fail problem("`{% cache %}` timeout must be at least 1 second") }
+            let ttl_secs = ttl_i.to_u64()
+
+            let key_parts: Vec<str> = [
+                "tpl"
+                "${t.name.len()}:${t.name}"
+                "${frag_name.len()}:$frag_name"
+            ]
+            for ve in vary {
+                let vv = eval(mut run, t, ve)?
+                check_defined(vv, run.strict)?
+                let vs = vv.to_text()
+                key_parts.push("${vs.len()}:$vs")
+            }
+            let frag_key = std.text.join(key_parts, "|")
+
+            let tag_list: Vec<str> = []
+            if tags is .Some(te) {
+                let tv = eval(mut run, t, te)?
+                for item in iterate(run, tv)? {
+                    let ts = item.to_text().trim()
+                    if !ts.is_empty() { tag_list.push(ts) }
+                }
+            }
+
+            if Templates.cache_get(frag_key.clone(), tag_list.clone()) is .Some(cached_html) {
+                run.out.push(cached_html)
+            } else {
+                let prev_out = std.mem.replace(mut run.out, "")
+                let prev_disc = std.mem.replace(mut run.discarding, false)
+                run.cache_depth += 1
+                let rendered = try run_nodes(mut run, t, t.bodies[body])
+                run.cache_depth -= 1
+                let fragment = std.mem.replace(mut run.out, prev_out)
+                run.discarding = prev_disc
+                let _ = rendered?
+                Templates.cache_set(frag_key, fragment.clone(), ttl_secs, tag_list)
+                run.out.push(fragment)
+            }
+        }
         .Break => return .Break
         .Continue => return .Continue
     }

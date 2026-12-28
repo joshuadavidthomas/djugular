@@ -66,6 +66,16 @@ Josh picked `.env` / secret management next and asked to explore Varlock and run
 - [x] Always-on runtime Secret Guard (`Settings.env_secrets`, `Settings.secret_guard`) scanning buffered text responses and outgoing headers (with embedded URL password extraction, URL/JSON/HTML-escaped variants, `min_secret_len: 12`, binary skip, and `exempt_paths`), plus automatic scrubbing of 500 `Reports`, debug autopsy pages, and `djugular.vitals` traces.
 - [x] Pre-startup `djugular.manage_env<T>()` CLI (`env schema [--check] [--ts <path>]`, `env check`, `env scan`) and removal of the `@derive(djugular.Env)` / `read_env` stub.
 
+## Next: Caching
+
+Vendor-neutral caching with typed `@derive(djugular.cache.Key)` structs, generation-safe tag invalidation, singleflight stampede protection, separate atomic `Counters`, six backends, `{% cache %}` fragments, HTTP `page()` caching, and `vitals` observability. Design in [docs/cache.md](../docs/cache.md).
+
+- [x] Blind 2x2 A/B test comparing Proposal A (String-Key-First + protocol layers) vs Proposal B (Typed `@derive(djugular.cache.Key)`-First + protocol layers), synthesizing Proposal B + vendor-neutral `RespStore` and all unanimous fixes into [docs/cache.md](../docs/cache.md), [docs/project.md](../docs/project.md), [docs/testing.md](../docs/testing.md), and [docs/templatelet.md](../docs/templatelet.md).
+- [x] `@derive(djugular.cache.Key)` compile-time placeholder validation (`template`, `ttl`, `version`, `tags`), typed operations (`fetch`, `get_key`, `put`, `evict`, `invalidate_tags`, `invalidate_tag`), string-key helpers (`get`, `set`, `delete`, `get_many`, `set_many`, `get_or_set`, tagged variants), generation-safe tag invalidation, schema-change corrupt JSON recovery, and in-process singleflight stampede coalescing.
+- [x] Split atomic `djugular.cache.Counters` (`add_key`, `incr_key`, `add`, `incr`) from `djugular.cache.Cache` (`default Disabled` on `djugular.Host` and `djugular.Web`) so eventually-consistent (`CloudflareKv`) and no-op (`Disabled`) backends fail at compile time on atomic locks/counters.
+- [x] All six vendor-neutral backends: `Memory` (bounded by `max_entries` + `max_bytes` LRU with non-evicting tag table), `Database` (`CacheEntry`/`CacheTag` models, `bloodline` initial migration, `djugular.cache.app()`, `prune_expired()`), `RespStore` & `RespStore.Secret` (RESP2/3 TCP/TLS over `valkey://`, `valkeys://`, `redis://`, `rediss://`), `Memcached` (ASCII TCP with SHA-256 key safety), `CloudflareKv` (Workers KV REST API with `djugular.Secret` bearer token), and `Disabled`.
+- [x] `{% cache name, ttl [, vary...] [, tags=[...]] %} ... {% endcache %}` in `templatelet` (wired through `ProjectTemplates` and refusing `csrf_input`/`csrf_token` inside cached blocks), hardened `djugular.cache.page()` (ETag/304, `Vary`, bypass on `Authorization`/`sessionid`/`session`/`Set-Cookie`/CSRF/non-200/non-GET-HEAD), `djugular.vitals.ObserveCache` profiling, and removal of the `djugular.cache` stub.
+
 ## The docs
 
 Josh wants the API right in the README and docs before any code ([source](sources/2026-12-23-josh-docs-first.md)).
@@ -104,7 +114,8 @@ Josh agreed to start here ([source](sources/2026-12-23-josh-port-shape.md)). The
 - [x] Keep parsed templates when `debug` is off.
 - [x] `url` and `static`.
 - [x] `csrf_input` and `csrf_token`.
-- [ ] `{% cache %}` and `{% trans %}`, once the parts of djugular they need are there.
+- [x] `{% cache %}` (with vary expressions, `tags=[...]`, and CSRF refusal).
+- [ ] `{% trans %}`, once the parts of djugular it needs are there.
 
 ## Then: serve a page
 

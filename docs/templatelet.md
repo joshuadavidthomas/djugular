@@ -90,7 +90,7 @@ In a djugular project, every template also has:
 | `user`, `messages` | [Who's logged in](auth.md), and [what to tell them](auth.md#messages) |
 | `vite_asset("frontend/app.tsx")` | [Scripts and styles built by Vite](project.md#build-scripts-and-styles-with-vite) |
 | `_("Missing")` and `{% trans %}` | [Translation](i18n.md) |
-| `{% cache "noticeboard", 300 %}` | [Part of a page, kept for later](cache.md) |
+| `{% cache "noticeboard", 300, user.id, tags=["incidents"] %}` | [Part of a page, kept for later](cache.md#cache-parts-of-a-template) |
 
 The rest works in any program that uses templatelet. These filters come from Django, because Jinja has none like them:
 

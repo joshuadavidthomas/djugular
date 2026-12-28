@@ -1,0 +1,424 @@
+namespace djugular.cache
+
+// High-level typed Key operations, string-key primitives, atomic Counters helpers,
+// generation-safe tagged storage, singleflight stampede coalescing, template fragment
+// hooks, and hardened HTTP `page()` response caching.
+
+// ── Generation-Qualified Key Construction ────────────────────────────────────
+
+/// Reads the current generation counter for every tag in `tags` (sorted & deduped)
+/// and appends them to `base_key` so bumping any tag immediately invalidates the entry.
+/// Always call BEFORE running `compute()` to prevent the stale-refill race.
+priv fn tagged_wire_key(base_key: str, tags: [str]) -> str needs { Cache } fails { djugular.Error } {
+    if tags.is_empty() { return base_key.clone() }
+    let unique: Vec<str> = []
+    for t in tags {
+        let trimmed = t.trim()
+        if trimmed.is_empty() { continue }
+        let seen = false
+        for u in unique { if u == trimmed { seen = true; break } }
+        if !seen { unique.push(trimmed) }
+    }
+    if unique.is_empty() { return base_key.clone() }
+    unique.sort_by { a, b => a.cmp(b) }
+    let parts: Vec<str> = [base_key.clone()]
+    for tag in unique {
+        let g = Cache.tag_gen(tag)?
+        parts.push("t:${escape_key_part(tag)}=$g")
+    }
+    std.text.join(parts, "|")
+}
+
+priv fn try_decode_json<T: std.Json>(raw: str) -> Option<T> {
+    let res: Option<T> = try std.json.decode<T>(raw)
+    res
+}
+
+priv struct FlightStart<T> {
+    hit: Option<T>
+    eff_opt: Option<str>
+    ticket_id: u64
+}
+
+priv fn flight_start<T: std.Json>(base_key: str, tags: [str]) -> FlightStart<T> needs { Cache } fails { djugular.Error } {
+    let eff_opt: Option<str> = if Cache.is_disabled() {
+        .None
+    } else {
+        try { .Some(tagged_wire_key(base_key, tags)?) } catch {
+            e => if Cache.fail_open() { .None } else { fail e }
+        }
+    }
+    if eff_opt is .Some(eff) {
+        if get<T>(eff.clone())? is .Some(found) {
+            return FlightStart<T> { hit: .Some(found), eff_opt: .None, ticket_id: 0u64 }
+        }
+        let ticket = Cache.flight_enter(eff.clone())
+        if !ticket.is_leader {
+            if get<T>(eff.clone())? is .Some(found) {
+                return FlightStart<T> { hit: .Some(found), eff_opt: .None, ticket_id: 0u64 }
+            }
+            return FlightStart<T> { hit: .None, eff_opt: .Some(eff), ticket_id: 0u64 }
+        }
+        return FlightStart<T> { hit: .None, eff_opt: .Some(eff), ticket_id: ticket.id }
+    }
+    FlightStart<T> { hit: .None, eff_opt: .None, ticket_id: 0u64 }
+}
+
+priv fn flight_store<T: std.Json>(eff_opt: Option<str>, value: T, ttl_secs: u64) needs { Cache } {
+    if eff_opt is .Some(eff) {
+        let encoded = std.json.encode(value)
+        let _: Option<()> = try Cache.raw_write(eff.clone(), encoded, ttl_secs)
+    }
+}
+
+// ── Typed `@derive(djugular.cache.Key)` API ──────────────────────────────────
+
+/// Fetches `key`'s cached value, coalescing concurrent in-process misses (singleflight).
+/// Reads tag generations BEFORE running `compute` and treats corrupt/stale JSON as a miss.
+pub fn fetch<K: Key, V: std.Json>(key: K, compute: || -> V fails E) -> V needs { Cache } fails { djugular.Error, E } {
+    let spec = Key.spec<K>()
+    let st = flight_start<V>(Key.format_key<K>(key), Key.format_tags<K>(key))?
+    if st.hit is .Some(found) { return found }
+    let eff_key = st.eff_opt.clone() ?? ""
+    defer { if st.ticket_id != 0u64 { Cache.flight_finish(eff_key.clone(), st.ticket_id) } }
+    let val = compute()?
+    flight_store<V>(st.eff_opt, val, spec.ttl)
+    val
+}
+
+/// Reads `key`'s cached value using its configured version and tags.
+/// Returns `.None` on miss or stale/corrupt JSON decode.
+pub fn get_key<K: Key, V: std.Json>(key: K) -> Option<V> needs { Cache } fails { djugular.Error } {
+    let base = Key.format_key<K>(key)
+    let tags = Key.format_tags<K>(key)
+    get_tagged<V>(base, tags)?
+}
+
+/// Stores `value` under `key` using `key`'s configured TTL, version, and tags.
+pub fn put<K: Key, V: std.Json>(key: K, value: V) needs { Cache } fails { djugular.Error } {
+    let spec = Key.spec<K>()
+    let base = Key.format_key<K>(key)
+    let tags = Key.format_tags<K>(key)
+    set_tagged<V>(base, value, spec.ttl, tags)?
+}
+
+/// Deletes `key`'s current entry.
+pub fn evict<K: Key>(key: K) needs { Cache } fails { djugular.Error } {
+    let base = Key.format_key<K>(key)
+    let tags = Key.format_tags<K>(key)
+    let eff = tagged_wire_key(base, tags)?
+    Cache.raw_delete(eff)?
+}
+
+/// Bumps the generation counter for every tag declared on `key` (O(1) per tag).
+pub fn invalidate_tags<K: Key>(key: K) needs { Cache } fails { djugular.Error } {
+    for tag in Key.format_tags<K>(key) {
+        let _ = Cache.bump_tag(tag)?
+    }
+}
+
+/// Bumps the generation counter for one tag name (O(1), never scans keys).
+pub fn invalidate_tag(tag: str) needs { Cache } fails { djugular.Error } {
+    let t = tag.trim()
+    if !t.is_empty() { let _ = Cache.bump_tag(t)? }
+}
+
+// ── Atomic `Counters` API (compile-time enforced capability) ─────────────────
+
+/// Atomically inserts `value` under typed `key` only if absent/expired.
+pub fn add_key<K: Key, V: std.Json>(key: K, value: V) -> bool needs { Counters } fails { djugular.Error } {
+    let spec = Key.spec<K>()
+    let base = Key.format_key<K>(key)
+    Counters.raw_add(base, std.json.encode(value), spec.ttl)?
+}
+
+/// Atomically increments typed counter `key` by `delta` using `key`'s configured TTL.
+pub fn incr_key<K: Key>(key: K, delta: i64) -> i64 needs { Counters } fails { djugular.Error } {
+    let spec = Key.spec<K>()
+    let base = Key.format_key<K>(key)
+    Counters.raw_incr(base, delta, spec.ttl)?
+}
+
+/// Atomically inserts `value` under string `key` only if absent/expired.
+pub fn add<T: std.Json>(key: str, value: T, ttl_secs: u64) -> bool needs { Counters } fails { djugular.Error } {
+    Counters.raw_add(key, std.json.encode(value), ttl_secs)?
+}
+
+/// Atomically adds `delta` to integer string `key` (initializes to `delta` with `ttl_secs` if missing).
+pub fn incr(key: str, delta: i64, ttl_secs: u64) -> i64 needs { Counters } fails { djugular.Error } {
+    Counters.raw_incr(key, delta, ttl_secs)?
+}
+
+// ── String-Key Primitives ────────────────────────────────────────────────────
+
+/// Reads a JSON-encoded value from the cache. Treats corrupt/stale JSON as a miss (`.None`).
+pub fn get<T: std.Json>(key: str) -> Option<T> needs { Cache } fails { djugular.Error } {
+    if Cache.is_disabled() { return .None }
+    let raw = try { Cache.raw_read(key)? } catch {
+        e => if Cache.fail_open() { return .None } else { fail e }
+    }
+    match raw {
+        .Some(text) => try_decode_json<T>(text)
+        .None => .None
+    }
+}
+
+/// Stores a JSON-encoded value for `ttl_secs` seconds.
+pub fn set<T: std.Json>(key: str, value: T, ttl_secs: u64) needs { Cache } fails { djugular.Error } {
+    if Cache.is_disabled() { return }
+    let encoded = std.json.encode(value)
+    try { Cache.raw_write(key, encoded, ttl_secs)? } catch {
+        e => if !Cache.fail_open() { fail e }
+    }
+}
+
+/// Removes `key` from the cache.
+pub fn delete(key: str) needs { Cache } fails { djugular.Error } {
+    if Cache.is_disabled() { return }
+    Cache.raw_delete(key)?
+}
+
+/// Reads multiple keys in one batch call, skipping misses and undecodable entries.
+pub fn get_many<T: std.Json>(keys: [str]) -> Vec<(str, T)> needs { Cache } fails { djugular.Error } {
+    if Cache.is_disabled() || keys.is_empty() { return [] }
+    let raw = Cache.raw_read_many(keys)?
+    let out: Vec<(str, T)> = []
+    for p in raw {
+        if try_decode_json<T>(p.1) is .Some(v) {
+            out.push((p.0.clone(), v))
+        }
+    }
+    out
+}
+
+/// Writes multiple `(key, value)` pairs in one batch call.
+pub fn set_many<T: std.Json>(entries: [(str, T)], ttl_secs: u64) needs { Cache } fails { djugular.Error } {
+    if Cache.is_disabled() || entries.is_empty() { return }
+    let encoded: Vec<(str, str)> = [(e.0.clone(), std.json.encode(e.1)) for e in entries]
+    Cache.raw_write_many(encoded, ttl_secs)?
+}
+
+/// Reads `key`, or runs `compute` with in-process singleflight coalescing and stores the result.
+pub fn get_or_set<T: std.Json>(key: str, ttl_secs: u64, compute: || -> T fails E) -> T needs { Cache } fails { djugular.Error, E } {
+    let st = flight_start<T>(key, [])?
+    if st.hit is .Some(found) { return found }
+    let eff_key = st.eff_opt.clone() ?? ""
+    defer { if st.ticket_id != 0u64 { Cache.flight_finish(eff_key.clone(), st.ticket_id) } }
+    let val = compute()?
+    flight_store<T>(st.eff_opt, val, ttl_secs)
+    val
+}
+
+/// Reads a tagged string key using current tag generations.
+pub fn get_tagged<T: std.Json>(key: str, tags: [str]) -> Option<T> needs { Cache } fails { djugular.Error } {
+    if Cache.is_disabled() { return .None }
+    let eff = try { tagged_wire_key(key, tags)? } catch {
+        e => if Cache.fail_open() { return .None } else { fail e }
+    }
+    get<T>(eff)?
+}
+
+/// Stores a tagged string key under the current tag generations.
+pub fn set_tagged<T: std.Json>(key: str, value: T, ttl_secs: u64, tags: [str]) needs { Cache } fails { djugular.Error } {
+    if Cache.is_disabled() { return }
+    let eff = tagged_wire_key(key, tags)?
+    set<T>(eff, value, ttl_secs)?
+}
+
+/// Generation-safe singleflight cache lookup/fill:
+/// 1. Resolves tag generations BEFORE running `compute` (prevents stale-refill race).
+/// 2. Uses the generation-qualified key for singleflight (invalidations never join old flights).
+/// 3. Treats stale/corrupt JSON as a miss and recomputes cleanly.
+pub fn get_or_set_tagged<T: std.Json>(key: str, ttl_secs: u64, tags: [str], compute: || -> T fails E) -> T needs { Cache } fails { djugular.Error, E } {
+    let st = flight_start<T>(key, tags)?
+    if st.hit is .Some(found) { return found }
+    let eff_key = st.eff_opt.clone() ?? ""
+    defer { if st.ticket_id != 0u64 { Cache.flight_finish(eff_key.clone(), st.ticket_id) } }
+    let val = compute()?
+    flight_store<T>(st.eff_opt, val, ttl_secs)
+    val
+}
+
+// ── Template Fragment Hooks (wired into `ProjectTemplates`) ──────────────────
+
+/// Reads a `{% cache %}` fragment HTML string from `Cache` (fails open to `.None`).
+pub fn fragment_get(key: str, tags: [str]) -> Option<str> needs { Cache } {
+    if Cache.is_disabled() { return .None }
+    let eff: Option<str> = try tagged_wire_key(key, tags)
+    let .Some(k) = eff else { return .None }
+    let found: Option<Option<str>> = try Cache.raw_read(k)
+    match found { .Some(v) => v, .None => .None }
+}
+
+/// Stores a rendered `{% cache %}` fragment HTML string into `Cache` (fails open on error).
+pub fn fragment_set(key: str, html: str, ttl_secs: u64, tags: [str]) needs { Cache } {
+    if Cache.is_disabled() { return }
+    let eff: Option<str> = try tagged_wire_key(key, tags)
+    if eff is .Some(k) {
+        let _: Option<()> = try Cache.raw_write(k, html, ttl_secs)
+    }
+}
+
+// ── Hardened HTTP Response Caching (`djugular.cache.page`) ───────────────────
+
+@derive(std.Json)
+priv struct CachedHttpPage {
+    status: u16
+    content_type: str
+    body: str
+    etag: str
+    vary: str
+    cache_control: str
+}
+
+/// Caches a public read-only HTTP response with `ETag` (`304 Not Modified`), `Vary`,
+/// tag invalidation, and strict privacy guardrails:
+/// automatically bypasses non-GET/HEAD requests, `Authorization` headers, `session`
+/// cookies, `Set-Cookie` responses, non-200 statuses, and CSRF-tainted requests.
+pub fn page(ttl_secs: u64, opts: PageOptions, render: || -> http.Response fails E) -> http.Response needs { djugular.Web, Cache } fails { djugular.Error, E } {
+    let method = djugular.Request.method()
+    let is_get_or_head = method is .Get | .Head
+    let has_auth_hdr = djugular.Request.header("Authorization").is_some()
+    let has_session_cookie = match djugular.Request.cookie("sessionid") {
+        .Some(v) if !v.trim().is_empty() => true
+        _ => match djugular.Request.cookie("session") {
+            .Some(v) => !v.trim().is_empty()
+            .None => false
+        }
+    }
+    let bypass = Cache.is_disabled() || opts.bypass || !is_get_or_head || has_auth_hdr || has_session_cookie
+
+    let eff_opt: Option<str> = if bypass {
+        .None
+    } else {
+        let key = page_cache_key(opts.vary)
+        try { .Some(tagged_wire_key(key, opts.tags)?) } catch {
+            e => if Cache.fail_open() { .None } else { fail e }
+        }
+    }
+
+    if !bypass {
+        if eff_opt is .Some(eff) {
+            if get<CachedHttpPage>(eff.clone())? is .Some(hit) {
+                return response_from_cached(hit, method == .Head, opts.etag)
+            }
+        }
+    }
+
+    // Single `render()` site so `@inline` expands cleanly while preserving caller `needs`.
+    let res = render()?
+
+    if bypass {
+        if has_auth_hdr || has_session_cookie {
+            if res.header("Cache-Control") is .None {
+                return res.with_header("Cache-Control", "private, no-store")
+            }
+        }
+        return res
+    }
+
+    // Post-render privacy & correctness checks:
+    // - Only cache 200 OK
+    // - Never cache responses that set cookies (`Set-Cookie`)
+    // - Never cache requests that issued a CSRF token (`Request.csrf("")` non-empty)
+    // - Never let a `HEAD` response overwrite `GET`'s cached body
+    let has_set_cookie = res.header("Set-Cookie").is_some()
+    let csrf_used = !djugular.Request.csrf("").is_empty()
+    if res.status != 200u16 || has_set_cookie || csrf_used || method == .Head {
+        return res
+    }
+
+    let body_text = std.text.from_utf8_lossy(res.body.as_bytes().to_vec())
+    let etag = if opts.etag {
+        "\"${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(body_text).view_of())[0..12])}\""
+    } else {
+        ""
+    }
+    let vary_hdr = build_vary_header(opts.vary)
+    let cached = CachedHttpPage {
+        status: res.status
+        content_type: res.content_type.clone()
+        body: body_text
+        etag: etag.clone()
+        vary: vary_hdr.clone()
+        cache_control: opts.cache_control.clone()
+    }
+    if eff_opt is .Some(eff) {
+        let _: Option<()> = try set<CachedHttpPage>(eff, cached.clone(), ttl_secs)
+    }
+
+    // Apply ETag / Vary / Cache-Control and evaluate If-None-Match on first response too.
+    let out = res
+    if opts.etag && !etag.is_empty() && out.header("ETag") is .None {
+        out = out.with_header("ETag", etag.clone())
+    }
+    if !vary_hdr.is_empty() && out.header("Vary") is .None {
+        out = out.with_header("Vary", vary_hdr.clone())
+    }
+    if !opts.cache_control.is_empty() && out.header("Cache-Control") is .None {
+        out = out.with_header("Cache-Control", opts.cache_control.clone())
+    }
+    if opts.etag && etag_matches_request(etag) {
+        return not_modified_response(etag, vary_hdr, opts.cache_control)
+    }
+    out
+}
+
+priv fn page_cache_key(vary_headers: [str]) -> str needs { djugular.Request, djugular.Configuration } {
+    let host = std.text.lower(djugular.Request.header("Host") ?? djugular.Configuration.a_host())
+    let path = djugular.Request.path()
+    let inc = djugular.Request.incoming()
+    let q = inc.query.clone()
+    q.sort_by { a, b =>
+        let c = a.0.cmp(b.0)
+        if c == .Equal { a.1.cmp(b.1) } else { c }
+    }
+    let q_parts: Vec<str> = ["${escape_key_part(p.0)}=${escape_key_part(p.1)}" for p in q]
+    let v_parts: Vec<str> = []
+    for h in vary_headers {
+        let low = std.text.lower(h.trim())
+        if low.is_empty() { continue }
+        let hv = djugular.Request.header(low) ?? ""
+        v_parts.push("${escape_key_part(low)}=${escape_key_part(hv)}")
+    }
+    "page|h:${escape_key_part(host)}|p:${escape_key_part(path)}|q:${std.text.join(q_parts, "&")}|v:${std.text.join(v_parts, "&")}"
+}
+
+priv fn build_vary_header(vary_headers: [str]) -> str {
+    let out: Vec<str> = []
+    for h in vary_headers {
+        let t = h.trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn etag_matches_request(etag: str) -> bool needs { djugular.Request } {
+    if etag.is_empty() { return false }
+    let .Some(inm) = djugular.Request.header("If-None-Match") else { return false }
+    for part in inm.split(",") {
+        let cand = part.trim()
+        if cand == "*" || cand == etag || cand == "W/$etag" { return true }
+    }
+    false
+}
+
+priv fn not_modified_response(etag: str, vary: str, cache_control: str) -> http.Response {
+    let r = http.Response.empty(304)
+    if !etag.is_empty() { r = r.with_header("ETag", etag) }
+    if !vary.is_empty() { r = r.with_header("Vary", vary) }
+    if !cache_control.is_empty() { r = r.with_header("Cache-Control", cache_control) }
+    r
+}
+
+priv fn response_from_cached(hit: CachedHttpPage, is_head: bool, use_etag: bool) -> http.Response needs { djugular.Request } {
+    if use_etag && etag_matches_request(hit.etag) {
+        return not_modified_response(hit.etag, hit.vary, hit.cache_control)
+    }
+    let body = if is_head { "" } else { hit.body.clone() }
+    let r = http.Response.text(hit.status, body).with_content_type(hit.content_type)
+    if !hit.etag.is_empty() { r = r.with_header("ETag", hit.etag) }
+    if !hit.vary.is_empty() { r = r.with_header("Vary", hit.vary) }
+    if !hit.cache_control.is_empty() { r = r.with_header("Cache-Control", hit.cache_control) }
+    r
+}

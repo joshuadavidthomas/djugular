@@ -1,0 +1,795 @@
+namespace djugular.cache
+
+// Comprehensive unit & live-loopback integration tests for `djugular.cache`:
+// - `@derive(djugular.cache.Key)` typed keys, compile-time checked placeholders, version prefixes,
+//   `fetch`, `get_key`, `put`, `evict`, corrupt-JSON decode recovery, and `Counters` (`add_key`, `incr_key`)
+// - `Memory` bounded LRU (max_entries + max_bytes), TTL expiry, non-evicting tag table, singleflight coalescing
+// - `Database` backend (`hemorm.Memory` + `djugular.cache.app()` migrations + tag invalidation + `prune_expired`)
+// - Live loopback TCP/HTTP tests for `RespStore` (`valkey://`), `Memcached` (`memcached://`), and `CloudflareKv`
+// - Template fragment caching (`{% cache %}` with vary, tags, and CSRF refusal)
+// - Hardened HTTP `page()` caching (ETag/304, HEAD, Authorization/session/Set-Cookie/CSRF bypass) + `vitals` cache_ops
+
+@derive(Eq, Show, std.Json)
+struct CachedCard {
+    id: i64
+    title: str
+}
+
+@derive(Eq, Show, std.Json)
+struct CachedCardV2 {
+    id: i64
+    title: str
+    screams: i64
+}
+
+@derive(Key)
+@djugular.cache.Key(template: "camp:incidents:list", ttl: 120, version: 1, tags: "incidents")
+struct IncidentListKey {}
+
+@derive(Key)
+@djugular.cache.Key(template: "camp:incident:{id}", ttl: 300, version: 1, tags: "incidents,incident:{id}")
+struct IncidentCardKey { id: i64 }
+
+@derive(Key)
+@djugular.cache.Key(template: "camp:sightings:{day}", ttl: 86400, version: 1)
+struct SightingsKey { day: str }
+
+// Controllable test clock so TTL expiry tests run deterministically in 0ms.
+priv struct FakeClockState {
+    wall_ns: i64 = 1_798_027_200_000_000_000
+    mono_ns: u64 = 1_000_000_000
+}
+
+priv fn new_clock_box() -> std.sync.Shared<std.sync.Mutex<FakeClockState>> {
+    std.sync.Shared.new_mutex(FakeClockState {})
+}
+
+priv fn drop_clock_box(move c: std.sync.Shared<std.sync.Mutex<FakeClockState>>) {
+    std.sync.Shared.release_mutex(move c)
+}
+
+priv fn advance_clock(c: std.sync.Shared<std.sync.Mutex<FakeClockState>>, secs: i64) {
+    std.sync.Shared.with_mutex(c) { mut st =>
+        st.wall_ns += secs * 1_000_000_000
+        st.mono_ns += (secs * 1_000_000_000).to_u64()
+    }
+}
+
+priv layer FakeClock(c: std.sync.Shared<std.sync.Mutex<FakeClockState>>): std.sys.Clock {
+    fn now() -> u64 { std.sync.Shared.with_mutex<FakeClockState, u64>(c) { mut st => st.mono_ns } }
+    fn wall() -> std.time.Timestamp { std.sync.Shared.with_mutex<FakeClockState, std.time.Timestamp>(c) { mut st => std.time.Timestamp { ns: st.wall_ns } } }
+    fn sleep(_d: std.time.Duration) { () }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+}
+
+priv fn parse_i64_or(s: str, fallback: i64) -> i64 {
+    let p: Option<i64> = try std.num.parse_i64(s)
+    p ?? fallback
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    let p: Option<u64> = try std.num.parse_u64(s)
+    p ?? fallback
+}
+
+priv fn wake_loopback(port: u16) needs { std.sys.Net } {
+    let addr_opt: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip("127.0.0.1", port)
+    if addr_opt is .Some(a) {
+        let conn: Option<std.os.Fd> = try std.sys.Net.connect(a, .None)
+        match move conn {
+            .Some(fd) => std.sys.Net.close_quiet(move fd)
+            .None => ()
+        }
+    }
+}
+
+priv fn stampede_worker(sl: std.sync.Shared<std.sync.Mutex<i64>>, res_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { Cache, std.sys.Clock, std.tasks.Tasks } {
+    let got = try get_or_set("stampede:key", 60, || {
+        std.sync.Shared.with_mutex(sl) { mut n => n += 1 }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(30))
+        "shared-answer"
+    })
+    if got is .Ok(v) {
+        std.sync.Shared.with_mutex(res_box) { mut r => r.push(v) }
+    }
+}
+
+priv fn ok_val<T>(move r: Result<T, djugular.Error>) -> Option<T> {
+    match move r { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+// ── 1. Memory: TTL expiry, LRU by count & bytes, add, incr, get_many/set_many
+
+test "Memory enforces TTL expiry, count+byte LRU, atomic add/incr, and batch ops" {
+    let clk = new_clock_box()
+    defer drop_clock_box(move clk)
+
+    // TTL expiry + add + incr
+    provide { FakeClock(clk), Memory(.{ max_entries: 100 }) } {
+        assert ok_val(try add("lock:canoe", "alice", 60)) == .Some(true)
+        assert ok_val(try add("lock:canoe", "bob", 60)) == .Some(false)
+        assert ok_val(try get<str>("lock:canoe")) == .Some(.Some("alice"))
+
+        advance_clock(clk, 61)
+        assert ok_val(try get<str>("lock:canoe")) == .Some(.None)
+        assert ok_val(try add("lock:canoe", "bob", 60)) == .Some(true)
+
+        // Atomic incr preserves remaining TTL
+        assert ok_val(try incr_key(SightingsKey { day: "2026-12-27" }, 5)) == .Some(5)
+        advance_clock(clk, 100)
+        assert ok_val(try incr_key(SightingsKey { day: "2026-12-27" }, -2)) == .Some(3)
+        advance_clock(clk, 86_400)
+        assert ok_val(try incr_key(SightingsKey { day: "2026-12-27" }, 1)) == .Some(1)
+
+        // Batch get_many / set_many
+        let _ = try set_many([("k1", 10i64), ("k2", 20i64)], 60)
+        assert ok_val(try get_many<i64>(["k1", "missing", "k2"])) == .Some([("k1", 10i64), ("k2", 20i64)])
+    }
+
+    // Bounded LRU by max_entries: reading `a` makes `b` the LRU victim
+    provide { FakeClock(clk), Memory(.{ max_entries: 3 }) } {
+        let _ = try set("a", 1i64, 300)
+        let _ = try set("b", 2i64, 300)
+        let _ = try set("c", 3i64, 300)
+        let _ = try get<i64>("a")
+        let _ = try set("d", 4i64, 300)
+        assert ok_val(try get<i64>("b")) == .Some(.None)
+        assert ok_val(try get<i64>("a")) == .Some(.Some(1i64))
+        assert ok_val(try get<i64>("c")) == .Some(.Some(3i64))
+        assert ok_val(try get<i64>("d")) == .Some(.Some(4i64))
+    }
+
+    // Bounded LRU by max_bytes
+    provide { FakeClock(clk), Memory(.{ max_entries: 100, max_bytes: 140 }) } {
+        let _ = try set("big1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 300)
+        let _ = try set("big2", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 300)
+        let _ = try set("big3", "cccccccccccccccccccccccccccccc", 300)
+        assert ok_val(try get<str>("big1")) == .Some(.None)
+        assert ok_val(try get<str>("big3")) == .Some(.Some("cccccccccccccccccccccccccccccc"))
+    }
+}
+
+// ── 2. Typed Keys, tag invalidation, corrupt JSON miss recovery, singleflight ─
+
+test "Typed Keys, generation-safe tag invalidation, corrupt JSON recovery, and singleflight" {
+    let clk = new_clock_box()
+    defer drop_clock_box(move clk)
+
+    provide { std.sys.Host, djugular.Workers } {
+        provide { FakeClock(clk), Memory(.{}) } {
+            let k1 = IncidentCardKey { id: 42 }
+            let k_list = IncidentListKey {}
+
+            // Initial fetch populates cache
+            let loads = std.sync.Shared.new_mutex(0i64)
+            defer std.sync.Shared.release_mutex(move loads)
+
+            let c1 = ok_val(try fetch(k1, || {
+                std.sync.Shared.with_mutex(loads) { mut n => n += 1 }
+                CachedCard { id: 42, title: "Canoe missing" }
+            }))
+            assert c1 == .Some(CachedCard { id: 42, title: "Canoe missing" })
+            assert std.sync.Shared.with_mutex<i64, i64>(loads) { mut n => n } == 1
+
+            // Second fetch hits cache
+            let c2 = ok_val(try fetch(k1, || {
+                std.sync.Shared.with_mutex(loads) { mut n => n += 1 }
+                CachedCard { id: 42, title: "Should not run" }
+            }))
+            assert c2 == .Some(CachedCard { id: 42, title: "Canoe missing" })
+            assert std.sync.Shared.with_mutex<i64, i64>(loads) { mut n => n } == 1
+
+            // Store list + unrelated counter
+            let cards: Vec<CachedCard> = [CachedCard { id: 42, title: "Canoe missing" }]
+            let _ = try put(k_list, cards)
+            assert ok_val(try incr_key(SightingsKey { day: "2026-12-27" }, 7)) == .Some(7)
+
+            // Invalidate "incidents" -> busts BOTH list and card, leaves SightingsKey intact!
+            let _ = try invalidate_tag("incidents")
+            assert ok_val(try get_key<IncidentCardKey, CachedCard>(k1)) == .Some(.None)
+            assert ok_val(try get_key<IncidentListKey, Vec<CachedCard>>(k_list)) == .Some(.None)
+            assert ok_val(try incr_key(SightingsKey { day: "2026-12-27" }, 0)) == .Some(7)
+
+            // Corrupt/stale schema JSON recovery: store V1 JSON, fetch as V2 -> recomputes cleanly!
+            let _ = try put(k1, CachedCard { id: 42, title: "Old shape" })
+            let upgraded = ok_val(try fetch(k1, || { CachedCardV2 { id: 42, title: "New shape", screams: 9 } }))
+            assert upgraded == .Some(CachedCardV2 { id: 42, title: "New shape", screams: 9 })
+
+            // Singleflight stampede coalescing: 10 concurrent fibers invoke compute ONCE!
+            let stampede_loads = std.sync.Shared.new_mutex(0i64)
+            defer std.sync.Shared.release_mutex(move stampede_loads)
+            let gate = std.sync.Shared.new(std.sync.Latch.new(1))
+            defer std.sync.Shared.release(move gate)
+            let started = std.sync.Shared.new_mutex(0i64)
+            defer std.sync.Shared.release_mutex(move started)
+
+            let results = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer std.sync.Shared.release_mutex(move results)
+
+            scope {
+                let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                for _ in 0..10 {
+                    tasks.push_linear(fork { stampede_worker(stampede_loads, results) })
+                }
+                tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+            }
+            assert std.sync.Shared.with_mutex<i64, i64>(stampede_loads) { mut n => n } == 1
+            let all_res = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(results) { mut r => r.clone() }
+            assert all_res.len() == 10u64
+            for r in all_res { assert r == "shared-answer" }
+        }
+    }
+}
+
+// ── 3. Database backend + migrations + tag invalidation + prune_expired ──────
+
+test "Database backend supports typed keys, tags, atomic counters, and prune_expired" {
+    let clk = new_clock_box()
+    defer drop_clock_box(move clk)
+
+    provide { std.sys.Host } {
+        provide { FakeClock(clk), hemorm.Memory, Database(.{ key_prefix: "camp" }) } {
+            let _ = try hemorm.create_tables([CacheEntry.model(), CacheTag.model()])
+
+            let k = IncidentCardKey { id: 7 }
+            let _ = try put(k, CachedCard { id: 7, title: "Bear at dock" })
+            assert ok_val(try get_key<IncidentCardKey, CachedCard>(k)) == .Some(.Some(CachedCard { id: 7, title: "Bear at dock" }))
+
+            // Tag invalidation via Database CacheTag table
+            let _ = try invalidate_tags(k)
+            assert ok_val(try get_key<IncidentCardKey, CachedCard>(k)) == .Some(.None)
+
+            // Atomic add & incr
+            assert ok_val(try add("db:lock", "owner1", 60)) == .Some(true)
+            assert ok_val(try add("db:lock", "owner2", 60)) == .Some(false)
+            assert ok_val(try incr("db:hits", 3, 60)) == .Some(3)
+            assert ok_val(try incr("db:hits", 4, 60)) == .Some(7)
+
+            // Expiry + prune_expired
+            advance_clock(clk, 400)
+            let pruned = try prune_expired()
+            assert pruned is .Ok(_)
+            if pruned is .Ok(n) { assert n >= 2u64 }
+        }
+    }
+}
+
+// ── 4. Live loopback TCP test: RespStore (valkey://) ─────────────────────────
+
+priv struct MockKvState {
+    entries: Vec<(str, str)> = []
+}
+
+priv fn mock_kv_get(st: MockKvState, k: str) -> Option<str> {
+    for p in st.entries { if p.0 == k { return .Some(p.1.clone()) } }
+    .None
+}
+
+priv fn mock_kv_set(mut st: MockKvState, k: str, v: str) {
+    for i in 0..st.entries.len() {
+        if st.entries[i].0 == k { st.entries[i] = (k.clone(), v.clone()); return }
+    }
+    st.entries.push((k.clone(), v.clone()))
+}
+
+priv fn mock_kv_del(mut st: MockKvState, k: str) {
+    let next: Vec<(str, str)> = []
+    for p in st.entries { if p.0 != k { next.push(p.clone()) } }
+    st.entries = next
+}
+
+priv fn read_resp_request(mut r: SockReader) -> Option<Vec<str>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let line_opt: Option<str> = try r.read_line()
+    let .Some(line) = line_opt else { return .None }
+    if !line.starts_with("*") { return .None }
+    let n_opt: Option<u64> = try std.num.parse_u64(line[1..line.len()].trim())
+    let .Some(n) = n_opt else { return .None }
+    let args: Vec<str> = []
+    for _ in 0..n {
+        let len_line: Option<str> = try r.read_line()
+        let .Some(ll) = len_line else { return .None }
+        if !ll.starts_with("$") { return .None }
+        let bl_opt: Option<u64> = try std.num.parse_u64(ll[1..ll.len()].trim())
+        let .Some(bl) = bl_opt else { return .None }
+        let data: Option<Vec<u8>> = try r.read_exact(bl)
+        let .Some(bytes) = data else { return .None }
+        let _: Option<Vec<u8>> = try r.read_exact(2u64)
+        args.push(std.text.from_utf8_lossy(bytes))
+    }
+    .Some(args)
+}
+
+priv fn serve_mock_resp(listener: std.os.Fd, st_srv: std.sync.Shared<std.sync.Mutex<MockKvState>>, done: std.sync.Shared<std.sync.Mutex<bool>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for _ in 0..32 {
+        let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+        let is_done = std.sync.Shared.with_mutex<bool, bool>(done) { mut d => d }
+        match move acc {
+            .Ok(fd) => {
+                if is_done { std.sys.Net.close_quiet(move fd); break }
+                let sock_r = try http.Socket.from_fd(move fd)
+                match move sock_r {
+                    .Ok(sock) => {
+                        let rd = SockReader.new(move sock, 2_000, "MockResp")
+                        if read_resp_request(mut rd) is .Some(cmd) && !cmd.is_empty() {
+                            let op = std.text.upper(cmd[0])
+                            let reply = if op == "GET" && cmd.len() >= 2 {
+                                let found = std.sync.Shared.with_mutex<MockKvState, Option<str>>(st_srv) { mut s => mock_kv_get(s, cmd[1]) }
+                                match found { .Some(v) => "$$${v.len()}\r\n$v\r\n", .None => "$-1\r\n" }
+                            } else if op == "SET" && cmd.len() >= 3 {
+                                let nx = false
+                                for a in cmd { if std.text.upper(a) == "NX" { nx = true } }
+                                let wrote = std.sync.Shared.with_mutex<MockKvState, bool>(st_srv) { mut s =>
+                                    if nx && mock_kv_get(s, cmd[1]).is_some() { false } else { mock_kv_set(mut s, cmd[1], cmd[2]); true }
+                                }
+                                if wrote { "+OK\r\n" } else { "$-1\r\n" }
+                            } else if op == "DEL" && cmd.len() >= 2 {
+                                std.sync.Shared.with_mutex(st_srv) { mut s => mock_kv_del(mut s, cmd[1]) }
+                                ":1\r\n"
+                            } else if op == "INCR" && cmd.len() >= 2 {
+                                let nv = std.sync.Shared.with_mutex<MockKvState, i64>(st_srv) { mut s =>
+                                    let cur = match mock_kv_get(s, cmd[1]) { .Some(v) => parse_i64_or(v, 0i64), .None => 0i64 }
+                                    let next = cur + 1i64
+                                    mock_kv_set(mut s, cmd[1], "$next")
+                                    next
+                                }
+                                ":$nv\r\n"
+                            } else if op == "INCRBY" && cmd.len() >= 3 {
+                                let d = parse_i64_or(cmd[2], 0i64)
+                                let nv = std.sync.Shared.with_mutex<MockKvState, i64>(st_srv) { mut s =>
+                                    let cur = match mock_kv_get(s, cmd[1]) { .Some(v) => parse_i64_or(v, 0i64), .None => 0i64 }
+                                    let next = cur + d
+                                    mock_kv_set(mut s, cmd[1], "$next")
+                                    next
+                                }
+                                ":$nv\r\n"
+                            } else {
+                                "+OK\r\n"
+                            }
+                            let _: Option<()> = try rd.write_str(reply)
+                        }
+                        rd.close()
+                    }
+                    .Err(_) => ()
+                }
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+test "RespStore speaks live RESP2/3 over valkey:// loopback TCP" {
+    provide { std.sys.Host, djugular.Workers } {
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16) ?? { assert false; return }
+        let .Ok(listener) = try std.sys.Net.listen(addr, std.sys.ListenOptions {}) else { assert false; return }
+        let .Ok(port) = try std.sys.Net.local_port(listener) else { std.sys.Net.close_quiet(move listener); assert false; return }
+        let done = std.sync.Shared.new_mutex(false)
+        let kv = std.sync.Shared.new_mutex(MockKvState {})
+
+        scope {
+            let st_srv = kv
+            let done_srv = done
+            let srv = fork { serve_mock_resp(listener, st_srv, done_srv) }
+
+            provide { RespStore("valkey://127.0.0.1:$port", .{ key_prefix: "t" }) } {
+                let _ = try set("greeting", "hello valkey", 60)
+                assert ok_val(try get<str>("greeting")) == .Some(.Some("hello valkey"))
+                assert ok_val(try add("once", "first", 60)) == .Some(true)
+                assert ok_val(try add("once", "second", 60)) == .Some(false)
+                assert ok_val(try incr("visits", 3, 60)) == .Some(3)
+                assert ok_val(try incr("visits", 2, 60)) == .Some(5)
+                let _ = try set_tagged("tagged:x", "v1", 60, ["news"])
+                assert ok_val(try get_tagged<str>("tagged:x", ["news"])) == .Some(.Some("v1"))
+                let _ = try invalidate_tag("news")
+                assert ok_val(try get_tagged<str>("tagged:x", ["news"])) == .Some(.None)
+                let _ = try delete("greeting")
+                assert ok_val(try get<str>("greeting")) == .Some(.None)
+            }
+            std.sync.Shared.with_mutex(done) { mut d => d = true }
+            wake_loopback(port)
+            std.tasks.Task.join_ok(move srv)
+            std.sys.Net.close_quiet(move listener)
+        }
+        std.sync.Shared.release_mutex(move done)
+        std.sync.Shared.release_mutex(move kv)
+    }
+}
+
+// ── 5. Live loopback TCP test: Memcached (memcached://) ──────────────────────
+
+priv fn serve_mock_memcached(listener: std.os.Fd, st_srv: std.sync.Shared<std.sync.Mutex<MockKvState>>, done: std.sync.Shared<std.sync.Mutex<bool>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for _ in 0..32 {
+        let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+        let is_done = std.sync.Shared.with_mutex<bool, bool>(done) { mut d => d }
+        match move acc {
+            .Ok(fd) => {
+                if is_done { std.sys.Net.close_quiet(move fd); break }
+                let sock_r = try http.Socket.from_fd(move fd)
+                match move sock_r {
+                    .Ok(sock) => {
+                        let rd = SockReader.new(move sock, 2_000, "MockMc")
+                        for _ in 0..2 {
+                            let line_opt: Option<str> = try rd.read_line()
+                            let .Some(line) = line_opt else { break }
+                            let parts = line.split(" ")
+                            if parts.is_empty() { break }
+                            let op = parts[0]
+                            if op == "get" && parts.len() >= 2 {
+                                let found = std.sync.Shared.with_mutex<MockKvState, Option<str>>(st_srv) { mut s => mock_kv_get(s, parts[1]) }
+                                let reply = match found { .Some(v) => "VALUE ${parts[1]} 0 ${v.len()}\r\n$v\r\nEND\r\n", .None => "END\r\n" }
+                                let _: Option<()> = try rd.write_str(reply)
+                                break
+                            } else if (op == "set" || op == "add") && parts.len() >= 5 {
+                                let n = parse_u64_or(parts[4], 0u64)
+                                let bytes_opt: Option<Vec<u8>> = try rd.read_exact(n)
+                                let bytes = bytes_opt ?? []
+                                let _: Option<Vec<u8>> = try rd.read_exact(2u64)
+                                let val = std.text.from_utf8_lossy(bytes)
+                                let stored = std.sync.Shared.with_mutex<MockKvState, bool>(st_srv) { mut s =>
+                                    if op == "add" && mock_kv_get(s, parts[1]).is_some() { false } else { mock_kv_set(mut s, parts[1], val); true }
+                                }
+                                let _: Option<()> = try rd.write_str(if stored { "STORED\r\n" } else { "NOT_STORED\r\n" })
+                                break
+                            } else if op == "delete" && parts.len() >= 2 {
+                                std.sync.Shared.with_mutex(st_srv) { mut s => mock_kv_del(mut s, parts[1]) }
+                                let _: Option<()> = try rd.write_str("DELETED\r\n")
+                                break
+                            } else if op == "incr" && parts.len() >= 3 {
+                                let d = parse_i64_or(parts[2], 0i64)
+                                let res = std.sync.Shared.with_mutex<MockKvState, Option<i64>>(st_srv) { mut s =>
+                                    match mock_kv_get(s, parts[1]) {
+                                        .Some(v) => {
+                                            let next = parse_i64_or(v, 0i64) + d
+                                            mock_kv_set(mut s, parts[1], "$next")
+                                            .Some(next)
+                                        }
+                                        .None => .None
+                                    }
+                                }
+                                match res {
+                                    .Some(nv) => { let _: Option<()> = try rd.write_str("$nv\r\n"); break }
+                                    .None => { let _: Option<()> = try rd.write_str("NOT_FOUND\r\n") }
+                                }
+                            } else {
+                                break
+                            }
+                        }
+                        rd.close()
+                    }
+                    .Err(_) => ()
+                }
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+test "Memcached speaks ASCII protocol over memcached:// loopback TCP" {
+    provide { std.sys.Host, djugular.Workers } {
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16) ?? { assert false; return }
+        let .Ok(listener) = try std.sys.Net.listen(addr, std.sys.ListenOptions {}) else { assert false; return }
+        let .Ok(port) = try std.sys.Net.local_port(listener) else { std.sys.Net.close_quiet(move listener); assert false; return }
+        let done = std.sync.Shared.new_mutex(false)
+        let kv = std.sync.Shared.new_mutex(MockKvState {})
+
+        scope {
+            let st_srv = kv
+            let done_srv = done
+            let srv = fork { serve_mock_memcached(listener, st_srv, done_srv) }
+
+            provide { Memcached("memcached://127.0.0.1:$port", .{ key_prefix: "mc" }) } {
+                // Whitespace key is safely SHA-256 hashed (no command injection!)
+                let _ = try set("key with spaces\r\nflush_all", "safe", 60)
+                assert ok_val(try get<str>("key with spaces\r\nflush_all")) == .Some(.Some("safe"))
+                assert ok_val(try add("mc:once", "a", 60)) == .Some(true)
+                assert ok_val(try add("mc:once", "b", 60)) == .Some(false)
+                assert ok_val(try incr("mc:hits", 4, 60)) == .Some(4)
+                assert ok_val(try incr("mc:hits", 6, 60)) == .Some(10)
+                let _ = try delete("mc:once")
+                assert ok_val(try get<str>("mc:once")) == .Some(.None)
+            }
+            std.sync.Shared.with_mutex(done) { mut d => d = true }
+            wake_loopback(port)
+            std.tasks.Task.join_ok(move srv)
+            std.sys.Net.close_quiet(move listener)
+        }
+        std.sync.Shared.release_mutex(move done)
+        std.sync.Shared.release_mutex(move kv)
+    }
+}
+
+// ── 6. Live loopback HTTP test: CloudflareKv (Cache only, Secret token) ──────
+
+priv layer CacheLoopbackLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "127.0.0.1" || host == "localhost" { return ["127.0.0.1"] }
+        fail http.FetchError.NoAddress { host: host.clone() }
+    }
+}
+
+priv fn serve_mock_cf(listener: std.os.Fd, st_srv: std.sync.Shared<std.sync.Mutex<MockKvState>>, done: std.sync.Shared<std.sync.Mutex<bool>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for _ in 0..16 {
+        let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+        let is_done = std.sync.Shared.with_mutex<bool, bool>(done) { mut d => d }
+        match move acc {
+            .Ok(fd) => {
+                if is_done { std.sys.Net.close_quiet(move fd); break }
+                let sock_r = try http.Socket.from_fd(move fd)
+                match move sock_r {
+                    .Ok(sock) => {
+                        let rd = SockReader.new(move sock, 2_000, "MockCf")
+                        let req_line_opt: Option<str> = try rd.read_line()
+                        let req_line = req_line_opt ?? ""
+                        let parts = req_line.split(" ")
+                        let method = if parts.len() >= 1 { parts[0].clone() } else { "" }
+                        let target = if parts.len() >= 2 { parts[1].clone() } else { "" }
+                        let q_pos: Option<u64> = try target.find("?")
+                        let path_only = match q_pos { .Some(q) => target[0..q].clone(), .None => target.clone() }
+                        let auth_ok = false
+                        let content_len: u64 = 0
+                        while true {
+                            let hl_opt: Option<str> = try rd.read_line()
+                            let hl = hl_opt ?? ""
+                            if hl.is_empty() { break }
+                            let low = std.text.lower(hl)
+                            if low == "authorization: bearer cf-secret-token-xyz" { auth_ok = true }
+                            if low.starts_with("content-length:") {
+                                content_len = parse_u64_or(hl[15..hl.len()].trim(), 0u64)
+                            }
+                        }
+                        let body_bytes = if content_len > 0 {
+                            let bo: Option<Vec<u8>> = try rd.read_exact(content_len)
+                            bo ?? []
+                        } else { [] }
+                        let body_s = std.text.from_utf8_lossy(body_bytes)
+                        let reply = if !auth_ok {
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        } else if method == "PUT" {
+                            std.sync.Shared.with_mutex(st_srv) { mut s => mock_kv_set(mut s, path_only, body_s) }
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                        } else if method == "GET" {
+                            let found = std.sync.Shared.with_mutex<MockKvState, Option<str>>(st_srv) { mut s => mock_kv_get(s, path_only) }
+                            match found {
+                                .Some(v) => "HTTP/1.1 200 OK\r\nContent-Length: ${v.len()}\r\nConnection: close\r\n\r\n$v"
+                                .None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            }
+                        } else if method == "DELETE" {
+                            std.sync.Shared.with_mutex(st_srv) { mut s => mock_kv_del(mut s, path_only) }
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                        } else {
+                            "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        let _: Option<()> = try rd.write_str(reply)
+                        rd.close()
+                    }
+                    .Err(_) => ()
+                }
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+test "CloudflareKv speaks Workers KV REST API with Secret bearer token" {
+    provide { std.sys.Host, djugular.Workers } {
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16) ?? { assert false; return }
+        let .Ok(listener) = try std.sys.Net.listen(addr, std.sys.ListenOptions {}) else { assert false; return }
+        let .Ok(port) = try std.sys.Net.local_port(listener) else { std.sys.Net.close_quiet(move listener); assert false; return }
+        let done = std.sync.Shared.new_mutex(false)
+        let kv = std.sync.Shared.new_mutex(MockKvState {})
+
+        scope {
+            let st_srv = kv
+            let done_srv = done
+            let srv = fork { serve_mock_cf(listener, st_srv, done_srv) }
+
+            provide {
+                CacheLoopbackLookup
+                http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })
+                CloudflareKv(.{
+                    account_id: "acct1"
+                    namespace_id: "ns1"
+                    api_token: djugular.Secret.new("cf-secret-token-xyz")
+                    base_url: "http://127.0.0.1:$port"
+                })
+            } {
+                let _ = try set("cf:welcome", "Camp Redwater", 120)
+                assert ok_val(try get<str>("cf:welcome")) == .Some(.Some("Camp Redwater"))
+                let _ = try delete("cf:welcome")
+                assert ok_val(try get<str>("cf:welcome")) == .Some(.None)
+            }
+            std.sync.Shared.with_mutex(done) { mut d => d = true }
+            wake_loopback(port)
+            std.tasks.Task.join_ok(move srv)
+            std.sys.Net.close_quiet(move listener)
+        }
+        std.sync.Shared.release_mutex(move done)
+        std.sync.Shared.release_mutex(move kv)
+    }
+}
+
+// ── 7. Template `{% cache %}` fragment caching + CSRF refusal ────────────────
+
+@derive(templatelet.Context)
+struct BoardCtx { pub user_id: i64, pub banner: str }
+
+test "Template {% cache %} caches fragments by vary+tags and rejects csrf_input/csrf_token" {
+    let clk = new_clock_box()
+    defer drop_clock_box(move clk)
+
+    let tpl_ok = "{% cache \"board\", 300, user_id, tags=[\"incidents\"] %}[{{ user_id }}:{{ banner }}]{% endcache %}"
+    let tpl_csrf = "{% cache \"bad\", 300 %}<form>{{ csrf_input }}</form>{% endcache %}"
+
+    provide { djugular.Host } {
+        provide {
+            FakeClock(clk)
+            Memory(.{})
+            hemorm.Memory
+            djugular.Config(djugular.Settings { apps: [], urls: CacheSite.urls(), secret_key: "test-secret-key-0123456789abcdef", allowed_hosts: ["localhost"] })
+            templatelet.Memory([("board.html", tpl_ok), ("bad.html", tpl_csrf)])
+            djugular.Request.Empty
+        } {
+            // First render caches banner="v1" for user_id=1
+            let r1: Option<http.Response> = try djugular.render("board.html", BoardCtx { user_id: 1, banner: "v1" })
+            assert r1 is .Some(_)
+            if r1 is .Some(resp) { assert std.text.from_utf8_lossy(resp.body.as_bytes().to_vec()) == "[1:v1]" }
+
+            // Second render with banner="v2" STILL hits cache for user_id=1!
+            let r2: Option<http.Response> = try djugular.render("board.html", BoardCtx { user_id: 1, banner: "v2" })
+            assert r2 is .Some(_)
+            if r2 is .Some(resp) { assert std.text.from_utf8_lossy(resp.body.as_bytes().to_vec()) == "[1:v1]" }
+
+            // Different user_id=2 misses and gets its own copy!
+            let r3: Option<http.Response> = try djugular.render("board.html", BoardCtx { user_id: 2, banner: "v2" })
+            assert r3 is .Some(_)
+            if r3 is .Some(resp) { assert std.text.from_utf8_lossy(resp.body.as_bytes().to_vec()) == "[2:v2]" }
+
+            // Busting tag "incidents" invalidates cached fragment for user_id=1
+            let _ = try invalidate_tag("incidents")
+            let r4: Option<http.Response> = try djugular.render("board.html", BoardCtx { user_id: 1, banner: "v3" })
+            assert r4 is .Some(_)
+            if r4 is .Some(resp) { assert std.text.from_utf8_lossy(resp.body.as_bytes().to_vec()) == "[1:v3]" }
+
+            // CSRF inside {% cache %} is refused loudly!
+            let refused_msg: str = try {
+                let _ = djugular.render("bad.html", BoardCtx { user_id: 1, banner: "x" })?
+                ""
+            } catch {
+                djugular.Error.Broken { message } => message
+                _ => "other"
+            }
+            assert refused_msg.contains("csrf_input")
+            assert refused_msg.contains("{% cache %}")
+        }
+    }
+}
+
+// ── 8. HTTP `page()` caching + privacy guardrails + `vitals` observability ───
+
+@derive(djugular.Views)
+service CacheSite {
+    @http.get(path: "/stats/")
+    fn stats() -> http.Response fails { djugular.Error }
+    @http.head(path: "/stats/")
+    fn stats_head() -> http.Response fails { djugular.Error }
+    @http.get(path: "/cookie/")
+    fn with_cookie() -> http.Response fails { djugular.Error }
+    @http.get(path: "/csrf/")
+    fn with_csrf() -> http.Response fails { djugular.Error }
+}
+
+priv service RenderCounter {
+    fn next() -> i64
+}
+
+priv layer RenderCounterBox(renders: std.sync.Shared<std.sync.Mutex<i64>>): RenderCounter {
+    fn next() -> i64 { std.sync.Shared.with_mutex<i64, i64>(renders) { mut c => c += 1; c } }
+}
+
+layer CacheSiteViews: CacheSite needs { djugular.Web, RenderCounter } {
+    fn stats() -> http.Response fails { djugular.Error } {
+        page(60, .{ tags: ["stats"], vary: ["Accept-Language"], etag: true, cache_control: "public, max-age=60" }, || {
+            let n = RenderCounter.next()
+            http.Response.text(200, "render#$n")
+        })?
+    }
+    fn stats_head() -> http.Response fails { djugular.Error } {
+        page(60, .{ tags: ["stats"], vary: ["Accept-Language"], etag: true }, || {
+            let n = RenderCounter.next()
+            http.Response.text(200, "head#$n")
+        })?
+    }
+    fn with_cookie() -> http.Response fails { djugular.Error } {
+        page(60, .{}, || {
+            let n = RenderCounter.next()
+            http.Response.text(200, "ticket#$n").with_header("Set-Cookie", "raffle=$n")
+        })?
+    }
+    fn with_csrf() -> http.Response fails { djugular.Error } {
+        page(60, .{}, || {
+            let n = RenderCounter.next()
+            let _ = djugular.Request.csrf("secret-token-$n")
+            http.Response.text(200, "form#$n")
+        })?
+    }
+}
+
+@derive(djugular.Serve)
+fn cache_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, RenderCounter } {
+    provide { CacheSiteViews, CacheSite.App } { http.App.handle(mut req) }
+}
+
+test "HTTP page() caches anonymous GET with ETag/304, bypasses Auth/session/Set-Cookie/CSRF, and records vitals" {
+    let clk = new_clock_box()
+    defer drop_clock_box(move clk)
+    let renders = std.sync.Shared.new_mutex(0i64)
+    defer std.sync.Shared.release_mutex(move renders)
+
+    let settings = djugular.Settings {
+        apps: []
+        urls: CacheSite.urls()
+        secret_key: "cache-test-secret-0123456789abcdef"
+        debug: true
+        allowed_hosts: ["localhost"]
+    }
+
+    provide { djugular.Host } {
+        provide {
+            FakeClock(clk)
+            Memory(.{})
+            djugular.Config(settings)
+            djugular.vitals.Monitor(.{})
+            hemorm.Memory
+            templatelet.Memory([])
+            RenderCounterBox(renders)
+            cache_visitors.Server
+        } {
+            // 1. Anonymous GET misses, renders #1, returns ETag + Vary
+            let r1 = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nAccept-Language: en\r\n", "")
+            assert r1.status == 200u16
+            assert std.text.from_utf8_lossy(r1.body.as_bytes().to_vec()) == "render#1"
+            let etag = r1.header("ETag") ?? ""
+            assert !etag.is_empty()
+            assert r1.header("Vary") == .Some("Accept-Language")
+
+            // 2. Second anonymous GET hits cache (still render#1!) and vitals records hit
+            let r2 = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nAccept-Language: en\r\n", "")
+            assert r2.status == 200u16
+            assert std.text.from_utf8_lossy(r2.body.as_bytes().to_vec()) == "render#1"
+            let hist = djugular.Configuration.vitals_history()
+            assert !hist.is_empty()
+            assert hist[0].profile.cache_hits() >= 1u64
+
+            // 3. Conditional If-None-Match -> 304 Not Modified with preserved ETag
+            let r3 = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nAccept-Language: en\r\nIf-None-Match: $etag\r\n", "")
+            assert r3.status == 304u16
+            assert r3.header("ETag") == .Some(etag)
+            assert r3.body.as_bytes().is_empty()
+
+            // 4. Authorization header bypasses cache and gets private Cache-Control
+            let r_auth = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nAccept-Language: en\r\nAuthorization: Bearer tok\r\n", "")
+            assert std.text.from_utf8_lossy(r_auth.body.as_bytes().to_vec()) == "render#2"
+            assert (r_auth.header("Cache-Control") ?? "").contains("private")
+
+            // 5. Authenticated session cookie bypasses cache without poisoning anonymous copy
+            let r_sess = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nAccept-Language: en\r\nCookie: session=abc123\r\n", "")
+            assert std.text.from_utf8_lossy(r_sess.body.as_bytes().to_vec()) == "render#3"
+            let r_anon_still = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nAccept-Language: en\r\n", "")
+            assert std.text.from_utf8_lossy(r_anon_still.body.as_bytes().to_vec()) == "render#1"
+
+            // 6. Set-Cookie response is NEVER cached
+            let rc1 = djugular.testing.visit(.Get, "/cookie/", "Host: localhost\r\n", "")
+            let rc2 = djugular.testing.visit(.Get, "/cookie/", "Host: localhost\r\n", "")
+            assert std.text.from_utf8_lossy(rc1.body.as_bytes().to_vec()) != std.text.from_utf8_lossy(rc2.body.as_bytes().to_vec())
+
+            // 7. CSRF-tainted response is NEVER cached
+            let rf1 = djugular.testing.visit(.Get, "/csrf/", "Host: localhost\r\n", "")
+            let rf2 = djugular.testing.visit(.Get, "/csrf/", "Host: localhost\r\n", "")
+            assert std.text.from_utf8_lossy(rf1.body.as_bytes().to_vec()) != std.text.from_utf8_lossy(rf2.body.as_bytes().to_vec())
+
+            // 8. Tag invalidation busts cached stats page
+            let _ = try invalidate_tag("stats")
+            let r_fresh = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nAccept-Language: en\r\n", "")
+            assert std.text.from_utf8_lossy(r_fresh.body.as_bytes().to_vec()) != "render#1"
+        }
+    }
+}

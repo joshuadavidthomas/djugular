@@ -1,0 +1,743 @@
+namespace djugular.cache
+
+// Vendor-neutral network cache backends:
+//   - `RespStore` (RESP2/3 over TCP/TLS: valkey://, valkeys://, redis://, rediss://) -> Cache, Counters
+//   - `Memcached` (Memcached ASCII protocol over TCP: memcached://)                   -> Cache, Counters
+//   - `CloudflareKv` (Cloudflare Workers KV REST API via http.Client + Secret token)  -> Cache only
+
+priv const NS_PER_MS: u64 = 1_000_000
+priv const NS_PER_SEC: u64 = 1_000_000_000
+
+// ── Shared TCP / TLS Connection Helpers ──────────────────────────────────────
+
+priv fn deadline_after(ms: u64) -> u64 needs { std.sys.Clock } {
+    let wait = if ms == 0 { 5_000u64 } else { ms }
+    std.sys.Clock.now() + wait * NS_PER_MS
+}
+
+priv fn dial_tcp(host: str, port: u16, timeout_ms: u64, label: str) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { djugular.Error } {
+    let parsed_ip: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(host, port)
+    let addrs: Vec<str> = if parsed_ip.is_some() {
+        [host.clone()]
+    } else {
+        std.sys.Dns.resolve(host) catch { e => fail djugular.Error.Broken { message: "$label: cannot resolve `$host`: ${std.text.show(e)}" } }
+    }
+    let until = deadline_after(timeout_ms)
+    let why = "no address returned"
+    for i in 0..addrs.len() {
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        let share = (until - now) / (addrs.len() - i)
+        let addr: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip(addrs[i], port) ?? continue
+        let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: (share / NS_PER_SEC).to_i64(), nsec: (share % NS_PER_SEC).to_i64() }))
+        match move got {
+            .Ok(fd) => return fd
+            .Err(e) => { why = e.kind.message() }
+        }
+    }
+    fail djugular.Error.Broken { message: "$label: cannot connect to $host:$port: $why" }
+}
+
+priv fn open_plain_socket(host: str, port: u16, timeout_ms: u64, label: str) -> http.Socket needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { djugular.Error } {
+    let fd = dial_tcp(host, port, timeout_ms, label)?
+    http.Socket.from_fd(move fd) catch { e => fail djugular.Error.Broken { message: "$label: socket error: ${e.kind.message()}" } }
+}
+
+priv fn open_tls_socket(host: str, port: u16, timeout_ms: u64, label: str) -> http.Socket needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { djugular.Error } {
+    let fd = dial_tcp(host, port, timeout_ms, label)?
+    let _ = std.sys.Net.set_nonblocking(fd, true) catch { e => { std.sys.Net.close_quiet(move fd); fail djugular.Error.Broken { message: "$label: socket error: ${e.kind.message()}" } } }
+    let seed: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut seed)
+    let rnd: Vec<u8> = std.sys.Random.bytes(32) ?? []
+    if rnd.len() != 32 { std.sys.Net.close_quiet(move fd); fail djugular.Error.Broken { message: "$label: no entropy for TLS" } }
+    for i in 0..32 { seed[i] = rnd[i] }
+    let sni = tls.ServerName.parse(host) catch { _ => { std.sys.Net.close_quiet(move fd); fail djugular.Error.Broken { message: "$label: invalid TLS server name `$host`" } } }
+    let roots = tls.TrustStore.system() catch { _ => { std.sys.Net.close_quiet(move fd); fail djugular.Error.Broken { message: "$label: cannot load system TLS roots" } } }
+    let hs = tls.io.Handshake.client_manual(tls.ClientConfig { server_name: sni, roots }, move fd, seed, std.sys.Clock.wall())
+    http.Socket.handshake(move hs, deadline_after(timeout_ms)) catch {
+        std.sys.IoError { kind, .. } => fail djugular.Error.Broken { message: "$label: TLS handshake failed: ${kind.message()}" }
+        _ => fail djugular.Error.Broken { message: "$label: TLS verification failed for `$host`" }
+    }
+}
+
+pub linear struct SockReader {
+    sock: http.Socket
+    buf: Vec<u8>
+    pos: u64
+    until: u64
+    label: str
+}
+
+pub fn SockReader.new(move sock: http.Socket, timeout_ms: u64, label: str) -> SockReader needs { std.sys.Clock } {
+    SockReader { sock: move sock, buf: [], pos: 0, until: deadline_after(timeout_ms), label: label.clone() }
+}
+
+pub fn SockReader.close(move r: SockReader) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let SockReader { sock, .. } = move r
+    sock.close()
+}
+
+pub fn SockReader.write_str(mut r: SockReader, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { djugular.Error } {
+    r.sock.write_all(std.bytes.of_str(text), r.until) catch {
+        std.sys.IoError { kind, .. } => fail djugular.Error.Broken { message: "${r.label}: write failed: ${kind.message()}" }
+        _ => fail djugular.Error.Broken { message: "${r.label}: write failed" }
+    }
+}
+
+pub fn SockReader.fill(mut r: SockReader) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { djugular.Error } {
+    if r.pos > 0 && r.pos >= r.buf.len() {
+        r.buf = []
+        r.pos = 0
+    }
+    let tmp = std.bytes.Bytes.new()
+    let n = r.sock.read(mut tmp, 4096u64, r.until) catch {
+        std.sys.IoError { kind, .. } => fail djugular.Error.Broken { message: "${r.label}: read failed: ${kind.message()}" }
+        _ => fail djugular.Error.Broken { message: "${r.label}: read failed" }
+    }
+    if n == 0 { return false }
+    let view = tmp.view_of()
+    for i in 0..n { r.buf.push(view[i]) }
+    true
+}
+
+pub fn SockReader.read_line(mut r: SockReader) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { djugular.Error } {
+    let out: Vec<u8> = []
+    while true {
+        while r.pos < r.buf.len() {
+            let b = r.buf[r.pos]
+            r.pos += 1
+            if b == 10u8 {
+                if !out.is_empty() && out[out.len() - 1] == 13u8 { out.truncate(out.len() - 1) }
+                return std.text.from_utf8_lossy(out)
+            }
+            out.push(b)
+        }
+        if !r.fill()? {
+            fail djugular.Error.Broken { message: "${r.label}: unexpected EOF" }
+        }
+    }
+    ""
+}
+
+pub fn SockReader.read_exact(mut r: SockReader, count: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { djugular.Error } {
+    let out: Vec<u8> = []
+    while out.len() < count {
+        while r.pos < r.buf.len() && out.len() < count {
+            out.push(r.buf[r.pos])
+            r.pos += 1
+        }
+        if out.len() < count {
+            if !r.fill()? {
+                fail djugular.Error.Broken { message: "${r.label}: unexpected EOF" }
+            }
+        }
+    }
+    out
+}
+
+// ── 1. RESP2/3 Backend (`RespStore`) ─────────────────────────────────────────
+// Speaks RESP2/3 over TCP or TLS for Valkey, Redis, Dragonfly, KeyDB, and Garnet.
+
+priv struct RespEndpoint {
+    host: str
+    port: u16
+    tls: bool
+    user: str
+    password: str
+    db: u64
+}
+
+/// Parses `valkey://`, `valkeys://`, `redis://`, or `rediss://` URLs without echoing passwords in errors.
+pub fn parse_resp_url(url: str) -> RespEndpoint fails { djugular.Error } {
+    let use_tls = false
+    let rest = ""
+    if url.starts_with("valkeys://") { use_tls = true; rest = url[10..url.len()].clone() }
+    else if url.starts_with("valkey://") { rest = url[9..url.len()].clone() }
+    else if url.starts_with("rediss://") { use_tls = true; rest = url[9..url.len()].clone() }
+    else if url.starts_with("redis://") { rest = url[8..url.len()].clone() }
+    else { fail djugular.Error.Broken { message: "RespStore URL must start with `valkey://`, `valkeys://`, `redis://`, or `rediss://`" } }
+
+    let user = ""
+    let password = ""
+    let at_opt: Option<u64> = try rest.rfind("@")
+    if at_opt is .Some(at) {
+        let auth = rest[0..at].clone()
+        rest = rest[at + 1..rest.len()].clone()
+        let colon: Option<u64> = try auth.find(":")
+        match colon {
+            .Some(c) => {
+                user = decode_url_part(auth[0..c])
+                password = decode_url_part(auth[c + 1..auth.len()])
+            }
+            .None => { password = decode_url_part(auth) }
+        }
+    }
+
+    let db: u64 = 0
+    let slash: Option<u64> = try rest.find("/")
+    if slash is .Some(sl) {
+        let db_str = rest[sl + 1..rest.len()].trim()
+        rest = rest[0..sl].clone()
+        if !db_str.is_empty() {
+            let parsed: Option<u64> = try std.num.parse_u64(db_str)
+            db = parsed ?? fail djugular.Error.Broken { message: "RespStore URL has an invalid database number" }
+        }
+    }
+
+    let rb_opt: Option<u64> = if rest.starts_with("[") { try rest.find("]") } else { .None }
+    let after = rb_opt ?? 0u64
+    let colon_opt: Option<u64> = try rest.find_from(":", after)
+    let host = match colon_opt { .Some(c) => rest[0..c].clone(), .None => rest.clone() }
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    if host.is_empty() { fail djugular.Error.Broken { message: "RespStore URL is missing a host" } }
+    let port: u16 = match colon_opt {
+        .Some(c) => {
+            let p_opt: Option<u16> = try std.num.parse_u16(rest[c + 1..rest.len()])
+            p_opt ?? fail djugular.Error.Broken { message: "RespStore URL has an invalid port" }
+        }
+        .None => 6379u16
+    }
+    RespEndpoint { host, port, tls: use_tls, user, password, db }
+}
+
+priv fn decode_url_part(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}
+
+/// Encodes one RESP array command (`*N\r\n$len\r\narg\r\n...`).
+pub fn encode_resp_cmd(args: [str]) -> str {
+    let out = "*${args.len()}\r\n"
+    for a in args {
+        out.push("$$${a.len()}\r\n")
+        out.push(a)
+        out.push("\r\n")
+    }
+    out
+}
+
+priv enum RespVal {
+    Simple { text: str }
+    Int { value: i64 }
+    Bulk { value: str }
+    Null
+    Array { items: Vec<RespVal> }
+}
+
+priv fn read_resp_val(mut r: SockReader) -> RespVal needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { djugular.Error } {
+    let line = r.read_line()?
+    if line.is_empty() { fail djugular.Error.Broken { message: "RespStore: empty response" } }
+    let tag = line.byte(0)
+    let rest = line[1..line.len()].clone()
+    if tag == '+' { return .Simple { text: rest } }
+    if tag == '-' { fail djugular.Error.Broken { message: "RespStore server error: $rest" } }
+    if tag == '_' { return .Null }
+    if tag == ':' {
+        let n_opt: Option<i64> = try std.num.parse_i64(rest.trim())
+        let n = n_opt ?? fail djugular.Error.Broken { message: "RespStore: malformed integer `$rest`" }
+        return .Int { value: n }
+    }
+    if tag == '$' {
+        let len_opt: Option<i64> = try std.num.parse_i64(rest.trim())
+        let n = len_opt ?? fail djugular.Error.Broken { message: "RespStore: malformed bulk length `$rest`" }
+        if n < 0 { return .Null }
+        let bytes = r.read_exact(n.to_u64())?
+        let _ = r.read_exact(2u64)? // trailing CRLF
+        return .Bulk { value: std.text.from_utf8_lossy(bytes) }
+    }
+    if tag == '*' {
+        let len_opt: Option<i64> = try std.num.parse_i64(rest.trim())
+        let n = len_opt ?? fail djugular.Error.Broken { message: "RespStore: malformed array length `$rest`" }
+        if n < 0 { return .Null }
+        let items: Vec<RespVal> = []
+        for _ in 0..n.to_u64() {
+            items.push(read_resp_val(mut r)?)
+        }
+        return .Array { items }
+    }
+    fail djugular.Error.Broken { message: "RespStore: unexpected reply prefix" }
+}
+
+priv fn resp_exec(ep: RespEndpoint, timeout_ms: u64, cmd: [str]) -> RespVal needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { djugular.Error } {
+    let sock = if ep.tls {
+        open_tls_socket(ep.host, ep.port, timeout_ms, "RespStore")?
+    } else {
+        open_plain_socket(ep.host, ep.port, timeout_ms, "RespStore")?
+    }
+    let reader = SockReader.new(move sock, timeout_ms, "RespStore")
+    defer reader.close()
+
+    if !ep.password.is_empty() {
+        if ep.user.is_empty() {
+            reader.write_str(encode_resp_cmd(["AUTH", ep.password.clone()]))?
+        } else {
+            reader.write_str(encode_resp_cmd(["AUTH", ep.user.clone(), ep.password.clone()]))?
+        }
+        let _ = read_resp_val(mut reader)?
+    }
+    if ep.db != 0u64 {
+        reader.write_str(encode_resp_cmd(["SELECT", "${ep.db}"]))?
+        let _ = read_resp_val(mut reader)?
+    }
+    reader.write_str(encode_resp_cmd(cmd))?
+    read_resp_val(mut reader)?
+}
+
+priv fn resp_tag_key(prefix: str, tag: str) -> str {
+    safe_wire_key(prefix, "__djtag:${escape_key_part(tag)}")
+}
+
+priv fn resp_layer_read(url: str, opts: RespOptions, key: str) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { djugular.Error } {
+    let ep = parse_resp_url(url)?
+    let k = safe_wire_key(opts.key_prefix, key)
+    match resp_exec(ep, opts.timeout_ms, ["GET", k])? {
+        .Bulk { value } | .Simple { text: value } => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn resp_layer_write(url: str, opts: RespOptions, key: str, value: str, ttl_secs: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { djugular.Error } {
+    let ep = parse_resp_url(url)?
+    let k = safe_wire_key(opts.key_prefix, key)
+    let eff = if ttl_secs == 0 { opts.default_ttl } else { ttl_secs }
+    let _ = resp_exec(ep, opts.timeout_ms, ["SET", k, value.clone(), "EX", "$eff"])?
+}
+
+priv fn resp_layer_delete(url: str, opts: RespOptions, key: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { djugular.Error } {
+    let ep = parse_resp_url(url)?
+    let k = safe_wire_key(opts.key_prefix, key)
+    let _ = resp_exec(ep, opts.timeout_ms, ["DEL", k])?
+}
+
+priv fn resp_layer_read_many(url: str, opts: RespOptions, keys: [str]) -> Vec<(str, str)> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { djugular.Error } {
+    if keys.is_empty() { return [] }
+    let ep = parse_resp_url(url)?
+    let cmd: Vec<str> = ["MGET"]
+    for k in keys { cmd.push(safe_wire_key(opts.key_prefix, k)) }
+    let out: Vec<(str, str)> = []
+    if resp_exec(ep, opts.timeout_ms, cmd)? is .Array { items } {
+        let n = if items.len() < keys.len() { items.len() } else { keys.len() }
+        for i in 0..n {
+            if items[i] is .Bulk { value } {
+                out.push((keys[i].clone(), value.clone()))
+            }
+        }
+    }
+    out
+}
+
+priv fn resp_layer_write_many(url: str, opts: RespOptions, entries: [(str, str)], ttl_secs: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { djugular.Error } {
+    for e in entries {
+        resp_layer_write(url, opts, e.0, e.1, ttl_secs)?
+    }
+}
+
+priv fn resp_layer_tag_gen(url: str, opts: RespOptions, tag: str) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { djugular.Error } {
+    let ep = parse_resp_url(url)?
+    let tk = resp_tag_key(opts.key_prefix, tag)
+    if resp_exec(ep.clone(), opts.timeout_ms, ["GET", tk.clone()])? is .Bulk { value } {
+        let p: Option<u64> = try std.num.parse_u64(value.trim())
+        if p is .Some(g) && g > 0u64 { return g }
+    }
+    let init = initial_tag_gen(std.sys.Clock.wall().ns) & 0x3FFF_FFFF_FFFF_FFFFu64
+    let safe_init = if init == 0u64 { 1u64 } else { init }
+    let _ = resp_exec(ep.clone(), opts.timeout_ms, ["SET", tk.clone(), "$safe_init", "NX"])?
+    if resp_exec(ep, opts.timeout_ms, ["GET", tk])? is .Bulk { value } {
+        let p: Option<u64> = try std.num.parse_u64(value.trim())
+        if p is .Some(g) && g > 0u64 { return g }
+    }
+    safe_init
+}
+
+priv fn resp_layer_bump_tag(url: str, opts: RespOptions, tag: str) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { djugular.Error } {
+    let _ = resp_layer_tag_gen(url, opts, tag)?
+    let ep = parse_resp_url(url)?
+    let tk = resp_tag_key(opts.key_prefix, tag)
+    match resp_exec(ep, opts.timeout_ms, ["INCR", tk])? {
+        .Int { value } if value > 0 => value.to_u64()
+        _ => 1u64
+    }
+}
+
+priv fn resp_layer_add(url: str, opts: RespOptions, key: str, value: str, ttl_secs: u64) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { djugular.Error } {
+    let ep = parse_resp_url(url)?
+    let k = safe_wire_key(opts.key_prefix, key)
+    let eff = if ttl_secs == 0 { opts.default_ttl } else { ttl_secs }
+    match resp_exec(ep, opts.timeout_ms, ["SET", k, value.clone(), "EX", "$eff", "NX"])? {
+        .Simple { text } => text == "OK"
+        _ => false
+    }
+}
+
+priv fn resp_layer_incr(url: str, opts: RespOptions, key: str, delta: i64, ttl_secs: u64) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { djugular.Error } {
+    let ep = parse_resp_url(url)?
+    let k = safe_wire_key(opts.key_prefix, key)
+    let eff = if ttl_secs == 0 { opts.default_ttl } else { ttl_secs }
+    // Ensure key has a TTL if created fresh via SET ... NX EX, then apply atomic INCRBY.
+    let created = match resp_exec(ep.clone(), opts.timeout_ms, ["SET", k.clone(), "0", "EX", "$eff", "NX"])? {
+        .Simple { text } => text == "OK"
+        _ => false
+    }
+    let _ = created
+    match resp_exec(ep, opts.timeout_ms, ["INCRBY", k, "$delta"])? {
+        .Int { value } => value
+        _ => fail djugular.Error.Broken { message: "RespStore: unexpected INCRBY response" }
+    }
+}
+
+/// Vendor-neutral RESP2/3 cache layer (Valkey, Redis, Dragonfly, KeyDB, Garnet).
+/// Accepts `valkey://`, `valkeys://`, `redis://`, and `rediss://`. Provides BOTH `Cache` and `Counters`.
+pub layer RespStore(url: str, opts: RespOptions): Cache, Counters needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let flights: std.sync.Shared<std.sync.Mutex<FlightTable>> = new_flight_table()
+    defer drop_flight_table(move flights)
+
+    fn raw_read(key: str) -> Option<str> fails { djugular.Error } { resp_layer_read(url, opts, key)? }
+    fn raw_write(key: str, value: str, ttl_secs: u64) fails { djugular.Error } { resp_layer_write(url, opts, key, value, ttl_secs)? }
+    fn raw_delete(key: str) fails { djugular.Error } { resp_layer_delete(url, opts, key)? }
+    fn raw_read_many(keys: [str]) -> Vec<(str, str)> fails { djugular.Error } { resp_layer_read_many(url, opts, keys)? }
+    fn raw_write_many(entries: [(str, str)], ttl_secs: u64) fails { djugular.Error } { resp_layer_write_many(url, opts, entries, ttl_secs)? }
+    fn tag_gen(tag: str) -> u64 fails { djugular.Error } { resp_layer_tag_gen(url, opts, tag)? }
+    fn bump_tag(tag: str) -> u64 fails { djugular.Error } { resp_layer_bump_tag(url, opts, tag)? }
+    fn is_disabled() -> bool { false }
+    fn fail_open() -> bool { opts.fail_open }
+    fn clear() fails { djugular.Error } {
+        let ep = parse_resp_url(url)?
+        let _ = resp_exec(ep, opts.timeout_ms, ["FLUSHDB"])?
+    }
+    fn flight_enter(key: str) -> FlightTicket { flight_table_enter(flights, key) }
+    fn flight_finish(key: str, ticket_id: u64) { flight_table_finish(flights, key, ticket_id) }
+    fn raw_add(key: str, value: str, ttl_secs: u64) -> bool fails { djugular.Error } { resp_layer_add(url, opts, key, value, ttl_secs)? }
+    fn raw_incr(key: str, delta: i64, ttl_secs: u64) -> i64 fails { djugular.Error } { resp_layer_incr(url, opts, key, delta, ttl_secs)? }
+}
+
+/// Like `RespStore`, taking a `djugular.Secret` URL directly so callers don't need `.expose()`.
+pub layer RespStore.Secret(url: djugular.Secret, opts: RespOptions): Cache, Counters needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let flights: std.sync.Shared<std.sync.Mutex<FlightTable>> = new_flight_table()
+    defer drop_flight_table(move flights)
+
+    fn raw_read(key: str) -> Option<str> fails { djugular.Error } { resp_layer_read(url.expose(), opts, key)? }
+    fn raw_write(key: str, value: str, ttl_secs: u64) fails { djugular.Error } { resp_layer_write(url.expose(), opts, key, value, ttl_secs)? }
+    fn raw_delete(key: str) fails { djugular.Error } { resp_layer_delete(url.expose(), opts, key)? }
+    fn raw_read_many(keys: [str]) -> Vec<(str, str)> fails { djugular.Error } { resp_layer_read_many(url.expose(), opts, keys)? }
+    fn raw_write_many(entries: [(str, str)], ttl_secs: u64) fails { djugular.Error } { resp_layer_write_many(url.expose(), opts, entries, ttl_secs)? }
+    fn tag_gen(tag: str) -> u64 fails { djugular.Error } { resp_layer_tag_gen(url.expose(), opts, tag)? }
+    fn bump_tag(tag: str) -> u64 fails { djugular.Error } { resp_layer_bump_tag(url.expose(), opts, tag)? }
+    fn is_disabled() -> bool { false }
+    fn fail_open() -> bool { opts.fail_open }
+    fn clear() fails { djugular.Error } {
+        let ep = parse_resp_url(url.expose())?
+        let _ = resp_exec(ep, opts.timeout_ms, ["FLUSHDB"])?
+    }
+    fn flight_enter(key: str) -> FlightTicket { flight_table_enter(flights, key) }
+    fn flight_finish(key: str, ticket_id: u64) { flight_table_finish(flights, key, ticket_id) }
+    fn raw_add(key: str, value: str, ttl_secs: u64) -> bool fails { djugular.Error } { resp_layer_add(url.expose(), opts, key, value, ttl_secs)? }
+    fn raw_incr(key: str, delta: i64, ttl_secs: u64) -> i64 fails { djugular.Error } { resp_layer_incr(url.expose(), opts, key, delta, ttl_secs)? }
+}
+
+// ── 2. Memcached ASCII Protocol Backend (`Memcached`) ────────────────────────
+
+priv struct MemcachedEndpoint { host: str, port: u16 }
+
+pub fn parse_memcached_url(url: str) -> MemcachedEndpoint fails { djugular.Error } {
+    let rest = if url.starts_with("memcached://") { url[12..url.len()].clone() } else { url.clone() }
+    if rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    let rb_opt: Option<u64> = if rest.starts_with("[") { try rest.find("]") } else { .None }
+    let after = rb_opt ?? 0u64
+    let colon_opt: Option<u64> = try rest.find_from(":", after)
+    let host = match colon_opt { .Some(c) => rest[0..c].clone(), .None => rest.clone() }
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    if host.is_empty() { fail djugular.Error.Broken { message: "Memcached URL is missing a host" } }
+    let port: u16 = match colon_opt {
+        .Some(c) => {
+            let p_opt: Option<u16> = try std.num.parse_u16(rest[c + 1..rest.len()])
+            p_opt ?? fail djugular.Error.Broken { message: "Memcached URL has an invalid port" }
+        }
+        .None => 11211u16
+    }
+    MemcachedEndpoint { host, port }
+}
+
+/// Converts TTL per Memcached spec: values > 30 days become absolute Unix epoch timestamps.
+priv fn memcached_exptime(ttl_secs: u64, now_secs: u64) -> u64 {
+    if ttl_secs == 0u64 { return 0u64 }
+    if ttl_secs > 2_592_000u64 { now_secs + ttl_secs } else { ttl_secs }
+}
+
+priv fn mc_get_one(ep: MemcachedEndpoint, timeout_ms: u64, key: str) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { djugular.Error } {
+    let sock = open_plain_socket(ep.host, ep.port, timeout_ms, "Memcached")?
+    let r = SockReader.new(move sock, timeout_ms, "Memcached")
+    defer r.close()
+    r.write_str("get $key\r\n")?
+    let found: Option<str> = .None
+    while true {
+        let line = r.read_line()?
+        if line == "END" { break }
+        if line.starts_with("VALUE ") {
+            let parts = line.split(" ")
+            if parts.len() >= 4 {
+                let len_opt: Option<u64> = try std.num.parse_u64(parts[3].trim())
+                let n = len_opt ?? 0u64
+                let data = r.read_exact(n)?
+                let _ = r.read_exact(2u64)?
+                found = .Some(std.text.from_utf8_lossy(data))
+            }
+        } else if line.starts_with("ERROR") || line.starts_with("CLIENT_ERROR") || line.starts_with("SERVER_ERROR") {
+            fail djugular.Error.Broken { message: "Memcached: $line" }
+        }
+    }
+    found
+}
+
+priv fn mc_store(ep: MemcachedEndpoint, timeout_ms: u64, verb: str, key: str, value: str, exptime: u64) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { djugular.Error } {
+    let sock = open_plain_socket(ep.host, ep.port, timeout_ms, "Memcached")?
+    let r = SockReader.new(move sock, timeout_ms, "Memcached")
+    defer r.close()
+    r.write_str("$verb $key 0 $exptime ${value.len()}\r\n$value\r\n")?
+    let reply = r.read_line()?
+    if reply == "STORED" { return true }
+    if reply == "NOT_STORED" { return false }
+    fail djugular.Error.Broken { message: "Memcached $verb failed: $reply" }
+}
+
+priv fn mc_delete(ep: MemcachedEndpoint, timeout_ms: u64, key: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { djugular.Error } {
+    let sock = open_plain_socket(ep.host, ep.port, timeout_ms, "Memcached")?
+    let r = SockReader.new(move sock, timeout_ms, "Memcached")
+    defer r.close()
+    r.write_str("delete $key\r\n")?
+    let reply = r.read_line()?
+    if reply == "DELETED" || reply == "NOT_FOUND" { return }
+    fail djugular.Error.Broken { message: "Memcached delete failed: $reply" }
+}
+
+priv fn mc_delta(ep: MemcachedEndpoint, timeout_ms: u64, key: str, delta: i64, exptime: u64) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { djugular.Error } {
+    let sock = open_plain_socket(ep.host, ep.port, timeout_ms, "Memcached")?
+    let r = SockReader.new(move sock, timeout_ms, "Memcached")
+    defer r.close()
+    let verb = if delta >= 0 { "incr" } else { "decr" }
+    let mag: u64 = if delta >= 0 { delta.to_u64() } else { (-delta).to_u64() }
+    r.write_str("$verb $key $mag\r\n")?
+    let reply = r.read_line()?
+    if reply == "NOT_FOUND" {
+        let init = if delta < 0 { 0i64 } else { delta }
+        let init_s = "$init"
+        r.write_str("add $key 0 $exptime ${init_s.len()}\r\n$init_s\r\n")?
+        let add_reply = r.read_line()?
+        if add_reply == "STORED" { return init }
+        // Concurrent creator won: retry delta once.
+        r.write_str("$verb $key $mag\r\n")?
+        let retry = r.read_line()?
+        let p: Option<i64> = try std.num.parse_i64(retry.trim())
+        return p ?? fail djugular.Error.Broken { message: "Memcached $verb failed: $retry" }
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(reply.trim())
+    parsed ?? fail djugular.Error.Broken { message: "Memcached $verb failed: $reply" }
+}
+
+priv fn mc_tag_gen_fn(url: str, opts: MemcachedOptions, tag: str) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { djugular.Error } {
+    let ep = parse_memcached_url(url)?
+    let tk = resp_tag_key(opts.key_prefix, tag)
+    if mc_get_one(ep.clone(), opts.timeout_ms, tk.clone())? is .Some(v) {
+        let p: Option<u64> = try std.num.parse_u64(v.trim())
+        if p is .Some(g) && g > 0u64 { return g }
+    }
+    let init = initial_tag_gen(std.sys.Clock.wall().ns) & 0x3FFF_FFFF_FFFF_FFFFu64
+    let safe_init = if init == 0u64 { 1u64 } else { init }
+    let _ = mc_store(ep.clone(), opts.timeout_ms, "add", tk.clone(), "$safe_init", 0u64)?
+    if mc_get_one(ep, opts.timeout_ms, tk)? is .Some(v) {
+        let p: Option<u64> = try std.num.parse_u64(v.trim())
+        if p is .Some(g) && g > 0u64 { return g }
+    }
+    safe_init
+}
+
+/// Memcached ASCII protocol layer (`memcached://host:11211`). Provides BOTH `Cache` and `Counters`.
+pub layer Memcached(url: str, opts: MemcachedOptions): Cache, Counters needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    let flights: std.sync.Shared<std.sync.Mutex<FlightTable>> = new_flight_table()
+    defer drop_flight_table(move flights)
+
+    fn raw_read(key: str) -> Option<str> fails { djugular.Error } {
+        let ep = parse_memcached_url(url)?
+        mc_get_one(ep, opts.timeout_ms, safe_wire_key(opts.key_prefix, key))?
+    }
+
+    fn raw_write(key: str, value: str, ttl_secs: u64) fails { djugular.Error } {
+        let ep = parse_memcached_url(url)?
+        let eff = if ttl_secs == 0 { opts.default_ttl } else { ttl_secs }
+        let exp = memcached_exptime(eff, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+        let _ = mc_store(ep, opts.timeout_ms, "set", safe_wire_key(opts.key_prefix, key), value, exp)?
+    }
+
+    fn raw_delete(key: str) fails { djugular.Error } {
+        let ep = parse_memcached_url(url)?
+        mc_delete(ep, opts.timeout_ms, safe_wire_key(opts.key_prefix, key))?
+    }
+
+    fn raw_read_many(keys: [str]) -> Vec<(str, str)> fails { djugular.Error } {
+        let ep = parse_memcached_url(url)?
+        let out: Vec<(str, str)> = []
+        for key in keys {
+            if mc_get_one(ep.clone(), opts.timeout_ms, safe_wire_key(opts.key_prefix, key))? is .Some(v) {
+                out.push((key.clone(), v))
+            }
+        }
+        out
+    }
+
+    fn raw_write_many(entries: [(str, str)], ttl_secs: u64) fails { djugular.Error } {
+        let ep = parse_memcached_url(url)?
+        let eff = if ttl_secs == 0 { opts.default_ttl } else { ttl_secs }
+        let exp = memcached_exptime(eff, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+        for e in entries {
+            let _ = mc_store(ep.clone(), opts.timeout_ms, "set", safe_wire_key(opts.key_prefix, e.0), e.1, exp)?
+        }
+    }
+
+    fn tag_gen(tag: str) -> u64 fails { djugular.Error } {
+        mc_tag_gen_fn(url, opts, tag)?
+    }
+
+    fn bump_tag(tag: str) -> u64 fails { djugular.Error } {
+        let _ = mc_tag_gen_fn(url, opts, tag)?
+        let ep = parse_memcached_url(url)?
+        let tk = resp_tag_key(opts.key_prefix, tag)
+        let next = mc_delta(ep, opts.timeout_ms, tk, 1i64, 0u64)?
+        if next <= 0 { 1u64 } else { next.to_u64() }
+    }
+
+    fn is_disabled() -> bool { false }
+    fn fail_open() -> bool { opts.fail_open }
+
+    fn clear() fails { djugular.Error } {
+        let ep = parse_memcached_url(url)?
+        let sock = open_plain_socket(ep.host, ep.port, opts.timeout_ms, "Memcached")?
+        let r = SockReader.new(move sock, opts.timeout_ms, "Memcached")
+        defer r.close()
+        r.write_str("flush_all\r\n")?
+        let _ = r.read_line()?
+    }
+
+    fn flight_enter(key: str) -> FlightTicket { flight_table_enter(flights, key) }
+    fn flight_finish(key: str, ticket_id: u64) { flight_table_finish(flights, key, ticket_id) }
+
+    fn raw_add(key: str, value: str, ttl_secs: u64) -> bool fails { djugular.Error } {
+        let ep = parse_memcached_url(url)?
+        let eff = if ttl_secs == 0 { opts.default_ttl } else { ttl_secs }
+        let exp = memcached_exptime(eff, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+        mc_store(ep, opts.timeout_ms, "add", safe_wire_key(opts.key_prefix, key), value, exp)?
+    }
+
+    fn raw_incr(key: str, delta: i64, ttl_secs: u64) -> i64 fails { djugular.Error } {
+        let ep = parse_memcached_url(url)?
+        let eff = if ttl_secs == 0 { opts.default_ttl } else { ttl_secs }
+        let exp = memcached_exptime(eff, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+        mc_delta(ep, opts.timeout_ms, safe_wire_key(opts.key_prefix, key), delta, exp)?
+    }
+}
+
+// ── 3. Cloudflare Workers KV REST Backend (`CloudflareKv`) ───────────────────
+// Provides ONLY `Cache` (intentionally NOT `Counters` because Workers KV is eventually consistent).
+
+priv fn cf_value_url(opts: CloudflareKvOptions, key: str, query: str) -> str {
+    let base = opts.base_url.strip_suffix("/") ?? opts.base_url.clone()
+    let encoded_key = escape_key_part(key)
+    let path = "$base/accounts/${escape_key_part(opts.account_id)}/storage/kv/namespaces/${escape_key_part(opts.namespace_id)}/values/$encoded_key"
+    if query.is_empty() { path } else { "$path?$query" }
+}
+
+priv fn cf_request(opts: CloudflareKvOptions, method: http.Method, url: str, body: str) -> http.ClientResponse needs { http.Client } fails { djugular.Error } {
+    let bytes = std.bytes.of_str(body)
+    let req = http.ClientRequest {
+        method
+        url: url.clone()
+        body: if bytes.is_empty() { .Empty } else { .Bytes { data: bytes } }
+        timeout: http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 }
+        max_response_bytes: 25_000_000
+    }
+    try {
+        req.headers.append("authorization", "Bearer ${opts.api_token.expose()}")?
+        if !body.is_empty() { req.headers.set("content-type", "text/plain; charset=utf-8")? }
+    } catch { _ => fail djugular.Error.Broken { message: "CloudflareKv: invalid header value in options" } }
+    http.Client.execute(req) catch {
+        _ => fail djugular.Error.Broken { message: "CloudflareKv: HTTP request failed" }
+    }
+}
+
+priv fn cf_read_one(opts: CloudflareKvOptions, key: str) -> Option<str> needs { http.Client } fails { djugular.Error } {
+    let k = safe_wire_key(opts.key_prefix, key)
+    let res = cf_request(opts, .Get, cf_value_url(opts, k, ""), "")?
+    if res.status == 404u16 { return .None }
+    if res.status >= 200u16 && res.status < 300u16 {
+        return .Some(std.text.from_utf8_lossy(res.body))
+    }
+    fail djugular.Error.Broken { message: "CloudflareKv: GET returned status ${res.status}" }
+}
+
+priv fn cf_write_one(opts: CloudflareKvOptions, key: str, value: str, ttl_secs: u64) needs { http.Client } fails { djugular.Error } {
+    let k = safe_wire_key(opts.key_prefix, key)
+    let eff = if ttl_secs == 0 { opts.default_ttl } else { ttl_secs }
+    // Cloudflare Workers KV requires expiration_ttl >= 60 seconds.
+    let clamped = if eff < 60u64 { 60u64 } else { eff }
+    let res = cf_request(opts, .Put, cf_value_url(opts, k, "expiration_ttl=$clamped"), value)?
+    if res.status < 200u16 || res.status >= 300u16 {
+        fail djugular.Error.Broken { message: "CloudflareKv: PUT returned status ${res.status}" }
+    }
+}
+
+priv fn cf_tag_gen_fn(opts: CloudflareKvOptions, tag: str) -> u64 needs { http.Client, std.sys.Clock } fails { djugular.Error } {
+    let tk = resp_tag_key(opts.key_prefix, tag)
+    if cf_read_one(opts, tk.clone())? is .Some(v) {
+        let p: Option<u64> = try std.num.parse_u64(v.trim())
+        if p is .Some(g) && g > 0u64 { return g }
+    }
+    let init = initial_tag_gen(std.sys.Clock.wall().ns) & 0x3FFF_FFFF_FFFF_FFFFu64
+    let safe_init = if init == 0u64 { 1u64 } else { init }
+    cf_write_one(opts, tk, "$safe_init", 31_536_000u64)?
+    safe_init
+}
+
+/// Cloudflare Workers KV REST API layer.
+/// Provides `Cache` ONLY (intentionally omits atomic `Counters` due to KV eventual consistency).
+pub layer CloudflareKv(opts: CloudflareKvOptions): Cache needs { http.Client, std.sys.Clock } {
+    let flights: std.sync.Shared<std.sync.Mutex<FlightTable>> = new_flight_table()
+    defer drop_flight_table(move flights)
+
+    fn raw_read(key: str) -> Option<str> fails { djugular.Error } { cf_read_one(opts, key)? }
+    fn raw_write(key: str, value: str, ttl_secs: u64) fails { djugular.Error } { cf_write_one(opts, key, value, ttl_secs)? }
+
+    fn raw_delete(key: str) fails { djugular.Error } {
+        let k = safe_wire_key(opts.key_prefix, key)
+        let res = cf_request(opts, .Delete, cf_value_url(opts, k, ""), "")?
+        if res.status != 404u16 && (res.status < 200u16 || res.status >= 300u16) {
+            fail djugular.Error.Broken { message: "CloudflareKv: DELETE returned status ${res.status}" }
+        }
+    }
+
+    fn raw_read_many(keys: [str]) -> Vec<(str, str)> fails { djugular.Error } {
+        let out: Vec<(str, str)> = []
+        for k in keys {
+            if cf_read_one(opts, k)? is .Some(v) { out.push((k.clone(), v)) }
+        }
+        out
+    }
+
+    fn raw_write_many(entries: [(str, str)], ttl_secs: u64) fails { djugular.Error } {
+        for e in entries { cf_write_one(opts, e.0, e.1, ttl_secs)? }
+    }
+
+    fn tag_gen(tag: str) -> u64 fails { djugular.Error } { cf_tag_gen_fn(opts, tag)? }
+
+    fn bump_tag(tag: str) -> u64 fails { djugular.Error } {
+        let cur = cf_tag_gen_fn(opts, tag)?
+        let next = cur + 1u64
+        let tk = resp_tag_key(opts.key_prefix, tag)
+        cf_write_one(opts, tk, "$next", 31_536_000u64)?
+        next
+    }
+
+    fn is_disabled() -> bool { false }
+    fn fail_open() -> bool { opts.fail_open }
+    fn clear() fails { djugular.Error } { () }
+    fn flight_enter(key: str) -> FlightTicket { flight_table_enter(flights, key) }
+    fn flight_finish(key: str, ticket_id: u64) { flight_table_finish(flights, key, ticket_id) }
+}

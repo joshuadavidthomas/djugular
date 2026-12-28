@@ -1,0 +1,296 @@
+namespace djugular.cache
+
+// Database-backed cache (`djugular.cache.Database`) using `hemorm.Db`,
+// with `bloodline` initial migration, `morgue` admin panels, expired-row pruning,
+// atomic `Counters`, and in-process singleflight coordination.
+
+/// One cached entry stored in the project's SQL database.
+@derive(hemorm.Model)
+@hemorm.Model(table: "cache_entries", ordering: "id", display: "cache_key")
+pub struct CacheEntry {
+    pub id: i64 = 0
+    @hemorm.Model(max_length: 255, unique: true, index: true) pub cache_key: str
+    pub value: str = ""
+    @hemorm.Model(index: true) pub expires_at: i64 = 0
+}
+
+/// Tag generation counter row stored in the project's SQL database.
+@derive(hemorm.Model)
+@hemorm.Model(table: "cache_tags", ordering: "id", display: "tag")
+pub struct CacheTag {
+    pub id: i64 = 0
+    @hemorm.Model(max_length: 255, unique: true, index: true) pub tag: str
+    pub generation: i64 = 1
+}
+
+/// Initial migration creating `cache_entries` and `cache_tags`.
+pub fn initial_migration() -> bloodline.Migration {
+    bloodline.Migration {
+        app: "cache"
+        name: "0001_initial"
+        operations: [
+            .CreateModel {
+                name: "CacheEntry"
+                table: "cache_entries"
+                fields: [
+                    .{ name: "id", kind: .BigAuto }
+                    .{ name: "cache_key", kind: .Char { max_length: 255 }, unique: true, index: true }
+                    .{ name: "value", kind: .Text }
+                    .{ name: "expires_at", kind: .Integer, index: true }
+                ]
+            }
+            .CreateModel {
+                name: "CacheTag"
+                table: "cache_tags"
+                fields: [
+                    .{ name: "id", kind: .BigAuto }
+                    .{ name: "tag", kind: .Char { max_length: 255 }, unique: true, index: true }
+                    .{ name: "generation", kind: .Integer }
+                ]
+            }
+        ]
+    }
+}
+
+/// App to include in `Settings.apps` when using `djugular.cache.Database`.
+pub fn app() -> djugular.App {
+    let e = CacheEntry.fields()
+    let t = CacheTag.fields()
+    djugular.App {
+        name: "cache"
+        installed: true
+        models: [CacheEntry.model(), CacheTag.model()]
+        migrations: [initial_migration()]
+        admin: [
+            .{
+                model: CacheEntry.model()
+                list_display: [e.cache_key.name(), e.expires_at.name()]
+                search_fields: [e.cache_key.name()]
+            }
+            .{
+                model: CacheTag.model()
+                list_display: [t.tag.name(), t.generation.name()]
+                search_fields: [t.tag.name()]
+            }
+        ]
+    }
+}
+
+/// Deletes all expired rows from `cache_entries` and returns how many were removed.
+pub fn prune_expired() -> u64 needs { hemorm.Db, std.sys.Clock } fails { djugular.Error } {
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    try {
+        CacheEntry.objects().filter { c => c.expires_at.lte(now_s) }.delete()?
+    } catch {
+        e => fail djugular.Error.Broken { message: "cache.prune_expired: ${hemorm.Error.message(e)}" }
+    }
+}
+
+priv fn db_err(op: str, e: hemorm.Error) -> djugular.Error {
+    djugular.Error.Broken { message: "cache.Database.$op: ${hemorm.Error.message(e)}" }
+}
+
+priv fn db_now_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+priv fn db_read_one(k: str, now_s: i64) -> Option<str> needs { hemorm.Db } fails { djugular.Error } {
+    let found = try {
+        CacheEntry.objects().filter { c => c.cache_key.eq(k.clone()) }.first()?
+    } catch { e => fail db_err("read", e) }
+    match found {
+        .Some(row) => {
+            if row.expires_at <= now_s {
+                let _: Option<u64> = try CacheEntry.objects().filter { c => c.id.eq(row.id) }.delete()
+                .None
+            } else {
+                .Some(row.value.clone())
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn db_write_one(k: str, value: str, ttl_secs: u64, now_s: i64, default_ttl: u64) needs { hemorm.Db } fails { djugular.Error } {
+    let eff_ttl = if ttl_secs == 0 { default_ttl } else { ttl_secs }
+    let exp = now_s + eff_ttl.to_i64()
+    try {
+        hemorm.atomic(|| {
+            let existing = CacheEntry.objects().filter { c => c.cache_key.eq(k.clone()) }.first()?
+            match existing {
+                .Some(row) => {
+                    let _ = CacheEntry.objects().filter { c => c.id.eq(row.id) }.update { c => [c.value.set(value.clone()), c.expires_at.set(exp)] }?
+                }
+                .None => {
+                    let _ = CacheEntry.create(CacheEntry { cache_key: k.clone(), value: value.clone(), expires_at: exp })?
+                }
+            }
+        })?
+    } catch { e => fail db_err("write", e) }
+}
+
+priv fn db_add_one(k: str, value: str, ttl_secs: u64, now_s: i64, default_ttl: u64) -> bool needs { hemorm.Db } fails { djugular.Error } {
+    let eff_ttl = if ttl_secs == 0 { default_ttl } else { ttl_secs }
+    let exp = now_s + eff_ttl.to_i64()
+    try {
+        hemorm.atomic(|| {
+            let existing = CacheEntry.objects().filter { c => c.cache_key.eq(k.clone()) }.first()?
+            match existing {
+                .Some(row) => {
+                    if row.expires_at > now_s { return false }
+                    let _ = CacheEntry.objects().filter { c => c.id.eq(row.id) }.update { c => [c.value.set(value.clone()), c.expires_at.set(exp)] }?
+                    true
+                }
+                .None => {
+                    let _ = CacheEntry.create(CacheEntry { cache_key: k.clone(), value: value.clone(), expires_at: exp })?
+                    true
+                }
+            }
+        })?
+    } catch { e => fail db_err("add", e) }
+}
+
+priv fn db_incr_one(k: str, delta: i64, ttl_secs: u64, now_s: i64, default_ttl: u64) -> i64 needs { hemorm.Db } fails { djugular.Error } {
+    let eff_ttl = if ttl_secs == 0 { default_ttl } else { ttl_secs }
+    let exp = now_s + eff_ttl.to_i64()
+    let bad_int = false
+    let out = try {
+        hemorm.atomic(|| {
+            let existing = CacheEntry.objects().filter { c => c.cache_key.eq(k.clone()) }.first()?
+            match existing {
+                .Some(row) if row.expires_at > now_s => {
+                    let parsed: Option<i64> = try std.num.parse_i64(row.value.trim())
+                    match parsed {
+                        .Some(cur) => {
+                            let next = cur + delta
+                            let _ = CacheEntry.objects().filter { c => c.id.eq(row.id) }.update { c => [c.value.set("$next")] }?
+                            next
+                        }
+                        .None => {
+                            bad_int = true
+                            0i64
+                        }
+                    }
+                }
+                .Some(row) => {
+                    let _ = CacheEntry.objects().filter { c => c.id.eq(row.id) }.update { c => [c.value.set("$delta"), c.expires_at.set(exp)] }?
+                    delta
+                }
+                .None => {
+                    let _ = CacheEntry.create(CacheEntry { cache_key: k.clone(), value: "$delta", expires_at: exp })?
+                    delta
+                }
+            }
+        })?
+    } catch { e => fail db_err("incr", e) }
+    if bad_int { fail djugular.Error.Broken { message: "cache.incr: key `$k` does not hold an integer" } }
+    out
+}
+
+priv fn db_tag_gen(tag: str, now_ns: i64) -> u64 needs { hemorm.Db } fails { djugular.Error } {
+    try {
+        let existing = CacheTag.objects().filter { t => t.tag.eq(tag.clone()) }.first()?
+        match existing {
+            .Some(row) => if row.generation <= 0 { 1u64 } else { row.generation.to_u64() }
+            .None => {
+                let gen = (initial_tag_gen(now_ns) & 0x3FFF_FFFF_FFFF_FFFFu64)
+                let safe_gen = if gen == 0u64 { 1u64 } else { gen }
+                let _ = CacheTag.create(CacheTag { tag: tag.clone(), generation: safe_gen.to_i64() })?
+                safe_gen
+            }
+        }
+    } catch { e => fail db_err("tag_gen", e) }
+}
+
+priv fn db_bump_tag(tag: str, now_ns: i64) -> u64 needs { hemorm.Db } fails { djugular.Error } {
+    try {
+        hemorm.atomic(|| {
+            let existing = CacheTag.objects().filter { t => t.tag.eq(tag.clone()) }.first()?
+            match existing {
+                .Some(row) => {
+                    let next = if row.generation <= 0 { 2i64 } else { row.generation + 1i64 }
+                    let _ = CacheTag.objects().filter { t => t.id.eq(row.id) }.update { t => [t.generation.set(next)] }?
+                    next.to_u64()
+                }
+                .None => {
+                    let gen = (initial_tag_gen(now_ns) & 0x3FFF_FFFF_FFFF_FFFFu64) + 1u64
+                    let _ = CacheTag.create(CacheTag { tag: tag.clone(), generation: gen.to_i64() })?
+                    gen
+                }
+            }
+        })?
+    } catch { e => fail db_err("bump_tag", e) }
+}
+
+/// Database-backed cache layer using `hemorm.Db`. Provides BOTH `Cache` and atomic `Counters`.
+pub layer Database(opts: DatabaseOptions): Cache, Counters needs { hemorm.Db, std.sys.Clock } {
+    let flights: std.sync.Shared<std.sync.Mutex<FlightTable>> = new_flight_table()
+    defer drop_flight_table(move flights)
+
+    fn raw_read(key: str) -> Option<str> fails { djugular.Error } {
+        let k = safe_wire_key(opts.key_prefix, key)
+        db_read_one(k, db_now_secs())?
+    }
+
+    fn raw_write(key: str, value: str, ttl_secs: u64) fails { djugular.Error } {
+        let k = safe_wire_key(opts.key_prefix, key)
+        db_write_one(k, value, ttl_secs, db_now_secs(), opts.default_ttl)?
+    }
+
+    fn raw_delete(key: str) fails { djugular.Error } {
+        let k = safe_wire_key(opts.key_prefix, key)
+        try {
+            let _ = CacheEntry.objects().filter { c => c.cache_key.eq(k) }.delete()?
+        } catch { e => fail db_err("delete", e) }
+    }
+
+    fn raw_read_many(keys: [str]) -> Vec<(str, str)> fails { djugular.Error } {
+        let now_s = db_now_secs()
+        let out: Vec<(str, str)> = []
+        for key in keys {
+            let k = safe_wire_key(opts.key_prefix, key)
+            if db_read_one(k, now_s)? is .Some(v) {
+                out.push((key.clone(), v))
+            }
+        }
+        out
+    }
+
+    fn raw_write_many(entries: [(str, str)], ttl_secs: u64) fails { djugular.Error } {
+        let now_s = db_now_secs()
+        for e in entries {
+            let k = safe_wire_key(opts.key_prefix, e.0)
+            db_write_one(k, e.1, ttl_secs, now_s, opts.default_ttl)?
+        }
+    }
+
+    fn tag_gen(tag: str) -> u64 fails { djugular.Error } {
+        db_tag_gen(tag, std.sys.Clock.wall().ns)?
+    }
+
+    fn bump_tag(tag: str) -> u64 fails { djugular.Error } {
+        db_bump_tag(tag, std.sys.Clock.wall().ns)?
+    }
+
+    fn is_disabled() -> bool { false }
+    fn fail_open() -> bool { opts.fail_open }
+
+    fn clear() fails { djugular.Error } {
+        try {
+            let _ = CacheEntry.objects().delete()?
+        } catch { e => fail db_err("clear", e) }
+    }
+
+    fn flight_enter(key: str) -> FlightTicket { flight_table_enter(flights, key) }
+    fn flight_finish(key: str, ticket_id: u64) { flight_table_finish(flights, key, ticket_id) }
+
+    fn raw_add(key: str, value: str, ttl_secs: u64) -> bool fails { djugular.Error } {
+        let k = safe_wire_key(opts.key_prefix, key)
+        db_add_one(k, value, ttl_secs, db_now_secs(), opts.default_ttl)?
+    }
+
+    fn raw_incr(key: str, delta: i64, ttl_secs: u64) -> i64 fails { djugular.Error } {
+        let k = safe_wire_key(opts.key_prefix, key)
+        db_incr_one(k, delta, ttl_secs, db_now_secs(), opts.default_ttl)?
+    }
+}
