@@ -87,5 +87,4 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **Typed `File<P>` model column and `intake.Form` file fields:** whether to add a `hemorm.Column`-backed `djugular.files.File<P>` type and declarative `intake.Form` file fields alongside `check<P>`/`stage()`. → [Uploaded files and storage](parts/files.md#open)
 - **Audit log and scheduled rollouts in tourniquet:** recording who toggled a flag and optional start/expiry timestamps on `FlagRule`. → [tourniquet](parts/tourniquet.md#open)
 - **Explicit deny lists in tourniquet:** per-user or per-entity exclusions alongside allowlists. → [tourniquet](parts/tourniquet.md#open)
-- **Which number a blank foreign key's specimen gets.** → [specimens](parts/specimens.md#open)
 - **A command that fills a site with specimens.** → [specimens](parts/specimens.md#open)

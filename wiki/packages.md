@@ -15,7 +15,7 @@ By something in djugular's docs, or by Blood:
 | Package | Here |
 |---|---|
 | django-debug-toolbar, django-silk | [vitals](parts/vitals.md) |
-| factory_boy, model-bakery | [specimens](parts/specimens.md) |
+| factory_boy, model-bakery | [specimens](parts/specimens.md) (`M.specimen(n)`, local `Tray`, atomic recursive blank-FK creation, `share`/`share_column`, `attach`, and auth helpers) |
 | Celery, django-tasks, django-celery-beat | [drip](parts/drip.md) (queues, retries, and cron schedules) |
 | django-redis, django-valkey, django-memcached | [Caching](parts/cache.md) (`@derive(djugular.cache.Key)`, `Memory`, `Database`, `RespStore`, `Memcached`, `CloudflareKv`, `Disabled`) |
 | django-storages | [Uploaded files and storage](parts/files.md) (`djugular.storage` `ObjectStore` + `djugular.files` `Stores`, `Dir`, `S3`, `Memory`, `@derive(djugular.files.Policy)`) |
