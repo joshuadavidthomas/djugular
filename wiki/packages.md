@@ -37,7 +37,7 @@ Things most sites need, that djugular has no answer for. Josh [agreed to these](
 | **[Serving static files](../docs/project.md#static-files)** | whitenoise | 28% wanted it in Django, and 31% use it in production | Small to medium: hashed names, compressed copies and long caching |
 | **[Social login](../docs/auth.md#log-in-with-another-site), email confirmation and two-factor** | django-allauth, django-otp | Second favorite in 2026 | Large, and it adds to [cryptography nobody has audited](blood.md#before-relying-on-it) |
 | **[Cloud storage](../docs/files.md#keep-them-in-the-cloud)** | django-storages | 32% serve static files from cloud storage and a CDN | Medium. Blood has no S3 client, so djugular writes one |
-| **[Tasks on a schedule](../docs/drip.md#run-one-on-a-schedule)** | django-celery-beat | Most sites end up with something to run every night | Small, on top of drip. Blood's `schedule` reads cron expressions |
+| **[Tasks on a schedule](../docs/drip.md#run-jobs-on-a-schedule)** | django-celery-beat | Most sites end up with something to run every night | Small, on top of drip. Blood's `schedule` reads cron expressions |
 | **[Inertia](../docs/inertia.md), and [Vite](../docs/project.md#build-scripts-and-styles-with-vite)** | dj-inertiajs, django-vite | [Josh wants it](sources/2026-12-23-josh-inertia.md), as in Laravel's Rust and Go frameworks, and [wrote the Django one](sources/2026-12-23-josh-dj-inertiajs.md) | Medium. [Artery has the protocol in Blood](parts/inertia.md#in-other-ports). Vite, SSR and the types are ours to write |
 | **[htmx](../docs/views.md#answer-htmx)** | django-htmx | From 5% to 34% of people in five years | Small, once templatelet can render one block |
 

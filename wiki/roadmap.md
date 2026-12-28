@@ -35,7 +35,7 @@ Josh picked Inertia + hybrid managed Vite next, after [a blind A/B test](sources
 
 ## Next: drip
 
-Josh picked `drip` (background tasks and cron scheduling) next, and asked for a blind 2x2 A/B test to redesign the API before finalizing it. Design and notes in [drip](parts/drip.md) and [docs/drip.md](../docs/drip.md).
+Josh picked `drip` (background tasks and cron scheduling) next, and asked for [a blind 2x2 A/B test](sources/2026-12-27-josh-drip.md) to redesign the API before finalizing it. Design and notes in [drip](parts/drip.md) and [docs/drip.md](../docs/drip.md).
 
 - [x] Blind 2x2 A/B test comparing Service-First (`@derive(djugular.drip.Tasks)`) vs Job-Struct-First (`@derive(djugular.drip.Job)` + `@derive(djugular.drip.Jobs)`), synthesizing Proposal B + all 7 unanimous fixes into [docs/drip.md](../docs/drip.md).
 - [x] `@derive(djugular.drip.Job)` (stable `kind`, `aliases`, queue, priority, retries, backoff, uniqueness, compile-time checked `lock_key` templates) and `@derive(djugular.drip.Jobs)` (`try_decode` + `specs`).
