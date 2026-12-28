@@ -7,7 +7,7 @@ An arteries included web framework written in [Blood](https://blood-lang.org).
 > [!WARNING]
 > **djugular is an experiment. It's written entirely by agents, and probably won't be maintained. Don't use it in production.**
 >
-> It's early pre-alpha. Most of the framework is built (see [Built vs. planned](#whats-included)), and any of it can change, with no backward compatibility.
+> It's early pre-alpha. Everything in [What's included](#whats-included) is built, and any of it can change, with no backward compatibility.
 >
 > [Blood](https://github.com/anomalyco/blood) is early pre-alpha too. Its ownership checker has known gaps, and its cryptography and TLS are unaudited.
 
@@ -120,8 +120,6 @@ Then open <http://127.0.0.1:8000/camp/>, and log in to file an incident. Don't u
 
 ## What's included
 
-### Built
-
 - **[hemorm](docs/hemorm.md)**, the ORM: models, typed queries, relations, transactions and database layers, checked when you compile.
 - **[bloodline](docs/bloodline.md)**, migrations: change a model, and it writes the migration.
 - **[bloodbank](docs/bloodbank.md)**, backups: SQLite copied somewhere safe as it changes, in Litestream's format—with `transfusion` to restore.
@@ -142,10 +140,7 @@ Then open <http://127.0.0.1:8000/camp/>, and log in to file an incident. Don't u
 - **[tourniquet](docs/tourniquet.md)**, feature flags: `@derive(djugular.tourniquet.Flags)` unit enums, emergency kill-switch, user/group/staff/percentage rollouts, `morgue` admin, `vitals` notes, CLI, and deterministic `Rules(...)` test layer.
 - **[specimens](docs/specimens.md)**, sample rows for tests: deterministic `M.specimen(n)`, local `Tray`, atomic recursive blank-FK creation with cycle detection, `share`/`share_column`, `attach`, and auth user helpers.
 - **[ribosome](docs/ribosome.md)**, translation: `@derive(djugular.ribosome.Messages)` compile-time checked message enums, explicit `Locale`, pure-Blood GNU `.po`/`.mo` compiler & plural evaluator, Jinja `{% trans %}`/`_()`, automatic `{% cache %}`/`page()` language isolation, `/i18n/setlang/`, and `makemessages`/`compilemessages` CLI.
-
-### Planned
-
-- **[Feeds and sitemaps](docs/feeds.md)** (RSS, Atom and XML sitemaps).
+- **[Feeds and sitemaps](docs/feeds.md)**: RSS 2.0, Atom 1.0, JSON Feed 1.1, XML sitemaps with `hreflang` alternates and sitemap indexes, and `robots.txt` with deterministic `ETag` and `Last-Modified` headers.
 
 Start with [the docs](docs/README.md), or go straight to [coming from Django](docs/README.md#coming-from-django).
 

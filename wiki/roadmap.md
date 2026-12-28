@@ -141,6 +141,12 @@ Josh picked translation (`ribosome`) next, after [a blind 2x2 A/B test](sources/
 - [x] `@derive(djugular.ribosome.Messages)` (compile-time placeholder/field validation, `str`/`i64`/`u64`/`f64` field checks, literal `{{`/`}}` escapes, `count:` disambiguation, duplicate `(ctx, text)` rejection, doc comments exported to `.po`), explicit `Locale` (`code`, `name`, `is_rtl`, `dir`, `say`, `gettext`, `ngettext`, `pgettext`, `npgettext`), `Catalog` (`default Disabled`, `Compiled`, `Memory`), single-pass interpolation with Django `%(name)s` fallback, bounded GNU `Plural-Forms` evaluator, pure-Blood `.po` parser/merger/formatter and bounds-checked binary `.mo` compiler/reader.
 - [x] `templatelet` `{% trans %}` / `{% pluralize %}` (stored out-of-line in `Template.trans_blocks` + `run_trans` to keep `run_node` stack frames lean), `_()`/`gettext`/`ngettext`/`pgettext`/`npgettext` with plain-text single-escape XSS defense, `{{ locale }}`/`{{ LANGUAGE_CODE }}`/`{{ LANGUAGE_BIDI }}`, automatic language isolation in `{% cache %}` and `djugular.cache.page()`, RFC 9110 `Accept-Language` negotiation, `Content-Language`/merged `Vary` (only when multi-language), `djugular.ribosome.I18n` (`POST /i18n/setlang/`), `templatelet.extract_messages` AST extractor, `makemessages` / `compilemessages` CLI (with `--check`), `djugular.ribosome.check()`, and removal of the `djugular.ribosome` stub.
 
+## Next: Feeds and sitemaps
+
+Josh picked feeds and sitemaps (`djugular.feeds`) next to complete the README's feature list. Documented in [docs/feeds.md](../docs/feeds.md).
+
+- [x] Built `djugular.feeds` (`src/djugular/feeds/`): RSS 2.0 (`rss`, `rss_xml`), Atom 1.0 (`atom`, `atom_xml`), JSON Feed 1.1 (`json_feed`, `json_feed_str`), XML sitemaps (`sitemap`, `sitemap_xml` with `ChangeFreq`, clamped `priority`, `hreflang` `Alternate`, and 50,000-URL cap), sitemap indexes (`sitemap_index`, `sitemap_index_xml`), and `robots.txt` (`robots`, `robots_txt`), with XML 1.0 escaping + control-char stripping, URL scheme filtering, RFC 2822/3339 timestamps, deterministic `ETag` and `Last-Modified` headers, and removal of the `djugular.feeds` stub.
+
 ## The docs
 
 Josh wants the API right in the README and docs before any code ([source](sources/2026-12-23-josh-docs-first.md)).

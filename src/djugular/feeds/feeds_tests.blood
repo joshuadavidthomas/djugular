@@ -1,0 +1,163 @@
+namespace djugular.feeds
+
+// End-to-end tests for RSS 2.0, Atom 1.0, JSON Feed 1.1, XML Sitemaps, Sitemap Indexes,
+// hreflang alternates, robots.txt, XML 1.0 safety, URL scheme filtering, and ETag/Last-Modified headers.
+
+fn sample_ts() -> std.time.Timestamp {
+    // 2026-12-28T15:00:00Z
+    std.time.parse_rfc3339("2026-12-28T15:00:00Z") ?? std.time.Timestamp { ns: 0 }
+}
+
+fn older_ts() -> std.time.Timestamp {
+    // 2026-12-25T10:30:00Z
+    std.time.parse_rfc3339("2026-12-25T10:30:00Z") ?? std.time.Timestamp { ns: 0 }
+}
+
+fn sample_feed() -> Feed {
+    Feed {
+        title: "Camp Redwater & Lake"
+        link: "https://camp.example/"
+        self_url: "https://camp.example/feeds/rss.xml"
+        description: "Incidents <explained> cleanly"
+        language: "en"
+        copyright: "Camp Redwater"
+        author: .Some(Author { name: "Robin", email: "robin@camp.example", url: "https://camp.example/staff/robin/" })
+        ttl_minutes: .Some(30)
+        items: [
+            Item {
+                title: "Canoe & \"Oar\" <Missing>"
+                link: "https://camp.example/incidents/1/"
+                description: "Blame raccoons\x00\x07."
+                content_html: "<p>Found by the dock &amp; dried.</p>"
+                published_at: .Some(sample_ts())
+                categories: ["lake", "equipment"]
+                enclosure: .Some(Enclosure { url: "https://camp.example/audio/1.mp3", length: 4200, media_type: "audio/mpeg" })
+            }
+            Item {
+                title: "Evil Link Test"
+                link: "javascript:alert(1)"
+                id: "urn:camp:incident:2"
+                published_at: .Some(older_ts())
+                enclosure: .Some(Enclosure { url: "data:text/html,boom", length: 12, media_type: "text/html" })
+            }
+        ]
+    }
+}
+
+fn body_text(r: http.Response) -> str {
+    std.text.from_utf8_lossy(r.body.as_bytes().to_vec())
+}
+
+test "feeds: RSS 2.0, Atom 1.0, and JSON Feed 1.1 with XML escaping, RFC dates, URL safety, and ETag/Last-Modified" {
+    let f = sample_feed()
+
+    // 1. RSS 2.0
+    let rss_resp = rss(f.clone())
+    assert rss_resp.status == 200
+    assert rss_resp.content_type == "application/rss+xml; charset=utf-8"
+    assert rss_resp.header("ETag").is_some()
+    assert rss_resp.header("Last-Modified") == .Some("Mon, 28 Dec 2026 15:00:00 GMT")
+    let rxml = body_text(rss_resp)
+    assert rxml.contains("<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\" xmlns:content=\"http://purl.org/rss/1.0/modules/content/\">")
+    assert rxml.contains("<title>Camp Redwater &amp; Lake</title>")
+    assert rxml.contains("<description>Incidents &lt;explained&gt; cleanly</description>")
+    assert rxml.contains("<title>Canoe &amp; &quot;Oar&quot; &lt;Missing&gt;</title>")
+    assert rxml.contains("<description>Blame raccoons.</description>")
+    assert rxml.contains("<content:encoded>&lt;p&gt;Found by the dock &amp;amp; dried.&lt;/p&gt;</content:encoded>")
+    assert rxml.contains("<pubDate>Mon, 28 Dec 2026 15:00:00 +0000</pubDate>")
+    assert rxml.contains("<lastBuildDate>Mon, 28 Dec 2026 15:00:00 +0000</lastBuildDate>")
+    assert rxml.contains("<guid isPermaLink=\"true\">https://camp.example/incidents/1/</guid>")
+    assert rxml.contains("<guid isPermaLink=\"false\">urn:camp:incident:2</guid>")
+    assert rxml.contains("<enclosure url=\"https://camp.example/audio/1.mp3\" length=\"4200\" type=\"audio/mpeg\"/>")
+    assert rxml.contains("<atom:link href=\"https://camp.example/feeds/rss.xml\" rel=\"self\" type=\"application/rss+xml\"/>")
+    assert !rxml.contains("javascript:") && !rxml.contains("data:text/html")
+
+    // Deterministic ETag for identical content
+    assert rss(f.clone()).header("ETag") == rss_resp.header("ETag")
+
+    // 2. Atom 1.0
+    let atom_resp = atom(f.clone())
+    assert atom_resp.status == 200 && atom_resp.content_type == "application/atom+xml; charset=utf-8"
+    let axml = body_text(atom_resp)
+    assert axml.contains("<feed xmlns=\"http://www.w3.org/2005/Atom\" xml:lang=\"en\">")
+    assert axml.contains("<updated>2026-12-28T15:00:00Z</updated>")
+    assert axml.contains("<published>2026-12-28T15:00:00Z</published>")
+    assert axml.contains("<content type=\"html\">&lt;p&gt;Found by the dock &amp;amp; dried.&lt;/p&gt;</content>")
+    assert axml.contains("<category term=\"lake\"/>")
+    assert axml.contains("<link rel=\"enclosure\" href=\"https://camp.example/audio/1.mp3\" length=\"4200\" type=\"audio/mpeg\"/>")
+    assert !axml.contains("javascript:")
+
+    // 3. JSON Feed 1.1
+    let jf_resp = json_feed(f)
+    assert jf_resp.status == 200 && jf_resp.content_type == "application/feed+json; charset=utf-8"
+    let jtxt = body_text(jf_resp)
+    assert jtxt.contains("https://jsonfeed.org/version/1.1")
+    assert jtxt.contains("\"date_published\":\"2026-12-28T15:00:00Z\"")
+    assert jtxt.contains("\"size_in_bytes\":4200")
+    assert !jtxt.contains("javascript:")
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(jtxt)
+    assert parsed.is_some()
+}
+
+test "feeds: XML sitemaps, hreflang alternates, sitemap index, and robots.txt" {
+    let pages: Vec<Page> = [
+        Page {
+            url: "https://camp.example/incidents/1/"
+            changed_at: .Some(sample_ts())
+            changefreq: .Some(.Weekly)
+            priority: .Some(0.8)
+            alternates: [
+                Alternate { lang: "en", url: "https://camp.example/incidents/1/" }
+                Alternate { lang: "es", url: "https://camp.example/es/incidents/1/" }
+                Alternate { lang: "bad", url: "javascript:alert(1)" }
+            ]
+        }
+        Page {
+            url: "https://camp.example/cabins/"
+            changed_at: .Some(older_ts())
+            priority: .Some(1.5) // clamped to 1.0
+        }
+        Page {
+            url: "javascript:evil()" // stripped completely
+        }
+    ]
+    let sm_resp = sitemap(pages)
+    assert sm_resp.status == 200
+    assert sm_resp.content_type == "application/xml; charset=utf-8"
+    assert sm_resp.header("ETag").is_some()
+    assert sm_resp.header("Last-Modified") == .Some("Mon, 28 Dec 2026 15:00:00 GMT")
+    let sxml = body_text(sm_resp)
+    assert sxml.contains("xmlns:xhtml=\"http://www.w3.org/1999/xhtml\"")
+    assert sxml.contains("<loc>https://camp.example/incidents/1/</loc>")
+    assert sxml.contains("<lastmod>2026-12-28T15:00:00Z</lastmod>")
+    assert sxml.contains("<changefreq>weekly</changefreq>")
+    assert sxml.contains("<priority>0.8</priority>")
+    assert sxml.contains("<priority>1.0</priority>")
+    assert sxml.contains("<xhtml:link rel=\"alternate\" hreflang=\"es\" href=\"https://camp.example/es/incidents/1/\"/>")
+    assert !sxml.contains("javascript:")
+
+    // Plain sitemap without alternates omits xmlns:xhtml
+    let plain_xml = sitemap_xml([Page { url: "https://camp.example/" }])
+    assert !plain_xml.contains("xmlns:xhtml")
+
+    // Sitemap index
+    let idx_resp = sitemap_index([
+        SitemapRef { url: "https://camp.example/sitemaps/incidents.xml", changed_at: .Some(sample_ts()) }
+        SitemapRef { url: "https://camp.example/sitemaps/cabins.xml" }
+    ])
+    assert idx_resp.status == 200 && idx_resp.content_type == "application/xml; charset=utf-8"
+    let ixml = body_text(idx_resp)
+    assert ixml.contains("<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">")
+    assert ixml.contains("<loc>https://camp.example/sitemaps/incidents.xml</loc>")
+    assert ixml.contains("<lastmod>2026-12-28T15:00:00Z</lastmod>")
+
+    // robots.txt
+    let rob_resp = robots(
+        [RobotsRule { user_agent: "*", allow: ["/"], disallow: ["/admin/\r\nInjected: bad", "/accounts/"], crawl_delay: .Some(5) }],
+        ["https://camp.example/sitemap.xml", "javascript:bad()"],
+    )
+    assert rob_resp.status == 200 && rob_resp.content_type == "text/plain; charset=utf-8"
+    let rtxt = body_text(rob_resp)
+    assert rtxt.contains("User-agent: *\nAllow: /\nDisallow: /admin/Injected: bad\nDisallow: /accounts/\nCrawl-delay: 5\n\nSitemap: https://camp.example/sitemap.xml\n")
+    assert !rtxt.contains("javascript:")
+}

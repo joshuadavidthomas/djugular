@@ -1,0 +1,400 @@
+namespace djugular.feeds
+
+// Standards-compliant RSS 2.0, Atom 1.0, and JSON Feed 1.1 generators.
+// Pure functions with strict XML 1.0 escaping, control-char stripping, URL scheme validation,
+// RFC 2822 / RFC 3339 date formatting, deterministic ETags, and Last-Modified headers.
+
+/// Author metadata for a feed or item.
+@derive(Eq, Show)
+pub struct Author {
+    pub name: str
+    pub email: str = ""
+    pub url: str = ""
+}
+
+/// Media attachment (e.g. podcast audio or image) for an item.
+@derive(Eq, Show)
+pub struct Enclosure {
+    pub url: str
+    pub length: u64 = 0
+    pub media_type: str
+}
+
+/// One entry in an RSS, Atom, or JSON Feed.
+pub struct Item {
+    pub title: str
+    pub link: str
+    pub description: str = ""
+    pub content_html: str = ""
+    pub id: str = ""
+    pub published_at: Option<std.time.Timestamp> = .None
+    pub updated_at: Option<std.time.Timestamp> = .None
+    pub author: Option<Author> = .None
+    pub categories: Vec<str> = []
+    pub enclosure: Option<Enclosure> = .None
+}
+
+/// Feed metadata and items for RSS 2.0, Atom 1.0, and JSON Feed 1.1.
+pub struct Feed {
+    pub title: str
+    pub link: str
+    pub description: str = ""
+    pub items: Vec<Item> = []
+    pub id: str = ""
+    pub self_url: str = ""
+    pub language: str = ""
+    pub copyright: str = ""
+    pub author: Option<Author> = .None
+    pub updated_at: Option<std.time.Timestamp> = .None
+    pub ttl_minutes: Option<u64> = .None
+}
+
+priv const RSS_CONTENT_TYPE: str = "application/rss+xml; charset=utf-8"
+priv const ATOM_CONTENT_TYPE: str = "application/atom+xml; charset=utf-8"
+priv const JSON_FEED_CONTENT_TYPE: str = "application/feed+json; charset=utf-8"
+
+// ── Shared XML, URL, Date & ETag utilities ──────────────────────────────────
+
+/// Escapes XML 1.0 special characters (`&`, `<`, `>`, `"`, `'`) and strips illegal XML 1.0 control bytes.
+priv fn xml_esc(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let len = s.len()
+    while i < len {
+        let b = s.byte(i)
+        if b == 38u8 { out.push("&amp;"); i += 1; continue }
+        if b == 60u8 { out.push("&lt;"); i += 1; continue }
+        if b == 62u8 { out.push("&gt;"); i += 1; continue }
+        if b == 34u8 { out.push("&quot;"); i += 1; continue }
+        if b == 39u8 { out.push("&apos;"); i += 1; continue }
+        // Strip illegal XML 1.0 C0 control chars (keep TAB 0x09, LF 0x0A, CR 0x0D)
+        if b < 0x20u8 && b != 0x09u8 && b != 0x0Au8 && b != 0x0Du8 { i += 1; continue }
+        let step: u64 = if b < 0x80u8 { 1 } else if b < 0xE0u8 { 2 } else if b < 0xF0u8 { 3 } else { 4 }
+        let end = if i + step <= len { i + step } else { len }
+        out.push(s[i..end])
+        i = end
+    }
+    out
+}
+
+/// Strips illegal XML 1.0 control chars without escaping (for JSON Feed strings).
+priv fn clean_ctrl(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let len = s.len()
+    while i < len {
+        let b = s.byte(i)
+        if b < 0x20u8 && b != 0x09u8 && b != 0x0Au8 && b != 0x0Du8 { i += 1; continue }
+        let step: u64 = if b < 0x80u8 { 1 } else if b < 0xE0u8 { 2 } else if b < 0xF0u8 { 3 } else { 4 }
+        let end = if i + step <= len { i + step } else { len }
+        out.push(s[i..end])
+        i = end
+    }
+    out
+}
+
+/// Accepts only `http://`, `https://`, or safe site-relative `/...` URLs; rejects `javascript:`, `data:`, CRLF, etc.
+priv fn safe_feed_url(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() || t.contains("\r") || t.contains("\n") { return "" }
+    let low = std.text.lower("$t")
+    if low.starts_with("https://") || low.starts_with("http://") { return "$t" }
+    if t.starts_with("/") && !t.starts_with("//") { return "$t" }
+    ""
+}
+
+/// Formats a UTC timestamp in RFC 2822 (`Mon, 28 Dec 2026 15:00:00 +0000`) for RSS `<pubDate>` / `<lastBuildDate>`.
+priv fn format_rfc2822(t: std.time.Timestamp) -> str {
+    let at = std.time.utc(t)
+    let text = format_rfc3339_sec(t)
+    "${std.time.weekday_short(std.time.weekday(at.date))}, ${text[8..10]} ${std.time.month_short(at.date.month)} ${text[0..4]} ${text[11..19]} +0000"
+}
+
+/// Formats a UTC timestamp in HTTP-date (`Mon, 28 Dec 2026 15:00:00 GMT`) for `Last-Modified`.
+priv fn format_http_date(t: std.time.Timestamp) -> str {
+    let at = std.time.utc(t)
+    let text = format_rfc3339_sec(t)
+    "${std.time.weekday_short(std.time.weekday(at.date))}, ${text[8..10]} ${std.time.month_short(at.date.month)} ${text[0..4]} ${text[11..19]} GMT"
+}
+
+/// Formats a UTC timestamp in RFC 3339 without sub-second noise (`YYYY-MM-DDTHH:MM:SSZ`).
+priv fn format_rfc3339_sec(t: std.time.Timestamp) -> str {
+    let rem = t.ns % 1_000_000_000
+    let whole = std.time.Timestamp { ns: t.ns - rem }
+    std.time.format_rfc3339(whole)
+}
+
+priv fn newest_feed_timestamp(feed: Feed) -> Option<std.time.Timestamp> {
+    let best = feed.updated_at
+    for item in feed.items {
+        let cand: Option<std.time.Timestamp> = match item.updated_at {
+            .Some(u) => .Some(u)
+            .None => item.published_at
+        }
+        if cand is .Some(ts) {
+            best = match best {
+                .Some(prev) => if ts.ns > prev.ns { .Some(ts) } else { .Some(prev) }
+                .None => .Some(ts)
+            }
+        }
+    }
+    best
+}
+
+priv fn etag_of(body: str) -> str {
+    "\"${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(body).view_of())[0..12])}\""
+}
+
+priv fn build_doc_response(body: str, content_type: str, last_mod: Option<std.time.Timestamp>) -> http.Response {
+    let etag = etag_of(body)
+    let r = http.Response.text(200, body.clone())
+        .with_content_type(content_type)
+        .with_header("ETag", etag)
+    if last_mod is .Some(ts) {
+        r = r.with_header("Last-Modified", format_http_date(ts))
+    }
+    r
+}
+
+// ── RSS 2.0 ─────────────────────────────────────────────────────────────────
+
+/// Renders a `Feed` to an RSS 2.0 XML document string.
+pub fn rss_xml(feed: Feed) -> str {
+    let has_content = false
+    for it in feed.items { if !it.content_html.is_empty() { has_content = true; break } }
+    let has_self = !safe_feed_url(feed.self_url).is_empty()
+
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\""
+    if has_self { out.push(" xmlns:atom=\"http://www.w3.org/2005/Atom\"") }
+    if has_content { out.push(" xmlns:content=\"http://purl.org/rss/1.0/modules/content/\"") }
+    out.push(">\n<channel>\n")
+
+    out.push("  <title>${xml_esc(feed.title)}</title>\n")
+    let ch_link = safe_feed_url(feed.link)
+    out.push("  <link>${xml_esc(ch_link)}</link>\n")
+    out.push("  <description>${xml_esc(feed.description)}</description>\n")
+    if !feed.language.trim().is_empty() {
+        out.push("  <language>${xml_esc(feed.language.trim())}</language>\n")
+    }
+    if !feed.copyright.trim().is_empty() {
+        out.push("  <copyright>${xml_esc(feed.copyright.trim())}</copyright>\n")
+    }
+    if feed.ttl_minutes is .Some(ttl) && ttl > 0 {
+        out.push("  <ttl>$ttl</ttl>\n")
+    }
+    if newest_feed_timestamp(feed) is .Some(ts) {
+        out.push("  <lastBuildDate>${format_rfc2822(ts)}</lastBuildDate>\n")
+    }
+    if has_self {
+        let su = safe_feed_url(feed.self_url)
+        out.push("  <atom:link href=\"${xml_esc(su)}\" rel=\"self\" type=\"application/rss+xml\"/>\n")
+    }
+
+    for item in feed.items {
+        let item_link = safe_feed_url(item.link)
+        let guid = if !item.id.trim().is_empty() { item.id.trim() } else { "$item_link" }
+        let is_perma = item.id.trim().is_empty() && (guid.starts_with("https://") || guid.starts_with("http://"))
+        out.push("  <item>\n")
+        out.push("    <title>${xml_esc(item.title)}</title>\n")
+        if !item_link.is_empty() { out.push("    <link>${xml_esc(item_link)}</link>\n") }
+        if !guid.is_empty() {
+            out.push("    <guid isPermaLink=\"${if is_perma { "true" } else { "false" }}\">${xml_esc("$guid")}</guid>\n")
+        }
+        if !item.description.is_empty() {
+            out.push("    <description>${xml_esc(item.description)}</description>\n")
+        }
+        if !item.content_html.is_empty() {
+            out.push("    <content:encoded>${xml_esc(item.content_html)}</content:encoded>\n")
+        }
+        if item.published_at is .Some(pub_ts) {
+            out.push("    <pubDate>${format_rfc2822(pub_ts)}</pubDate>\n")
+        }
+        let eff_author: Option<Author> = match item.author { .Some(a) => .Some(a.clone()), .None => feed.author.clone() }
+        if eff_author is .Some(a) {
+            let formatted = if !a.email.is_empty() && !a.name.is_empty() { "${a.email} (${a.name})" }
+                else if !a.email.is_empty() { a.email.clone() }
+                else { a.name.clone() }
+            if !formatted.is_empty() {
+                out.push("    <author>${xml_esc(formatted)}</author>\n")
+            }
+        }
+        for cat in item.categories {
+            if !cat.trim().is_empty() {
+                out.push("    <category>${xml_esc(cat.trim())}</category>\n")
+            }
+        }
+        if item.enclosure is .Some(enc) {
+            let eu = safe_feed_url(enc.url)
+            if !eu.is_empty() && !enc.media_type.trim().is_empty() {
+                out.push("    <enclosure url=\"${xml_esc(eu)}\" length=\"${enc.length}\" type=\"${xml_esc(enc.media_type.trim())}\"/>\n")
+            }
+        }
+        out.push("  </item>\n")
+    }
+
+    out.push("</channel>\n</rss>\n")
+    out
+}
+
+/// Returns an RSS 2.0 `http.Response` with `application/rss+xml; charset=utf-8`, `ETag`, and `Last-Modified`.
+pub fn rss(feed: Feed) -> http.Response {
+    build_doc_response(rss_xml(feed), RSS_CONTENT_TYPE, newest_feed_timestamp(feed))
+}
+
+// ── Atom 1.0 (RFC 4287) ─────────────────────────────────────────────────────
+
+/// Renders a `Feed` to an RFC 4287 Atom 1.0 XML document string.
+pub fn atom_xml(feed: Feed) -> str {
+    let lang_attr = if !feed.language.trim().is_empty() { " xml:lang=\"${xml_esc(feed.language.trim())}\"" } else { "" }
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\"$lang_attr>\n"
+
+    let ch_link = safe_feed_url(feed.link)
+    let feed_id = if !feed.id.trim().is_empty() { feed.id.trim() } else { "$ch_link" }
+    let feed_updated = newest_feed_timestamp(feed) ?? std.time.Timestamp { ns: 0 }
+
+    out.push("  <id>${xml_esc("$feed_id")}</id>\n")
+    out.push("  <title>${xml_esc(feed.title)}</title>\n")
+    if !feed.description.is_empty() {
+        out.push("  <subtitle>${xml_esc(feed.description)}</subtitle>\n")
+    }
+    out.push("  <updated>${format_rfc3339_sec(feed_updated)}</updated>\n")
+    if !ch_link.is_empty() {
+        out.push("  <link href=\"${xml_esc(ch_link)}\" rel=\"alternate\"/>\n")
+    }
+    let su = safe_feed_url(feed.self_url)
+    if !su.is_empty() {
+        out.push("  <link href=\"${xml_esc(su)}\" rel=\"self\" type=\"application/atom+xml\"/>\n")
+    }
+    if !feed.copyright.trim().is_empty() {
+        out.push("  <rights>${xml_esc(feed.copyright.trim())}</rights>\n")
+    }
+    if feed.author is .Some(a) && !a.name.trim().is_empty() {
+        out.push("  <author>\n    <name>${xml_esc(a.name.trim())}</name>\n")
+        if !a.email.trim().is_empty() { out.push("    <email>${xml_esc(a.email.trim())}</email>\n") }
+        let au = safe_feed_url(a.url)
+        if !au.is_empty() { out.push("    <uri>${xml_esc(au)}</uri>\n") }
+        out.push("  </author>\n")
+    }
+
+    for item in feed.items {
+        let item_link = safe_feed_url(item.link)
+        let entry_id = if !item.id.trim().is_empty() { item.id.trim() } else { "$item_link" }
+        let entry_updated = item.updated_at ?? item.published_at ?? feed_updated
+        out.push("  <entry>\n")
+        out.push("    <id>${xml_esc("$entry_id")}</id>\n")
+        out.push("    <title>${xml_esc(item.title)}</title>\n")
+        if !item_link.is_empty() {
+            out.push("    <link href=\"${xml_esc(item_link)}\" rel=\"alternate\"/>\n")
+        }
+        out.push("    <updated>${format_rfc3339_sec(entry_updated)}</updated>\n")
+        if item.published_at is .Some(pub_ts) {
+            out.push("    <published>${format_rfc3339_sec(pub_ts)}</published>\n")
+        }
+        if !item.description.is_empty() {
+            out.push("    <summary>${xml_esc(item.description)}</summary>\n")
+        }
+        if !item.content_html.is_empty() {
+            out.push("    <content type=\"html\">${xml_esc(item.content_html)}</content>\n")
+        }
+        if item.author is .Some(a) && !a.name.trim().is_empty() {
+            out.push("    <author>\n      <name>${xml_esc(a.name.trim())}</name>\n")
+            if !a.email.trim().is_empty() { out.push("      <email>${xml_esc(a.email.trim())}</email>\n") }
+            let au = safe_feed_url(a.url)
+            if !au.is_empty() { out.push("      <uri>${xml_esc(au)}</uri>\n") }
+            out.push("    </author>\n")
+        }
+        for cat in item.categories {
+            if !cat.trim().is_empty() {
+                out.push("    <category term=\"${xml_esc(cat.trim())}\"/>\n")
+            }
+        }
+        if item.enclosure is .Some(enc) {
+            let eu = safe_feed_url(enc.url)
+            if !eu.is_empty() && !enc.media_type.trim().is_empty() {
+                out.push("    <link rel=\"enclosure\" href=\"${xml_esc(eu)}\" length=\"${enc.length}\" type=\"${xml_esc(enc.media_type.trim())}\"/>\n")
+            }
+        }
+        out.push("  </entry>\n")
+    }
+
+    out.push("</feed>\n")
+    out
+}
+
+/// Returns an Atom 1.0 `http.Response` with `application/atom+xml; charset=utf-8`, `ETag`, and `Last-Modified`.
+pub fn atom(feed: Feed) -> http.Response {
+    build_doc_response(atom_xml(feed), ATOM_CONTENT_TYPE, newest_feed_timestamp(feed))
+}
+
+// ── JSON Feed 1.1 ───────────────────────────────────────────────────────────
+
+priv fn jf_field(mut parts: Vec<str>, k: str, v: str) {
+    if !v.is_empty() { parts.push("${std.json.encode(k)}:${std.json.encode(clean_ctrl(v))}") }
+}
+
+priv fn jf_author_json(a: Author) -> str {
+    let fields: Vec<str> = []
+    jf_field(mut fields, "name", a.name.trim())
+    jf_field(mut fields, "url", safe_feed_url(a.url))
+    "{${std.text.join(fields, ",")}}"
+}
+
+/// Renders a `Feed` to a JSON Feed 1.1 (`https://jsonfeed.org/version/1.1`) string.
+pub fn json_feed_str(feed: Feed) -> str {
+    let root: Vec<str> = [
+        "\"version\":\"https://jsonfeed.org/version/1.1\""
+        "\"title\":${std.json.encode(clean_ctrl(feed.title))}"
+    ]
+    jf_field(mut root, "home_page_url", safe_feed_url(feed.link))
+    jf_field(mut root, "feed_url", safe_feed_url(feed.self_url))
+    jf_field(mut root, "description", feed.description)
+    jf_field(mut root, "language", feed.language.trim())
+    if feed.author is .Some(a) && !a.name.trim().is_empty() {
+        root.push("\"authors\":[${jf_author_json(a)}]")
+    }
+
+    let jitems: Vec<str> = []
+    for item in feed.items {
+        let item_link = safe_feed_url(item.link)
+        let iid = if !item.id.trim().is_empty() { item.id.trim() } else { "$item_link" }
+        let obj: Vec<str> = [
+            "\"id\":${std.json.encode(clean_ctrl("$iid"))}"
+        ]
+        jf_field(mut obj, "url", item_link)
+        jf_field(mut obj, "title", item.title)
+        jf_field(mut obj, "summary", item.description)
+        jf_field(mut obj, "content_html", item.content_html)
+        if item.published_at is .Some(ts) {
+            obj.push("\"date_published\":${std.json.encode(format_rfc3339_sec(ts))}")
+        }
+        if item.updated_at is .Some(ts) {
+            obj.push("\"date_modified\":${std.json.encode(format_rfc3339_sec(ts))}")
+        }
+        if item.author is .Some(a) && !a.name.trim().is_empty() {
+            obj.push("\"authors\":[${jf_author_json(a)}]")
+        }
+        if !item.categories.is_empty() {
+            let tags: Vec<str> = [std.json.encode(clean_ctrl(c.trim())) for c in item.categories if !c.trim().is_empty()]
+            if !tags.is_empty() { obj.push("\"tags\":[${std.text.join(tags, ",")}]") }
+        }
+        if item.enclosure is .Some(enc) {
+            let eu = safe_feed_url(enc.url)
+            if !eu.is_empty() && !enc.media_type.trim().is_empty() {
+                let att: Vec<str> = [
+                    "\"url\":${std.json.encode(eu)}"
+                    "\"mime_type\":${std.json.encode(clean_ctrl(enc.media_type.trim()))}"
+                ]
+                if enc.length > 0 { att.push("\"size_in_bytes\":${enc.length}") }
+                obj.push("\"attachments\":[{${std.text.join(att, ",")}}]")
+            }
+        }
+        jitems.push("{${std.text.join(obj, ",")}}")
+    }
+    root.push("\"items\":[${std.text.join(jitems, ",")}]")
+    "{${std.text.join(root, ",")}}"
+}
+
+/// Returns a JSON Feed 1.1 `http.Response` with `application/feed+json; charset=utf-8`, `ETag`, and `Last-Modified`.
+pub fn json_feed(feed: Feed) -> http.Response {
+    build_doc_response(json_feed_str(feed), JSON_FEED_CONTENT_TYPE, newest_feed_timestamp(feed))
+}

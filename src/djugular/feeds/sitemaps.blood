@@ -1,0 +1,198 @@
+namespace djugular.feeds
+
+// Standards-compliant XML Sitemaps (sitemaps.org 0.9), Sitemap Indexes, `hreflang` alternates, and `robots.txt`.
+
+/// Maximum URLs allowed in a single XML sitemap per sitemaps.org 0.9 protocol.
+pub const MAX_SITEMAP_URLS: u64 = 50_000
+
+/// Hint for how frequently a page is likely to change.
+@derive(Copy, Eq, Show)
+pub enum ChangeFreq { Always, Hourly, Daily, Weekly, Monthly, Yearly, Never }
+
+/// Alternate-language URL (`<xhtml:link rel="alternate" hreflang="..." href="..."/>`).
+@derive(Eq, Show)
+pub struct Alternate {
+    pub lang: str
+    pub url: str
+}
+
+/// One URL entry in an XML sitemap.
+pub struct Page {
+    pub url: str
+    pub changed_at: Option<std.time.Timestamp> = .None
+    pub changefreq: Option<ChangeFreq> = .None
+    pub priority: Option<f64> = .None
+    pub alternates: Vec<Alternate> = []
+}
+
+/// Reference to a child sitemap inside a `<sitemapindex>`.
+pub struct SitemapRef {
+    pub url: str
+    pub changed_at: Option<std.time.Timestamp> = .None
+}
+
+/// One `User-agent` rule group for `robots.txt`.
+pub struct RobotsRule {
+    pub user_agent: str = "*"
+    pub allow: Vec<str> = []
+    pub disallow: Vec<str> = []
+    pub crawl_delay: Option<u64> = .None
+}
+
+priv const XML_CONTENT_TYPE: str = "application/xml; charset=utf-8"
+
+priv fn changefreq_str(cf: ChangeFreq) -> str {
+    match cf {
+        .Always => "always"
+        .Hourly => "hourly"
+        .Daily => "daily"
+        .Weekly => "weekly"
+        .Monthly => "monthly"
+        .Yearly => "yearly"
+        .Never => "never"
+    }
+}
+
+priv fn format_priority(raw: f64) -> str {
+    let clamped = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+    let tenths = ((clamped * 10.0) + 0.5).to_i64()
+    if tenths >= 10 { return "1.0" }
+    if tenths <= 0 { return "0.0" }
+    "0.$tenths"
+}
+
+priv fn newest_page_ts(pages: [Page]) -> Option<std.time.Timestamp> {
+    let best: Option<std.time.Timestamp> = .None
+    for p in pages {
+        if p.changed_at is .Some(ts) {
+            best = match best {
+                .Some(prev) => if ts.ns > prev.ns { .Some(ts) } else { .Some(prev) }
+                .None => .Some(ts)
+            }
+        }
+    }
+    best
+}
+
+priv fn newest_ref_ts(refs: [SitemapRef]) -> Option<std.time.Timestamp> {
+    let best: Option<std.time.Timestamp> = .None
+    for s in refs {
+        if s.changed_at is .Some(ts) {
+            best = match best {
+                .Some(prev) => if ts.ns > prev.ns { .Some(ts) } else { .Some(prev) }
+                .None => .Some(ts)
+            }
+        }
+    }
+    best
+}
+
+/// Renders a sitemaps.org 0.9 `<urlset>` XML document string (capped at `MAX_SITEMAP_URLS`).
+pub fn sitemap_xml(pages: [Page]) -> str {
+    let has_alternates = false
+    let limit = if pages.len() > MAX_SITEMAP_URLS { MAX_SITEMAP_URLS } else { pages.len() }
+    for i in 0..limit {
+        if !pages[i].alternates.is_empty() { has_alternates = true; break }
+    }
+
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\""
+    if has_alternates { out.push(" xmlns:xhtml=\"http://www.w3.org/1999/xhtml\"") }
+    out.push(">\n")
+
+    for i in 0..limit {
+        let p = pages[i]
+        let loc = safe_feed_url(p.url)
+        if loc.is_empty() { continue }
+        out.push("  <url>\n")
+        out.push("    <loc>${xml_esc(loc)}</loc>\n")
+        if p.changed_at is .Some(ts) {
+            out.push("    <lastmod>${format_rfc3339_sec(ts)}</lastmod>\n")
+        }
+        if p.changefreq is .Some(cf) {
+            out.push("    <changefreq>${changefreq_str(cf)}</changefreq>\n")
+        }
+        if p.priority is .Some(pr) {
+            out.push("    <priority>${format_priority(pr)}</priority>\n")
+        }
+        for alt in p.alternates {
+            let aurl = safe_feed_url(alt.url)
+            if !alt.lang.trim().is_empty() && !aurl.is_empty() {
+                out.push("    <xhtml:link rel=\"alternate\" hreflang=\"${xml_esc(alt.lang.trim())}\" href=\"${xml_esc(aurl)}\"/>\n")
+            }
+        }
+        out.push("  </url>\n")
+    }
+
+    out.push("</urlset>\n")
+    out
+}
+
+/// Returns an XML sitemap `http.Response` with `application/xml; charset=utf-8`, `ETag`, and `Last-Modified`.
+pub fn sitemap(pages: [Page]) -> http.Response {
+    build_doc_response(sitemap_xml(pages), XML_CONTENT_TYPE, newest_page_ts(pages))
+}
+
+/// Renders a sitemaps.org 0.9 `<sitemapindex>` XML document string.
+pub fn sitemap_index_xml(sitemaps: [SitemapRef]) -> str {
+    let limit = if sitemaps.len() > MAX_SITEMAP_URLS { MAX_SITEMAP_URLS } else { sitemaps.len() }
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+    for i in 0..limit {
+        let s = sitemaps[i]
+        let loc = safe_feed_url(s.url)
+        if loc.is_empty() { continue }
+        out.push("  <sitemap>\n")
+        out.push("    <loc>${xml_esc(loc)}</loc>\n")
+        if s.changed_at is .Some(ts) {
+            out.push("    <lastmod>${format_rfc3339_sec(ts)}</lastmod>\n")
+        }
+        out.push("  </sitemap>\n")
+    }
+    out.push("</sitemapindex>\n")
+    out
+}
+
+/// Returns a sitemap index `http.Response` with `application/xml; charset=utf-8`, `ETag`, and `Last-Modified`.
+pub fn sitemap_index(sitemaps: [SitemapRef]) -> http.Response {
+    build_doc_response(sitemap_index_xml(sitemaps), XML_CONTENT_TYPE, newest_ref_ts(sitemaps))
+}
+
+// ── robots.txt ──────────────────────────────────────────────────────────────
+
+priv fn clean_robots_line(s: str) -> str {
+    s.trim().replace("\r", "").replace("\n", "")
+}
+
+/// Renders a `robots.txt` plain-text document from `rules` and optional `sitemaps` URLs.
+pub fn robots_txt(rules: [RobotsRule], sitemaps: [str] = []) -> str {
+    let out = ""
+    for i in 0..rules.len() {
+        let r = rules[i]
+        if i > 0 { out.push("\n") }
+        let ua = clean_robots_line(r.user_agent)
+        out.push("User-agent: ${if ua.is_empty() { "*" } else { ua }}\n")
+        for a in r.allow {
+            let line = clean_robots_line(a)
+            if !line.is_empty() { out.push("Allow: $line\n") }
+        }
+        for d in r.disallow {
+            let line = clean_robots_line(d)
+            out.push("Disallow: $line\n")
+        }
+        if r.crawl_delay is .Some(cd) {
+            out.push("Crawl-delay: $cd\n")
+        }
+    }
+    if !sitemaps.is_empty() {
+        if !out.is_empty() { out.push("\n") }
+        for sm in sitemaps {
+            let u = safe_feed_url(sm)
+            if !u.is_empty() { out.push("Sitemap: $u\n") }
+        }
+    }
+    out
+}
+
+/// Returns a `robots.txt` `http.Response` with `text/plain; charset=utf-8` and `ETag`.
+pub fn robots(rules: [RobotsRule], sitemaps: [str] = []) -> http.Response {
+    build_doc_response(robots_txt(rules, sitemaps), "text/plain; charset=utf-8", .None)
+}
