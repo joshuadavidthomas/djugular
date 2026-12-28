@@ -1,10 +1,10 @@
 # Sample rows
 
-specimens is made-up rows for tests that need saved records without hand-building every parent foreign key.
+specimens makes sample rows for tests, so you can save an incident without building its counselor and cabin by hand.
 
 ## Unsaved deterministic rows
 
-Every `@derive(hemorm.Model)` generates `M.specimen(n: u64)` automatically:
+Every `@derive(hemorm.Model)` generates `M.specimen(n: u64)`:
 
 ```blood
 test "a specimen has everything it needs" {
@@ -14,9 +14,9 @@ test "a specimen has everything it needs" {
 }
 ```
 
-Specimen `1` is the same every time, and specimens with different numbers differ in every `unique` and `unique_together` field. Making one never touches the database.
+Specimen `1` is the same every time, and different numbers produce different values in every `unique` and `unique_together` field. Building one never touches the database.
 
-Override only the fields your test cares about using Blood's struct update syntax:
+Override the fields your test cares about with struct update syntax:
 
 ```blood
 fn loud_night(n: u64) -> Incident {
@@ -26,7 +26,7 @@ fn loud_night(n: u64) -> Incident {
 
 ## Save one or a batch with a `Tray`
 
-Create a local `djugular.specimens.tray()` in your test. Each tray has its own monotonic counter (`1, 2, 3, ...`) with zero global state, so parallel tests stay deterministic:
+Create a local `djugular.specimens.tray()` in your test. Each tray keeps its own counter (`1, 2, 3, ...`) with no global state, so parallel tests stay deterministic:
 
 ```blood
 test "only explained incidents are on the noticeboard" {
@@ -41,7 +41,7 @@ test "only explained incidents are on the noticeboard" {
 }
 ```
 
-An incident needs a `reporter`. `tray.create` recursively creates and saves a specimen for every blank non-null `ForeignKey<T>` inside a transaction (`hemorm.atomic`), leaving `Option<ForeignKey<T>>` fields as `.None`. If an auto-generated parent hits a `unique` collision with an existing row, `tray` advances and retries cleanly; if the row you passed in fails, the whole transaction rolls back with no orphan parents left behind.
+An incident needs a `reporter`. `tray.create` saves a specimen for every blank non-null `ForeignKey<T>` inside a transaction (`hemorm.atomic`), leaving `Option<ForeignKey<T>>` fields as `.None`. If an auto-generated parent collides with an existing `unique` row, `tray` advances its counter and retries. If the row you passed in fails, the transaction rolls back so no orphan parents stay behind.
 
 For a quick one-liner without a `Tray`, `djugular.specimens.create(row)?` uses a fresh tray starting at `1001` so it won't collide with manually saved `specimen(1)` rows:
 
@@ -64,9 +64,9 @@ fn ten_reports(mut tray: djugular.specimens.Tray, robin: djugular.auth.User) -> 
 }
 ```
 
-- **`tray.share(robin)?`** pins an already-saved row so subsequent blank non-null `ForeignKey<User>` fields reuse `robin.key()` (refuses unsaved `id == 0` rows, and skips `unique: true` foreign keys). Use `tray.share_column(table, col, id)` to pin one specific FK column (e.g. `reporter_id` without pinning `reviewer_id`), and `tray.unshare<User>()` to clear it.
-- **`tray.attach(mut incident.weapons, 2)?`** creates 2 `Weapon` specimens and attaches them to a saved row's `ManyToMany` field.
-- **Presets** are plain Blood functions taking `mut tray` (so they can declare any `needs` and batch with comprehensions):
+`tray.share(robin)?` pins an already-saved row so later blank non-null `ForeignKey<User>` fields reuse `robin.key()`. It refuses unsaved (`id == 0`) rows and skips `unique: true` foreign keys. Use `tray.share_column(table, col, id)` to pin one column (such as `reporter_id` without pinning `reviewer_id`), and `tray.unshare<User>()` to clear it.
+
+`tray.attach(mut incident.weapons, 2)?` creates two `Weapon` specimens and attaches them to a saved row's `ManyToMany` field. Presets are plain Blood functions taking `mut tray`, so they can declare any `needs` and batch with comprehensions:
 
 ```blood
 fn armed_incident(mut tray: djugular.specimens.Tray, weapons: u64) -> Incident needs { hemorm.Db } fails { hemorm.Error } {
@@ -76,24 +76,26 @@ fn armed_incident(mut tray: djugular.specimens.Tray, weapons: u64) -> Incident n
 }
 ```
 
-- **Graph safety:** active-path cycle detection catches required FK cycles (e.g. `A -> B -> A`) with a clear error while allowing sibling FKs to the same table (`reporter` and `reviewer`). `tray.limit(n)` bounds auto-generated rows per call (default `100`), and `tray.created()` reports how many rows the tray has saved.
+Active-path cycle detection stops required foreign-key cycles (such as `A -> B -> A`) with a clear error while still allowing sibling keys to the same table (`reporter` and `reviewer`). Call `tray.limit(n)` to change the per-call row cap (default `100`), and `tray.created()` to check how many rows the tray has saved.
 
 ## Auth helpers
 
-`Tray` includes active user helpers that don't require password hashing (log them in with [`client.login`](testing.md#test-the-whole-site)), plus `user_with_password` when you need a real Argon2 login:
+`Tray` creates active users without running Argon2 (log them in with [`client.login`](testing.md#test-the-whole-site)), plus `user_with_password` when you need a real password login:
 
-- `tray.user()?` — active regular `djugular.auth.User`
-- `tray.staff()?` — active staff user (`is_staff: true, is_superuser: false`)
-- `tray.superuser()?` — active superuser (`is_staff: true, is_superuser: true`)
-- `tray.user_with_password("secret")?` — active user with a hashed password (`needs { hemorm.Db, std.sys.Random, djugular.Configuration }`)
+| Helper | User created |
+|---|---|
+| `tray.user()?` | Active regular `djugular.auth.User` |
+| `tray.staff()?` | Active staff user (`is_staff: true, is_superuser: false`) |
+| `tray.superuser()?` | Active superuser (`is_staff: true, is_superuser: true`) |
+| `tray.user_with_password("secret")?` | Active user with a hashed password (`needs { hemorm.Db, std.sys.Random, djugular.Configuration }`) |
 
 ## What's in a specimen
 
-A field with a default keeps it, unless it is `unique: true` or part of `unique_together` (in which case it varies with `n`). Otherwise:
+A field with a default keeps it, unless it is `unique: true` or part of `unique_together`, in which case it varies with `n`. Otherwise:
 
 | Type | In specimen `1` |
 |---|---|
-| `str` | `"title 1"` — shortened to fit `max_length` when set |
+| `str` | `"title 1"`, shortened to fit `max_length` when set |
 | `str` with `kind: .Email` / `.Url` / `.Slug` | `"email-1@example.com"`, `"https://example.com/1"`, `"slug-1"` (shortened to fit `max_length`) |
 | `i64`, `i32`, `i16` | `1` |
 | `f64` | `1.0` |

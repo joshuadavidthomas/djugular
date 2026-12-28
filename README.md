@@ -120,27 +120,28 @@ Then open <http://127.0.0.1:8000/camp/>, and log in to file an incident. Don't u
 
 ## What's included
 
-- **[hemorm](docs/hemorm.md)**, the ORM: models, typed queries, relations, transactions and database layers, checked when you compile.
+- **[hemorm](docs/hemorm.md)**, the ORM: models, typed queries, relations and database layers, checked when you compile.
 - **[bloodline](docs/bloodline.md)**, migrations: change a model, and it writes the migration.
-- **[bloodbank](docs/bloodbank.md)**, backups: SQLite copied somewhere safe as it changes, in Litestream's format—with `transfusion` to restore.
-- **[templatelet](docs/templatelet.md)**, templates: Jinja, without the Python, plus Django's filters, `{% cache %}` and `{% trans %}`.
-- **[intake](docs/intake.md)**, forms and schemas: HTML forms and format-agnostic API validation (`intake.Schema`).
+- **[bloodbank](docs/bloodbank.md)**, backups: SQLite copied somewhere safe as it changes, in Litestream's format, with `transfusion` to bring it back.
+- **[templatelet](docs/templatelet.md)**, templates: Jinja, without the Python, plus Django's filters.
+- **[intake](docs/intake.md)**, forms and schemas: HTML forms and typed API input checking.
 - **[Views](docs/views.md)**, **[middleware](docs/middleware.md)** and **[static files](docs/project.md#static-files)**, on Blood's own HTTP server.
-- **[APIs](docs/api.md)**: format-agnostic REST (JSON, MessagePack, CBOR, NDJSON), `@derive(djugular.api.Scopes)` scoped/expiring Personal Access Tokens (`/accounts/tokens/`), OpenAPI 3.1 + Scalar and generated TypeScript clients.
-- **[pulse](docs/pulse.md)**, real-time and streaming: typed Server-Sent Events (`Topic<T>`), NDJSON streams and WebSockets (`@derive(djugular.pulse.Socket)`).
-- **[React, Vue and Svelte](docs/inertia.md)**, through Inertia and managed Vite: a component where the template was, and no API to write.
-- **[Users, sessions, permissions, social login, two-factor auth, and account security](docs/auth.md)**, with login, logout, self-service & passkey-first signup, Conditional UI passkeys on `/accounts/login/` and `/admin/login/`, passwordless magic links & browser-bound 6-digit email OTP, progressive brute-force lockout (`unlock` CLI), indexed active sessions UI, post-commit security alert emails, verified email change, fresh-auth account deletion, `AccountHook`, read-only-default staff impersonation (`ImpersonationLog`, auto exit banner, `real_user()`), self-service scoped Personal Access Tokens (`/accounts/tokens/`), OAuth2/OIDC social login (`GitHub`, `Google`, `GitLab`, `Microsoft`, `Apple`, custom `OIDC`, `SocialHook`, `FakeSocial`), and two-factor auth (TOTP with inline SVG QR, WebAuthn passkeys, recovery codes, `admin_second_step`, `FakeAuthenticator`, and `reset2fa`).
+- **[APIs](docs/api.md)**: JSON, MessagePack, CBOR and NDJSON, with OpenAPI docs, scoped access tokens and a generated TypeScript client.
+- **[pulse](docs/pulse.md)**, real-time and streaming: typed Server-Sent Events, NDJSON streams and WebSockets.
+- **[React, Vue and Svelte](docs/inertia.md)**, through Inertia and Vite: a component where the template was, and no API to write.
+- **[Users, sessions and permissions](docs/auth.md)**: logins, passkeys, social sign-in, two-factor auth, magic links, lockout and staff impersonation.
 - **[morgue](docs/morgue.md)**, the admin: built from your models, and staff only.
-- **[drip](docs/drip.md)**, background tasks and cron schedules: a little at a time, after the response.
-- **[vitals](docs/vitals.md)**, a server-side debug toolbar, request profiler and test query budgets: check it while the page is alive.
-- **[Environment and secrets](docs/env.md)**: `@derive(djugular.Env)`, Varlock `@env-spec`, `djugular.Secret` and runtime Secret Guard.
-- **[Caching](docs/cache.md)**: typed `@derive(djugular.cache.Key)`, atomic `Counters`, `Memory`, `Database`, `RespStore` (Valkey/Redis/Dragonfly), `Memcached`, `CloudflareKv`, `{% cache %}` and HTTP `page()`.
-- **[Uploaded files and storage](docs/files.md)**: shared `djugular.storage` (`Local`, `S3`/R2, `Memory`), byte-safe multipart uploads, `@derive(djugular.files.Policy)`, staged cleanup and two-step direct uploads.
-- **[capillary](docs/capillary.md)**, email and error reporting (`djugular.Coroner`): transactional SMTP/console/memory delivery with background outbox.
-- **[tourniquet](docs/tourniquet.md)**, feature flags: `@derive(djugular.tourniquet.Flags)` unit enums, emergency kill-switch, user/group/staff/percentage rollouts, `morgue` admin, `vitals` notes, CLI, and deterministic `Rules(...)` test layer.
-- **[specimens](docs/specimens.md)**, sample rows for tests: deterministic `M.specimen(n)`, local `Tray`, atomic recursive blank-FK creation with cycle detection, `share`/`share_column`, `attach`, and auth user helpers.
-- **[ribosome](docs/ribosome.md)**, translation: `@derive(djugular.ribosome.Messages)` compile-time checked message enums, explicit `Locale`, pure-Blood GNU `.po`/`.mo` compiler & plural evaluator, Jinja `{% trans %}`/`_()`, automatic `{% cache %}`/`page()` language isolation, `/i18n/setlang/`, and `makemessages`/`compilemessages` CLI.
-- **[Feeds and sitemaps](docs/feeds.md)**: RSS 2.0, Atom 1.0, JSON Feed 1.1, XML sitemaps with `hreflang` alternates and sitemap indexes, and `robots.txt` with deterministic `ETag` and `Last-Modified` headers.
+- **[drip](docs/drip.md)**, background tasks and schedules: a little at a time, after the response.
+- **[vitals](docs/vitals.md)**, a debug toolbar and profiler: check it while the page is alive.
+- **[Environment and secrets](docs/env.md)**: typed `.env` files, Varlock schemas, and a guard that stops secrets from leaving in a response.
+- **[Caching](docs/cache.md)**: typed cache keys, tag invalidation, fragment and page caching, over memory, SQLite, Valkey/Redis, Memcached or Cloudflare KV.
+- **[Uploaded files and storage](docs/files.md)**: upload policies checked by magic bytes, local or S3/R2 storage, and signed downloads.
+- **[capillary](docs/capillary.md)**, email and error reporting: outbound mail with a database outbox, and `Coroner` when a page goes wrong.
+- **[tourniquet](docs/tourniquet.md)**, feature flags: cut off a broken feature in an emergency, or roll it out a cabin at a time.
+- **[specimens](docs/specimens.md)**, sample rows for tests: repeatable records that fill in their own parent rows.
+- **[ribosome](docs/ribosome.md)**, translation: typed message enums, GNU `.po` and `.mo` catalogs, and `{% trans %}` in templates.
+- **[Feeds and sitemaps](docs/feeds.md)**: RSS, Atom, JSON Feed, XML sitemaps and `robots.txt`.
+- **[Deployment](docs/deploy.md)**: a plugin-based deploy CLI, health checks, single-binary supervision, AWS Lambda and Cloudflare Workers.
 
 Start with [the docs](docs/README.md), or go straight to [coming from Django](docs/README.md#coming-from-django).
 

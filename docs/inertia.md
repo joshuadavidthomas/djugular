@@ -81,7 +81,7 @@ export default defineConfig({
 })
 ```
 
-The `djugular()` plugin reads `.djugular/vite.json` (written automatically by `runserver` and `build`) so paths, `base`, `manifest.json`, port, and SSR output are defined once in Blood—never duplicated in `vite.config.ts`. In managed dev mode it sets `base: '/__vite/'` so every Vite module, virtual module (`/@id/`, `/@fs/`), `public/` file, and HMR WebSocket flows through djugular on one origin.
+The `djugular()` plugin reads `.djugular/vite.json` (written by `runserver` and `build`) so paths, `base`, `manifest.json`, port, and SSR output live once in Blood instead of being repeated in `vite.config.ts`. In managed dev mode it sets `base: '/__vite/'` so Vite modules, virtual modules (`/@id/`, `/@fs/`), `public/` files, and HMR WebSockets all share djugular's origin.
 
 `frontend/app.tsx` starts Inertia. It finds the components in `frontend/pages/` by itself:
 
@@ -203,11 +203,7 @@ blood run -- typescript
 blood run -- typescript --check
 ```
 
-`typescript` writes one unified `frontend/djugular.ts` containing:
-
-- **Inertia page prop types** as `export type` aliases (satisfying `@inertiajs/react`'s `PageProps` constraint, with `?` on `defer` and `optional` props), plus `SharedProps` and `FlashMessage`.
-- **Typed route helpers (`routes`)** built from `Site.urls()`, so `<Link href={routes.campDetail(incident.id)}>` and `<Form {...routes.campCreate.form()}>` are type-checked end to end.
-- **API schemas & typed client** (`createApiClient`, SSE subscriptions, WebSocket clients) from [APIs](api.md#typescript-client).
+`typescript` writes one `frontend/djugular.ts` containing Inertia page prop types (`export type` aliases with `?` on `defer` and `optional` props, plus `SharedProps` and `FlashMessage`), typed route helpers (`routes`) built from `Site.urls()`, and the [API client](api.md#typescript-client) (`createApiClient`, SSE subscriptions, and WebSocket message unions):
 
 ```ts
 export type ShowIncident = {
@@ -351,7 +347,7 @@ fn create() -> http.Response needs { djugular.Web } fails { djugular.Error, hemo
 }
 ```
 
-When validation fails, `validate` and `check` automatically flash the errors into the session and stop the view with a `303 See Other` redirect back to a validated same-origin `Referer` (or your fallback URL—never an external origin).
+When validation fails, `validate` and `check` flash the errors into the session and stop the view with a `303 See Other` redirect back to a validated same-origin `Referer` (or your fallback URL, never an external origin).
 
 Classic [`intake.Form`](intake.md) + `djugular.inertia.set_errors(form)?` + `djugular.redirect(...)` continues to work too, and `djugular.Request.post()` reads JSON bodies sent by Inertia as well as form-encoded bodies.
 
@@ -432,12 +428,9 @@ When a view fails, Inertia shows the answer in a box over the page. With `debug`
 
 ## Draw the first page on the server
 
-Without this, a first visit is an empty page until the scripts have loaded. Turn on SSR in `djugular.vite.Options`:
+Without this, a first visit is an empty page until the scripts have loaded. Turn on SSR in `djugular.vite.Options` with `ssr: .Managed { entry: "frontend/ssr.tsx" }` (in dev, managed Vite serves `/__inertia_ssr` with HMR; in production, `blood run -- build` runs `vite build --ssr` and `runserver` supervises the SSR worker on `127.0.0.1`). If you run Node or Bun SSR in a separate process or container, pass `ssr: .External { url: "http://127.0.0.1:13714" }`.
 
-- **Managed SSR (recommended):** set `ssr: .Managed { entry: "frontend/ssr.tsx" }`. In dev, djugular renders SSR through managed Vite's `/__inertia_ssr` endpoint with HMR. In production, `blood run -- build` runs `vite build --ssr`, and `runserver` supervises the SSR worker on `127.0.0.1`.
-- **External SSR:** set `ssr: .External { url: "http://127.0.0.1:13714" }` if you run Node/Bun SSR in a separate process or container.
-
-If the SSR server is unreachable or errors, djugular logs it and falls back cleanly to client-side rendering.
+If the SSR server is unreachable or errors, djugular logs it and falls back to client-side rendering.
 
 > [!IMPORTANT]
 > Keep external SSR bound to `127.0.0.1`. Without it, a Node SSR server answers to the whole network.

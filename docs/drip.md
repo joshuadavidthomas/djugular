@@ -78,7 +78,7 @@ fn alert_soon(incident_id: i64) needs { djugular.drip.Queue } fails { djugular.E
 
 Enqueue returns a `JobHandle` with `id` and `deduplicated`. Queue a job inside `hemorm.atomic` with `djugular.drip.Database`, and it's committed or rolled back with your transaction.
 
-Chain dependent steps with `djugular.drip.chain`, or fan out and wait with `djugular.drip.batch` — the entire workflow is saved atomically:
+Chain dependent steps with `djugular.drip.chain`, or fan out and wait with `djugular.drip.batch`. The whole workflow saves atomically:
 
 ```blood
 fn start_weekly_report(incident_id: i64) needs { djugular.drip.Queue } fails { djugular.Error } {
@@ -97,13 +97,15 @@ With `.Stop` (the default), a permanently failed, discarded, or cancelled job ca
 
 Implement `djugular.drip.Worker` to dispatch decoded jobs. Return `Option<djugular.drip.Outcome>`:
 
-- `.Done` — succeeded (unblocks chained and batch callbacks).
-- `.Snooze { secs }` — reschedules after `secs` without burning an attempt.
-- `.Discard { reason }` — permanently marks `discarded` without retrying or alerting `Coroner`.
-- `.Cancelled` — marks `cancelled` cleanly when `ctx.is_cancelled()` is true.
-- `.None` — unknown job kind. The worker never discards `.None`; it releases the job without burning an attempt and notifies `Coroner`, keeping rolling deploys safe.
+| Return | What happens |
+|---|---|
+| `.Some(.Done)` | Succeeded; unblocks chained and batch callbacks |
+| `.Some(.Snooze { secs })` | Reschedules after `secs` without burning an attempt |
+| `.Some(.Discard { reason })` | Permanently marks `discarded` without retrying or alerting `Coroner` |
+| `.Some(.Cancelled)` | Marks `cancelled` cleanly when `ctx.is_cancelled()` is true |
+| `.None` | Unknown job kind. Released without burning an attempt and reported to `Coroner`, keeping rolling deploys safe |
 
-Any error raised with `?` retries with backoff up to `max_attempts`, then marks the job `failed` and reports it to `djugular.Coroner`. Jobs are delivered **at least once**, so write handlers to be idempotent.
+Any error raised with `?` retries with backoff up to `max_attempts`, then marks the job `failed` and reports it to `djugular.Coroner`. Jobs run at least once, so write handlers to be idempotent.
 
 ```blood
 pub layer CampWorker: djugular.drip.Worker needs { hemorm.Db, djugular.capillary.Mailer } {
@@ -159,7 +161,7 @@ blood run -- runworker [--queues mail,alerts] [--concurrency 4] [--once] [--shut
 
 ## Run jobs on a schedule
 
-Add `schedules` to your app using any `@derive(djugular.drip.Job)` struct — including jobs with arguments:
+Add `schedules` to your app using any `@derive(djugular.drip.Job)` struct, including jobs with arguments:
 
 ```blood
 pub fn app() -> djugular.App {
@@ -175,15 +177,17 @@ pub fn app() -> djugular.App {
 }
 ```
 
-Times use standard 5-field cron (or `@hourly`, `@daily`, `@weekly`, `@monthly`) in `Settings.time_zone`. `missed` controls what happens after downtime: `.RunOnce` (default — queue once no matter how many ticks were missed), `.Skip` (jump to the next future tick), or `.RunAll` (catch up missed ticks). Multiple workers deduplicate schedules automatically, and each scheduled job receives its nominal tick time in `ctx.scheduled_for()`.
+Times use standard 5-field cron (or `@hourly`, `@daily`, `@weekly`, `@monthly`) in `Settings.time_zone`. `missed` controls what happens after downtime: `.RunOnce` (default: queue once no matter how many ticks were missed), `.Skip` (jump to the next future tick), or `.RunAll` (catch up missed ticks). Multiple workers deduplicate schedules automatically, and each scheduled job receives its nominal tick time in `ctx.scheduled_for()`.
 
 ## Testing
 
 Use `djugular.drip.Database` with `hemorm.Memory` for transactional, deterministic tests:
 
-- `djugular.drip.enqueued_of<SendWelcome>()?` — decode all enqueued jobs of one type.
-- `djugular.drip.inspect(handle)?` — read `state`, `attempt`, `snoozes`, `progress`, `error`, and `run_at`.
-- `djugular.drip.run_next()?` / `djugular.drip.drain()?` — execute due jobs (including unblocked callbacks) without advancing time.
-- `djugular.drip.advance_secs(900)?` — advance scheduled/snoozed/retry/cron timers deterministically.
-- `djugular.drip.cancel(handle)?` — cancel a waiting job or flag a running job for cooperative cancellation.
-- `djugular.drip.Ctx.fake()` — construct a synthetic `Ctx` to call a handler function directly.
+| Helper | What it does |
+|---|---|
+| `djugular.drip.enqueued_of<SendWelcome>()?` | Decode all enqueued jobs of one type |
+| `djugular.drip.inspect(handle)?` | Read `state`, `attempt`, `snoozes`, `progress`, `error`, and `run_at` |
+| `djugular.drip.run_next()?` / `djugular.drip.drain()?` | Execute due jobs (including unblocked callbacks) without advancing time |
+| `djugular.drip.advance_secs(900)?` | Advance scheduled, snoozed, retry, and cron timers deterministically |
+| `djugular.drip.cancel(handle)?` | Cancel a waiting job or flag a running job for cooperative cancellation |
+| `djugular.drip.Ctx.fake()` | Construct a synthetic `Ctx` to call a handler function directly |

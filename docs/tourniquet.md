@@ -90,21 +90,21 @@ Use `djugular.tourniquet.decide(Flag.NightSwimming, ctx)?` when you also want th
 
 ## Evaluation order and the kill-switch
 
-Each `FlagRule` row stores an explicit `mode` (`"default"`, `"on"`, `"off"`, `"targeted"`) and an independent emergency `killed: bool`:
+Each `FlagRule` row stores a `mode` (`"default"`, `"on"`, `"off"`, `"targeted"`) and an independent emergency `killed: bool`:
 
-1. **`killed == true`** → **always `false`**, overriding `mode`, `everyone`, `staff`, `superusers`, `authenticated`, `users`, `groups`, `percent`, and `default_on`. Only `unkill` clears a kill.
-2. **No DB row, or `mode == "default"`** → returns the variant's compile-time `default_on` (`sync` creates `"default"` rows so it never flips behavior).
-3. **`mode == "on"`** → `true`. **`mode == "off"`** → `false`.
-4. **`mode == "targeted"`** → `true` if `everyone`, or active `staff`/`superusers`/`authenticated`, or user/group allowlist matches, or deterministic SHA-256 hash of `(salt, flag_key, subject_key)` in `0..10000` is `< percent * 100`. Otherwise `false`.
+1. `killed == true` always returns `false`, overriding `mode`, `everyone`, `staff`, `superusers`, `authenticated`, `users`, `groups`, `percent`, and `default_on`. Only `unkill` clears it.
+2. With no DB row, or with `mode == "default"`, the flag returns the variant's compile-time `default_on` (`sync` creates `"default"` rows so it never flips behavior).
+3. `mode == "on"` returns `true`; `mode == "off"` returns `false`.
+4. `mode == "targeted"` returns `true` when `everyone` is set, when active `staff`, `superusers`, or `authenticated` matches, when the user or group allowlist matches, or when the SHA-256 hash of `(salt, flag_key, subject_key)` mapped into `0..10000` is below `percent * 100`. Otherwise it returns `false`.
 
-Because percentage rollouts hash against each flag's own `salt` (not `Settings.secret_key`), rotating `secret_key` never reshuffles rollouts, and raising `percent` from 10 to 25 never drops existing buckets. With `Database` (default `cache_ttl_secs: 0`), `kill` takes effect immediately; with `DatabaseWith(.{ cache_ttl_secs: N })`, propagation is bounded by `N` seconds.
+Because percentage rollouts hash against each flag's own `salt` rather than `Settings.secret_key`, rotating `secret_key` never reshuffles rollouts, and raising `percent` from 10 to 25 never drops existing buckets. With `Database` (default `cache_ttl_secs: 0`), `kill` takes effect at once; with `DatabaseWith(.{ cache_ttl_secs: N })`, propagation takes at most `N` seconds.
 
 > [!IMPORTANT]
 > A feature flag is not a permission. To keep people away from something for good, use [permissions](auth.md#permissions).
 
 ## Templates and Inertia
 
-Templates never run queries. Call `active_exposed<Flag>()?` in the view and pass the resulting `Vec<str>` into your template context or Inertia page props. It returns **only** the keys of variants marked `expose: true` that evaluated to `true`, so off/unreleased flag names and internal flags never leave the server:
+Templates never run queries. Call `active_exposed<Flag>()?` in the view and pass the `Vec<str>` into your template context or Inertia page props. It returns only the keys of variants marked `expose: true` that evaluated to `true`, so off or internal flag names never leave the server:
 
 ```blood
 @derive(templatelet.Context)
@@ -136,7 +136,7 @@ Unknown flag keys exit nonzero so a typo during an incident never silently succe
 
 ## In tests
 
-Use `djugular.tourniquet.Rules(...)` to run the exact same production evaluator in memory with zero database setup—including kill precedence, staff targeting, and monotonic percentage rollouts—or `AllOn` / `AllOff`:
+Use `djugular.tourniquet.Rules(...)` to run the same production evaluator in memory with no database setup (including kill precedence, staff targeting, and monotonic percentage rollouts), or provide `AllOn` / `AllOff`:
 
 ```blood
 test "the lake can be opened and killed" {

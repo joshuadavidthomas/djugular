@@ -113,7 +113,7 @@ There's no way to return a `hemorm.Model` directly or ask for every field. `@der
 | JSON | `application/json` | Default for browsers, tools and OpenAPI |
 | MessagePack | `application/msgpack` | Compact binary for services and Blood clients |
 | CBOR | `application/cbor` | Binary with native bytes and timestamps |
-| NDJSON | `application/x-ndjson` | Line-by-line [streaming exports](#stream-rows-as-ndjson) |
+| NDJSON | `application/x-ndjson` | Line-by-line [streaming exports](pulse.md#stream-rows-as-ndjson) |
 
 A view doesn't care which format a caller speaks:
 
@@ -209,7 +209,7 @@ With `debug` on, `detail` says what happened. An address that no view matches is
 | Your own pages | The session they already have. Mutating requests still need [a CSRF token](middleware.md#csrf) |
 | Another program | A token in an `Authorization: Bearer` header. No CSRF token needed |
 
-Bearer tokens are strictly for API routes—`/admin/*` and browser `/accounts/*` pages refuse `Authorization: Bearer` with `403`.
+Bearer tokens are only for API routes; `/admin/*` and browser `/accounts/*` pages answer `403` to `Authorization: Bearer`.
 
 ### Scoped, expiring Personal Access Tokens (PATs)
 
@@ -248,7 +248,7 @@ fn new_pat(user: djugular.auth.User) -> str needs { djugular.Web } fails { djugu
 }
 ```
 
-Enforce scopes inside API views—scoped tokens fail closed (`403` RFC 9457 Problem Details with `WWW-Authenticate: Bearer error="insufficient_scope"`) on missing scopes and on unscoped `login_required()` endpoints:
+Enforce scopes inside API views. Scoped tokens fail closed (`403` RFC 9457 Problem Details with `WWW-Authenticate: Bearer error="insufficient_scope"`) on missing scopes and on unscoped `login_required()` endpoints:
 
 ```blood
 fn write_incident_user() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
@@ -256,11 +256,14 @@ fn write_incident_user() -> djugular.auth.User needs { djugular.Web } fails { dj
 }
 ```
 
-- `djugular.api.require_scope(Scope.X)?` accepts browser sessions and Bearer tokens that hold `Scope.X`; use `djugular.api.require_token_scope(Scope.X)?` to require a Bearer token (rejecting browser sessions), or `djugular.api.require_all_scopes([Scope.A, Scope.B])?`.
-- `djugular.api.has_scope(Scope.X)?` returns whether the current request has `Scope.X` (`true` for browser sessions, checked against granted scopes for Bearer tokens).
-- `djugular.api.rotate_token(user, token_id)?` atomically revokes the existing unrevoked token and mints a replacement preserving its name, scopes, and remaining expiry.
-- `djugular.api.user_tokens(user)? -> Vec<TokenInfo>` lists projected token summaries without hashes; `revoke_user_token(user, id)?`, `revoke_all_tokens(user)?`, and `prune_expired_tokens()?` manage lifecycle. Resetting a password or running `reset2fa` revokes all PATs automatically.
-- The legacy unscoped `djugular.api.create_token(user, name)?` remains available for internal scripts, and is rejected on `require_scope(...)` endpoints unless `Settings.account.tokens.allow_unscoped_legacy: true`. In [morgue](morgue.md), `ApiToken` is read-only with a bulk **Revoke selected** action.
+| Helper | What it does |
+|---|---|
+| `require_scope(Scope.X)?` | Accepts browser sessions and Bearer tokens holding `Scope.X` (`require_token_scope` rejects browser sessions; `require_all_scopes` requires every listed scope) |
+| `has_scope(Scope.X)?` | Returns `true` for browser sessions, or checks granted scopes on a Bearer token |
+| `rotate_token(user, token_id)?` | Atomically revokes an existing token and mints a replacement with the same name, scopes, and expiry |
+| `user_tokens(user)?` | Lists `TokenInfo` summaries without hashes (`revoke_user_token`, `revoke_all_tokens`, and `prune_expired_tokens` manage lifecycle; password reset and `reset2fa` revoke all PATs) |
+
+The older unscoped `djugular.api.create_token(user, name)?` stays available for internal scripts and is rejected on `require_scope(...)` endpoints unless `Settings.account.tokens.allow_unscoped_legacy: true`. In [morgue](morgue.md), `ApiToken` is read-only with a bulk **Revoke selected** action.
 
 [Permissions](auth.md#permissions) work the same way for both session and Bearer users. To require authentication for an entire mounted API before any request body is parsed, check `djugular.api.login_required()` or `djugular.api.require_scope(...)` inside the mount handler in `Urls` or in `visitors`.
 

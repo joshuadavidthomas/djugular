@@ -1,6 +1,6 @@
 # Email
 
-capillary is email and outbound delivery: transactional SMTP, console, and memory delivery with a database-backed outbox.
+capillary is email. Send a message from a view without making the visitor wait, or send it at once from a command or task.
 
 ```blood
 fn welcome(user: djugular.auth.User) needs { hemorm.Db, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {

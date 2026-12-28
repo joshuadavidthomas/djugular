@@ -1,8 +1,8 @@
 # Feeds and sitemaps
 
-`djugular.feeds` generates standards-compliant **RSS 2.0**, **Atom 1.0**, **JSON Feed 1.1**, **XML sitemaps** (including sitemap indexes and `hreflang` alternates), and **`robots.txt`** responses. Every helper is pure—no extra services required—and sets `Content-Type`, deterministic `ETag`, and `Last-Modified` headers automatically.
+Feed readers and search engines shouldn't have to scrape your HTML. `djugular.feeds` turns plain Blood structs into RSS 2.0, Atom 1.0, JSON Feed 1.1, XML sitemaps, and `robots.txt` responses. Every helper is pure, needs no extra services, and sets `Content-Type`, `ETag`, and `Last-Modified` headers for you.
 
-## Feeds (RSS 2.0, Atom 1.0, and JSON Feed 1.1)
+## Feeds
 
 Build a `djugular.feeds.Feed` once and serve it as RSS, Atom, or JSON Feed:
 
@@ -26,21 +26,23 @@ fn latest_rss() -> http.Response needs { djugular.Web } fails { hemorm.Error } {
 }
 ```
 
-Use `djugular.feeds.atom(feed)` for Atom 1.0 (`application/atom+xml; charset=utf-8`) or `djugular.feeds.json_feed(feed)` for JSON Feed 1.1 (`application/feed+json; charset=utf-8`). Use `rss_xml`, `atom_xml`, or `json_feed_str` when you need the raw document text (for static generation or tests).
+Use `djugular.feeds.atom(feed)` for Atom 1.0 (`application/atom+xml; charset=utf-8`) or `djugular.feeds.json_feed(feed)` for JSON Feed 1.1 (`application/feed+json; charset=utf-8`). When you want the raw document string for static generation or tests, call `rss_xml`, `atom_xml`, or `json_feed_str`.
 
 Optional fields on `Feed` and `Item`:
 
-- **`content_html`:** full HTML body (emitted via `<content:encoded>` in RSS, `<content type="html">` in Atom, and `content_html` in JSON Feed).
-- **`id`:** explicit GUID / Atom `<id>` (defaults to `link`).
-- **`author`:** `djugular.feeds.Author { name, email, url }`.
-- **`enclosure`:** `djugular.feeds.Enclosure { url, length, media_type }` for podcasts and media attachments.
-- **`updated_at` / `ttl_minutes` / `copyright` / `categories`:** feed and item metadata.
+| Field | What it sets |
+|---|---|
+| `content_html` | Full HTML body (`<content:encoded>` in RSS, `<content type="html">` in Atom, `content_html` in JSON Feed) |
+| `id` | Explicit GUID or Atom `<id>` (defaults to `link`) |
+| `author` | `djugular.feeds.Author { name, email, url }` |
+| `enclosure` | `djugular.feeds.Enclosure { url, length, media_type }` for audio or other attachments |
+| `updated_at`, `ttl_minutes`, `copyright`, `categories` | Extra feed and item metadata |
 
-All XML output escapes `&`, `<`, `>`, `"`, and `'`, strips illegal XML 1.0 control characters, and refuses non-`http(s)` URL schemes (such as `javascript:` or `data:`) in links and enclosures.
+XML output escapes `&`, `<`, `>`, `"`, and `'`, strips illegal XML 1.0 control characters, and refuses non-`http(s)` URL schemes such as `javascript:` or `data:` in links and enclosures.
 
 ## Sitemaps
 
-Return an XML sitemap (`application/xml; charset=utf-8`) from a slice of `djugular.feeds.Page`:
+Return an XML sitemap (`application/xml; charset=utf-8`) from a list of `djugular.feeds.Page`:
 
 ```blood
 fn sitemap() -> http.Response needs { djugular.Web } fails { hemorm.Error } {
@@ -55,8 +57,9 @@ fn sitemap() -> http.Response needs { djugular.Web } fails { hemorm.Error } {
 }
 ```
 
-- **`alternates`:** pass `alternates: [djugular.feeds.Alternate { lang: "es", url: "https://example.com/es/..." }]` on a `Page` to emit `<xhtml:link rel="alternate" hreflang="..." href="..."/>` (the `xmlns:xhtml` namespace is added automatically when used).
-- **Large sites (sitemap indexes):** sitemaps are capped at the sitemaps.org limit of `50,000` URLs (`djugular.feeds.MAX_SITEMAP_URLS`). Split larger sites into multiple sitemap views and list them with `djugular.feeds.sitemap_index`:
+For translated pages, pass `alternates: [djugular.feeds.Alternate { lang: "es", url: "https://example.com/es/..." }]` on a `Page`. djugular emits `<xhtml:link rel="alternate" hreflang="..." href="..."/>` and adds the `xmlns:xhtml` namespace when needed.
+
+A single sitemap stops at the sitemaps.org limit of `50,000` URLs (`djugular.feeds.MAX_SITEMAP_URLS`). For larger sites, split the URLs across multiple sitemap views and list them with `djugular.feeds.sitemap_index`:
 
 ```blood
 fn sitemap_root() -> http.Response {
@@ -80,4 +83,4 @@ fn robots() -> http.Response {
 }
 ```
 
-Combine any feed or sitemap view with [`djugular.cache.page(...)`](cache.md#http-page-caching) to cache generated XML and answer `If-None-Match` with `304 Not Modified`.
+Wrap any feed or sitemap view in [`djugular.cache.page(...)`](cache.md#cache-whole-http-responses) to cache the XML and answer `If-None-Match` with `304 Not Modified`.

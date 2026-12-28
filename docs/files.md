@@ -1,13 +1,10 @@
 # Uploaded files and storage
 
-> [!NOTE]
-> Everything on this page is built: the shared `djugular.storage` object-storage service (`ObjectStore`, `Bucket`, `Local`, `S3`, `Memory`, `Disabled`), byte-safe `multipart/form-data` parsing, `@derive(djugular.files.Policy)` policies, magic-byte sniffing, staged transactional uploads, two-step verified direct-to-bucket uploads (`begin_upload` → `finish_upload`), named public/private stores, HMAC-signed local dev URLs, safe `/media/` serving, `file_url(...)` in templates, and `morgue` file upload inputs.
-
-Handle browser uploads and cloud object storage safely — with magic-byte verification, collision-free keys, transactional cleanup, signed private URLs, and a shared `djugular.storage` protocol layer that also backs [bloodbank](bloodbank.md) backups without sharing credentials or buckets.
+Handle browser uploads and object storage without trusting the browser's filename or content type. Policies check magic bytes, generate collision-free keys, roll back writes if the database fails, sign private URLs, and share `djugular.storage` with [bloodbank](bloodbank.md) without sharing buckets or credentials.
 
 ## Upload policies (`@derive(djugular.files.Policy)`)
 
-Declare each kind of upload as a struct with `@derive(djugular.files.Policy)`. Folder prefix, byte limit, allowed magic-byte types, visibility, naming, and store name live in one place and are validated at compile time:
+Declare each kind of upload as a struct with `@derive(djugular.files.Policy)`. Folder prefix, byte limit, allowed types, visibility, naming, and store live in one place and are checked at compile time:
 
 ```blood
 @derive(djugular.files.Policy)
@@ -33,13 +30,13 @@ pub struct EvidencePhoto {}
 pub struct EvidenceReport {}
 ```
 
-- `allow` accepts comma-separated MIME types (`image/jpeg`, `image/png`, `image/webp`, `image/gif`, `image/avif`, `application/pdf`, `video/mp4`, `video/webm`, `application/zip`, `text/plain`) or presets (`"images"`, `"pdf"`, `"videos"`). Leaving `allow` empty is a compile error.
-- **Magic-byte verification:** djugular sniffs the file's real bytes (including MP4 `ftyp` brands and WebM `DocType`) and derives the saved extension from the detected type. Browser `name` and `client_content_type` are never trusted, and SVG/HTML uploads are rejected by default.
-- **`naming`:** `.Uuid` (default, server-generated `<uuid>.<ext>`) or `.SlugWithRandom` (sanitized stem + random suffix). Uploads never overwrite an existing object (`put_if_absent`).
+`allow` takes comma-separated MIME types (`image/jpeg`, `image/png`, `image/webp`, `image/gif`, `image/avif`, `application/pdf`, `video/mp4`, `video/webm`, `application/zip`, `text/plain`) or presets (`"images"`, `"pdf"`, `"videos"`). Leaving `allow` empty is a compile error.
+
+djugular sniffs the file's real bytes (including MP4 `ftyp` brands and WebM `DocType`) and picks the saved extension from the detected type. The browser's `name` and `client_content_type` are ignored, and SVG and HTML uploads are rejected by default. `naming` is `.Uuid` (default, `<uuid>.<ext>`) or `.SlugWithRandom` (sanitized stem plus a random suffix), and writes use `put_if_absent` so an upload never overwrites an existing object.
 
 ## Receive and stage form uploads
 
-A form that sends files needs `enctype="multipart/form-data"`. CSRF tokens and regular text fields (`djugular.Request.post()`) work alongside file parts automatically:
+A form that sends files needs `enctype="multipart/form-data"`. CSRF tokens and regular text fields (`djugular.Request.post()`) work alongside file parts:
 
 ```html
 <form method="post" enctype="multipart/form-data">
@@ -50,7 +47,7 @@ A form that sends files needs `enctype="multipart/form-data"`. CSRF tokens and r
 </form>
 ```
 
-Validate every uploaded file **before** writing anything, then write inside a `djugular.files.stage()` so a failed database insert automatically cleans up any newly stored objects:
+Validate every uploaded file before writing anything, then write inside a `djugular.files.stage()` so a failed database insert deletes any newly stored objects:
 
 ```blood
 @derive(hemorm.Model)
@@ -80,15 +77,15 @@ fn add_evidence() -> Evidence needs { djugular.Web } fails { djugular.Error, dju
 }
 ```
 
-For a single-file view, `let saved = djugular.files.receive<EvidencePhoto>("photo")?` validates and writes in one call. For one-off untyped uploads, `djugular.Request.file("photo")` and `djugular.files.save("evidence/", upload, .{ max_bytes: 5_000_000, allow: "images" })?` are also available.
+For a single file, `let saved = djugular.files.receive<EvidencePhoto>("photo")?` checks and saves in one call. For one-off untyped uploads, `djugular.Request.file("photo")` and `djugular.files.save("evidence/", upload, .{ max_bytes: 5_000_000, allow: "images" })?` work without a policy struct.
 
-Upload validation errors use typed `djugular.files.Error` (`Missing`, `TooLarge`, `WrongType`, `InvalidTicket`, `InvalidKey`, `Unavailable`) so views can turn size/type mistakes into form field errors instead of 500s.
+Validation errors return `djugular.files.Error` (`Missing`, `TooLarge`, `WrongType`, `InvalidTicket`, `InvalidKey`, `Unavailable`), so views can turn size and type mistakes into form errors instead of 500s.
 
-With `kind: .Image` or `.File` on a `str` model field, [morgue](morgue.md) automatically switches the admin form to `enctype="multipart/form-data"` and renders a file upload input.
+When a `str` model field has `kind: .Image` or `.File`, [morgue](morgue.md) switches the admin form to `enctype="multipart/form-data"` and renders a file input.
 
 ## URLs and private downloads
 
-Resolve a key using its policy so public files get direct URLs and private files get short-lived signed URLs (1 hour by default) — failing closed if signing is misconfigured:
+Resolve a key through its policy so public files get direct URLs and private files get short-lived signed URLs (one hour by default). If signing is misconfigured, the call fails instead of exposing an unsigned link:
 
 ```blood
 fn links(e: Evidence) -> (str, str) needs { djugular.Web } fails { djugular.Error } {
@@ -111,7 +108,7 @@ Both `S3` (SigV4 query signing) and `Dir` / `Memory` (HMAC-SHA256 signed `/__fil
 
 ## Direct-to-bucket uploads (`begin_upload` → `finish_upload`)
 
-For large files (like video) that shouldn't buffer through your app server, use the two-step verified upload flow. It uses the same `@derive(djugular.files.Policy)` policy:
+For large files such as video that shouldn't pass through your app server, use the two-step upload flow with the same `@derive(djugular.files.Policy)` policy:
 
 ```blood
 @derive(djugular.files.Policy)
@@ -134,9 +131,9 @@ fn complete_video_upload(user_id: i64, ticket: str) -> djugular.files.Stored<Evi
 }
 ```
 
-1. `begin_upload<P>` checks `size <= max_bytes` and `content_type` in `allow`, allocates a `pending/<uuid>` key, and returns `{ upload_url, method: "PUT", headers, ticket }` (SigV4 presigned PUT on S3/R2, or signed `PUT /__files/upload/<token>` on `Dir` and `Memory`).
+1. `begin_upload<P>` checks `size <= max_bytes` and `content_type` against `allow`, allocates a `pending/<uuid>` key, and returns `{ upload_url, method: "PUT", headers, ticket }` (a SigV4 presigned PUT on S3/R2, or a signed `PUT /__files/upload/<token>` on `Dir` and `Memory`).
 2. The browser `PUT`s the bytes straight to `upload_url`.
-3. `finish_upload<P>` verifies the HMAC ticket, expiry, policy name, and owner, then inspects the uploaded object (`head` + first 4 KB `get_range` magic-byte check) before atomically promoting it from `pending/` to its final key and deleting the pending object.
+3. `finish_upload<P>` verifies the HMAC ticket, expiry, policy name, and owner, inspects the uploaded object (`head` plus a 4 KB `get_range` magic-byte check), promotes it from `pending/` to its final key, and deletes the pending copy.
 
 ## Configure stores
 
@@ -144,12 +141,12 @@ For a single store, provide one of:
 
 | Provide | Kept in |
 |---|---|
-| `djugular.files.Dir("media")` | Local folder (`/media/` served safely in `debug` mode; signed private URLs via `/__files/signed/...`) |
+| `djugular.files.Dir("media")` | Local folder (`/media/` served in `debug` mode; signed private URLs at `/__files/signed/...`) |
 | `djugular.files.S3(bucket)` | Amazon S3, Cloudflare R2, MinIO, Tigris, Backblaze B2, or any S3-compatible store |
 | `djugular.files.Memory` | In-memory store for [tests](testing.md) |
 | `djugular.files.FromStore(.{})` | Wraps an ambient `djugular.storage.ObjectStore` layer |
 
-For apps that separate public media from private documents, provide named stores with `djugular.files.Stores`:
+To separate public media from private documents, provide named stores with `djugular.files.Stores`:
 
 ```blood
 fn public_bucket(env_key: str, env_secret: djugular.Secret) -> djugular.storage.Bucket {
@@ -183,12 +180,10 @@ fn wire_prod(k: str, s: djugular.Secret) -> Vec<(str, djugular.files.StoreConfig
 }
 ```
 
-- Attempting to write a `visibility: .Private` policy to a store whose bucket has `private: false` fails closed with an error.
-- Attempting to write when `djugular.files.Disabled` (the default on `Host`) is active fails loudly instead of silently dropping files.
-- Serving `/media/*` in `debug` mode and `/__files/signed/*` always sets `X-Content-Type-Options: nosniff` and forces `Content-Disposition: attachment` on anything outside safe raster images (`jpeg`, `png`, `webp`, `gif`, `avif`) so uploaded HTML/SVG/PDF files never execute inline on your origin.
+Writing a `visibility: .Private` policy to a bucket with `private: false` fails with an error, and writing while `djugular.files.Disabled` (the default on `Host`) is active fails instead of silently dropping files. `/media/*` (in `debug` mode) and `/__files/signed/*` always set `X-Content-Type-Options: nosniff` and force `Content-Disposition: attachment` on anything outside safe raster images (`jpeg`, `png`, `webp`, `gif`, `avif`), so uploaded HTML, SVG, or PDF files never run inline on your origin.
 
 ## Shared `djugular.storage` service
 
-Under the hood, both `djugular.files` and [bloodbank](bloodbank.md) share the vendor-neutral `djugular.storage` package (`ObjectStore`, `Bucket`, `Local`, `S3`, `Memory`, `Disabled`, SigV4 header & query signing, range reads, conditional `If-None-Match` puts, prefix listing, and S3 multipart uploads).
+Both `djugular.files` and [bloodbank](bloodbank.md) share the `djugular.storage` package (`ObjectStore`, `Bucket`, `Local`, `S3`, `Memory`, `Disabled`, SigV4 header and query signing, range reads, conditional `If-None-Match` puts, prefix listing, and S3 multipart uploads).
 
-By design, `bloodbank` always takes its own isolated `djugular.storage.Bucket` or folder rather than sharing your app's ambient media store — so SQLite backups never land in a public bucket and app upload code never holds credentials that can touch backups.
+`bloodbank` always takes its own `djugular.storage.Bucket` or folder instead of sharing the app's media store, so SQLite backups never land in a public bucket and upload code never holds backup credentials.

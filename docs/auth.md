@@ -129,38 +129,39 @@ fn camp_providers(github_id: str, github_secret: djugular.Secret, sso_id: str, s
 }
 ```
 
-Built-in presets (all taking a [`djugular.Secret`](env.md#typed-secrets) so the Secret Guard keeps client secrets out of responses and logs):
+Built-in presets all take a [`djugular.Secret`](env.md#djugularsecret) so Secret Guard keeps client secrets out of responses and logs:
 
-- `Provider.github(id, secret)` — OAuth2 using numeric user IDs and primary verified emails from `/user/emails`
-- `Provider.google(id, secret)` — OpenID Connect (`https://accounts.google.com`)
-- `Provider.gitlab(id, secret)` and `Provider.gitlab_at(issuer, id, secret)` — OpenID Connect
-- `Provider.microsoft(tenant, id, secret)` — OpenID Connect with an explicit tenant (`"common"`, `"organizations"`, or a tenant ID; emails aren't trusted as verified unless you opt in)
-- `Provider.apple(service_id, team_id, key_id, private_key)` — OpenID Connect with ES256 client-secret JWTs and a `POST → 303 → GET` `form_post` handoff so `SameSite=Lax` sessions still work
-- `Provider.oidc(name, issuer, id, secret)` — any OpenID Connect provider with lazy `/.well-known/openid-configuration` discovery and JWKS signature verification (`RS256`/`RS384`/`RS512`, `PS256`, `ES256`/`ES384`, `EdDSA`)
+| Preset | Protocol and notes |
+|---|---|
+| `Provider.github(id, secret)` | OAuth2 using numeric user IDs and primary verified emails from `/user/emails` |
+| `Provider.google(id, secret)` | OpenID Connect (`https://accounts.google.com`) |
+| `Provider.gitlab(id, secret)` and `gitlab_at(issuer, id, secret)` | OpenID Connect |
+| `Provider.microsoft(tenant, id, secret)` | OpenID Connect with an explicit tenant (`"common"`, `"organizations"`, or a tenant ID; emails aren't treated as verified unless you opt in) |
+| `Provider.apple(service_id, team_id, key_id, private_key)` | OpenID Connect with ES256 client-secret JWTs and a `POST -> 303 -> GET` `form_post` handoff so `SameSite=Lax` sessions survive |
+| `Provider.oidc(name, issuer, id, secret)` | Any OpenID Connect provider with lazy `/.well-known/openid-configuration` discovery and JWKS verification (`RS256`/`RS384`/`RS512`, `PS256`, `ES256`/`ES384`, `EdDSA`) |
 
-Register this callback URL with the provider: `/accounts/social/{provider}/callback/` (for example, `https://camp.example.com/accounts/social/github/callback/`). Set `site_url` in your settings when running behind a proxy so callback URLs never trust an arbitrary `Host` header.
+Register `/accounts/social/{provider}/callback/` as the callback URL with your provider (for example, `https://camp.example.com/accounts/social/github/callback/`). Set `site_url` when running behind a proxy so callback URLs never trust an arbitrary `Host` header.
 
 ### Policy and account matching
 
-Every provider starts fail-closed:
+Every provider starts fail-closed. A new `(provider, issuer, provider_uid)` creates an active `User` with an unusable password (`!user.has_usable_password()`). If the email already belongs to an existing `User`, djugular refuses to auto-link and asks the user to sign in the old way first and connect the provider on `/accounts/connections/`. Unverified emails never claim an account: `User.email` and `confirmed_email` are only set from a provider-verified address.
 
-- **No silent account takeover:** a brand-new `(provider, issuer, provider_uid)` creates an active `User` with an unusable password (`!user.has_usable_password()`). If the email already belongs to an existing `User`, djugular refuses to auto-link and tells verified callers to log in the old way first and connect the provider from `/accounts/connections/`.
-- **Unverified emails never claim an account:** `User.email` and `confirmed_email` are only populated from a provider-verified email.
-- **No self-lockout:** `/accounts/connections/` lists linked `SocialAccount` rows and refuses disconnecting the user's last remaining configured login method until they set a password (on `/accounts/password_change/`, which skips the old-password prompt for passwordless accounts) or link another configured provider.
-- **Protocol checks:** initiation is a CSRF-protected `POST /accounts/social/{provider}/` with PKCE (`S256`), single-use session-bound `state` (10-minute TTL, up to 5 open tabs, consumed before exchanging the code), OIDC `nonce`, `iss`/`aud`/`azp`/`exp`/`iat` checks, and local-only `next` validation.
+On `/accounts/connections/`, users see their linked `SocialAccount` rows and cannot disconnect their last remaining login method until they set a password (on `/accounts/password_change/`, which skips the old-password prompt for passwordless accounts) or connect another provider. Login starts with a CSRF-protected `POST /accounts/social/{provider}/` using PKCE (`S256`), a single-use session-bound `state` (10-minute TTL, up to 5 open tabs, consumed before exchanging the code), OIDC `nonce`, `iss`/`aud`/`azp`/`exp`/`iat` checks, and local-only `next` validation.
 
 Per-provider builder options:
 
-- `.with_label("...")` — button label shown on the login and connections pages
-- `.add_scopes([...])` / `.with_scopes([...])` — append to or replace default scopes (OIDC always retains `"openid"`)
-- `.allow_signup(false)` — reject unknown accounts (existing or pre-provisioned users only)
-- `.allowed_domains(["campredwater.org"])` — exact case-insensitive domain match applied to signup, login, and linking (requires verified email unless `.trust_unverified_email(true)` is also set)
-- `.link_verified_email(true)` — explicit opt-in for trusted corporate SSO issuers to link pre-provisioned users on first verified sign-in
-- `.store_tokens(true)` — off by default; encrypts `access_token` / `refresh_token` at rest with AES-256-GCM (HKDF-SHA256 from `secret_key`, versioned, AAD bound to `provider + issuer + uid`), decrypted explicitly via `djugular.auth.social_access_token(account)? -> Option<djugular.Secret>`
+| Option | What it does |
+|---|---|
+| `.with_label("...")` | Button label on the login and connections pages |
+| `.add_scopes([...])` / `.with_scopes([...])` | Append to or replace default scopes (OIDC always keeps `"openid"`) |
+| `.allow_signup(false)` | Reject unknown accounts (existing or pre-provisioned users only) |
+| `.allowed_domains(["campredwater.org"])` | Case-insensitive domain match for signup, login, and linking (needs a verified email unless `.trust_unverified_email(true)` is set) |
+| `.link_verified_email(true)` | Opt-in for trusted corporate SSO issuers to link pre-provisioned users on first verified sign-in |
+| `.store_tokens(true)` | Off by default; encrypts `access_token` and `refresh_token` at rest with AES-256-GCM (HKDF-SHA256 from `secret_key`, versioned, AAD bound to `provider + issuer + uid`), decrypted via `djugular.auth.social_access_token(account)?` |
 
 ### Provision profiles and enforce custom rules
 
-Provide a `djugular.auth.SocialHook` layer to create app profiles, read provider claims (`identity.claims: std.json.Value`), sync roles, or reject sign-ins with `djugular.Error.PermissionDenied`. All three hooks run inside `hemorm.atomic` before the session is rotated—a failure rolls back the `User` and `SocialAccount`:
+Provide a `djugular.auth.SocialHook` layer to create app profiles, read provider claims (`identity.claims: std.json.Value`), sync roles, or reject sign-ins with `djugular.Error.PermissionDenied`. All three hooks run inside `hemorm.atomic` before the session is rotated, so a failure rolls back the `User` and `SocialAccount`:
 
 ```blood
 pub layer CampSocialHook: djugular.auth.SocialHook needs { hemorm.Db } {
@@ -174,7 +175,7 @@ pub layer CampSocialHook: djugular.auth.SocialHook needs { hemorm.Db } {
 
 ### Test social login offline
 
-Swap `SocialProviders` for `djugular.auth.FakeSocial(providers, exchanges)` in tests to run the full HTTP routes, CSRF, state, single-use authorization codes, PKCE `S256` verification, domain/signup policies, account matching, lockout guard, and `SocialHook` without network access:
+Swap `SocialProviders` for `djugular.auth.FakeSocial(providers, exchanges)` in tests to run the full HTTP routes, CSRF, state, single-use authorization codes, PKCE `S256` verification, domain and signup policies, account matching, lockout guard, and `SocialHook` without network access:
 
 ```blood
 fn fake_github() -> djugular.auth.FakeExchange {
@@ -271,21 +272,23 @@ fn two_factor_settings() -> djugular.Settings {
 
 How the factors work:
 
-- **Two-phase login:** When a user with `user.has_second_step()` signs in with a password or [another site](#log-in-with-another-site), djugular rotates the session into a short-lived pending state (`user()` stays `.None`) and redirects to `/accounts/two_factor/verify/`. Completing the second step re-checks `is_active` and the password hash, rotates the session key, and records `_auth_2fa_at` and `_auth_fresh_at`.
-- **TOTP authenticator apps (`TotpDevice`):** RFC 6238 HMAC-SHA1 (6 digits, 30s step, ±1 skew), atomic replay prevention (`last_used_step`), per-user short + daily rate limits (5 / 5m and 25 / 24h), AES-256-GCM + HKDF encryption at rest (with `Settings.secret_key_fallbacks` rotation support), and an offline pure-Blood inline SVG QR code.
-- **Passkeys (`Passkey`):** WebAuthn Level 2 registration and assertion (`ES256`, `EdDSA`, `RS256`, purpose-bound single-use challenges, `origin`, `rpIdHash`, `UP`/`UV`, and atomic `sign_count` clone detection supporting synced `0/0` passkeys) with a CSP-safe static script (`/static/auth/passkeys.js`). When `allow_passkey_login: true` (the default), both `/accounts/login/` and `/admin/login/` support browser Conditional UI (`autocomplete="username webauthn"` using stateless HMAC-signed challenges so anonymous page loads never write DB sessions or break multiple open tabs) and a "Sign in with a passkey" button that satisfies `second_step_required()`. Users can rename passkeys (`POST /accounts/two_factor/passkey/rename/{id}/`) and see synced/device-bound badges and `last_used_at` on `/accounts/two_factor/`.
-- **Recovery codes (`RecoveryCode`):** Ten 80-bit Crockford Base32 codes (`XXXX-XXXX-XXXX-XXXX`, normalizing `O → 0` and `I`/`L → 1`), stored as keyed HMAC-SHA256 and spent atomically. Deleting a user's last confirmed 2FA device wipes all remaining recovery codes in the same transaction.
-- **Guarded factor changes & lockout recovery:** Enrolling, adding, deleting, or regenerating factors requires fresh authentication (and fresh 2FA if a device already exists) and invalidates the user's other sessions. `TotpDevice` and `Passkey` are read-only in `morgue`; to rescue a locked-out user (or sole superuser), run `blood run -- reset2fa <username>`.
+When a user with `user.has_second_step()` signs in with a password or [another site](#log-in-with-another-site), djugular rotates the session into a short-lived pending state (`user()` stays `.None`) and sends them to `/accounts/two_factor/verify/`. Finishing the second step re-checks `is_active` and the password hash, rotates the session key, and records `_auth_2fa_at` and `_auth_fresh_at`.
+
+Authenticator apps (`TotpDevice`) use RFC 6238 HMAC-SHA1 (6 digits, 30s step, ±1 skew), atomic replay prevention (`last_used_step`), per-user short and daily rate limits (5 per 5 minutes and 25 per 24 hours), AES-256-GCM + HKDF encryption at rest (with `Settings.secret_key_fallbacks` rotation), and an offline pure-Blood inline SVG QR code.
+
+Passkeys (`Passkey`) implement WebAuthn Level 2 registration and assertion (`ES256`, `EdDSA`, `RS256`, purpose-bound single-use challenges, `origin`, `rpIdHash`, `UP`/`UV`, and atomic `sign_count` clone detection supporting synced `0/0` passkeys) with a CSP-safe static script (`/static/auth/passkeys.js`). When `allow_passkey_login: true` (the default), `/accounts/login/` and `/admin/login/` support browser Conditional UI (`autocomplete="username webauthn"` using stateless HMAC-signed challenges so anonymous page loads never write DB sessions or break multiple open tabs) and a "Sign in with a passkey" button that satisfies `second_step_required()`. Users can rename passkeys (`POST /accounts/two_factor/passkey/rename/{id}/`) and see synced/device-bound badges and `last_used_at` on `/accounts/two_factor/`.
+
+Recovery codes (`RecoveryCode`) are ten 80-bit Crockford Base32 codes (`XXXX-XXXX-XXXX-XXXX`, normalizing `O -> 0` and `I`/`L -> 1`), stored as keyed HMAC-SHA256 and spent atomically. Deleting a user's last confirmed 2FA device wipes all remaining recovery codes in the same transaction. Enrolling, adding, deleting, or regenerating factors requires fresh authentication (and fresh 2FA if a device already exists) and invalidates the user's other sessions. `TotpDevice` and `Passkey` are read-only in `morgue`; to rescue a locked-out user (or sole superuser), run `blood run -- reset2fa <username>`.
 
 ### Test two-factor auth offline
 
 - `djugular.auth.totp_code_at(secret_b32, unix_secs)? -> str` generates deterministic RFC 6238 TOTP codes.
 - `djugular.auth.FakeAuthenticator.new(rp_id, origin)` acts as an offline P-256 WebAuthn authenticator (`create(options_json)`, `get(options_json)`, with configurable `uv`, `origin`, `sign_count`, and `counts`).
-- `client.login(user)?` logs in **without** 2FA verified (so `second_step_required()` redirects); `client.login_2fa(user)?` logs in **with** 2FA and fresh auth verified.
+- `client.login(user)?` logs in without 2FA verified (so `second_step_required()` redirects); `client.login_2fa(user)?` logs in with 2FA and fresh auth verified.
 
 ## Sign up, passwordless email, lockout, and account lifecycle
 
-Configure self-service signup, passkey-first signup, passwordless magic links / 6-digit email codes, brute-force lockout, active session tracking, and account lifecycle through `Settings.account`:
+Configure self-service signup, passkey-first signup, passwordless magic links and 6-digit email codes, brute-force lockout, active session tracking, and account lifecycle through `Settings.account`:
 
 ```blood
 fn account_settings() -> djugular.Settings {
@@ -308,12 +311,17 @@ fn account_settings() -> djugular.Settings {
 }
 ```
 
-- **Self-service and passkey-first signup (`/accounts/signup/`):** `SignupMode` is `.Closed` (default), `.Password`, `.Passkey`, or `.PasswordAndPasskey`. Passkey signup (`POST /accounts/signup/passkey/begin/` → `/finish/`) generates a random 16-byte WebAuthn `user_handle`, creates zero rows if the user cancels, and on `/finish/` atomically creates the passwordless `User`, `Passkey`, and ten single-use recovery codes.
-- **Magic links and 6-digit email codes (`/accounts/magic/`):** `EmailLoginMode` is `.Disabled` (default), `.LinkOnly`, `.CodeOnly`, or `.LinkAndCode`. Only an unambiguous, single active account whose `confirmed_email` matches gets an email; unknown, unconfirmed, or shared addresses see the same "Check your email" page. Opening the link (`GET /accounts/magic/verify/?token=...`) redirects to a clean URL and displays the account name on a CSRF-protected `POST` confirmation button so email link-scanners never consume it and login CSRF is blocked. The 6-digit code is stored as a keyed HMAC-SHA256 bound to the requesting browser (max 5 attempts). Completing email login always goes through `begin_login`, so 2FA-enabled users still pass their second step. Passwordless users without 2FA can also reauthenticate via email code on `/accounts/two_factor/reauth/`.
-- **Brute-force lockout (`Settings.account.lockout`):** Built-in database lockout is enabled by default for password login, `/admin/login/`, password reset, signup, and magic-link requests, using progressive per-account cooldowns (counting unknown usernames identically and never blocking WebAuthn passkeys). Set `trust_proxy_headers: true` behind a reverse proxy (or use `client.from_ip(...)` in tests) to also enforce per-IP flood caps. Inspect or clear lockouts with `djugular.auth.is_locked_out(username, ip)?`, `djugular.auth.unlock_user(username)?`, `djugular.auth.unlock_ip(ip)?`, `morgue`'s superuser-only `AuthLockout` view, or `blood run -- unlock --user <name> | --ip <ip> | --all`.
-- **Active sessions (`/accounts/sessions/`):** `Session` stores indexed `user_id`, `ip_address`, `user_agent`, `created_at`, and throttled `last_seen_at` (updated at most once per `session_touch_secs`, without extending expiry). Users can view active devices, revoke one session (`POST /accounts/sessions/revoke/{id}/`), or sign out all other devices (`POST /accounts/sessions/revoke_others/`). In code, `djugular.auth.active_sessions(user)? -> Vec<djugular.auth.SessionInfo>` returns projected summaries without exposing session keys or payloads, and `djugular.auth.revoke_session(user, id)? -> bool` revokes one.
-- **Verified email change (`/accounts/email/change/`) and account deletion (`/accounts/delete/`):** Both require `fresh_auth_required(300)`. Email change reuses `change_email` and `/accounts/confirm_email/{token}/` (rejecting addresses already confirmed on another account, alerting the old address, and invalidating open magic-link tokens once confirmed). Account deletion requires typing the username, refuses deleting the last active superuser, deletes all sessions and credentials, and logs out.
-- **Security alert emails and `AccountHook`:** When `Accounts` is mounted and `security_alerts: true` (the default), djugular sends post-commit, non-fatal `capillary` alerts (`email/security_alert.txt` / `_subject.txt`) on password change/reset, email change, 2FA changes, token creation/rotation, and account deletion. Provide a `djugular.auth.AccountHook` layer to enforce invite codes, provision app profiles atomically on signup, authorize impersonation (`before_impersonate`), block/clean up deletes, or capture structured `AuthEvent` audit logs (passwords and CSRF tokens are stripped from `req.extra`):
+Self-service signup lives at `/accounts/signup/`. `SignupMode` is `.Closed` (default), `.Password`, `.Passkey`, or `.PasswordAndPasskey`. Passkey signup (`POST /accounts/signup/passkey/begin/` -> `/finish/`) generates a random 16-byte WebAuthn `user_handle`, writes no rows if the visitor cancels, and on `/finish/` atomically creates the passwordless `User`, `Passkey`, and ten single-use recovery codes.
+
+Magic links and 6-digit email codes live at `/accounts/magic/`. `EmailLoginMode` is `.Disabled` (default), `.LinkOnly`, `.CodeOnly`, or `.LinkAndCode`. Only a single active account whose `confirmed_email` matches gets mail; unknown, unconfirmed, or shared addresses see the same "Check your email" page. Opening the link (`GET /accounts/magic/verify/?token=...`) redirects to a clean URL and shows the account name on a CSRF-protected `POST` confirmation button so email scanners never consume it and login CSRF is blocked. The 6-digit code is stored as a keyed HMAC-SHA256 bound to the requesting browser (up to 5 attempts). Completing email login always goes through `begin_login`, so users with 2FA still pass their second step. Passwordless users without 2FA can also reauthenticate via email code on `/accounts/two_factor/reauth/`.
+
+Database brute-force lockout (`Settings.account.lockout`) is on by default for password login, `/admin/login/`, password reset, signup, and magic-link requests, with progressive per-account cooldowns (counting unknown usernames the same way and never blocking passkeys). Set `trust_proxy_headers: true` behind a reverse proxy (or use `client.from_ip(...)` in tests) to add per-IP flood caps. Inspect or clear lockouts with `djugular.auth.is_locked_out(username, ip)?`, `djugular.auth.unlock_user(username)?`, `djugular.auth.unlock_ip(ip)?`, `morgue`'s superuser-only `AuthLockout` view, or `blood run -- unlock --user <name> | --ip <ip> | --all`.
+
+Active sessions live at `/accounts/sessions/`. `Session` keeps indexed `user_id`, `ip_address`, `user_agent`, `created_at`, and throttled `last_seen_at` (updated at most once per `session_touch_secs`, without extending expiry). Users can inspect active devices, revoke one session (`POST /accounts/sessions/revoke/{id}/`), or sign out all other devices (`POST /accounts/sessions/revoke_others/`). In code, `djugular.auth.active_sessions(user)? -> Vec<djugular.auth.SessionInfo>` returns summaries without session keys or payloads, and `djugular.auth.revoke_session(user, id)? -> bool` revokes one.
+
+Email change (`/accounts/email/change/`) and account deletion (`/accounts/delete/`) both require `fresh_auth_required(300)`. Email change reuses `change_email` and `/accounts/confirm_email/{token}/`, rejecting addresses already confirmed on another account, alerting the old address, and invalidating open magic-link tokens once confirmed. Account deletion requires typing the username, refuses deleting the last active superuser, removes all sessions and credentials, and logs out.
+
+When `Accounts` is mounted and `security_alerts: true` (the default), djugular sends post-commit `capillary` alerts (`email/security_alert.txt` and `_subject.txt`) on password change or reset, email change, 2FA changes, token creation or rotation, and account deletion. Provide a `djugular.auth.AccountHook` layer to check invite codes, create app profiles atomically on signup, authorize impersonation (`before_impersonate`), block or clean up deletes, or record `AuthEvent` audit logs (passwords and CSRF tokens are stripped from `req.extra`):
 
 ```blood
 pub layer CampAccountHook: djugular.auth.AccountHook needs { hemorm.Db } {
@@ -354,13 +362,13 @@ fn impersonation_settings() -> djugular.Settings {
 }
 ```
 
-How impersonation stays safe:
+Only superusers may impersonate by default. Setting `require_superuser: false` allows active staff with `auth.impersonate_user`, who still cannot impersonate staff, superusers, or anyone holding permissions the actor lacks. Nobody can impersonate a superuser, an inactive user, or themselves, and impersonations cannot be nested.
 
-- **Authorization & non-escalation:** Only superusers may impersonate by default (set `require_superuser: false` to allow active staff with the `auth.impersonate_user` permission, who still cannot impersonate staff, superusers, or any user holding permissions the actor lacks). Nobody can impersonate a superuser, an inactive user, or themselves, and impersonations cannot be nested.
-- **Read-only by default:** With `read_only: true` (the default), mutating HTTP requests (`POST`, `PUT`, `PATCH`, `DELETE`) return `403` except `POST /accounts/impersonate/stop/` and `POST /accounts/logout/`. Set `allow_writes: true` to offer an explicit per-session "Allow writes" opt-in recorded on `ImpersonationLog`.
-- **Blocked sensitive actions:** Even when writes are allowed, `/admin/*` and sensitive account routes (`/accounts/password_change/`, `/email/change/`, `/two_factor/*`, `/connections/*`, `/tokens/*`, `/sessions/*`, `/delete/`) return `403`, and `fresh_auth_required()` / `second_step_required()` fail closed with `403`.
-- **Identity & audit trail:** `djugular.auth.user()` returns the impersonated user so views and row-level `hemorm.Db` layers see their exact perspective; `djugular.auth.real_user()` returns the staff actor; `djugular.auth.is_impersonating()` reports whether impersonation is active. Every request re-checks the actor's active status, password hash, permission, and deadline (auto-terminating if expired or revoked). Starting and stopping write an immutable `ImpersonationLog` row (read-only, superuser-only in `morgue`).
-- **Exit banner & template context:** Templates receive `impersonation` (`active`, `actor_username`, `target_username`, `read_only`, `stop_url`), and `auto_banner: true` (default) injects a CSP-safe top banner with a CSRF-protected Stop button into full HTML responses (skipping Inertia, htmx, JSON, and redirects). Stopping (`POST /accounts/impersonate/stop/` or `djugular.auth.stop_impersonation()?`) clears target session state, restores the actor's session with a rotated key (without refreshing freshness), and stamps `ImpersonationLog.ended_at`.
+With `read_only: true` (the default), mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) answer `403` except `POST /accounts/impersonate/stop/` and `POST /accounts/logout/`. Set `allow_writes: true` to offer an explicit per-session "Allow writes" opt-in recorded on `ImpersonationLog`. Even when writes are allowed, `/admin/*` and sensitive account routes (`/accounts/password_change/`, `/email/change/`, `/two_factor/*`, `/connections/*`, `/tokens/*`, `/sessions/*`, `/delete/`) return `403`, and `fresh_auth_required()` and `second_step_required()` fail closed with `403`.
+
+During impersonation, `djugular.auth.user()` returns the impersonated user so views and row-level `hemorm.Db` layers see their exact perspective, `djugular.auth.real_user()` returns the staff actor, and `djugular.auth.is_impersonating()` reports whether impersonation is active. Every request re-checks the actor's active status, password hash, permission, and deadline, ending impersonation if expired or revoked. Starting and stopping write an immutable `ImpersonationLog` row (read-only, superuser-only in `morgue`).
+
+Templates receive `impersonation` (`active`, `actor_username`, `target_username`, `read_only`, `stop_url`), and `auto_banner: true` (default) injects a CSP-safe top banner with a CSRF-protected Stop button into full HTML responses (skipping Inertia, htmx, JSON, and redirects). Stopping (`POST /accounts/impersonate/stop/` or `djugular.auth.stop_impersonation()?`) clears target session state, restores the actor's session with a rotated key (without refreshing freshness), and stamps `ImpersonationLog.ended_at`.
 
 ## Make a user
 

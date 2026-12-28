@@ -1,6 +1,6 @@
-# Translation (`ribosome`)
+# Translation
 
-`djugular.ribosome` is internationalization for Blood and templates. It combines compile-time checked message enums (`@derive(djugular.ribosome.Messages)`) and an explicit `Locale` handle with GNU gettext `.po` and binary `.mo` catalogs, so translators can keep using standard tools like Poedit, Weblate, or Crowdin.
+ribosome is translation for Blood and templates. Declare your strings as a checked enum (`@derive(djugular.ribosome.Messages)`), translate through a `Locale` handle, and hand standard GNU gettext `.po` files to translators using Poedit, Weblate, or Crowdin.
 
 ## Set it up
 
@@ -46,7 +46,7 @@ fn i18n_settings() -> djugular.Settings {
 
 In `main`, provide `djugular.ribosome.Compiled` to load `locale/<lang>/LC_MESSAGES/django.mo` at startup (falling back to `.po` files while `debug` is on). Without it, `djugular.ribosome.Catalog` defaults to `Disabled` and returns source strings.
 
-To let visitors switch languages manually, mount `djugular.ribosome.I18n` at `/i18n` (exposing `POST /i18n/setlang/`):
+To let visitors switch languages, mount `djugular.ribosome.I18n` at `/i18n` (which serves `POST /i18n/setlang/`):
 
 ```blood
 @derive(djugular.Views)
@@ -62,19 +62,19 @@ layer I18nUrls: I18nSite needs { djugular.Web } {
 }
 ```
 
-`POST /i18n/setlang/` is CSRF-protected, checks `language` against `Settings.i18n.languages`, validates `next` as a same-site path, sets the `django_language` cookie (`Path=/; Max-Age=31536000; SameSite=Lax`, plus `Secure` on HTTPS), and redirects with `303`.
+`POST /i18n/setlang/` checks CSRF, validates `language` against `Settings.i18n.languages`, requires `next` to be a same-site path, sets the `django_language` cookie (`Path=/; Max-Age=31536000; SameSite=Lax`, plus `Secure` on HTTPS), and redirects with `303`.
 
 ## Typed messages in Blood
 
-`@derive(djugular.ribosome.Messages)` validates your message enum at compile time:
+`@derive(djugular.ribosome.Messages)` checks your message enum at compile time:
 
 - Every `{placeholder}` in `text`, `one`, or `many` must match a field on that variant (escape literal braces as `{{` and `}}`).
 - Fields must be text or numbers (`str`, `i64`, `u64`, `f64`).
-- Plural variants (`one` + `many`) require an integer field; if a variant has more than one integer field, specify which one selects the plural form with `count: "field"`.
-- Duplicate `(ctx, text)` entries inside an enum are rejected at compile time.
-- Doc comments (`/// ...`) on variants are exported into `.po` files as translator comments (`#. ...`).
+- Plural variants (`one` and `many`) need an integer field; if a variant has more than one, pick the count field with `count: "field"`.
+- Duplicate `(ctx, text)` entries inside an enum fail to compile.
+- Doc comments (`/// ...`) on variants go into `.po` files as translator notes (`#. ...`).
 
-Use `djugular.ribosome.locale()` inside a view, or `djugular.ribosome.for_lang(code)` / `find_lang(code)` anywhere else—including `drip` background jobs and `capillary` emails where there is no HTTP request:
+Call `djugular.ribosome.locale()` inside a view, or `djugular.ribosome.for_lang(code)` / `find_lang(code)` anywhere else, including `drip` jobs and `capillary` emails where there is no HTTP request:
 
 ```blood
 fn roll_call(name: str, cabin: str, missing: u64) -> str needs { djugular.Web } {
@@ -91,9 +91,9 @@ fn counselor_email_subject(preferred_lang: str, missing: u64) -> str needs { dju
 }
 ```
 
-A `Locale` gives you `t.code`, `t.name`, `t.is_rtl`, `t.dir` (`"rtl"` or `"ltr"`), typed `t.say(msg)`, and dynamic string lookups (`t.gettext`, `t.ngettext`, `t.pgettext`, `t.npgettext`) for model labels or gradual migration. Request shorthands `djugular.ribosome.say(msg)`, `gettext(msg)`, `ngettext(one, many, n)`, `pgettext(ctx, msg)`, and `npgettext(ctx, one, many, n)` delegate to `locale()`.
+A `Locale` exposes `t.code`, `t.name`, `t.is_rtl`, `t.dir` (`"rtl"` or `"ltr"`), typed `t.say(msg)`, and dynamic string lookups (`t.gettext`, `t.ngettext`, `t.pgettext`, `t.npgettext`) for model labels or gradual migration. Request shorthands `djugular.ribosome.say(msg)`, `gettext(msg)`, `ngettext(one, many, n)`, `pgettext(ctx, msg)`, and `npgettext(ctx, one, many, n)` delegate to `locale()`.
 
-Interpolation runs in a **single pass** (never sequential `.replace()`), so a user value like `"{cabin}"` cannot expand into another placeholder. `gettext("")` always returns `""` and never exposes the `.po` header.
+Interpolation runs in a single pass, so a user value like `"{cabin}"` cannot expand into another placeholder. `gettext("")` always returns `""` instead of exposing the `.po` header.
 
 ## Templates
 
@@ -109,7 +109,7 @@ In `templatelet`, use `_("...")`, `gettext`, `ngettext`, `pgettext`, `npgettext`
 </html>
 ```
 
-Inside `{% trans %}`, `{{ name }}` becomes `{name}` in the `.po` key—the exact same key as `CampMsg.Welcome`—so Blood enums and HTML templates share one catalog entry. Both the translated catalog text and every interpolated value are treated as plain text and HTML-escaped once on output, blocking XSS from either user input or untrusted translator markup.
+Inside `{% trans %}`, `{{ name }}` becomes `{name}` in the `.po` key, matching `CampMsg.Welcome` so Blood enums and HTML templates share one catalog entry. Both the translated text and every interpolated value are treated as plain text and HTML-escaped once on output, blocking XSS from user input or untrusted translator markup.
 
 Every rendered template also gets lazy `{{ locale }}` (`code`, `name`, `is_rtl`, `dir`), `{{ LANGUAGE_CODE }}`, and `{{ LANGUAGE_BIDI }}`.
 
@@ -118,17 +118,14 @@ Every rendered template also gets lazy `{{ locale }}` (`code`, `name`, `is_rtl`,
 For each request, `ribosome` picks the visitor's language in order:
 
 1. The language cookie (`Settings.i18n.cookie_name`, default `django_language`), if it matches a supported language.
-2. The `Accept-Language` header, honoring RFC 9110 `q`-weights, `q=0` exclusions, case normalization, and script-aware subtag fallback (`es-MX` → `es`).
+2. The `Accept-Language` header, honoring RFC 9110 `q`-weights, `q=0` exclusions, case normalization, and script-aware subtag fallback (`es-MX` to `es`).
 3. `Settings.i18n.default_language`.
 
-When more than one language is configured:
-
-- Responses automatically carry `Content-Language` and merge `Accept-Language` and `Cookie` into `Vary` (single-language sites add no `Vary` headers).
-- `{% cache %}` template fragments and `djugular.cache.page()` automatically include the normalized `locale.code` in their cache key so Spanish HTML is never served to an English visitor.
+When more than one language is configured, responses set `Content-Language` and merge `Accept-Language` and `Cookie` into `Vary` (single-language sites add no `Vary` headers). `{% cache %}` fragments and `djugular.cache.page()` include `locale.code` in their cache keys so Spanish HTML is never served to an English visitor.
 
 ## Plural rules and `.po` / `.mo` files
 
-`ribosome` includes a pure-Blood `.po` parser/merger, a bounded `Plural-Forms` C-expression evaluator (supporting 1-, 2-, 3-, and 6-form languages such as Japanese, Spanish, Polish, Russian, and Arabic without crashing on malformed formulas or division by zero), and a pure-Blood binary GNU `.mo` compiler and reader. Existing Django `.po` files that use `%(name)s` placeholders are matched automatically alongside `{name}`.
+`ribosome` parses and merges `.po` files, evaluates bounded `Plural-Forms` C expressions (covering 1-, 2-, 3-, and 6-form languages such as Japanese, Spanish, Polish, Russian, and Arabic without crashing on bad formulas or division by zero), and compiles and reads binary GNU `.mo` files in pure Blood. Existing Django `.po` files that use `%(name)s` placeholders match alongside `{name}`.
 
 Run the CLI commands to extract, check, and compile catalogs:
 
@@ -138,18 +135,18 @@ blood run -- makemessages --all
 blood run -- compilemessages
 ```
 
-In CI, fail the build when `.po` catalogs are stale or when a translation invents an unknown placeholder (plural forms are allowed to omit `{n}`, such as `"One counselor is missing"`):
+In CI, fail the build when `.po` catalogs are stale or when a translation invents an unknown placeholder (plural forms may omit `{n}`, such as `"One counselor is missing"`):
 
 ```sh
 blood run -- makemessages --all --check
 blood run -- compilemessages --check
 ```
 
-`makemessages` extracts strings from `Settings.i18n.messages`, parsed `.html` template ASTs, and model `label`/`help_text` metadata—no fragile regex scanning of `.blood` files. `runserver` runs `djugular.ribosome.check()` automatically to catch misconfigured languages, conflicting singular/plural keys across enums, and missing production `.mo` files for non-default languages.
+`makemessages` extracts strings from `Settings.i18n.messages`, parsed `.html` template ASTs, and model `label`/`help_text` metadata instead of regex-scanning `.blood` files. `runserver` runs `djugular.ribosome.check()` at startup to catch misconfigured languages, conflicting singular/plural keys across enums, and missing production `.mo` files for non-default languages.
 
 ## Testing
 
-Provide `djugular.ribosome.Memory([("es", po_source)])` in tests—no files on disk required:
+Provide `djugular.ribosome.Memory([("es", po_source)])` in tests, with no files on disk:
 
 ```blood
 test "translated greeting reorders placeholders" {

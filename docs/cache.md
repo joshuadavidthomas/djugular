@@ -1,13 +1,10 @@
 # Caching
 
-> [!NOTE]
-> Everything on this page is built: `@derive(djugular.cache.Key)`, typed `fetch` / `get_key` / `put` / `evict`, string-key `get` / `set` / `delete` / `get_or_set` / `get_many` / `set_many`, generation-safe tag invalidation (`invalidate_tag`, `invalidate_tags`), in-process singleflight stampede protection, separate atomic `Counters` (`add`, `incr`), six vendor-neutral backends (`Memory`, `Database`, `RespStore`, `Memcached`, `CloudflareKv`, `Disabled`), `{% cache %}` template fragment caching, HTTP `page()` caching, and `djugular.vitals` cache profiling.
-
-Keep the answer to something slow — with compile-time checked keys, stampede protection, generation-safe tag invalidation, and vendor-neutral backends.
+Keep the answer to something slow. Typed keys check their placeholders at compile time, concurrent misses share one loader call, tags invalidate by generation, and backends swap as Blood layers.
 
 ## Typed cache keys
 
-Declare each cache entry as a struct with `@derive(djugular.cache.Key)`. Key format, TTL, version, and invalidation tags live in one place, and every `{field}` placeholder is verified against the struct's fields at compile time:
+Declare a cache entry as a struct with `@derive(djugular.cache.Key)`. Its format, TTL, version, and invalidation tags live in one place, and the compiler verifies every `{field}` placeholder against the struct:
 
 ```blood
 @derive(std.Json, templatelet.Context)
@@ -37,10 +34,9 @@ fn cached_card(id: i64) -> IncidentCard needs { hemorm.Db, djugular.cache.Cache 
 }
 ```
 
-- **Singleflight stampede protection:** concurrent in-process misses for the same key + tag generation coalesce so the loader runs once and every waiting request shares the result.
-- **Generation-safe tags:** tag generations are read *before* the loader runs, included in the singleflight key, and initialized from a non-zero nonce so an eviction or restart can never resurrect stale entries.
-- **Schema-change safe:** if cached JSON fails to decode after a deploy, `fetch` treats it as a cache miss and recomputes cleanly instead of returning a 500.
-- **Invalidate by tag or key:** call `djugular.cache.invalidate_tags(IncidentCardKey { id })?` or `djugular.cache.invalidate_tag("incidents")?` after a write commits (O(1) generation bump — never `KEYS *`).
+Concurrent misses for the same key and tag generation coalesce in process, so the loader runs once and every waiting request shares the result. Tag generations are read before the loader runs and seeded with a non-zero nonce so an eviction or restart cannot resurrect stale data. If cached JSON fails to decode after a deploy, `fetch` treats it as a miss and recomputes instead of throwing a 500.
+
+After a write commits, call `djugular.cache.invalidate_tags(IncidentCardKey { id })?` or `djugular.cache.invalidate_tag("incidents")?`. Invalidation bumps a generation counter in O(1) and never scans keys.
 
 | Typed operation | What it does |
 |---|---|
@@ -77,7 +73,7 @@ fn forget() needs { djugular.cache.Cache } fails { djugular.Error } {
 
 ## Atomic counters and locks (`Counters`)
 
-Atomic `add` (set-if-absent) and `incr` live on a separate service, `djugular.cache.Counters`. Backends that guarantee atomicity (`Memory`, `Database`, `RespStore`, `Memcached`) provide **both** `Cache` and `Counters`. Eventually-consistent or no-op backends (`CloudflareKv`, `Disabled`) provide only `Cache`, so trying to use an atomic lock or counter on them fails to compile:
+Atomic `add` (set-if-absent) and `incr` live on a separate service, `djugular.cache.Counters`. Backends that guarantee atomicity (`Memory`, `Database`, `RespStore`, `Memcached`) provide both `Cache` and `Counters`. Eventually-consistent or no-op backends (`CloudflareKv`, `Disabled`) provide only `Cache`, so trying to use an atomic lock or counter on them fails to compile:
 
 ```blood
 @derive(djugular.cache.Key)
@@ -89,18 +85,17 @@ fn record_sighting(day: str) -> i64 needs { djugular.cache.Counters } fails { dj
 }
 ```
 
-String helpers `djugular.cache.add(key, value, ttl_secs)` and `djugular.cache.incr(key, delta, ttl_secs)` are also available when `Counters` is provided.
+String helpers `djugular.cache.add(key, value, ttl_secs)` and `djugular.cache.incr(key, delta, ttl_secs)` are available whenever `Counters` is provided.
 
 ## Cache parts of a template
 
-In a template, keep an expensive HTML fragment with `{% cache %}`. Give it a name, how many seconds to keep it, optional vary-on expressions, and optional `tags=[...]`:
+Keep an expensive HTML fragment with `{% cache %}`. Pass a name, how many seconds to keep it, optional vary-on expressions, and optional `tags=[...]`:
 
 ```html
 {% cache "noticeboard", 300, user.id, tags=["incidents"] %} ... {% endcache %}
 ```
 
-- Automatically uses your active `djugular.cache.Cache` (and renders uncached when `Disabled`).
-- **CSRF protection:** referencing `{{ csrf_input }}` or `{{ csrf_token }}` inside `{% cache %}` fails loudly with a template error so per-visitor tokens are never cached and shared across visitors.
+The tag uses your active `djugular.cache.Cache` and renders uncached when `Disabled` is active. Referencing `{{ csrf_input }}` or `{{ csrf_token }}` inside `{% cache %}` fails with a template error so per-visitor tokens are never cached and shared across visitors.
 
 ## Cache whole HTTP responses
 
@@ -114,30 +109,29 @@ fn stats_page() -> http.Response needs { djugular.Web, djugular.cache.Cache } fa
 }
 ```
 
-`page` automatically bypasses the cache for:
+`page` bypasses the cache for:
 
 - non-`GET`/`HEAD` requests
-- requests carrying an `Authorization` header or a `sessionid`/`session` cookie (logged-in visitors)
+- requests carrying an `Authorization` header or a `sessionid` or `session` cookie
 - responses that set a `Set-Cookie` header, return a status other than `200`, or generated a CSRF token (`Request.csrf`)
-- `HEAD` requests never overwrite a cached `GET` body
 
-When `etag: true` (the default), matching `If-None-Match` requests answer `304 Not Modified` with the preserved `ETag` header.
+`HEAD` requests never overwrite a cached `GET` body. When `etag: true` (the default), matching `If-None-Match` requests answer `304 Not Modified` with the preserved `ETag` header.
 
 ## Backends
 
-Every backend is a Blood layer, named by protocol/storage rather than locked to a single vendor:
+Every backend is a Blood layer, named by protocol or storage rather than locked to one vendor:
 
 | Provide | Backed by | Provides | `needs` |
 |---|---|---|---|
-| `djugular.cache.Memory(.{})` | Bounded in-process LRU (`max_entries: 10_000`, `max_bytes: 64 MB`) + TTL + non-evicting tag table | `Cache`, `Counters` | `Clock` |
-| `djugular.cache.Database(.{})` | Your `hemorm.Db` (add `djugular.cache.app()` to `Settings.apps` for migrations & `morgue` admin) | `Cache`, `Counters` | `hemorm.Db`, `Clock` |
-| `djugular.cache.RespStore("valkey://localhost:6379", .{})` | RESP2/3 over TCP/TLS (`valkey://`, `valkeys://`, `redis://`, `rediss://` — works with Valkey, Redis, Dragonfly, KeyDB, Garnet). Also `RespStore.Secret(env.cache_url, .{})` | `Cache`, `Counters` | `Net`, `Dns`, `Poll`, `Clock`, `Random`, `TlsRoots` |
+| `djugular.cache.Memory(.{})` | Bounded in-process LRU (`max_entries: 10_000`, `max_bytes: 64 MB`), TTL, and non-evicting tag table | `Cache`, `Counters` | `Clock` |
+| `djugular.cache.Database(.{})` | Your `hemorm.Db` (add `djugular.cache.app()` to `Settings.apps` for migrations and `morgue` admin) | `Cache`, `Counters` | `hemorm.Db`, `Clock` |
+| `djugular.cache.RespStore("valkey://localhost:6379", .{})` | RESP2/3 over TCP/TLS (`valkey://`, `valkeys://`, `redis://`, `rediss://`; works with Valkey, Redis, Dragonfly, KeyDB, Garnet). Also `RespStore.Secret(env.cache_url, .{})` | `Cache`, `Counters` | `Net`, `Dns`, `Poll`, `Clock`, `Random`, `TlsRoots` |
 | `djugular.cache.Memcached("memcached://localhost:11211", .{})` | Memcached ASCII protocol over TCP with safe key sanitization | `Cache`, `Counters` | `Net`, `Dns`, `Poll`, `Clock` |
 | `djugular.cache.CloudflareKv(.{ account_id, namespace_id, api_token })` | Cloudflare Workers KV REST API (`api_token` is a `djugular.Secret`) | `Cache` only | `http.Client`, `Clock` |
-| `djugular.cache.Disabled` | Default no-op layer (`get` misses, `set` is a no-op) | `Cache` only | none |
+| `djugular.cache.Disabled` | Default no-op layer (`get` misses, `set` does nothing) | `Cache` only | none |
 
-All network and database backends also support `fail_open: true` (default `true` on `fetch`), logging backend outages via `Coroner` and falling back to recomputing cleanly rather than returning a 500.
+Network and database backends support `fail_open: true` (the default on `fetch`), reporting backend outages through `Coroner` and falling back to recomputing instead of returning a 500.
 
 ## Observability in `vitals`
 
-When [vitals](vitals.md) is active (`Monitor` or `Profiler`), every cache operation (`get` hit/miss, `set`, `delete`, `invalidate_tag`, `page`) is recorded in `Profile.cache_ops` alongside SQL queries and templates.
+When [vitals](vitals.md) is active (`Monitor` or `Profiler`), every cache operation (`get` hit or miss, `set`, `delete`, `invalidate_tag`, `page`) is recorded in `Profile.cache_ops` alongside SQL queries and templates.

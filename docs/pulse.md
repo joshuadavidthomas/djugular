@@ -1,10 +1,10 @@
 # Real-time and streaming
 
-pulse is djugular's real-time layer: typed Server-Sent Events (`Topic<T>`), finite NDJSON streams (`StreamWriter<T>`), and typed WebSockets (`@derive(djugular.pulse.Socket)`), backed by a shareable pub/sub `djugular.pulse.Broker`.
+pulse is real-time updates: Server-Sent Events (`Topic<T>`), finite NDJSON streams (`StreamWriter<T>`), and typed WebSockets (`@derive(djugular.pulse.Socket)`), backed by a shareable pub/sub `djugular.pulse.Broker`.
 
 ## Live updates with Server-Sent Events
 
-Define an `intake.Schema` enum for your events, publish from any view (after the transaction commits), and stream from an SSE route after checking auth:
+Define an `intake.Schema` enum for your events, publish after a transaction commits, and stream from an SSE route once auth passes:
 
 ```blood
 @derive(intake.Schema)
@@ -26,15 +26,15 @@ fn announce(incident: Incident) needs { djugular.Web, djugular.pulse.Broker } fa
 }
 ```
 
-SSE streams support `Last-Event-ID` resumption, automatic keepalive comments, and clean disconnect handling without polling the database. Because browser `EventSource` cannot send `Authorization` headers, browser SSE routes use sessions with automatic `Origin` checks.
+SSE streams resume from `Last-Event-ID`, send keepalive comments automatically, and drop cleanly when the browser disconnects. Because browser `EventSource` cannot send `Authorization` headers, browser SSE routes use sessions with `Origin` checks.
 
 ## Stream rows as NDJSON
 
-For finite streams such as exports or incremental generation, a streaming handler writes records directly to a `djugular.pulse.StreamWriter<T>` without buffering the whole response in memory.
+For finite streams such as exports or incremental generation, write records straight to a `djugular.pulse.StreamWriter<T>` instead of buffering the whole response in memory.
 
 ## WebSockets
 
-WebSockets use a dedicated lifecycle service deriving `djugular.pulse.Socket`, keeping long-lived connections separate from request/response views:
+WebSockets derive `djugular.pulse.Socket` on their own service, keeping long-lived connections separate from regular views:
 
 ```blood
 @derive(intake.Schema)
@@ -60,7 +60,6 @@ pub service CounselorSocket {
 }
 ```
 
-- **Auth before upgrade:** session or token checks and `Origin` verification run before the `101 Switching Protocols` handshake, so rejected connections receive a real `401` or `403`.
-- **Broadcast:** `conn.join("cabin-checkins")?` and `djugular.pulse.broadcast("cabin-checkins", msg)?` reach every connected counselor.
-- **Database safety:** handlers run on the worker pool while idle sockets wait on the network reactor, so a database query never blocks other connections.
-- **TypeScript client:** register your SSE and WebSocket specs on `djugular.Settings`, and [`blood run -- typescript`](api.md#typescript-client) emits typed `EventSource` subscriptions and `TypedSocket<In, Out>` wrappers alongside your REST client.
+Session checks, token checks, and `Origin` verification run before the `101 Switching Protocols` handshake, so rejected clients get a real `401` or `403`. Inside a handler, `conn.join("cabin-checkins")?` subscribes the connection and `djugular.pulse.broadcast("cabin-checkins", msg)?` reaches every connected counselor.
+
+Handlers run on the worker pool while idle sockets wait on the network reactor, so a slow database query does not stall other connections. Register your SSE and WebSocket specs on `djugular.Settings`, and [`blood run -- typescript`](api.md#typescript-client) emits typed `EventSource` subscriptions and `TypedSocket<In, Out>` wrappers alongside your REST client.

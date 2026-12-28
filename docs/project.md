@@ -51,8 +51,8 @@ DEBUG=true
 ```
 
 - **The real environment wins** over `.env` files, so a server or [`varlock run`](env.md#file-layering-resolvers-and-varlock-interop) doesn't need `.env.local`.
-- **Secrets stay wrapped in `djugular.Secret`** (`Show` and JSON always print `"[REDACTED]"`; pass `env.secrets()` to `Settings.env_secrets` to turn on the runtime Secret Guard across responses, error reports, and `vitals`).
-- **A field without a default is required.** If some are missing or wrong, the program stops before it starts, and lists them all — never echoing secret values.
+- **Secrets stay wrapped in `djugular.Secret`**, so `Show` and JSON always print `"[REDACTED]"`. Passing `env.secrets()` to `Settings.env_secrets` turns on Secret Guard across responses, error reports, and `vitals`.
+- **A field without a default is required.** If any are missing or wrong, the program stops before it starts and lists them all without echoing secret values.
 - **Types and rules are checked.** Fields can be `djugular.Secret`, `str`, `bool`, `i64`, `u64`, `f64`, `Option<T>`, `Vec<str>`, or a unit enum, with `kind`, `min_length`, `min`, `max`, `dev_default`, `required_in`, and `public: true`.
 
 > [!CAUTION]
@@ -137,6 +137,7 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 | `typescript` | Writes `frontend/djugular.ts` with [API clients](api.md#typescript-client), [Inertia page types](inertia.md#typescript), and typed route helpers (`--check` fails if stale) |
 | `makemessages`, `compilemessages` | See [translation](ribosome.md) |
 | `env` | `env schema [--check] [--ts path]`, `env check`, and `env scan`. See [environment and secrets](env.md) |
+| `deploy` | `deploy list`, `doctor`, `init`, `diff`, `env push`, `up`, `verify`, `embed`. See [deployment](deploy.md) |
 | `sendtestemail` | Checks that [mail](capillary.md) works |
 
 To add one, look at the command before `manage` does:
@@ -169,7 +170,7 @@ You don't need another web server for static files, and you don't need to run `c
   - It puts a 12-character SHA-256 hash of each file's final bytes in its name, such as `style.55e7cbb9ba48.css`, and rewrites relative `url(...)` and `@import "..."` paths inside CSS files to match (leaving comments, `http(s)://`, `//`, `data:`, root-relative `/` and `#` references alone). Missing relative targets in CSS are left unrewritten with a warning on stderr; circular CSS imports stop `runserver` and `collectstatic` with the cycle chain.
   - It pre-compresses text assets up to 2 MB each (CSS, JS, SVG, JSON and similar formats, when smaller) into gzip and zstd in memory, and reads larger or already-compressed files (images, fonts, video; up to 64 MB per file) from disk on demand, checking each disk read against its startup hash so an edited file can't poison an immutable cache. Files over 64 MB are skipped with a warning on stderr.
   - `static("camp/style.css")` returns the hashed address. If a template names a file that isn't in the index, the page still renders with the unhashed address and logs the missing path to stderr once so one typo can't take down a live page.
-  - Only indexed files are served — both their hashed paths (`Cache-Control: public, max-age=31536000, immutable`) and their logical paths (`Cache-Control: public, max-age=60`). Anything else under `static_url` (including unknown hashes) returns a plain 404 without hitting your views; non-`GET`/`HEAD` requests under `static_url` return 405 (`Allow: GET, HEAD`).
+  - Only indexed files are served, at both their hashed paths (`Cache-Control: public, max-age=31536000, immutable`) and their logical paths (`Cache-Control: public, max-age=60`). Anything else under `static_url` (including unknown hashes) returns a plain 404 without hitting your views; non-`GET`/`HEAD` requests under `static_url` return 405 (`Allow: GET, HEAD`).
   - Responses negotiate `Accept-Encoding` (`zstd`, `gzip`, `identity`, with `q` values, returning `406 Not Acceptable` if every available encoding is refused and setting `Vary: Accept-Encoding` on compressible files), answer `If-None-Match` (`304 Not Modified`) with per-encoding `ETag`s, and handle `HEAD` without buffering disk files.
 
 In both modes, hidden files and folders (names starting with `.`) and symlinks are ignored, and a missing folder in `static_dirs` (such as the default `static/` on an admin-only site) is skipped cleanly.
@@ -190,7 +191,7 @@ If you want nginx, Caddy, or a bucket (S3, R2) to serve your static files direct
 
 `static_root` must be its own folder: it can't be `/`, the current folder, a symlink, or overlap any folder in `static_dirs` (same folder, inside one, or containing one). `collectstatic` refuses to write into or `--clear` an existing non-empty folder unless it already contains a valid `staticfiles.json` written by `collectstatic`, and validates all files and CSS imports before clearing anything.
 
-`runserver` doesn't read `static_root` — even when nginx, Caddy, or a bucket serves `static_root`, keep `static/` next to your binary so `runserver` computes the same hashes.
+`runserver` doesn't read `static_root`. Even when nginx, Caddy, or a bucket serves `static_root`, keep `static/` next to your binary so `runserver` computes the same hashes.
 
 ## Build scripts and styles with Vite
 
@@ -236,12 +237,6 @@ blood build camp.main -o camp-site
 ./camp-site runserver 8000
 ```
 
-Run `npx vite build` first if you use Vite, and `./camp-site collectstatic` only if you want nginx, Caddy or a bucket to serve static files instead of djugular.
+Unlike Django's, `runserver` is the real server; there's no Gunicorn to add. Put Caddy or nginx in front for HTTPS (Blood's TLS hasn't been audited), set `https: true` in [settings](#settings), and run the binary under systemd or a container restart policy so it comes back if a crash stops the process. On Control-C or `SIGTERM`, `runserver` stops taking new requests, finishes in-flight work, and flushes pending mail.
 
-The program is one file, but it reads `templates/` and `static/` (even when nginx, Caddy, or a bucket serves `static_root`), and `migrate` needs the database. If that's a SQLite file, read [SQLite in production](sqlite.md) first, and turn on its [backups](bloodbank.md). Put a server such as Caddy or nginx in front to handle HTTPS, and set `https: true` in your [settings](#settings). Blood's own TLS hasn't been audited.
-
-Unlike Django's, `runserver` is the real server. There's no Gunicorn to add. Run it under something that starts it again if it stops, such as systemd or your container's restart policy. In Python a mistake like dividing by zero ends one request. In Blood it ends the program, and every request it was answering.
-
-Keep what the program prints. When a page fails with a 500, that's where it says why. It can also [write to you](capillary.md#hear-about-errors).
-
-When you stop it, with Control-C or as systemd and containers do, it takes no new requests and finishes the ones it has. If it's in the middle of sending a message, it finishes that too, which can take 10 seconds when the mail server doesn't answer.
+For generated platform configs (`vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`, `cloudflare-workers`), `/healthz` and `/readyz` probes, `runserver --with-worker`, cold-boot SQLite restores, and asset embedding, see [Deployment](deploy.md).
