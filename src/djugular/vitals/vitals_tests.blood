@@ -1,0 +1,324 @@
+namespace djugular.vitals
+
+// Comprehensive tests for `djugular.vitals`:
+// - N+1 / duplicate / similar SQL detection, automatic `select_related` hints, spans, notes, `capture`, `profile`, `assert_budget`, `over_budget`
+// - Security eligibility gate (`debug` + `internal_ips`), `also_redact` additive scrubbing, HTML toolbar injection, `/__vitals/` dashboard & self-exclusion
+// - Concurrent request fiber isolation, JSON & 302 redirect History correlation (`X-Vitals-Id` -> `find`), drip job capture, and 500 autopsy integration
+
+@derive(hemorm.Model)
+@hemorm.Model(display: "name")
+struct VitalsReporter {
+    id: i64 = 0
+    @hemorm.Model(max_length: 100) name: str
+}
+
+@derive(hemorm.Model)
+@hemorm.Model(ordering: "id", display: "title")
+struct VitalsIncident {
+    id: i64 = 0
+    @hemorm.Model(max_length: 200) title: str
+    @hemorm.Model(on_delete: .Cascade) reporter: hemorm.ForeignKey<VitalsReporter>
+}
+
+@derive(std.Json, djugular.drip.Job)
+@djugular.drip.Job(queue: "alerts")
+struct VitalsPingJob {
+    tag: str
+}
+
+fn bylines_buggy() -> Vec<str> needs { hemorm.Db, Trace } fails { hemorm.Error } {
+    span("load_bylines_slow", || {
+        let names: Vec<str> = []
+        for inc in VitalsIncident.objects().all()? {
+            names.push(inc.reporter.get()?.name.clone())
+        }
+        names
+    })?
+}
+
+fn bylines_fixed() -> Vec<str> needs { hemorm.Db, Trace } fails { hemorm.Error } {
+    span("load_bylines", || {
+        let names: Vec<str> = []
+        let rows = VitalsIncident.objects().select_related { i => i.reporter }.all()?
+        for inc in rows {
+            names.push(inc.reporter.get()?.name.clone())
+        }
+        note("bylines", "loaded ${names.len()}")
+        names
+    })?
+}
+
+@derive(djugular.Views)
+service VitalsSite {
+    @http.get(path: "/page/")
+    fn page() -> http.Response fails { djugular.Error, hemorm.Error }
+
+    @http.post(path: "/go/")
+    fn go() -> http.Response fails { djugular.Error, hemorm.Error }
+
+    @http.get(path: "/api/")
+    fn api_json() -> http.Response fails { djugular.Error, hemorm.Error }
+
+    @http.get(path: "/one/")
+    fn one_query() -> http.Response fails { djugular.Error, hemorm.Error }
+
+    @http.get(path: "/three/")
+    fn three_queries() -> http.Response fails { djugular.Error, hemorm.Error }
+
+    @http.get(path: "/boom/")
+    fn boom() -> http.Response fails { djugular.Error, hemorm.Error }
+}
+
+layer VitalsSiteViews: VitalsSite needs { djugular.Web, djugular.drip.Queue, Trace } {
+    fn page() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let _ = bylines_fixed()?
+        http.Response.text(200, "<!doctype html><html><body><h1>Camp</h1></body></html>").with_content_type("text/html; charset=utf-8")
+    }
+
+    fn go() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let _ = VitalsIncident.objects().count()?
+        let _ = djugular.drip.enqueue(VitalsPingJob { tag: "redirected" })?
+        djugular.redirect("/page/")
+    }
+
+    fn api_json() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let n = VitalsIncident.objects().count()?
+        http.Response.text(200, "{\"count\":$n}").with_content_type("application/json")
+    }
+
+    fn one_query() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let _ = VitalsReporter.objects().count()?
+        http.Response.text(200, "one")
+    }
+
+    fn three_queries() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let _ = bylines_buggy()?
+        http.Response.text(200, "three")
+    }
+
+    fn boom() -> http.Response fails { djugular.Error, hemorm.Error } {
+        span("before_crash", || {
+            let _ = VitalsIncident.objects().count()?
+            fail djugular.Error.Broken { message: "canoe sank" }
+        })?
+        http.Response.text(200, "unreachable")
+    }
+}
+
+@derive(djugular.Serve)
+fn vitals_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.drip.Queue, Trace } {
+    provide { VitalsSiteViews, VitalsSite.App } { http.App.handle(mut req) }
+}
+
+fn vitals_settings(debug: bool) -> djugular.Settings {
+    let camp = djugular.App {
+        name: "vcamp"
+        models: [VitalsReporter.model(), VitalsIncident.model()]
+    }
+    djugular.Settings {
+        apps: [djugular.auth.app(), djugular.drip.app(), camp]
+        urls: VitalsSite.urls()
+        secret_key: "vitals-test-secret"
+        debug
+        allowed_hosts: ["localhost", "127.0.0.1"]
+        internal_ips: ["127.0.0.1", "::1"]
+        csrf_exempt: ["/go/"]
+    }
+}
+
+fn seed_incidents() needs { hemorm.Db } fails { hemorm.Error } {
+    let r1 = VitalsReporter.create(VitalsReporter { name: "Robin" })?
+    let r2 = VitalsReporter.create(VitalsReporter { name: "Sam" })?
+    let r3 = VitalsReporter.create(VitalsReporter { name: "Dana" })?
+    let _ = VitalsIncident.create(VitalsIncident { title: "Oar gone", reporter: r1.key() })?
+    let _ = VitalsIncident.create(VitalsIncident { title: "Footprints", reporter: r2.key() })?
+    let _ = VitalsIncident.create(VitalsIncident { title: "Bell rang", reporter: r3.key() })?
+}
+
+test "vitals detects N+1 queries, attaches span tags, verifies fixed select_related budget, and preserves profile on error" {
+    provide { djugular.Host } {
+        provide { hemorm.Memory, templatelet.Memory([]), djugular.Config(vitals_settings(true)) } {
+            djugular.testing.create_tables()?
+            seed_incidents()?
+
+            // Forgetting `Profiler` fails loudly instead of silently reporting 0 queries!
+            let missing_err = try { let _ = capture(|| { bylines_fixed()? })?; false } catch { _ => true }
+            assert missing_err
+
+            provide { Profiler } {
+                // 1. Buggy N+1 helper runs 4 queries (1 + 3 PK lookups) with 1 N+1 group & select_related hint.
+                let (names_bad, bad_prof) = capture(|| { bylines_buggy()? })?
+                assert names_bad.len() == 3
+                assert bad_prof.queries.len() == 4
+                assert bad_prof.similar_queries() == 2
+                let groups = bad_prof.n_plus_one_groups(2)
+                assert groups.len() == 1 && groups[0].count == 3 && groups[0].hint.contains("select_related")
+                assert bad_prof.queries[1].span == "load_bylines_slow"
+                assert bad_prof.over_budget(Budget { max_queries: 1, max_n_plus_one: 0 }).is_some()
+
+                // Shorthand assertions fail cleanly on the N+1 helper.
+                let failed_n1 = try { let _ = assert_no_n_plus_one(|| { bylines_buggy()? })?; false } catch { _ => true }
+                assert failed_n1
+                let failed_cnt = try { let _ = assert_queries(1, || { bylines_buggy()? })?; false } catch { _ => true }
+                assert failed_cnt
+
+                // 2. Fixed select_related helper runs 1 query, 0 duplicates, 0 similar, 0 N+1, and records note + span.
+                let (names_ok, ok_prof) = capture(|| { bylines_fixed()? })?
+                assert names_ok == ["Robin", "Sam", "Dana"]
+                ok_prof.assert_budget(Budget { max_queries: 1, max_duplicates: 0, max_similar: 0, max_n_plus_one: 0 })?
+                assert ok_prof.spans.len() == 1 && ok_prof.spans[0].name == "load_bylines"
+                assert ok_prof.notes.len() == 1 && ok_prof.notes[0].category == "bylines"
+
+                // 3. `profile` preserves captured queries even when the closure fails!
+                let (res, err_prof) = profile(|| {
+                    let r: Result<(), djugular.Error> = try {
+                        let _ = VitalsIncident.objects().count() catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+                        fail djugular.Error.Broken { message: "expected failure" }
+                    }
+                    r
+                })?
+                assert res is .Err(_)
+                assert err_prof.queries.len() == 1
+            }
+        }
+    }
+}
+
+test "vitals enforces debug + internal_ips gate, additive redaction, toolbar injection, and /__vitals/ self-exclusion" {
+    // 1. debug: true + internal IP -> toolbar, Server-Timing, X-Vitals-Id, /__vitals/ work & scrub secrets.
+    provide { djugular.Host } {
+        provide {
+            hemorm.Memory
+            templatelet.Memory([])
+            djugular.Config(vitals_settings(true))
+            djugular.drip.Database
+            vitals_visitors.Server
+            Monitor(Options { history: 25, slow_query_ms: 20, also_redact: ["secret_note"] })
+        } {
+            djugular.testing.create_tables()?
+            seed_incidents()?
+
+            let resp = djugular.testing.visit(.Get, "/page/?secret_note=hidden123&ok=yes", "Host: localhost\r\nAuthorization: Bearer topsecret\r\n")
+            assert resp.status == 200u16
+            assert resp.header("Server-Timing").is_some()
+            let vid = resp.header("X-Vitals-Id") ?? ""
+            assert !vid.is_empty()
+            let html = std.text.from_utf8_lossy(resp.body.as_bytes().to_vec())
+            assert html.contains("id=\"djugular-vitals\"")
+
+            // Dashboard lists /page/, scrubs secrets, and NEVER records /__vitals/ itself!
+            let dash = djugular.testing.visit(.Get, "/__vitals/", "Host: localhost\r\n")
+            assert dash.status == 200u16
+            let dash_html = std.text.from_utf8_lossy(dash.body.as_bytes().to_vec())
+            assert dash_html.contains("/page/")
+            assert history().len() == 1
+
+            let detail = djugular.testing.visit(.Get, "/__vitals/$vid", "Host: localhost\r\n")
+            assert detail.status == 200u16
+            let detail_html = std.text.from_utf8_lossy(detail.body.as_bytes().to_vec())
+            assert detail_html.contains("[REDACTED]")
+            assert !detail_html.contains("topsecret") && !detail_html.contains("hidden123")
+            assert history().len() == 1
+
+            // 2. External IP gets NO toolbar, NO headers, NO History entry, and 404 on /__vitals/.
+            let c_ext = djugular.testing.client().from_ip("203.0.113.5")
+            let ext_resp = c_ext.get("/page/")
+            assert ext_resp.status == 200u16
+            assert ext_resp.header("Server-Timing").is_none()
+            assert ext_resp.header("X-Vitals-Id").is_none()
+            let ext_html = std.text.from_utf8_lossy(ext_resp.body.as_bytes().to_vec())
+            assert !ext_html.contains("id=\"djugular-vitals\"")
+            assert c_ext.get("/__vitals/").status == 404u16
+            assert history().len() == 1
+        }
+    }
+
+    // 3. debug: false + internal IP -> completely disabled!
+    provide { djugular.Host } {
+        provide {
+            hemorm.Memory
+            templatelet.Memory([])
+            djugular.Config(vitals_settings(false))
+            djugular.drip.Database
+            vitals_visitors.Server
+            Monitor(Options {})
+        } {
+            djugular.testing.create_tables()?
+            seed_incidents()?
+
+            let c = djugular.testing.client()
+            let resp = c.get("/page/")
+            assert resp.status == 200u16
+            assert resp.header("Server-Timing").is_none()
+            assert resp.header("X-Vitals-Id").is_none()
+            let html = std.text.from_utf8_lossy(resp.body.as_bytes().to_vec())
+            assert !html.contains("id=\"djugular-vitals\"")
+            assert c.get("/__vitals/").status == 404u16
+            assert history().len() == 0
+        }
+    }
+}
+
+test "vitals isolates concurrent requests, records redirects/JSON/drip jobs in History, and embeds panels in 500 autopsy" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Workers
+            hemorm.Memory
+            templatelet.Memory([])
+            djugular.Config(vitals_settings(true))
+            djugular.drip.Database
+            vitals_visitors.Server
+            Monitor(Options { history: 25 })
+        } {
+            djugular.testing.create_tables()?
+            seed_incidents()?
+
+            // 1. Concurrent requests keep completely separate query counts via fiber-isolated traces!
+            let id_one: u64 = 0
+            let id_three: u64 = 0
+            scope {
+                let t1 = fork {
+                    let r = djugular.testing.visit(.Get, "/one/", "Host: localhost\r\n")
+                    std.num.parse_u64(r.header("X-Vitals-Id") ?? "0") ?? 0u64
+                }
+                let t2 = fork {
+                    let r = djugular.testing.visit(.Get, "/three/", "Host: localhost\r\n")
+                    std.num.parse_u64(r.header("X-Vitals-Id") ?? "0") ?? 0u64
+                }
+                id_one = std.tasks.Task.join_ok(move t1)
+                id_three = std.tasks.Task.join_ok(move t2)
+            }
+            assert id_one != 0 && id_three != 0 && id_one != id_three
+            let rec_one = find(id_one) ?? fail djugular.Error.Broken { message: "missing one" }
+            let rec_three = find(id_three) ?? fail djugular.Error.Broken { message: "missing three" }
+            assert rec_one.profile.queries.len() == 1
+            assert rec_three.profile.queries.len() == 4
+
+            // 2. 302 redirect + Drip job & JSON API land in History without HTML injection.
+            let c = djugular.testing.client()
+            let redir = c.post("/go/", [("password", "hunter2")])
+            assert redir.status == 302u16
+            assert redir.header("Server-Timing").is_some()
+            let rid = std.num.parse_u64(redir.header("X-Vitals-Id") ?? "0") ?? 0u64
+            let rec_redir = find(rid) ?? fail djugular.Error.Broken { message: "missing redirect" }
+            assert rec_redir.status == 302u16 && rec_redir.profile.drip_jobs.len() == 1
+            assert rec_redir.post_params.len() == 1 && rec_redir.post_params[0].1 == "[REDACTED]"
+
+            let api_r = c.get("/api/")
+            assert api_r.status == 200u16
+            let api_body = std.text.from_utf8_lossy(api_r.body.as_bytes().to_vec())
+            assert api_body == "{\"count\":3}" && !api_body.contains("djugular-vitals")
+            let aid = std.num.parse_u64(api_r.header("X-Vitals-Id") ?? "0") ?? 0u64
+            let rec_api = find(aid) ?? fail djugular.Error.Broken { message: "missing api" }
+            assert rec_api.profile.queries.len() == 1
+
+            // 3. 500 autopsy embeds captured vitals panels up to the crash!
+            let boom_r = c.get("/boom/")
+            assert boom_r.status == 500u16
+            let boom_html = std.text.from_utf8_lossy(boom_r.body.as_bytes().to_vec())
+            assert boom_html.contains("id=\"djugular-vitals-autopsy\"")
+            assert boom_html.contains("before_crash")
+            assert boom_html.contains("canoe sank")
+        }
+    }
+}

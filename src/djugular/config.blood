@@ -81,6 +81,17 @@ pub service Configuration {
     fn time_zone() -> str
     /// Days to retain terminal drip jobs before pruning.
     fn drip_retain_days() -> i64
+    /// Peer IP addresses allowed to see `djugular.vitals` when `debug` is on.
+    fn internal_ips() -> Vec<str>
+    /// Whether `ip` is listed in `internal_ips`.
+    fn is_internal_ip(ip: str) -> bool
+    /// Activates `djugular.vitals` recording on this site's configuration store.
+    fn vitals_enable(opts: djugular.vitals.Options)
+    fn vitals_enabled() -> bool
+    fn vitals_options() -> djugular.vitals.Options
+    fn vitals_record(entry: djugular.vitals.RecordedRequest) -> u64
+    fn vitals_history() -> Vec<djugular.vitals.RecordedRequest>
+    fn vitals_find(id: u64) -> Option<djugular.vitals.RecordedRequest>
     /// Consumes one per-action rate-limit slot; returns `(allowed, reset_secs)`.
     fn rate_limit_take(key: str, max: u64, window_secs: u64) -> (bool, u64)
 }
@@ -92,6 +103,8 @@ pub layer Config(move settings: Settings): Configuration needs { std.sys.Random,
     defer drop_static_slot(move statics)
     let limiter: std.sync.Shared<std.sync.Mutex<LimiterStore>> = new_limiter()
     defer drop_limiter(move limiter)
+    let vitals_store: djugular.vitals.StoreSlot = djugular.vitals.new_store_slot()
+    defer djugular.vitals.drop_store_slot(move vitals_store)
     fn debug() -> bool { settings.debug }
     fn allows(host: str) -> bool { host_allowed(host, settings.allowed_hosts, settings.debug) }
     fn https() -> bool { settings.https }
@@ -150,6 +163,14 @@ pub layer Config(move settings: Settings): Configuration needs { std.sys.Random,
     fn schedules() -> Vec<djugular.drip.Scheduled> { all_schedules(settings.apps) }
     fn time_zone() -> str { settings.time_zone.clone() }
     fn drip_retain_days() -> i64 { settings.drip_retain_days }
+    fn internal_ips() -> Vec<str> { settings.internal_ips.clone() }
+    fn is_internal_ip(ip: str) -> bool { ip_listed(ip, settings.internal_ips) }
+    fn vitals_enable(opts: djugular.vitals.Options) { djugular.vitals.store_enable(vitals_store, opts) }
+    fn vitals_enabled() -> bool { djugular.vitals.store_enabled(vitals_store) }
+    fn vitals_options() -> djugular.vitals.Options { djugular.vitals.store_options(vitals_store) }
+    fn vitals_record(entry: djugular.vitals.RecordedRequest) -> u64 { djugular.vitals.store_record(vitals_store, entry) }
+    fn vitals_history() -> Vec<djugular.vitals.RecordedRequest> { djugular.vitals.store_history(vitals_store) }
+    fn vitals_find(id: u64) -> Option<djugular.vitals.RecordedRequest> { djugular.vitals.store_find(vitals_store, id) }
     fn rate_limit_take(key: str, max: u64, window_secs: u64) -> (bool, u64) {
         let res = take_slot(limiter, key, max, window_secs, std.time.wall_ns() / 1000000000)
         (res.allowed, res.reset_secs)
@@ -204,6 +225,14 @@ pub layer Config.Default: Configuration {
     fn schedules() -> Vec<djugular.drip.Scheduled> { [] }
     fn time_zone() -> str { "UTC" }
     fn drip_retain_days() -> i64 { 7 }
+    fn internal_ips() -> Vec<str> { ["127.0.0.1", "::1"] }
+    fn is_internal_ip(ip: str) -> bool { ip == "127.0.0.1" || ip == "::1" }
+    fn vitals_enable(_opts: djugular.vitals.Options) { () }
+    fn vitals_enabled() -> bool { false }
+    fn vitals_options() -> djugular.vitals.Options { djugular.vitals.Options {} }
+    fn vitals_record(_entry: djugular.vitals.RecordedRequest) -> u64 { 0 }
+    fn vitals_history() -> Vec<djugular.vitals.RecordedRequest> { [] }
+    fn vitals_find(_id: u64) -> Option<djugular.vitals.RecordedRequest> { .None }
     fn rate_limit_take(_key: str, _max: u64, _window_secs: u64) -> (bool, u64) { (true, 0) }
 }
 
@@ -246,6 +275,13 @@ priv fn all_schedules(apps: [App]) -> Vec<djugular.drip.Scheduled> {
     let all: Vec<djugular.drip.Scheduled> = []
     for a in apps { for s in a.schedules { all.push(s.clone()) } }
     all
+}
+
+priv fn ip_listed(ip: str, listed: [str]) -> bool {
+    let want = ip.trim()
+    if want.is_empty() { return false }
+    for one in listed { if one.trim() == want { return true } }
+    false
 }
 
 /// The name in a `Host` header, without the port. `None` when it isn't a name.

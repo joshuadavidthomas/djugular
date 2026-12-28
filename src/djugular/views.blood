@@ -311,8 +311,9 @@ priv fn serve_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         if inside.is_empty() { fail std.meta.Refused { field: "", reason: "`${one.path}` is a bundle, so write the services in it instead" } }
         for key in inside { asked.push(std.meta.declared_use(s, key)?) }
     }
+    let trace_svc = std.meta.declared_use(s, "djugular.vitals.Trace")?
     for def in asked {
-        let had = def.id == request.id
+        let had = def.id == request.id || def.id == trace_svc.id
         for k in known { if k.id == def.id { had = true } }
         if !had { known.push(def) }
     }
@@ -325,11 +326,57 @@ priv fn serve_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let table = std.meta.local(mut b, "b")
     let add = std.meta.declared_use(s, "djugular.add_urls")?
     let register: std.meta.Expr = quote { $add(mut $table)? }
+    let should_rec = std.meta.declared_use(s, "djugular.vitals.should_record")?
+    let new_slot = std.meta.declared_use(s, "djugular.vitals.new_trace_slot")?
+    let drop_slot = std.meta.declared_use(s, "djugular.vitals.drop_trace_slot")?
+    let cfg_def = std.meta.declared_use(s, "djugular.Configuration")?
+    let no_trace = std.meta.declared_use(s, "djugular.vitals.NoTrace")?
+    let live_trace = std.meta.declared_use(s, "djugular.vitals.LiveTrace")?
+    let obs_db = std.meta.declared_use(s, "djugular.vitals.ObserveDb")?
+    let obs_tpl = std.meta.declared_use(s, "djugular.vitals.ObserveTemplates")?
+    let obs_q = std.meta.declared_use(s, "djugular.vitals.ObserveQueue")?
+    let finalize_fn = std.meta.declared_use(s, "djugular.vitals.finalize_response")?
+    let drip_q = std.meta.declared_use(s, "djugular.drip.Queue")?
+    let has_drip_q = false
+    for k in known { if k.id == drip_q.id { has_drip_q = true } }
+
     let r = std.meta.local(mut b, "req")
     let value: std.meta.Expr = quote { $read($r) }
     let layer_call: std.meta.Expr = quote { $scope_def($value) }
-    let inner: std.meta.Expr = quote { match $intercept_fn($r) { std.Option.Some { value } => value, _ => $dispatch(mut $r) } }
-    let body: std.meta.Expr = quote { $done(move $inner, $r) }
+    let inner_fast: std.meta.Expr = quote { match $intercept_fn($r) { std.Option.Some { value } => value, _ => $dispatch(mut $r) } }
+    let body_fast_raw: std.meta.Expr = quote { $done(move $inner_fast, $r) }
+    let body_fast = std.meta.push_expr(mut b, .ProvideItems {
+        items: [.Wiring { item: std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: no_trace, type_args: [] })) }]
+        body: body_fast_raw
+    })
+
+    let slot_local = std.meta.local(mut b, "__vitals_slot")
+    let inner_traced: std.meta.Expr = quote { match $intercept_fn($r) { std.Option.Some { value } => value, _ => $dispatch(mut $r) } }
+    let body_traced: std.meta.Expr = quote { $done(move $inner_traced, $r) }
+    let live_call: std.meta.Expr = quote { $live_trace($slot_local) }
+    let obs_items: Vec<std.meta.ProvideItem> = [
+        .Wiring { item: std.meta.read_arg(live_call) }
+        .Wiring { item: std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: obs_db, type_args: [] })) }
+        .Wiring { item: std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: obs_tpl, type_args: [] })) }
+    ]
+    if has_drip_q {
+        obs_items.push(.Wiring { item: std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: obs_q, type_args: [] })) })
+    }
+    let observed = std.meta.push_expr(mut b, .ProvideItems { items: obs_items, body: body_traced })
+    let slot_def = std.meta.declared_use(s, "djugular.vitals.TraceSlot")?
+    let resp_def = std.meta.declared_use(s, "http.Response")?
+    let slot_ty = std.meta.push_ty(mut b, .Named { def: slot_def, args: [] })
+    let resp_ty = std.meta.push_ty(mut b, .Named { def: resp_def, args: [] })
+    let resp_local = std.meta.local(mut b, "__vitals_resp")
+    let fin_call: std.meta.Expr = quote { $finalize_fn(move $resp_local, $r, $slot_local) }
+    let let_resp = std.meta.push_expr(mut b, .Let { name: "__vitals_resp", ty: resp_ty, value: observed, body: fin_call })
+    let drop_action: std.meta.Expr = quote { $drop_slot(move $slot_local) }
+    let with_defer = std.meta.push_expr(mut b, .Defer { action: drop_action, body: let_resp })
+    let slot_init: std.meta.Expr = quote { $new_slot($(cfg_def).vitals_options()) }
+    let finalized = std.meta.push_expr(mut b, .Let { name: "__vitals_slot", ty: slot_ty, value: slot_init, body: with_defer })
+    let body: std.meta.Expr = quote {
+        if $should_rec() { $finalized } else { $body_fast }
+    }
     let provided = std.meta.push_expr(mut b, .ProvideItems { items: [.Wiring { item: std.meta.read_arg(layer_call) }], body })
     let ops: Vec<std.meta.ImplFn> = [std.meta.ImplFn { name: "routes", overflow: .Default, body: register }, std.meta.ImplFn { name: "handle", overflow: .Default, body: provided }]
     // Only a site whose views can send mail has a way to.

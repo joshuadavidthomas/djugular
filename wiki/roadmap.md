@@ -44,6 +44,17 @@ Josh picked `drip` (background tasks and cron scheduling) next, and asked for [a
 - [x] Pure-Blood 5-field cron parser (`*`, steps, ranges, lists, Sunday 0/7, aliases, Vixie day/weekday rules, `Settings.time_zone` offsets) and parameterized `App.schedules` (`Missed.RunOnce`/`.Skip`/`.RunAll`), plus `djugular.drip.check()`, `prune_completed()`, and `blood run -- runworker [--queues a,b] [--concurrency N] [--once] [--shutdown-timeout 30]`.
 - [x] Removed `djugular.drip` stubs so [docs/drip.md](../docs/drip.md) and [docs/hemorm.md](../docs/hemorm.md) type-check against the real package.
 
+## Next: vitals
+
+Josh picked `vitals` (debug toolbar, request profiler, and test query budgets) next, after a blind 2x2 A/B test. Design and notes in [vitals](parts/vitals.md) and [docs/vitals.md](../docs/vitals.md).
+
+- [x] Blind 2x2 A/B test comparing Zero-Wiring Ambient Observer (`Monitor`) vs Explicit Composable Instrumentation (`Store` + `watch` + `Dashboard` + `Profile.assert_budget`), synthesizing Proposal B's unified `Profile`/budgets with Proposal A's one-line `Monitor(.{ ... })` setup and all unanimous fixes into [docs/vitals.md](../docs/vitals.md).
+- [x] `hemorm.Query.describe()` (parameterized SQL, normalized structural fingerprint, FNV-1a param hash, automatic PK-lookup detection) and `Answer.row_count()`.
+- [x] Per-request fiber-isolated tracing in `@derive(djugular.Serve)` (`ObserveDb`, `ObserveTemplates`, `ObserveQueue` when `drip.Queue` is used), zero allocations when disabled, gated on `debug && internal_ips` with `also_redact` additive scrubbing and `capture_params: false` by default.
+- [x] Floating collapsible side toolbar injected before `</body>`, `Server-Timing` and `X-Vitals-Id` headers on all monitored responses (HTML, JSON, redirects), standalone `/__vitals/` + `/__vitals/{id}` dashboard (self-excluded from History), and shared panels embedded in 500/404 autopsy pages.
+- [x] `djugular.vitals.Profiler` bundle + `capture`, `profile`, `assert_queries`, `assert_no_n_plus_one`, `Profile.over_budget`/`assert_budget`, `span`, `note`, `history()`, `find(id)`, and `djugular.testing.Client.from_ip(...)`.
+- [x] Removed `djugular.vitals` stub so [docs/vitals.md](../docs/vitals.md) type-checks against the real package.
+
 ## The docs
 
 Josh wants the API right in the README and docs before any code ([source](sources/2026-12-23-josh-docs-first.md)).
@@ -145,7 +156,7 @@ Josh put them next ([source](sources/2026-12-23-josh-users-next.md)):
 
 ## Later
 
-vitals and specimens, in an order Josh hasn't set.
+specimens, in an order Josh hasn't set.
 
 After Django's own parts, [the packages everybody installs](packages.md#first), then [the next ones](packages.md#next), and eventually [a CMS](packages.md#a-cms). Josh hasn't set an order.
 

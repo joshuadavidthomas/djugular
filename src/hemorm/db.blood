@@ -108,6 +108,117 @@ pub fn Link.table_name(l: Link) -> str { l.table.clone() }
 pub fn Link.near_column(l: Link) -> str { l.near.clone() }
 pub fn Link.far_column(l: Link) -> str { l.far.clone() }
 
+/// Diagnostic summary of a `hemorm.Query` (used by `djugular.vitals` for SQL profiling and N+1 detection).
+@derive(Eq, Show)
+pub struct QueryInfo {
+    pub kind: QueryKind
+    pub table: str
+    pub sql: str
+    /// Normalized SQL with `?` placeholders (identical across different bound parameter values).
+    pub fingerprint: str
+    /// FNV-1a 64-bit hash of the bound parameter values (detects exact duplicates even when `capture_params` is false).
+    pub param_hash: u64
+    /// Stringified bound parameter values (captured only when opted in).
+    pub params: Vec<str>
+    /// True when this is a single-row primary-key lookup (`WHERE id = ?`), for automatic `select_related` hints.
+    pub is_pk_lookup: bool
+    /// True for transaction/DDL/bookkeeping queries (`BEGIN`, `COMMIT`, `ROLLBACK`, savepoints, `CREATE TABLE`).
+    pub is_internal: bool
+}
+
+/// Number of rows returned (for SELECT) or affected (for INSERT/UPDATE/DELETE).
+pub fn Answer.row_count(a: Answer) -> u64 {
+    if !a.rows.is_empty() { a.rows.len() } else { a.changed }
+}
+
+@overflow(wrap)
+priv fn fnv_mix(mut h: u64, text: str) -> u64 {
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u64()) * 1099511628211u64
+    }
+    (h ^ 31u64) * 1099511628211u64
+}
+
+priv fn describe_val_text(v: Val) -> str {
+    match v {
+        .Null => "NULL"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Int { value } => "$value"
+        .Float { value } => "$value"
+        .Text { value } => value.clone()
+        .Time { value } => std.time.format_rfc3339(value)
+        .Now { .. } => "NOW()"
+    }
+}
+
+/// Renders a read-only diagnostic summary of `q` using `hemorm`'s own SQL builder.
+pub fn Query.describe(q: Query) -> QueryInfo {
+    match q.other {
+        .Raw { sql, params, .. } => {
+            let h: u64 = 14695981039346656037u64
+            let p_strs: Vec<str> = []
+            for p in params {
+                let t = describe_val_text(p)
+                h = fnv_mix(mut h, t)
+                p_strs.push(t)
+            }
+            QueryInfo {
+                kind: .Other
+                table: ""
+                sql: sql.clone()
+                fingerprint: sql.clone()
+                param_hash: h
+                params: p_strs
+                is_pk_lookup: false
+                is_internal: false
+            }
+        }
+        .Begin | .Commit | .Rollback | .Hold | .LetGo | .Which | .Create { .. } => {
+            let label = match q.other {
+                .Begin => "BEGIN"
+                .Commit => "COMMIT"
+                .Rollback => "ROLLBACK"
+                .Hold => "SAVEPOINT"
+                .LetGo => "RELEASE SAVEPOINT"
+                .Which => "DIALECT CHECK"
+                .Create { .. } => "CREATE TABLES"
+                _ => "INTERNAL"
+            }
+            QueryInfo {
+                kind: .Other
+                table: q.table.clone()
+                sql: label.clone()
+                fingerprint: label
+                param_hash: 0u64
+                params: []
+                is_pk_lookup: false
+                is_internal: true
+            }
+        }
+        .Nothing => {
+            let st = write(q, .Sqlite, std.time.Timestamp { ns: 0 })
+            let h: u64 = 14695981039346656037u64
+            let p_strs: Vec<str> = []
+            for p in st.params {
+                let t = describe_val_text(p)
+                h = fnv_mix(mut h, t)
+                p_strs.push(t)
+            }
+            let pk_lookup = q.kind == .Select && q.wheres.len() == 1 && (q.wheres[0] is .Compare { column: "id", how: "=", .. })
+            QueryInfo {
+                kind: q.kind
+                table: q.table.clone()
+                sql: st.sql.clone()
+                fingerprint: st.sql
+                param_hash: h
+                params: p_strs
+                is_pk_lookup: pk_lookup
+                is_internal: false
+            }
+        }
+    }
+}
+
 /// Whether this query reads or changes `model`.
 pub fn Query.is_for(q: Query, model: ModelInfo) -> bool { q.table == model.table }
 

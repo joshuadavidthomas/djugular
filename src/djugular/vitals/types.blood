@@ -1,0 +1,332 @@
+namespace djugular.vitals
+
+// Core data types, secret scrubbing, N+1 / duplicate SQL analysis, and budget assertions for `djugular.vitals`.
+
+/// Configuration for `djugular.vitals.Monitor(...)`.
+@derive(Eq, Show)
+pub struct Options {
+    /// Number of recent requests kept in the in-memory ring buffer.
+    pub history: u64 = 50
+    /// Duration threshold (in ms) above which a query is flagged as slow.
+    pub slow_query_ms: i64 = 50
+    /// Additional field/header names to scrub alongside the built-in secret list (strictly additive).
+    pub also_redact: Vec<str> = []
+    /// Whether to retain bound SQL parameter values in traces (`false` by default for PII safety).
+    pub capture_params: bool = false
+    /// Cap on recorded queries per request to bound memory use.
+    pub max_queries_per_request: u64 = 500
+    /// Whether to run read-only `EXPLAIN QUERY PLAN` / `EXPLAIN` for slow/N+1 queries in the dashboard.
+    pub explain_slow: bool = true
+}
+
+/// One recorded SQL query inside a trace.
+@derive(Eq, Show)
+pub struct QueryEntry {
+    pub sql: str
+    pub fingerprint: str
+    pub param_hash: u64
+    pub params: Vec<str> = []
+    pub table: str = ""
+    pub kind: str = "SELECT"
+    pub duration_us: i64 = 0
+    pub rows: u64 = 0
+    pub span: str = ""
+    pub is_pk_lookup: bool = false
+}
+
+/// Grouped repeated queries sharing a normalized SQL fingerprint.
+@derive(Eq, Show)
+pub struct QueryGroup {
+    pub fingerprint: str
+    pub table: str
+    pub count: u64
+    pub distinct_params: u64
+    pub total_us: i64
+    pub is_pk_lookup: bool
+    pub hint: str
+}
+
+/// One template loaded/rendered inside a trace.
+@derive(Eq, Show)
+pub struct TemplateEntry {
+    pub name: str
+    pub duration_us: i64 = 0
+}
+
+/// One custom span recorded via `djugular.vitals.span("name", || { ... })`.
+@derive(Eq, Show)
+pub struct SpanEntry {
+    pub name: str
+    pub path: str
+    pub start_us: i64 = 0
+    pub duration_us: i64 = 0
+}
+
+/// One custom note recorded via `djugular.vitals.note(category, detail)`.
+@derive(Eq, Show)
+pub struct NoteEntry {
+    pub category: str
+    pub detail: str
+    pub at_us: i64 = 0
+}
+
+/// One `drip` job enqueued during the trace.
+@derive(Eq, Show)
+pub struct DripEntry {
+    pub kind: str
+    pub queue: str
+}
+
+/// Captured diagnostic profile of a single request, view, helper call, or background job.
+@derive(Eq, Show)
+pub struct Profile {
+    pub total_us: i64 = 0
+    pub queries: Vec<QueryEntry> = []
+    pub templates: Vec<TemplateEntry> = []
+    pub spans: Vec<SpanEntry> = []
+    pub notes: Vec<NoteEntry> = []
+    pub drip_jobs: Vec<DripEntry> = []
+    pub slow_query_ms: i64 = 50
+}
+
+/// One finished HTTP request stored in the History ring buffer.
+@derive(Eq, Show)
+pub struct RecordedRequest {
+    pub id: u64
+    pub method: str
+    pub path: str
+    pub route: str
+    pub status: u16
+    pub content_type: str
+    pub headers: Vec<(str, str)> = []
+    pub query_params: Vec<(str, str)> = []
+    pub post_params: Vec<(str, str)> = []
+    pub session_keys: Vec<str> = []
+    pub profile: Profile
+}
+
+/// Budget thresholds checked by `Profile.over_budget(...)` and `Profile.assert_budget(...)`.
+/// Set a limit to `-1` (or omit it) to leave that dimension unchecked.
+@derive(Eq, Show)
+pub struct Budget {
+    pub max_queries: i64 = -1
+    pub max_duplicates: i64 = -1
+    pub max_similar: i64 = -1
+    pub max_n_plus_one: i64 = -1
+    pub max_slow_queries: i64 = -1
+}
+
+/// Structured report returned by `Profile.over_budget(budget)` when one or more thresholds were exceeded.
+@derive(Eq, Show)
+pub struct BudgetViolation {
+    pub reasons: Vec<str>
+    pub summary: str
+}
+
+/// Built-in sensitive header/form/field names that are ALWAYS scrubbed (cannot be disabled).
+priv const BUILTIN_SECRETS: [str; 14] = [
+    "authorization", "proxy-authorization", "cookie", "set-cookie",
+    "x-csrftoken", "csrfmiddlewaretoken", "password", "passwd",
+    "passphrase", "secret", "token", "api_key", "apikey", "private_key",
+]
+
+/// Returns `true` if `key` matches any built-in secret name or user-supplied `also_redact` entry (case-insensitive substring).
+pub fn is_sensitive_key(key: str, also_redact: [str]) -> bool {
+    let low = std.text.lower(key.trim())
+    if low.is_empty() { return false }
+    for b in BUILTIN_SECRETS {
+        if low == b || low.contains(b) { return true }
+    }
+    for extra in also_redact {
+        let ex = std.text.lower(extra.trim())
+        if !ex.is_empty() && (low == ex || low.contains(ex)) { return true }
+    }
+    false
+}
+
+/// Returns a copy of `pairs` with sensitive values replaced by `"[REDACTED]"`.
+pub fn scrub_pairs(pairs: [(str, str)], also_redact: [str]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in pairs {
+        if is_sensitive_key(p.0, also_redact) {
+            out.push((p.0.clone(), "[REDACTED]"))
+        } else {
+            out.push((p.0.clone(), p.1.clone()))
+        }
+    }
+    out
+}
+
+pub fn Profile.total_ms(p: Profile) -> f64 { p.total_us.to_f64() / 1000.0 }
+
+pub fn Profile.db_us(p: Profile) -> i64 {
+    let sum: i64 = 0
+    for q in p.queries { sum += q.duration_us }
+    sum
+}
+
+pub fn Profile.db_ms(p: Profile) -> f64 { p.db_us().to_f64() / 1000.0 }
+
+pub fn Profile.template_us(p: Profile) -> i64 {
+    let sum: i64 = 0
+    for t in p.templates { sum += t.duration_us }
+    sum
+}
+
+pub fn Profile.template_ms(p: Profile) -> f64 { p.template_us().to_f64() / 1000.0 }
+
+/// Number of extra executions of identical `(fingerprint, param_hash)` queries (3 identical runs = 2 duplicates).
+pub fn Profile.duplicate_queries(p: Profile) -> u64 {
+    let seen: Vec<(str, u64)> = []
+    let dups: u64 = 0
+    for q in p.queries {
+        let found = false
+        for s in seen {
+            if s.0 == q.fingerprint && s.1 == q.param_hash { found = true; break }
+        }
+        if found { dups += 1 } else { seen.push((q.fingerprint.clone(), q.param_hash)) }
+    }
+    dups
+}
+
+/// Number of extra executions sharing a normalized `fingerprint` with a *different* `param_hash`.
+pub fn Profile.similar_queries(p: Profile) -> u64 {
+    let groups = p.n_plus_one_groups(2)
+    let sim: u64 = 0
+    for g in groups {
+        if g.distinct_params > 1 {
+            sim += g.distinct_params - 1
+        }
+    }
+    sim
+}
+
+/// Returns all normalized SQL fingerprints executed at least `min_count` times (default `2`), with automatic `select_related` hints.
+pub fn Profile.n_plus_one_groups(p: Profile, min_count: u64 = 2) -> Vec<QueryGroup> {
+    let fps: Vec<str> = []
+    let tables: Vec<str> = []
+    let counts: Vec<u64> = []
+    let totals: Vec<i64> = []
+    let pks: Vec<bool> = []
+    let param_sets: Vec<Vec<u64>> = []
+
+    for q in p.queries {
+        let idx: Option<u64> = .None
+        for i in 0..fps.len() {
+            if fps[i] == q.fingerprint { idx = .Some(i); break }
+        }
+        match idx {
+            .Some(i) => {
+                counts[i] = counts[i] + 1
+                totals[i] = totals[i] + q.duration_us
+                let has_h = false
+                for h in param_sets[i] { if h == q.param_hash { has_h = true; break } }
+                if !has_h { param_sets[i].push(q.param_hash) }
+            }
+            .None => {
+                fps.push(q.fingerprint.clone())
+                tables.push(q.table.clone())
+                counts.push(1)
+                totals.push(q.duration_us)
+                pks.push(q.is_pk_lookup)
+                param_sets.push([q.param_hash])
+            }
+        }
+    }
+
+    let out: Vec<QueryGroup> = []
+    for i in 0..fps.len() {
+        if counts[i] >= min_count {
+            let tbl = if tables[i].is_empty() { "query" } else { tables[i].clone() }
+            let hint = if pks[i] {
+                "$tbl queried by id ${counts[i]} times — consider .select_related(...)"
+            } else if param_sets[i].len() == 1 {
+                "$tbl ran identical query ${counts[i]} times — consider caching or reusing the result"
+            } else {
+                "$tbl ran similar query ${counts[i]} times with ${param_sets[i].len()} param sets — consider .select_related(...) or .prefetch_related(...)"
+            }
+            out.push(QueryGroup {
+                fingerprint: fps[i].clone()
+                table: tables[i].clone()
+                count: counts[i]
+                distinct_params: param_sets[i].len()
+                total_us: totals[i]
+                is_pk_lookup: pks[i]
+                hint
+            })
+        }
+    }
+    out
+}
+
+/// Queries exceeding `threshold_ms` (or `p.slow_query_ms` when `<= 0`).
+pub fn Profile.slow_queries(p: Profile, threshold_ms: i64 = 0) -> Vec<QueryEntry> {
+    let thresh = if threshold_ms > 0 { threshold_ms } else { p.slow_query_ms }
+    let limit_us = thresh * 1000
+    let out: Vec<QueryEntry> = []
+    for q in p.queries {
+        if q.duration_us >= limit_us { out.push(q.clone()) }
+    }
+    out
+}
+
+/// Checks `p` against `b` without failing; returns `.Some(BudgetViolation)` if any limit was exceeded.
+pub fn Profile.over_budget(p: Profile, b: Budget) -> Option<BudgetViolation> {
+    let reasons: Vec<str> = []
+    let q_count = p.queries.len().to_i64()
+    if b.max_queries >= 0 && q_count > b.max_queries {
+        reasons.push("ran $q_count queries (budget: max ${b.max_queries})")
+    }
+    let dups = p.duplicate_queries().to_i64()
+    if b.max_duplicates >= 0 && dups > b.max_duplicates {
+        reasons.push("ran $dups duplicate queries (budget: max ${b.max_duplicates})")
+    }
+    let sim = p.similar_queries().to_i64()
+    if b.max_similar >= 0 && sim > b.max_similar {
+        reasons.push("ran $sim similar queries (budget: max ${b.max_similar})")
+    }
+    let groups = p.n_plus_one_groups(2)
+    if b.max_n_plus_one >= 0 && groups.len().to_i64() > b.max_n_plus_one {
+        reasons.push("found ${groups.len()} N+1 / repeated query group(s) (budget: max ${b.max_n_plus_one})")
+    }
+    let slow = p.slow_queries()
+    if b.max_slow_queries >= 0 && slow.len().to_i64() > b.max_slow_queries {
+        reasons.push("found ${slow.len()} slow query(s) >= ${p.slow_query_ms}ms (budget: max ${b.max_slow_queries})")
+    }
+    if reasons.is_empty() { return .None }
+
+    let lines: Vec<str> = ["vitals budget exceeded: ${std.text.join(reasons, "; ")}"]
+    for g in groups {
+        lines.push("  - [${g.count}x] ${g.hint}: ${g.fingerprint}")
+    }
+    if groups.is_empty() {
+        for q in p.queries {
+            let tag = if q.span.is_empty() { "" } else { " [${q.span}]" }
+            lines.push("  - ${q.sql}$tag")
+        }
+    }
+    .Some(BudgetViolation { reasons, summary: std.text.join(lines, "\n") })
+}
+
+/// Fails with a formatted `djugular.Error.Broken` report if `p` exceeds `b`.
+pub fn Profile.assert_budget(p: Profile, b: Budget) fails { djugular.Error } {
+    if p.over_budget(b) is .Some(v) {
+        fail djugular.Error.Broken { message: v.summary }
+    }
+}
+
+/// Formats an HTTP `Server-Timing` header value (`total;dur=..., db;dur=..., tpl;dur=...`).
+pub fn Profile.server_timing(p: Profile) -> str {
+    let tot = fmt_tenths_ms(p.total_us)
+    let db = fmt_tenths_ms(p.db_us())
+    let tpl = fmt_tenths_ms(p.template_us())
+    "total;dur=$tot, db;dur=$db;desc=\"${p.queries.len()} queries\", tpl;dur=$tpl"
+}
+
+pub fn fmt_tenths_ms(us: i64) -> str {
+    let clamped = if us < 0 { 0 } else { us }
+    let tenths = clamped / 100
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac"
+}

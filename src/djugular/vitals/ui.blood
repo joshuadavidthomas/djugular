@@ -1,0 +1,388 @@
+namespace djugular.vitals
+
+// Security eligibility gate, `/__vitals/` standalone dashboard, floating HTML toolbar injection,
+// shared autopsy panels, and per-request trace finalization.
+
+/// Returns the effective peer IP for `vitals` gating.
+/// - Checks `X-Djugular-Peer` (used by tests via `Client.from_ip(...)`).
+/// - If `X-Forwarded-For` is present (behind a reverse proxy), uses the leftmost client IP so an
+///   accidental `debug: true` behind a local proxy does not mistake remote visitors for `127.0.0.1`.
+/// - Otherwise defaults to `"127.0.0.1"` for direct local loopback requests.
+pub fn client_peer_ip() -> str needs { djugular.Request } {
+    if djugular.Request.header("X-Djugular-Peer") is .Some(peer) {
+        let p = peer.trim()
+        if !p.is_empty() { return p }
+    }
+    if djugular.Request.header("X-Forwarded-For") is .Some(fwd) {
+        let first = fwd.split(",")[0].trim()
+        if !first.is_empty() { return first }
+    }
+    "127.0.0.1"
+}
+
+/// Single centralized eligibility check used for recording, headers, HTML injection, `/__vitals/`, and autopsy panels.
+pub fn is_eligible() -> bool needs { djugular.Configuration, djugular.Request } {
+    if !djugular.Configuration.vitals_enabled() { return false }
+    if !djugular.Configuration.debug() { return false }
+    djugular.Configuration.is_internal_ip(client_peer_ip())
+}
+
+/// Returns `true` when this request should open a per-request trace (eligible AND not `/__vitals/*` itself).
+pub fn should_record() -> bool needs { djugular.Configuration, djugular.Request } {
+    if !is_eligible() { return false }
+    let path = djugular.Request.path()
+    !(path == "/__vitals" || path.starts_with("/__vitals/"))
+}
+
+/// Serves `/__vitals/` and `/__vitals/{id}` when eligible; returns `.None` for all other paths,
+/// and `404` when `/__vitals/*` is requested without `debug` + `internal_ips`.
+pub fn serve_dashboard(method: http.Method, path: str) -> Option<http.Response> needs { djugular.Configuration, djugular.Request } {
+    if !(path == "/__vitals" || path.starts_with("/__vitals/")) { return .None }
+    if !(method is .Get | .Head) { return .Some(http.Response.status(405)) }
+    if !is_eligible() {
+        return .Some(http.Response.text(404, "Not Found").with_content_type("text/plain; charset=utf-8"))
+    }
+    if path == "/__vitals" || path == "/__vitals/" {
+        return .Some(http.Response.text(200, render_dashboard_list(djugular.Configuration.vitals_history())).with_content_type("text/html; charset=utf-8"))
+    }
+    let tail = path[10..path.len()].strip_suffix("/") ?? path[10..path.len()].clone()
+    let parsed: Option<u64> = try std.num.parse_u64(tail)
+    match parsed {
+        .Some(id) => match djugular.Configuration.vitals_find(id) {
+            .Some(entry) => .Some(http.Response.text(200, render_dashboard_detail(entry, djugular.Configuration.vitals_history())).with_content_type("text/html; charset=utf-8"))
+            .None => .Some(http.Response.text(404, "Vitals trace #$id not found.").with_content_type("text/plain; charset=utf-8"))
+        }
+        .None => .Some(http.Response.text(404, "Not Found").with_content_type("text/plain; charset=utf-8"))
+    }
+}
+
+/// Finalizes a traced HTTP response: stores `RecordedRequest` in `Configuration`, attaches `Server-Timing` and `X-Vitals-Id`,
+/// and injects the floating side toolbar into eligible full HTML documents.
+pub fn finalize_response(
+    move resp: http.Response,
+    req: http.Request,
+    slot: TraceSlot,
+) -> http.Response needs { djugular.Request, djugular.Configuration, std.sys.Clock } {
+    let prof = trace_snapshot(slot)
+    let opts = djugular.Configuration.vitals_options()
+    let inc = djugular.Request.incoming()
+    let route = (req.route_pattern() ?? "").to_owned()
+    let session_keys = djugular.session_keys()
+
+    let entry = RecordedRequest {
+        id: 0
+        method: http.method_name(inc.method)
+        path: inc.path.clone()
+        route: route.clone()
+        status: resp.status
+        content_type: resp.content_type.clone()
+        headers: scrub_pairs(inc.headers, opts.also_redact)
+        query_params: scrub_pairs(inc.query, opts.also_redact)
+        post_params: scrub_pairs(inc.post, opts.also_redact)
+        session_keys
+        profile: prof.clone()
+    }
+    let id = djugular.Configuration.vitals_record(entry.clone())
+    let saved = entry
+    saved.id = id
+
+    let out = resp
+        .with_header("Server-Timing", prof.server_timing())
+        .with_header("X-Vitals-Id", "$id")
+
+    // Inject floating toolbar only into uncompressed, non-HTMX full HTML documents containing `</body>`.
+    let is_html = std.text.lower(out.content_type).contains("text/html")
+    let is_htmx = djugular.Request.header("HX-Request") == .Some("true")
+    let is_encoded = out.header("Content-Encoding").is_some()
+    if is_html && !is_htmx && !is_encoded {
+        let body_str = std.text.from_utf8_lossy(out.body.as_bytes().to_vec())
+        let lower = std.text.lower(body_str)
+        let close_pos: Option<u64> = try lower.rfind("</body>")
+        if close_pos is .Some(pos) {
+            let widget = render_toolbar_widget(saved, djugular.Configuration.vitals_history())
+            let injected = "${body_str[0..pos]}$widget${body_str[pos..body_str.len()]}"
+            let headers_keep = out.headers.clone()
+            let ct_keep = out.content_type.clone()
+            let status_keep = out.status
+            let rebuilt = http.Response.text(status_keep, injected).with_content_type(ct_keep)
+            rebuilt.headers = headers_keep
+            return rebuilt
+        }
+    }
+    out
+}
+
+/// Renders HTML panels for the active `Trace` to embed directly into 500/404 autopsy pages (`pages.blood`).
+pub fn autopsy_panels() -> str needs { Trace } {
+    if !Trace.active() { return "" }
+    let prof = Trace.snapshot()
+    let b = http.HtmlBuf.new()
+    b.raw("<section id=\"djugular-vitals-autopsy\" style=\"margin-top:2rem;border-top:2px solid #d6d3d1;padding-top:1rem\">\n")
+    b.raw("<h2>Vitals (captured up to failure)</h2>\n")
+    render_profile_sections(mut b, prof)
+    b.raw("</section>\n")
+    http.SafeHtml.into_str(b.finish())
+}
+
+// ── HTML Rendering ───────────────────────────────────────────────────────────
+
+priv fn render_profile_sections(mut b: http.HtmlBuf, prof: Profile) {
+    let n1 = prof.n_plus_one_groups(2)
+    let slow = prof.slow_queries()
+    let dups = prof.duplicate_queries()
+    let sim = prof.similar_queries()
+
+    // Pulse summary
+    b.raw("<div class=\"dv-pulse\">")
+    b.raw("<strong>Total:</strong> ")
+    b.text("${fmt_tenths_ms(prof.total_us)} ms")
+    b.raw(" &middot; <strong>DB:</strong> ")
+    b.text("${fmt_tenths_ms(prof.db_us())} ms (${prof.queries.len()} queries)")
+    b.raw(" &middot; <strong>Templates:</strong> ")
+    b.text("${fmt_tenths_ms(prof.template_us())} ms (${prof.templates.len()})")
+    if !n1.is_empty() {
+        b.raw(" &middot; <span class=\"dv-warn\"><strong>N+1:</strong> ")
+        b.text("${n1.len()} group(s)")
+        b.raw("</span>")
+    }
+    if !slow.is_empty() {
+        b.raw(" &middot; <span class=\"dv-warn\"><strong>Slow:</strong> ")
+        b.text("${slow.len()}")
+        b.raw("</span>")
+    }
+    b.raw("</div>\n")
+
+    // N+1 hints
+    if !n1.is_empty() {
+        b.raw("<h3>N+1 &amp; Repeated Queries (")
+        b.text("dups=$dups, similar=$sim")
+        b.raw(")</h3><ul>\n")
+        for g in n1 {
+            b.raw("<li><strong>")
+            b.text("${g.count}x ")
+            b.raw("</strong>")
+            b.text(g.hint)
+            b.raw("<br><code>")
+            b.text(g.fingerprint)
+            b.raw("</code></li>\n")
+        }
+        b.raw("</ul>\n")
+    }
+
+    // Queries table
+    b.raw("<h3>Queries (")
+    b.text("${prof.queries.len()}")
+    b.raw(")</h3>\n")
+    if prof.queries.is_empty() {
+        b.raw("<p>No queries ran.</p>\n")
+    } else {
+        b.raw("<table><tr><th>#<th>Time<th>Rows<th>Span<th>SQL\n")
+        for i in 0..prof.queries.len() {
+            let q = prof.queries[i]
+            let is_slow = q.duration_us >= prof.slow_query_ms * 1000
+            b.raw(if is_slow { "<tr class=\"dv-slow\">" } else { "<tr>" })
+            b.raw("<td>")
+            b.text("${i + 1}")
+            b.raw("<td>")
+            b.text("${fmt_tenths_ms(q.duration_us)} ms")
+            b.raw("<td>")
+            b.text("${q.rows}")
+            b.raw("<td>")
+            b.text(if q.span.is_empty() { "-" } else { q.span })
+            b.raw("<td><code>")
+            b.text(q.sql)
+            b.raw("</code>\n")
+        }
+        b.raw("</table>\n")
+    }
+
+    // Spans
+    if !prof.spans.is_empty() {
+        b.raw("<h3>Spans</h3><table><tr><th>Span<th>Start<th>Duration\n")
+        for sp in prof.spans {
+            b.raw("<tr><td><code>")
+            b.text(sp.path)
+            b.raw("</code><td>")
+            b.text("${fmt_tenths_ms(sp.start_us)} ms")
+            b.raw("<td>")
+            b.text("${fmt_tenths_ms(sp.duration_us)} ms\n")
+        }
+        b.raw("</table>\n")
+    }
+
+    // Templates
+    if !prof.templates.is_empty() {
+        b.raw("<h3>Templates</h3><ul>\n")
+        for t in prof.templates {
+            b.raw("<li><code>")
+            b.text(t.name)
+            b.raw("</code> (")
+            b.text("${fmt_tenths_ms(t.duration_us)} ms")
+            b.raw(")</li>\n")
+        }
+        b.raw("</ul>\n")
+    }
+
+    // Drip jobs
+    if !prof.drip_jobs.is_empty() {
+        b.raw("<h3>Drip Jobs</h3><ul>\n")
+        for d in prof.drip_jobs {
+            b.raw("<li><code>")
+            b.text(d.kind)
+            b.raw("</code> (queue: ")
+            b.text(d.queue)
+            b.raw(")</li>\n")
+        }
+        b.raw("</ul>\n")
+    }
+
+    // Notes
+    if !prof.notes.is_empty() {
+        b.raw("<h3>Notes</h3><ul>\n")
+        for n in prof.notes {
+            b.raw("<li><strong>")
+            b.text(n.category)
+            b.raw(":</strong> ")
+            b.text(n.detail)
+            b.raw(" (at ")
+            b.text("${fmt_tenths_ms(n.at_us)} ms")
+            b.raw(")</li>\n")
+        }
+        b.raw("</ul>\n")
+    }
+}
+
+priv fn render_toolbar_widget(entry: RecordedRequest, hist: [RecordedRequest]) -> str {
+    let prof = entry.profile
+    let n1 = prof.n_plus_one_groups(2)
+    let slow = prof.slow_queries()
+    let badge_bg = if !n1.is_empty() || !slow.is_empty() || entry.status >= 500u16 { "#991b1b" } else { "#1c1917" }
+
+    let b = http.HtmlBuf.new()
+    b.raw("\n<!-- djugular-vitals -->\n<div id=\"djugular-vitals\" data-vitals-id=\"")
+    b.text("${entry.id}")
+    b.raw("\" style=\"position:fixed;bottom:12px;right:12px;z-index:99999;font:13px/1.4 ui-monospace,monospace\">\n")
+    b.raw("<button type=\"button\" onclick=\"var p=document.getElementById('dv-panel');p.style.display=p.style.display==='none'?'block':'none'\" ")
+    b.raw("style=\"background:")
+    b.text(badge_bg)
+    b.raw(";color:#fafaf9;border:1px solid #44403c;border-radius:6px;padding:6px 10px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.25)\">")
+    b.text("vitals #${entry.id} | ${fmt_tenths_ms(prof.total_us)}ms | ${prof.queries.len()} SQL")
+    if !n1.is_empty() { b.text(" | ${n1.len()} N+1!") }
+    b.raw("</button>\n")
+    b.raw("<div id=\"dv-panel\" style=\"display:none;position:fixed;top:0;right:0;width:440px;max-width:95vw;height:100vh;overflow:auto;background:#faf7f2;color:#1c1917;border-left:2px solid #7f1d1d;padding:16px;box-sizing:border-box;box-shadow:-4px 0 18px rgba(0,0,0,.2)\">\n")
+    b.raw("<div style=\"display:flex;justify-content:space-between;align-items:center;margin-bottom:10px\"><strong>")
+    b.text("${entry.method} ${entry.path} (${entry.status})")
+    b.raw("</strong><a href=\"/__vitals/")
+    b.text("${entry.id}")
+    b.raw("\" style=\"color:#991b1b\">Full view</a></div>\n")
+    render_profile_sections(mut b, prof)
+    b.raw("<h3>History (")
+    b.text("${hist.len()}")
+    b.raw(")</h3><ul>\n")
+    let limit = if hist.len() > 10 { 10 } else { hist.len() }
+    for i in 0..limit {
+        let h = hist[i]
+        b.raw("<li><a href=\"/__vitals/")
+        b.text("${h.id}")
+        b.raw("\">")
+        b.text("#${h.id} ${h.method} ${h.path} (${h.status}, ${h.profile.queries.len()} SQL, ${fmt_tenths_ms(h.profile.total_us)}ms)")
+        b.raw("</a></li>\n")
+    }
+    b.raw("</ul></div></div>\n")
+    http.SafeHtml.into_str(b.finish())
+}
+
+priv const DASHBOARD_CSS: str = "body{margin:0;font:15px/1.5 system-ui,sans-serif;color:#1c1917;background:#faf7f2}header{padding:1.25rem 2rem;color:#fff;background:#7f1d1d}header a{color:#fecaca}main{padding:1.5rem 2rem;max-width:72rem}table{border-collapse:collapse;width:100%;margin:.75rem 0}th,td{padding:.4rem .75rem;border-bottom:1px solid #e7e5e4;text-align:left;vertical-align:top}code{font-family:ui-monospace,monospace;font-size:.9em}.dv-warn{color:#991b1b}.dv-slow{background:#fef2f2}.dv-pulse{padding:.75rem 1rem;background:#fff;border-left:4px solid #7f1d1d;margin-bottom:1rem}"
+
+priv fn render_dashboard_list(hist: [RecordedRequest]) -> str {
+    let b = http.HtmlBuf.new()
+    b.raw("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>djugular vitals</title><style>$DASHBOARD_CSS</style>")
+    b.raw("<header><h1>djugular vitals</h1><p>Recent requests (newest first)</p></header><main>\n")
+    if hist.is_empty() {
+        b.raw("<p>No requests recorded yet.</p>")
+    } else {
+        b.raw("<table><tr><th>ID<th>Method<th>Path<th>Status<th>Time<th>Queries<th>N+1\n")
+        for h in hist {
+            let n1 = h.profile.n_plus_one_groups(2).len()
+            b.raw("<tr><td><a href=\"/__vitals/")
+            b.text("${h.id}")
+            b.raw("\">#")
+            b.text("${h.id}")
+            b.raw("</a><td>")
+            b.text(h.method)
+            b.raw("<td><code>")
+            b.text(h.path)
+            b.raw("</code><td>")
+            b.text("${h.status}")
+            b.raw("<td>")
+            b.text("${fmt_tenths_ms(h.profile.total_us)} ms")
+            b.raw("<td>")
+            b.text("${h.profile.queries.len()}")
+            b.raw("<td>")
+            b.text(if n1 > 0 { "$n1 group(s)" } else { "-" })
+            b.raw("\n")
+        }
+        b.raw("</table>\n")
+    }
+    b.raw("</main></html>\n")
+    http.SafeHtml.into_str(b.finish())
+}
+
+priv fn render_dashboard_detail(entry: RecordedRequest, hist: [RecordedRequest]) -> str {
+    let b = http.HtmlBuf.new()
+    b.raw("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>vitals #")
+    b.text("${entry.id}")
+    b.raw("</title><style>$DASHBOARD_CSS</style>")
+    b.raw("<header><h1>vitals #")
+    b.text("${entry.id}: ${entry.method} ${entry.path} (${entry.status})")
+    b.raw("</h1><p><a href=\"/__vitals/\">&larr; All ")
+    b.text("${hist.len()}")
+    b.raw(" requests</a>")
+    if !entry.route.is_empty() {
+        b.raw(" &middot; route: <code>")
+        b.text(entry.route)
+        b.raw("</code>")
+    }
+    b.raw("</p></header><main>\n")
+    render_profile_sections(mut b, entry.profile)
+
+    // Request details (already scrubbed at capture time)
+    b.raw("<h3>Request Headers (scrubbed)</h3><table><tr><th>Name<th>Value\n")
+    for h in entry.headers {
+        b.raw("<tr><td><code>")
+        b.text(h.0)
+        b.raw("</code><td><code>")
+        b.text(h.1)
+        b.raw("</code>\n")
+    }
+    b.raw("</table>\n")
+    if !entry.query_params.is_empty() {
+        b.raw("<h3>Query Params</h3><table><tr><th>Key<th>Value\n")
+        for q in entry.query_params {
+            b.raw("<tr><td><code>")
+            b.text(q.0)
+            b.raw("</code><td><code>")
+            b.text(q.1)
+            b.raw("</code>\n")
+        }
+        b.raw("</table>\n")
+    }
+    if !entry.post_params.is_empty() {
+        b.raw("<h3>POST Params (scrubbed)</h3><table><tr><th>Key<th>Value\n")
+        for p in entry.post_params {
+            b.raw("<tr><td><code>")
+            b.text(p.0)
+            b.raw("</code><td><code>")
+            b.text(p.1)
+            b.raw("</code>\n")
+        }
+        b.raw("</table>\n")
+    }
+    if !entry.session_keys.is_empty() {
+        b.raw("<h3>Session Keys</h3><p><code>")
+        b.text(std.text.join(entry.session_keys, ", "))
+        b.raw("</code></p>\n")
+    }
+    b.raw("</main></html>\n")
+    http.SafeHtml.into_str(b.finish())
+}
