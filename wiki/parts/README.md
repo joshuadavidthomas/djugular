@@ -21,3 +21,4 @@ The parts of djugular, and the piece of Django each one ports. Inertia, bloodban
 - [vitals](vitals.md): a debug toolbar.
 - [specimens](specimens.md): made-up rows for tests.
 - [ribosome](ribosome.md): translation (`@derive(djugular.ribosome.Messages)`, explicit `Locale`, pure-Blood `.po`/`.mo` compiler and plural evaluator, `{% trans %}`, and `makemessages`/`compilemessages`).
+- [Deployment](deploy.md): `django-simple-deploy`-style plugin engine, runtime primitives, four deployment tiers (VPS, containers/Cloudflare Containers, native serverless, edge Wasm), and Blood `wasm32` probe results.

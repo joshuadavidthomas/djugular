@@ -90,3 +90,10 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **Identity Provider & enterprise SSO (Pack #3, deferred):** OAuth2/OIDC Provider and SAML 2.0 SP are left open for later. → [Auth, social login and two-factor auth](parts/auth.md#open)
 - **CLDR locale formatting in ribosome:** locale-aware number, currency, percentage, and timezone-aware date/time formatting tables (deferred from v1). → [ribosome](parts/ribosome.md#open)
 - **URL-prefix routing and `hreflang` in ribosome:** optional `/es/...` language-prefixed routes alongside cookie + `Accept-Language` negotiation. → [ribosome](parts/ribosome.md#open)
+
+## Deployment
+
+- **Package name:** keep plain `djugular.deploy` or adopt a themed name. → [Deployment](parts/deploy.md#open)
+- **First-party plugin lineup:** which targets ship in the first pass of `djugular.deploy`. Proposed: VPS (`systemd` + Caddy), Docker/Fly.io/Kamal, Cloudflare Containers, and AWS Lambda/Cloud Run first, with Cloudflare Workers Wasm right behind once the async bridge is prototyped. → [Deployment](parts/deploy.md#open)
+- **Cloudflare Workers async binding bridge:** JSPI vs Binaryen Asyncify vs a pure-Blood request/effect trampoline for `D1`/`KV`/`R2`/`fetch`. → [Deployment](parts/deploy.md#open)
+- **Password hashing on edge Wasm isolates:** WebCrypto PBKDF2 fallback / host-delegated hashing vs requiring passkeys/magic-links/OAuth or Cloudflare Containers for Argon2id password auth. → [Deployment](parts/deploy.md#open)

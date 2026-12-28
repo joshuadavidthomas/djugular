@@ -250,11 +250,20 @@ Josh put them next ([source](sources/2026-12-23-josh-users-next.md)):
 - [x] Social login (OAuth2 / OIDC providers, account linking, `SocialHook`, and `FakeSocial`).
 - [x] A second step (TOTP authenticator apps, passkeys, and recovery codes).
 
+## Horizon (v2)
+
+All README v1 features are built and every doc page compiles directly against the real packages. Josh moved **deployment** to #1 on the v2 horizon ([source](sources/2026-12-28-josh-deploy-horizon.md)):
+
+- [ ] **1. [Deployment](parts/deploy.md) (`djugular.deploy`):** `django-simple-deploy`-style plugin engine + shared runtime primitives (`/healthz`/`/readyz`, `runserver --with-worker`, `bloodbank transfusion --if-missing`, embedded assets, HTTP/host `hemorm.Db` drivers, `EdgeHost`) + first-party plugins across VPS (`systemd` + Caddy), Containers (Docker, Fly.io, Kamal, Cloudflare Containers), Native Serverless (AWS Lambda, Cloud Run), and Edge Wasm (Cloudflare Workers).
+- [ ] **Dogfood `src/camp` & `startproject`:** exercise the full built stack (morgue, drip, vitals, cache, files, tourniquet, auth/passkeys, ribosome, feeds, deploy) in Camp Redwater and add a project generator.
+- [ ] **History (`forensics`) & Search (`bloodhound`):** row revision history/audit trail and unified SQLite FTS5 / PostgreSQL full-text search (building blocks toward a CMS).
+- [ ] **Remaining [Next packages](packages.md#next) & [a CMS](packages.md#a-cms):** image thumbnails, tags/trees, `coroner` error grouping, `pulse` live partials, payments, and eventually a Wagtail-style CMS.
+
 ## Later
 
-After Django's own parts, [the packages everybody installs](packages.md#first), then [the next ones](packages.md#next), and eventually [a CMS](packages.md#a-cms). Josh hasn't set an order.
+After Django's own parts, [the packages everybody installs](packages.md#first), then [the next ones](packages.md#next), and eventually [a CMS](packages.md#a-cms).
 
-[The admin](parts/morgue.md) was to come after the first version, and is now the last of the seven steps. Josh hasn't said what the first version holds.
+[The admin](parts/morgue.md) was to come after the first version, and shipped as the last of the seven steps. Josh hasn't said what the first tagged release holds.
 
 ## Open
 

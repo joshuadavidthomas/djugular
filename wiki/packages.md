@@ -62,10 +62,11 @@ Django's own serializers are something else. They move rows between databases, f
 
 ## Next
 
-An agent's proposals, in no order. Each is something people add to most sites that last:
+Josh moved **[Deployment](parts/deploy.md)** to the top of the v2 list ([source](sources/2026-12-28-josh-deploy-horizon.md)); the rest are an agent's proposals, in no order. Each is something people add to most sites that last:
 
 | What | Packages | What it could be |
 |---|---|---|
+| **[Deployment](parts/deploy.md)** | django-simple-deploy, Kamal | Core project-inspection CLI + `Platform` plugins spanning VPS (`systemd` + Caddy), Docker/Fly.io/Kamal/Cloudflare Containers, AWS Lambda/Cloud Run, and Cloudflare Workers Wasm |
 | **History (`forensics`)** | django-simple-history, django-reversion | Every version of a row, who changed it, and a way back. A CMS needs it, and so does anybody who's asked who changed this |
 | **Search (`bloodhound`)** | django-haystack, `django.contrib.postgres.search` | Full-text search on Postgres and SQLite, through one API |
 | **A better admin** | django-unfold, django-import-export | Not an add-on: morgue looks good from the start and imports and exports CSV (staff impersonation is already built under [Auth](parts/auth.md)) |
