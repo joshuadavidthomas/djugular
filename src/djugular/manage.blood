@@ -3,13 +3,13 @@ namespace djugular
 /// The first word after the program's name.
 pub fn command() -> Option<str> needs { std.sys.Env } { std.sys.Env.arg(0) }
 
-priv const COMMANDS: str = "Commands:\n  runserver [port]                Serve the site, on port 8000 unless you say\n  runserver [address:port]        Serve it to other computers too, with 0.0.0.0\n  runworker [--queues a,b] [--concurrency N] [--once]  Run queued and scheduled background jobs (drip)\n  makemigrations [app]            Write a migration for whatever changed in your models\n  migrate [app] [name]            Apply the migrations that haven't run, or go to one\n  showmigrations [app]            List them, and which have run\n  sqlmigrate app name             Print a migration's SQL\n  createsuperuser                 Make somebody who can do everything\n  changepassword username         Change somebody's password
+priv const COMMANDS: str = "Commands:\n  runserver [address:port] [--with-worker] [--queues a,b] [--worker-concurrency N]  Serve the site (default 8000; optionally supervise drip workers)\n  runworker [--queues a,b] [--concurrency N] [--once]  Run queued and scheduled background jobs (drip)\n  makemigrations [app]            Write a migration for whatever changed in your models\n  migrate [app] [name]            Apply the migrations that haven't run, or go to one\n  showmigrations [app]            List them, and which have run\n  sqlmigrate app name             Print a migration's SQL\n  createsuperuser                 Make somebody who can do everything\n  changepassword username         Change somebody's password
   reset2fa username               Remove somebody's 2FA devices, passkeys, recovery codes, and sessions
   unlock --user U | --ip IP | --all  Clear brute-force login lockouts\n  sendtestemail address           Send a message, to see whether mail works\n  collectstatic [--clear] [--dry-run]  Export hashed and compressed static files into static_root\n  build [--collectstatic]         Regenerate TypeScript, build Vite/SSR assets, and export static files\n  typescript [--check] [path]     Write TypeScript types, Inertia props, routes, and API client\n  tourniquet [status|sync|<flag> ...]  Manage feature flags and emergency kill-switches
   check [--deploy]                Run framework startup checks (and production security checks with --deploy)
   makemessages [-l lang | --all] [--check]  Extract translations into locale/<lang>/LC_MESSAGES/django.po
   compilemessages [--check]       Validate and compile .po translation files into binary .mo catalogs
-  clearsessions                   Remove sessions that have run out\n  backups                         Say what's backed up, and how far back it goes\n  transfusion file [--at time]    Restore a backup into a new file: the newest, or from a UTC time (alias: restore)\n"
+  clearsessions                   Remove sessions that have run out\n  backups                         Say what's backed up, and how far back it goes\n  transfusion file [--at time | --if-missing]  Restore a backup into a new file: the newest, from a UTC time, or only when absent (alias: restore)\n"
 
 /// Does what the command line says.
 pub fn manage() needs { Website, hemorm.Db, templatelet.Templates, Configuration, Coroner, djugular.capillary.ErrorLetters, djugular.bloodbank.Copies, http.SseHub, djugular.pulse.Broker, djugular.pulse.Sockets, djugular.vite.Runtime, djugular.drip.Worker, djugular.tourniquet.Switches, djugular.ribosome.Catalog, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Error } {
@@ -26,9 +26,14 @@ pub fn manage() needs { Website, hemorm.Db, templatelet.Templates, Configuration
             djugular.tourniquet.check()?
             djugular.ribosome.check()?
             Configuration.prepare_static()?
+            let opts = parse_runserver_args(words_after())?
+            if opts.with_worker && !Configuration.has_app("drip") {
+                fail Error.Broken { message: "`runserver --with-worker` requires `djugular.drip.app()` in `Settings.apps`" }
+            }
+            if opts.with_worker { djugular.drip.check()? }
             let mails = djugular.capillary.check_site()?
             remind()
-            provide { Serving, djugular.capillary.SiteMail } { serve_all(std.sys.Env.arg(1) ?? "8000", mails)? }
+            provide { Serving, djugular.capillary.SiteMail } { serve_all(opts, mails)? }
         }
         .Some("runworker") => djugular.drip.runworker_command(words_after())?
         .None | .Some("help") => std.sys.Stdio.eprintln(COMMANDS)
@@ -116,11 +121,55 @@ priv fn remind() needs { hemorm.Db, Configuration, std.sys.Stdio } {
     if n > 0 { std.sys.Stdio.eprintln("${if n == 1 { "1 migration hasn't" } else { "$n migrations haven't" }} been applied. Run `migrate`.") }
 }
 
-/// Serves the site. All the while, it sends the mail that's waiting, and backs up the database if `main` says to.
-priv fn serve_all(to: str, mails: bool) needs { http.App, hemorm.Db, templatelet.Templates, Configuration, Coroner, djugular.capillary.Mailer, djugular.capillary.ErrorLetters, djugular.bloodbank.Copies, http.SseHub, djugular.pulse.Broker, djugular.pulse.Sockets, djugular.vite.Runtime, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Error } {
+priv struct RunserverOpts {
+    to: str = "8000"
+    with_worker: bool = false
+    queues: Vec<str> = []
+    worker_concurrency: u64 = 1
+}
+
+priv fn parse_runserver_args(args: Vec<str>) -> RunserverOpts fails { Error } {
+    let opts = RunserverOpts {}
+    let set_to = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--with-worker" {
+            opts.with_worker = true
+        } else if (a == "--queues" || a == "--queue") && i + 1 < args.len() {
+            for part in args[i + 1].split(",") {
+                let t = part.trim()
+                if !t.is_empty() { opts.queues.push(t) }
+            }
+            i += 1
+        } else if a == "--worker-concurrency" && i + 1 < args.len() {
+            let n = std.num.parse_i64(args[i + 1]) catch { _ => fail Error.Broken { message: "runserver: invalid --worker-concurrency `${args[i + 1]}`" } }
+            if n < 1 { fail Error.Broken { message: "runserver: --worker-concurrency must be at least 1" } }
+            opts.worker_concurrency = n.to_u64()
+            i += 1
+        } else if a.starts_with("-") {
+            fail Error.Broken { message: "runserver: unknown option `$a`" }
+        } else if !set_to {
+            opts.to = a.clone()
+            set_to = true
+        } else {
+            fail Error.Broken { message: "runserver: unexpected argument `$a`" }
+        }
+        i += 1
+    }
+    opts
+}
+
+/// Serves the site. All the while, it sends mail, runs drip workers (with `--with-worker`), and backs up SQLite if `main` says to.
+priv fn serve_all(opts: RunserverOpts, mails: bool) needs { http.App, hemorm.Db, templatelet.Templates, Configuration, Coroner, djugular.capillary.Mailer, djugular.capillary.ErrorLetters, djugular.bloodbank.Copies, djugular.drip.Worker, http.SseHub, djugular.pulse.Broker, djugular.pulse.Sockets, djugular.vite.Runtime, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Error } {
     let backups = djugular.bloodbank.Copies.wanted()
     let writes = mails || djugular.capillary.ErrorLetters.wanted()
-    if backups is .None && !writes { run_server(to)?; return }
+    if backups is .None && !writes && !opts.with_worker {
+        let served = try run_server(opts.to)
+        Configuration.set_draining(true)
+        if served is .Err(e) { fail e.clone() }
+        return
+    }
     // The server listens for these too, but on Linux only the threads that start after somebody does leave them alone.
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Error.Broken { message: "can't listen for Control-C: ${e.kind.message()}" } }
     defer { let _: Option<()> = try signals.close() }
@@ -129,13 +178,19 @@ priv fn serve_all(to: str, mails: bool) needs { http.App, hemorm.Db, templatelet
     let posted = std.sync.Shared.new(std.sync.Latch.new(1))
     defer std.sync.Shared.release(move posted)
     let served: Result<(), Error> = .Ok(())
+    let run_worker = opts.with_worker
+    let queues = opts.queues.clone()
+    let w_conc = opts.worker_concurrency
     scope {
         let post = fork { if writes { djugular.capillary.rounds_until(stop, mails) } }
+        let jobs = fork { if run_worker { djugular.drip.run_until(stop, queues, w_conc) } }
         let copier = fork { if backups is .Some(w) { djugular.bloodbank.copy_until(posted, w) } }
-        served = try run_server(to)
+        served = try run_server(opts.to)
+        Configuration.set_draining(true)
         std.sync.Shared.with(stop) { l => l.count_down() }
         std.tasks.Task.join_ok(move post)
-        // Nobody is writing any more, so this copies the last of it.
+        std.tasks.Task.join_ok(move jobs)
+        // HTTP, mail, and drip workers have finished writing, so bloodbank copies the final WAL frames now.
         std.sync.Shared.with(posted) { l => l.count_down() }
         std.tasks.Task.join_ok(move copier)
     }

@@ -1,0 +1,622 @@
+namespace djugular.deploy
+
+// Pre-boot `djugular.deploy.manage(manifest)` CLI, read-only probe runner,
+// 3-way state-tracked file writer, stdin-only secret delivery, redacted deploy log,
+// and pure in-memory execution helpers for tests.
+
+priv const STATE_PATH: str = ".djugular/deploy.state.json"
+priv const LOG_PATH: str = ".djugular/deploy.log"
+
+priv const DEPLOY_HELP: str = "Deploy commands:\n  deploy list                                          List registered deployment platforms\n  deploy doctor <target>                               Run read-only preflight checks for <target>\n  deploy init <target> [--dry-run] [--allow-dirty] [--overwrite-modified] [--domain H] [--location L] [--set k=v]\n                                                       Generate/update deployment files safely\n  deploy diff <target>                                 Show diffs between generated config and disk\n  deploy env push <target> [--env-file .env.prod] [--dry-run]\n                                                       Push required secrets over stdin (never in args/logs)\n  deploy up <target> [--dry-run] [--allow-dirty] [--overwrite-modified] [--env-file .env.prod]\n                                                       Init files, build, push secrets, migrate, deploy, and verify\n  deploy verify <target> [--url https://...]           Check the deployed readiness endpoint\n"
+
+/// Pure dry-run planner: resolves `target` from `Platforms` and runs `plan` against `snapshot`.
+pub fn dry_run(target: str, manifest: Manifest, snapshot: ProbeSnapshot) -> Result<DeployPlan, DeployError> needs { Platforms } {
+    match Platforms.plan(target, manifest, snapshot) {
+        .None => .Err(.UnknownPlatform { name: target.clone() })
+        .Some(.Err(problems)) => .Err(.ValidationFailed { problems })
+        .Some(.Ok(plan)) => .Ok(plan)
+    }
+}
+
+/// Recorded step from `run_plan_in_memory`.
+@derive(Eq, Show)
+pub struct RecordedStep {
+    pub label: str
+    pub program: str
+    pub args: Vec<str>
+    pub stdin_redacted: str
+    pub used_secret_stdin: bool
+}
+
+/// Result returned by `run_plan_in_memory` for unit testing plugins and secret redaction.
+@derive(Eq, Show)
+pub struct MemoryRunResult {
+    pub files: Vec<(str, str)> = []
+    pub state: Vec<ManagedEntry> = []
+    pub steps: Vec<RecordedStep> = []
+    pub logs: Vec<str> = []
+}
+
+/// Executes a `DeployPlan` completely in memory (zero disk writes, zero subprocesses, zero network).
+/// Verifies 3-way file reconciliation, validates required secrets are provided, formats stdin payloads,
+/// and redacts every secret value from recorded logs and stdin summaries.
+pub fn run_plan_in_memory(
+    plan: DeployPlan,
+    existing_files: Vec<(str, str)>,
+    prev_state: Vec<ManagedEntry>,
+    secrets: Vec<(str, djugular.Secret)>,
+    overwrite_modified: bool,
+) -> Result<MemoryRunResult, DeployError> {
+    let rec = match reconcile_files(plan.files, existing_files, prev_state, overwrite_modified) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let steps_out: Vec<RecordedStep> = []
+    let logs: Vec<str> = []
+    for a in rec.actions {
+        let verb = match a.kind { .Create => "create", .Update => "update", .Unchanged => "unchanged" }
+        logs.push("file:$verb ${a.path}")
+    }
+    for st in plan.steps {
+        match st {
+            .Build { label, program, args, .. } => {
+                let raw_line = "build: $label -> $program ${std.text.join(args, " ")}"
+                logs.push(redact_text(raw_line, secrets))
+                steps_out.push(RecordedStep { label: label.clone(), program: program.clone(), args: args.clone(), stdin_redacted: "", used_secret_stdin: false })
+            }
+            .PushSecret { label, var_name, program, args, stdin_format } => {
+                let sec_opt = lookup_secret(secrets, var_name)
+                let .Some(sec) = sec_opt else {
+                    return .Err(.MissingSecret { var_name: var_name.clone() })
+                }
+                let payload = format_secret_stdin(var_name, sec, stdin_format)
+                let safe_stdin = redact_text(payload, secrets)
+                let safe_args = [redact_text(a, secrets) for a in args]
+                logs.push(redact_text("secret: $label ($var_name via stdin)", secrets))
+                steps_out.push(RecordedStep {
+                    label: label.clone()
+                    program: program.clone()
+                    args: safe_args
+                    stdin_redacted: safe_stdin
+                    used_secret_stdin: true
+                })
+            }
+            .Migrate { label, program, args } => {
+                let raw_line = "migrate: $label -> $program ${std.text.join(args, " ")}"
+                logs.push(redact_text(raw_line, secrets))
+                steps_out.push(RecordedStep { label: label.clone(), program: program.clone(), args: args.clone(), stdin_redacted: "", used_secret_stdin: false })
+            }
+            .Run { label, program, args, .. } => {
+                let raw_line = "run: $label -> $program ${std.text.join(args, " ")}"
+                logs.push(redact_text(raw_line, secrets))
+                steps_out.push(RecordedStep { label: label.clone(), program: program.clone(), args: args.clone(), stdin_redacted: "", used_secret_stdin: false })
+            }
+            .Verify { label, url, expected_status, .. } => {
+                logs.push("verify: $label -> GET $url (expect $expected_status)")
+                steps_out.push(RecordedStep { label: label.clone(), program: "http_get", args: [url.clone()], stdin_redacted: "", used_secret_stdin: false })
+            }
+        }
+    }
+    .Ok(MemoryRunResult { files: rec.files, state: rec.state, steps: steps_out, logs })
+}
+
+/// Pre-boot CLI entrypoint for `blood run -- deploy ...`.
+/// Call this in `main()` before `read_env()` and before opening a database; returns `true` if handled.
+pub fn manage(manifest: Manifest) -> bool needs { Platforms, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { djugular.Error } {
+    if std.sys.Env.arg(0) != .Some("deploy") { return false }
+    let args: Vec<str> = []
+    let i: u64 = 1
+    while std.sys.Env.arg(i) is .Some(a) { args.push(a); i += 1 }
+    run_cli(manifest, args) catch { e => fail djugular.Error.Broken { message: DeployError.message(e) } }
+    true
+}
+
+priv struct CliOpts {
+    dry_run: bool = false
+    allow_dirty: bool = false
+    overwrite_modified: bool = false
+    domain: Option<str> = .None
+    location: Option<str> = .None
+    env_file: Option<str> = .None
+    verify_url: Option<str> = .None
+    extra_options: Vec<(str, str)> = []
+}
+
+priv fn run_cli(base_manifest: Manifest, args: Vec<str>) needs { Platforms, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { DeployError } {
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" {
+        std.sys.Stdio.eprintln(DEPLOY_HELP)
+        return
+    }
+    let sub = args[0]
+    if sub == "list" {
+        let items = Platforms.list()
+        for p in items {
+            let tier_str = match p.tier { .Vps => "vps", .Container => "container", .Serverless => "serverless", .EdgeWasm => "edge-wasm" }
+            std.sys.Stdio.eprintln("  ${p.name} [$tier_str] — ${p.summary}")
+        }
+        return
+    }
+    if sub == "env" {
+        if args.len() < 3 || args[1] != "push" {
+            fail DeployError.ValidationFailed { problems: ["usage: `deploy env push <target> [--env-file .env.prod] [--dry-run]`"] }
+        }
+        let target = args[2]
+        let opts = parse_flags(slice_from(args, 3))?
+        let m = apply_cli_overrides(base_manifest, opts)
+        run_env_push(target, m, opts)?
+        return
+    }
+    if args.len() < 2 {
+        fail DeployError.ValidationFailed { problems: ["`deploy $sub` requires a target name (run `deploy list` to see available targets)."] }
+    }
+    let target = args[1]
+    let opts = parse_flags(slice_from(args, 2))?
+    let m = apply_cli_overrides(base_manifest, opts)
+
+    if sub == "doctor" {
+        run_doctor(target, m)?
+    } else if sub == "init" {
+        run_init(target, m, opts)?
+    } else if sub == "diff" {
+        let diff_opts = opts.clone()
+        diff_opts.dry_run = true
+        run_init(target, m, diff_opts)?
+    } else if sub == "up" {
+        run_up(target, m, opts)?
+    } else if sub == "verify" {
+        run_verify_cmd(target, m, opts)?
+    } else {
+        fail DeployError.ValidationFailed { problems: ["unknown deploy command `$sub`. Run `deploy help` for usage."] }
+    }
+}
+
+priv fn run_doctor(target: str, m: Manifest) needs { Platforms, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { DeployError } {
+    let probes = Platforms.probes(target, m) ?? fail DeployError.UnknownPlatform { name: target.clone() }
+    let snap = execute_probes(probes)
+    let plan = dry_run(target, m, snap)?
+    let failed: u64 = 0
+    for c in plan.checks {
+        let badge = match c.status { .Pass => "[PASS]", .Warn => "[WARN]", .Fail => "[FAIL]" }
+        if c.status == .Fail { failed += 1 }
+        std.sys.Stdio.eprintln("  $badge ${c.name}: ${c.detail}")
+    }
+    for w in plan.warnings { std.sys.Stdio.eprintln("  [WARN] $w") }
+    if failed > 0 {
+        fail DeployError.ValidationFailed { problems: ["doctor found $failed failing check(s) for `$target`."] }
+    }
+    std.sys.Stdio.eprintln("doctor: `$target` checks passed.")
+}
+
+priv fn run_init(target: str, m: Manifest, opts: CliOpts) needs { Platforms, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { DeployError } {
+    let probes = Platforms.probes(target, m) ?? fail DeployError.UnknownPlatform { name: target.clone() }
+    let snap = execute_probes(probes)
+    if !opts.dry_run && !opts.allow_dirty && !snap.git_clean {
+        fail DeployError.DirtyGit { message: "git working tree has uncommitted changes. Commit/stash them first, or pass `--allow-dirty`." }
+    }
+    let plan = dry_run(target, m, snap)?
+    let existing = read_existing_files(plan.files)
+    let prev = load_state_file()
+    let rec = reconcile_files(plan.files, existing, prev.entries, opts.overwrite_modified)?
+
+    if opts.dry_run {
+        for d in rec.diffs {
+            if !d.is_empty() { std.sys.Stdio.eprintln(d) }
+        }
+        if !plan.required_secrets.is_empty() {
+            std.sys.Stdio.eprintln("Required secrets: ${std.text.join(plan.required_secrets, ", ")}")
+        }
+        for w in plan.warnings { std.sys.Stdio.eprintln("Warning: $w") }
+        return
+    }
+
+    write_reconciled(target, rec)?
+    append_log(["init:$target (${rec.actions.len()} managed file(s))"])
+    for a in rec.actions {
+        let verb = match a.kind { .Create => "created", .Update => "updated", .Unchanged => "unchanged" }
+        std.sys.Stdio.eprintln("  $verb ${a.path}")
+    }
+    for w in plan.warnings { std.sys.Stdio.eprintln("Warning: $w") }
+    for n in plan.next_steps { std.sys.Stdio.eprintln("Next: $n") }
+}
+
+priv fn run_env_push(target: str, m: Manifest, opts: CliOpts) needs { Platforms, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { DeployError } {
+    let probes = Platforms.probes(target, m) ?? fail DeployError.UnknownPlatform { name: target.clone() }
+    let snap = execute_probes(probes)
+    let plan = dry_run(target, m, snap)?
+    let secrets = load_secret_values(plan.required_secrets, opts.env_file)?
+    let pushed: u64 = 0
+    for st in plan.steps {
+        if st is .PushSecret { label, var_name, program, args, stdin_format } {
+            let .Some(sec) = lookup_secret(secrets, var_name) else {
+                fail DeployError.MissingSecret { var_name: var_name.clone() }
+            }
+            if opts.dry_run {
+                std.sys.Stdio.eprintln("[dry-run] $label ($var_name -> $program via stdin)")
+            } else {
+                let payload = format_secret_stdin(var_name, sec, stdin_format)
+                run_subprocess(label, program, args, "", .Some(payload), secrets, false)?
+                append_log(["secret-push:$target $var_name"])
+            }
+            pushed += 1
+        }
+    }
+    std.sys.Stdio.eprintln("Processed $pushed secret push step(s) for `$target`.")
+}
+
+priv fn run_up(target: str, m: Manifest, opts: CliOpts) needs { Platforms, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { DeployError } {
+    let probes = Platforms.probes(target, m) ?? fail DeployError.UnknownPlatform { name: target.clone() }
+    let snap = execute_probes(probes)
+    if !opts.dry_run && !opts.allow_dirty && !snap.git_clean {
+        fail DeployError.DirtyGit { message: "git working tree has uncommitted changes. Commit/stash them first, or pass `--allow-dirty`." }
+    }
+    let plan = dry_run(target, m, snap)?
+    let existing = read_existing_files(plan.files)
+    let prev = load_state_file()
+    let rec = reconcile_files(plan.files, existing, prev.entries, opts.overwrite_modified)?
+
+    if opts.dry_run {
+        for d in rec.diffs {
+            if !d.is_empty() { std.sys.Stdio.eprintln(d) }
+        }
+        for st in plan.steps {
+            match st {
+                .Build { label, program, args, .. } => std.sys.Stdio.eprintln("[dry-run] build: $label ($program ${std.text.join(args, " ")})")
+                .PushSecret { label, var_name, program, .. } => std.sys.Stdio.eprintln("[dry-run] secret: $label ($var_name -> $program via stdin)")
+                .Migrate { label, program, args } => std.sys.Stdio.eprintln("[dry-run] migrate: $label ($program ${std.text.join(args, " ")})")
+                .Run { label, program, args, .. } => std.sys.Stdio.eprintln("[dry-run] run: $label ($program ${std.text.join(args, " ")})")
+                .Verify { label, url, expected_status, .. } => std.sys.Stdio.eprintln("[dry-run] verify: $label (GET $url == $expected_status)")
+            }
+        }
+        return
+    }
+
+    write_reconciled(target, rec)?
+    let has_secret_steps = false
+    for st in plan.steps { if st is .PushSecret { .. } { has_secret_steps = true; break } }
+    let secrets: Vec<(str, djugular.Secret)> = if has_secret_steps && opts.env_file.is_some() {
+        load_secret_values(plan.required_secrets, opts.env_file)?
+    } else if has_secret_steps {
+        load_secret_values_opt(plan.required_secrets)
+    } else {
+        []
+    }
+
+    for st in plan.steps {
+        match st {
+            .Build { label, program, args, workdir } => {
+                run_subprocess(label, program, args, workdir, .None, secrets, false)?
+                append_log(["build:$label ok"])
+            }
+            .PushSecret { label, var_name, program, args, stdin_format } => {
+                if lookup_secret(secrets, var_name) is .Some(sec) {
+                    let payload = format_secret_stdin(var_name, sec, stdin_format)
+                    run_subprocess(label, program, args, "", .Some(payload), secrets, false)?
+                    append_log(["secret:$var_name pushed"])
+                } else {
+                    std.sys.Stdio.eprintln("Skipping secret `$var_name` (not set in env / --env-file; run `deploy env push $target` separately).")
+                }
+            }
+            .Migrate { label, program, args } => {
+                run_subprocess(label, program, args, "", .None, secrets, false)?
+                append_log(["migrate:$label ok"])
+            }
+            .Run { label, program, args, workdir, allow_failure } => {
+                run_subprocess(label, program, args, workdir, .None, secrets, allow_failure)?
+                append_log(["run:$label ok"])
+            }
+            .Verify { label, url, expected_status, .. } => {
+                let target_url = opts.verify_url ?? url
+                verify_http_endpoint(label, target_url, expected_status)?
+                append_log(["verify:$target_url $expected_status"])
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("Deploy to `$target` complete.")
+}
+
+priv fn run_verify_cmd(target: str, m: Manifest, opts: CliOpts) needs { Platforms, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { DeployError } {
+    if opts.verify_url is .Some(u) {
+        verify_http_endpoint("Verify readiness", u, 200u16)?
+        return
+    }
+    let probes = Platforms.probes(target, m) ?? fail DeployError.UnknownPlatform { name: target.clone() }
+    let snap = execute_probes(probes)
+    let plan = dry_run(target, m, snap)?
+    for st in plan.steps {
+        if st is .Verify { label, url, expected_status, .. } {
+            verify_http_endpoint(label, url, expected_status)?
+            return
+        }
+    }
+    fail DeployError.ValidationFailed { problems: ["platform `$target` has no default verify URL; pass `--url https://.../readyz`."] }
+}
+
+priv fn verify_http_endpoint(label: str, url: str, expected_status: u16) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { DeployError } {
+    let status = provide { std.tasks.Tasks.Deterministic, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        let req = http.ClientRequest {
+            method: .Get
+            url: url.clone()
+            body: .Empty
+            timeout: http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 }
+            max_response_bytes: 65536
+        }
+        let res = http.Client.execute(req) catch { e => fail DeployError.StepFailed { label: label.clone(), message: "GET $url failed: ${std.text.show(e)}" } }
+        res.status
+    }
+    if status != expected_status {
+        fail DeployError.StepFailed { label: label.clone(), message: "GET $url returned HTTP $status (expected $expected_status)" }
+    }
+    std.sys.Stdio.eprintln("  [PASS] $label: GET $url -> $status")
+}
+
+priv fn execute_probes(probes: Vec<Probe>) -> ProbeSnapshot needs { std.sys.Fs, std.sys.Process } {
+    let snap = ProbeSnapshot { git_clean: is_git_clean() }
+    for p in probes {
+        match p {
+            .FileExists { path } => {
+                let ok = std.sys.Fs.exists(path) catch { _ => false }
+                if ok { snap.existing.push(path.clone()) }
+            }
+            .ReadFile { path } => {
+                let text: Option<str> = try std.sys.Fs.read_text(path)
+                if text is .Some(t) {
+                    snap.existing.push(path.clone())
+                    snap.files.push((path.clone(), t))
+                }
+            }
+            .ToolAvailable { program, .. } => {
+                snap.tools.push((program.clone(), tool_exists(program)))
+            }
+            .Command { label, program, args } => {
+                let cmd = std.sys.command(program)
+                for a in args { std.sys.arg(mut cmd, a) }
+                let res: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+                if res is .Some(r) && r.status is .Code { code: 0 } {
+                    snap.commands.push((label.clone(), r.stdout.trim()))
+                }
+            }
+        }
+    }
+    snap
+}
+
+priv fn is_git_clean() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "status")
+    std.sys.arg(mut cmd, "--porcelain")
+    let res: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    match res {
+        .Some(r) if r.status is .Code { code: 0 } => r.stdout.trim().is_empty()
+        // Not a git repo: don't block init on clean-tree check.
+        _ => true
+    }
+}
+
+priv fn tool_exists(program: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("which")
+    std.sys.arg(mut cmd, program)
+    let res: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    res is .Some(r) && r.status is .Code { code: 0 }
+}
+
+priv fn run_subprocess(
+    label: str,
+    program: str,
+    args: Vec<str>,
+    workdir: str,
+    stdin_payload: Option<str>,
+    secrets: Vec<(str, djugular.Secret)>,
+    allow_failure: bool,
+) needs { std.sys.Process, std.sys.Stdio } fails { DeployError } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if !workdir.is_empty() { std.sys.in_dir(mut cmd, workdir) }
+    let res = match stdin_payload {
+        .Some(payload) => {
+            std.sys.Process.ignore_sigpipe()
+            let child = std.sys.spawn_stdin(cmd) catch { e => {
+                if allow_failure { return }
+                fail DeployError.StepFailed { label: label.clone(), message: "failed to spawn `$program`: ${e.kind.message()}" }
+            } }
+            let wrote: Result<(), std.sys.IoError> = try std.sys.PipeChild.write_all(mut child, std.bytes.of_str(payload).view_of())
+            if wrote is .Err(e) {
+                std.sys.PipeChild.abort(move child)
+                if allow_failure { return }
+                fail DeployError.StepFailed { label: label.clone(), message: "failed writing stdin to `$program`: ${e.kind.message()}" }
+            }
+            std.sys.PipeChild.close(move child) catch { e => {
+                if allow_failure { return }
+                fail DeployError.StepFailed { label: label.clone(), message: "failed closing `$program`: ${e.kind.message()}" }
+            } }
+        }
+        .None => {
+            std.sys.Process.run_status(cmd) catch { e => {
+                if allow_failure { return }
+                fail DeployError.StepFailed { label: label.clone(), message: "failed to spawn `$program`: ${e.kind.message()}" }
+            } }
+        }
+    }
+    let out_s = redact_text(res.stdout, secrets)
+    let err_s = redact_text(res.stderr, secrets)
+    if !out_s.trim().is_empty() { std.sys.Stdio.eprintln(out_s.trim()) }
+    if !(res.status is .Code { code: 0 }) && !allow_failure {
+        let msg = if !err_s.trim().is_empty() { err_s.trim() } else { "command `$program` exited non-zero" }
+        fail DeployError.StepFailed { label: label.clone(), message: msg }
+    }
+}
+
+priv fn read_existing_files(files: Vec<FileSpec>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for f in files {
+        let text: Option<str> = try std.sys.Fs.read_text(f.path)
+        if text is .Some(t) { out.push((f.path.clone(), t)) }
+    }
+    out
+}
+
+priv fn load_state_file() -> StateFile needs { std.sys.Fs } {
+    let raw: Option<str> = try std.sys.Fs.read_text(STATE_PATH)
+    match raw { .Some(t) => decode_state(t), .None => StateFile {} }
+}
+
+priv fn write_reconciled(target: str, rec: ReconcileResult) needs { std.sys.Fs } fails { DeployError } {
+    for a in rec.actions {
+        if a.kind == .Unchanged { continue }
+        let content = find_written(rec.files, a.path) ?? continue
+        ensure_parent_dir(a.path)?
+        std.sys.write_text(a.path, content) catch { e => fail DeployError.Io { message: "failed to write `${a.path}`: ${e.kind.message()}" } }
+    }
+    std.sys.Fs.make_dir_all(".djugular") catch { e => fail DeployError.Io { message: "failed to create .djugular/: ${e.kind.message()}" } }
+    let st = StateFile { version: 1, target: target.clone(), entries: rec.state.clone() }
+    std.sys.write_text(STATE_PATH, encode_state(st)) catch { e => fail DeployError.Io { message: "failed to write $STATE_PATH: ${e.kind.message()}" } }
+}
+
+priv fn append_log(lines: Vec<str>) needs { std.sys.Fs } {
+    let _: Option<()> = try std.sys.Fs.make_dir_all(".djugular")
+    let prev_opt: Option<str> = try std.sys.Fs.read_text(LOG_PATH)
+    let prev = prev_opt ?? ""
+    let next = if prev.is_empty() { "${std.text.join(lines, "\n")}\n" } else { "$prev${std.text.join(lines, "\n")}\n" }
+    let _: Option<()> = try std.sys.write_text(LOG_PATH, next)
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { DeployError } {
+    let slash: Option<u64> = try path.rfind("/")
+    if slash is .Some(pos) && pos > 0 {
+        let dir = path[0..pos].clone()
+        std.sys.Fs.make_dir_all(dir) catch { e => fail DeployError.Io { message: "failed to create directory `$dir`: ${e.kind.message()}" } }
+    }
+}
+
+priv fn find_written(files: Vec<(str, str)>, path: str) -> Option<str> {
+    for f in files { if f.0 == path { return .Some(f.1.clone()) } }
+    .None
+}
+
+priv fn format_secret_stdin(var_name: str, secret: djugular.Secret, fmt: SecretStdin) -> str {
+    let raw = secret.expose()
+    match fmt {
+        .RawValue => "$raw\n"
+        .KeyValue => "$var_name=$raw\n"
+    }
+}
+
+priv fn lookup_secret(secrets: Vec<(str, djugular.Secret)>, var_name: str) -> Option<djugular.Secret> {
+    for pair in secrets {
+        if pair.0 == var_name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+priv fn load_secret_values(names: Vec<str>, env_file: Option<str>) -> Vec<(str, djugular.Secret)> needs { std.sys.Env, std.sys.Fs } fails { DeployError } {
+    let file_pairs = match env_file {
+        .Some(path) => parse_simple_env_file(path)?
+        .None => []
+    }
+    let out: Vec<(str, djugular.Secret)> = []
+    for name in names {
+        let val: Option<str> = match std.sys.Env.var(name) {
+            .Some(v) if !v.is_empty() => Option<str>.Some(v)
+            _ => lookup_plain(file_pairs, name)
+        }
+        let .Some(found) = val else { fail DeployError.MissingSecret { var_name: name.clone() } }
+        out.push((name.clone(), djugular.Secret.new(found)))
+    }
+    out
+}
+
+priv fn load_secret_values_opt(names: Vec<str>) -> Vec<(str, djugular.Secret)> needs { std.sys.Env } {
+    let out: Vec<(str, djugular.Secret)> = []
+    for name in names {
+        if std.sys.Env.var(name) is .Some(v) && !v.is_empty() {
+            out.push((name.clone(), djugular.Secret.new(v)))
+        }
+    }
+    out
+}
+
+priv fn parse_simple_env_file(path: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { DeployError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail DeployError.Io { message: "failed to read env file `$path`: ${kind.message()}" }
+        std.Malformed { .. } => fail DeployError.Io { message: "env file `$path` is not valid UTF-8" }
+    }
+    let out: Vec<(str, str)> = []
+    for raw_line in text.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let clean = line.strip_prefix("export ") ?? line
+        let eq: Option<u64> = try clean.find("=")
+        if eq is .Some(pos) && pos > 0 {
+            let k = clean[0..pos].trim()
+            let v = unquote_env(clean[pos + 1..clean.len()].trim())
+            out.push((k, v))
+        }
+    }
+    out
+}
+
+priv fn unquote_env(v: str) -> str {
+    if v.len() >= 2 && ((v.starts_with("\"") && v.ends_with("\"")) || (v.starts_with("'") && v.ends_with("'"))) {
+        return v[1..v.len() - 1].clone()
+    }
+    v.clone()
+}
+
+priv fn lookup_plain(pairs: Vec<(str, str)>, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for p in pairs { if p.0 == key { found = .Some(p.1.clone()) } }
+    found
+}
+
+priv fn parse_flags(args: Vec<str>) -> CliOpts fails { DeployError } {
+    let opts = CliOpts {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--dry-run" {
+            opts.dry_run = true
+        } else if a == "--allow-dirty" {
+            opts.allow_dirty = true
+        } else if a == "--overwrite-modified" {
+            opts.overwrite_modified = true
+        } else if a == "--domain" && i + 1 < args.len() {
+            opts.domain = .Some(args[i + 1].clone())
+            i += 1
+        } else if a == "--location" && i + 1 < args.len() {
+            opts.location = .Some(args[i + 1].clone())
+            i += 1
+        } else if a == "--env-file" && i + 1 < args.len() {
+            opts.env_file = .Some(args[i + 1].clone())
+            i += 1
+        } else if a == "--url" && i + 1 < args.len() {
+            opts.verify_url = .Some(args[i + 1].clone())
+            i += 1
+        } else if a == "--set" && i + 1 < args.len() {
+            let pair = args[i + 1]
+            let eq: Option<u64> = try pair.find("=")
+            let .Some(pos) = eq else {
+                fail DeployError.ValidationFailed { problems: ["`--set` expects `key=value`, got `$pair`"] }
+            }
+            opts.extra_options.push((pair[0..pos].trim(), pair[pos + 1..pair.len()].trim()))
+            i += 1
+        } else {
+            fail DeployError.ValidationFailed { problems: ["unknown deploy flag `$a`"] }
+        }
+        i += 1
+    }
+    opts
+}
+
+priv fn apply_cli_overrides(base: Manifest, opts: CliOpts) -> Manifest {
+    let m = base.clone()
+    if opts.domain is .Some(d) { m.domain = .Some(d.clone()) }
+    if opts.location is .Some(l) { m.location = .Some(l.clone()) }
+    for pair in opts.extra_options { m.options.push(pair.clone()) }
+    m
+}
+
+priv fn slice_from(args: Vec<str>, start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < args.len() { out.push(args[i].clone()); i += 1 }
+    out
+}

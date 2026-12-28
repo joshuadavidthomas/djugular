@@ -1,0 +1,394 @@
+namespace djugular.deploy
+
+@derive(djugular.Env)
+struct TestCampEnv {
+    @djugular.Env(min_length: 32)
+    secret_key: djugular.Secret
+    @djugular.Env(kind: .Url)
+    backup_token: djugular.Secret
+    domain: str = "camp.example.com"
+}
+
+fn camp_test_manifest() -> Manifest {
+    Manifest {
+        app: "camp-redwater"
+        package_dir: "src/camp"
+        domain: .Some("camp.example.com")
+        location: .Some("iad")
+        db: .Sqlite { path: "/data/camp.db", backups: true }
+        with_worker: true
+        with_vite: true
+        with_ribosome: true
+        env_schema: .Some(TestCampEnv.schema())
+    }
+}
+
+/// Example third-party plugin layer accepting a typed configuration argument.
+layer HetznerTestBox(server_type: str): Platforms needs { Platforms } {
+    fn list() -> Vec<PlatformInfo> {
+        let out = Platforms.list()
+        out.push(PlatformInfo { name: "hetzner", tier: .Vps, summary: "Hetzner Cloud VPS ($server_type)" })
+        out
+    }
+
+    fn probes(target: str, manifest: Manifest) -> Option<Vec<Probe>> {
+        if target != "hetzner" { return Platforms.probes(target, manifest) }
+        .Some([.ToolAvailable { program: "hcloud", hint: "install hcloud" }])
+    }
+
+    fn plan(target: str, manifest: Manifest, snapshot: ProbeSnapshot) -> Option<Result<DeployPlan, Vec<str>>> {
+        if target != "hetzner" { return Platforms.plan(target, manifest, snapshot) }
+        let .Some(domain) = manifest.domain else { return .Some(.Err(["hetzner requires domain"])) }
+        .Some(.Ok(DeployPlan {
+            files: [FileSpec { path: "deploy/cloud-init.yaml", content: "hostname: ${manifest.app}\ntype: $server_type\ndomain: $domain\n" }]
+            steps: [
+                .Run { label: "Provision", program: "hcloud", args: ["server", "create", "--type", server_type.clone()] }
+                .Verify { label: "Check ready", url: "https://$domain${manifest.health_ready_path}" }
+            ]
+            required_secrets: secret_names_from_manifest(manifest)
+            checks: [DoctorCheck { name: "hcloud", status: if snapshot.has_tool("hcloud") { .Pass } else { .Fail }, detail: "hcloud CLI" }]
+            next_steps: ["Run deploy up hetzner"]
+        }))
+    }
+}
+
+test "builtin platforms cover all 5 Pass 1 targets and validate topologies" {
+    provide { Builtins } {
+        let names = [p.name.clone() for p in Platforms.list()]
+        assert names == ["vps", "docker", "fly", "kamal", "cloudflare-containers"]
+
+        let m = camp_test_manifest()
+        let snap = ProbeSnapshot { git_clean: true, tools: [("ssh", true), ("rsync", true), ("docker", true), ("flyctl", true), ("kamal", true), ("wrangler", true)], commands: [("fly_auth", "camp@example.com"), ("wrangler_auth", "camp@example.com")] }
+
+        // VPS
+        let vps = dry_run("vps", m, snap)
+        assert vps is .Ok(_)
+        if vps is .Ok(plan) {
+            assert plan.files.len() == 3
+            assert plan.files[0].path == "deploy/camp-redwater.service"
+            assert plan.files[0].content.contains("runserver 127.0.0.1:8080 --with-worker")
+            assert plan.files[0].content.contains("transfusion /data/camp.db --if-missing")
+            assert plan.files[1].path == "deploy/Caddyfile"
+            assert plan.files[1].content.contains("health_uri /readyz")
+            assert plan.required_secrets == ["SECRET_KEY", "BACKUP_TOKEN"]
+        }
+
+        // Docker (SQLite + Vite + ribosome)
+        let dock = dry_run("docker", m, snap)
+        assert dock is .Ok(_)
+        if dock is .Ok(plan) {
+            assert plan.files[0].path == "Dockerfile"
+            assert plan.files[0].content.contains("build --collectstatic")
+            assert plan.files[0].content.contains("compilemessages")
+            assert plan.files[2].content.contains("camp-redwater_data:/data")
+        }
+
+        // Docker with Postgres
+        let pg_m = m.clone()
+        pg_m.db = .Postgres
+        let dock_pg = dry_run("docker", pg_m, snap)
+        assert dock_pg is .Ok(_)
+        if dock_pg is .Ok(plan) {
+            assert plan.files[2].content.contains("postgres:17-alpine")
+        }
+
+        // Fly.io
+        let fly = dry_run("fly", m, snap)
+        assert fly is .Ok(_)
+        if fly is .Ok(plan) {
+            assert plan.files[2].path == "fly.toml"
+            assert plan.files[2].content.contains("primary_region = \"iad\"")
+            assert plan.files[2].content.contains("release_command = \"/usr/local/bin/camp-redwater migrate\"")
+            assert plan.files[2].content.contains("destination = \"/data\"")
+        }
+
+        // Kamal
+        let kamal = dry_run("kamal", m, snap)
+        assert kamal is .Ok(_)
+        if kamal is .Ok(plan) {
+            assert plan.files[2].path == "config/deploy.yml"
+            assert plan.files[2].content.contains("path: /readyz")
+        }
+
+        // Cloudflare Containers
+        let cf = dry_run("cloudflare-containers", m, snap)
+        assert cf is .Ok(_)
+        if cf is .Ok(plan) {
+            assert plan.files[2].path == "wrangler.jsonc"
+            assert plan.files[2].content.contains("\"class_name\": \"AppContainer\"")
+            assert plan.files[3].path == "worker/index.ts"
+            assert plan.files[3].content.contains("defaultPort = 8080")
+            assert !plan.warnings.is_empty()
+        }
+
+        // Incompatible topologies & missing required fields are rejected
+        let no_domain = m.clone()
+        no_domain.domain = .None
+        assert dry_run("vps", no_domain, snap) is .Err(.ValidationFailed { .. })
+        assert dry_run("kamal", no_domain, snap) is .Err(.ValidationFailed { .. })
+
+        let d1_m = m.clone()
+        d1_m.db = .D1 { binding: "DB" }
+        assert dry_run("vps", d1_m, snap) is .Err(.ValidationFailed { .. })
+        assert dry_run("fly", d1_m, snap) is .Err(.ValidationFailed { .. })
+
+        let bad_slug = m.clone()
+        bad_slug.app = "../evil"
+        assert dry_run("docker", bad_slug, snap) is .Err(.ValidationFailed { .. })
+
+        assert dry_run("nonexistent", m, snap) is .Err(.UnknownPlatform { .. })
+    }
+}
+
+test "custom stacked Platforms layer accepts config, chains onto Builtins, and reconciles 3-way safely" {
+    provide { Builtins, HetznerTestBox("cx22") } {
+        let names = [p.name.clone() for p in Platforms.list()]
+        assert names.len() == 6
+        assert names[0] == "vps" && names[5] == "hetzner"
+
+        let m = camp_test_manifest()
+        let snap = ProbeSnapshot { tools: [("hcloud", true)] }
+        let res = dry_run("hetzner", m, snap)
+        assert res is .Ok(_)
+        if res is .Ok(plan) {
+            assert plan.files[0].content.contains("type: cx22")
+
+            // 1. Fresh create
+            let r1 = reconcile_files(plan.files, [], [], false)
+            assert r1 is .Ok(_)
+            if r1 is .Ok(first) {
+                assert first.actions[0].kind == .Create
+                assert first.diffs[0].contains("+++ b/deploy/cloud-init.yaml")
+
+                // State JSON round-trips cleanly
+                let encoded = encode_state(StateFile { target: "hetzner", entries: first.state.clone() })
+                let decoded = decode_state(encoded)
+                assert decoded.target == "hetzner" && decoded.entries == first.state
+
+                // 2. Idempotent re-run -> Unchanged
+                let r2 = reconcile_files(plan.files, first.files, first.state, false)
+                assert r2 is .Ok(_)
+                if r2 is .Ok(second) {
+                    assert second.actions[0].kind == .Unchanged
+                    assert second.diffs.is_empty()
+                }
+
+                // 3. Clean plugin update (disk still matches previous SHA-256) -> Update
+                let updated_files: Vec<FileSpec> = [FileSpec { path: "deploy/cloud-init.yaml", content: "hostname: camp-redwater\ntype: cx32\ndomain: camp.example.com\n" }]
+                let r3 = reconcile_files(updated_files, first.files, first.state, false)
+                assert r3 is .Ok(_)
+                if r3 is .Ok(third) {
+                    assert third.actions[0].kind == .Update
+                    assert third.diffs[0].contains("-type: cx22")
+                    assert third.diffs[0].contains("+type: cx32")
+                }
+
+                // 4. Manual user edit -> FileConflict unless overwrite_modified is true
+                let edited: Vec<(str, str)> = [("deploy/cloud-init.yaml", "# manually customized\n")]
+                assert reconcile_files(plan.files, edited, first.state, false) is .Err(.FileConflict { .. })
+                let forced = reconcile_files(plan.files, edited, first.state, true)
+                assert forced is .Ok(_)
+            }
+        }
+
+        // 5. Path traversal is refused
+        let evil: Vec<FileSpec> = [FileSpec { path: "../etc/passwd", content: "nope" }]
+        assert reconcile_files(evil, [], [], true) is .Err(.UnsafePath { .. })
+        let abs_evil: Vec<FileSpec> = [FileSpec { path: "/etc/shadow", content: "nope" }]
+        assert reconcile_files(abs_evil, [], [], true) is .Err(.UnsafePath { .. })
+    }
+}
+
+test "in-memory plan runner pipes secrets via stdin and redacts them from every log and arg" {
+    provide { Builtins } {
+        let m = camp_test_manifest()
+        let snap = ProbeSnapshot { git_clean: true, tools: [("flyctl", true)] }
+        let plan_res = dry_run("fly", m, snap)
+        assert plan_res is .Ok(_)
+        if plan_res is .Ok(plan) {
+            // Missing required secret fails cleanly
+            let missing = run_plan_in_memory(plan, [], [], [], false)
+            assert missing is .Err(.MissingSecret { var_name: "SECRET_KEY" })
+
+            // With secrets provided, stdin carries them and zero raw secret text appears in logs/args/redacted stdin
+            let secret_a = "super-secret-camp-signing-key-9876543210"
+            let secret_b = "s3-backup-secret-token-abcdef0123456789"
+            let secrets: Vec<(str, djugular.Secret)> = [
+                ("SECRET_KEY", djugular.Secret.new(secret_a))
+                ("BACKUP_TOKEN", djugular.Secret.new(secret_b))
+            ]
+            let run = run_plan_in_memory(plan, [], [], secrets, false)
+            assert run is .Ok(_)
+            if run is .Ok(out) {
+                let secret_steps: u64 = 0
+                for st in out.steps {
+                    if st.used_secret_stdin {
+                        secret_steps += 1
+                        assert st.stdin_redacted.contains("[REDACTED:")
+                        assert !st.stdin_redacted.contains(secret_a)
+                        assert !st.stdin_redacted.contains(secret_b)
+                    }
+                    for a in st.args {
+                        assert !a.contains(secret_a)
+                        assert !a.contains(secret_b)
+                    }
+                }
+                assert secret_steps == 2
+                for line in out.logs {
+                    assert !line.contains(secret_a)
+                    assert !line.contains(secret_b)
+                }
+            }
+        }
+    }
+}
+
+// ---- Health checks & Manifest drift tests ----
+
+@derive(djugular.Views)
+service HealthSite {
+    @http.get(path: "/protected/")
+    fn protected() -> http.Response fails { djugular.Error }
+}
+
+layer HealthSiteViews: HealthSite needs { djugular.Web } {
+    fn protected() -> http.Response fails { djugular.Error } {
+        http.Response.text(200, "secret camp data")
+    }
+}
+
+@derive(djugular.Serve)
+fn health_visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    provide { HealthSiteViews, HealthSite.App } { http.App.handle(mut req) }
+}
+
+fn health_settings(cache_ms: u64) -> djugular.Settings {
+    djugular.Settings {
+        apps: [djugular.auth.app()]
+        urls: HealthSite.urls()
+        secret_key: "a-very-long-test-secret-key-for-health-checks-1234567890"
+        allowed_hosts: ["camp.example.com"]
+        https: true
+        ssl_redirect: true
+        health: djugular.HealthOptions {
+            enabled: true
+            live_path: "/healthz"
+            ready_path: "/readyz"
+            check_db: true
+            cache_ms
+        }
+    }
+}
+
+layer FailingReadiness: djugular.health.Readiness {
+    fn check() -> Result<(), str> {
+        .Err("redis-internal-host-10.0.0.99: connection refused")
+    }
+}
+
+layer CountingReadiness(count: std.sync.Shared<std.sync.Mutex<u64>>): djugular.health.Readiness {
+    fn check() -> Result<(), str> {
+        std.sync.Shared.with_mutex(count) { mut n => n += 1 }
+        .Ok(())
+    }
+}
+
+layer QuietCoroner(captured: std.sync.Shared<std.sync.Mutex<Vec<str>>>): djugular.Coroner {
+    fn failed(report: djugular.Report) {
+        std.sync.Shared.with_mutex(captured) { mut list => list.push(report.error.clone()) }
+    }
+}
+
+test "healthz and readyz bypass allowed_hosts and ssl_redirect by exact path only, cache readiness, and fail on drain" {
+    let calls = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide {
+        std.sys.Host
+        hemorm.Memory
+        djugular.Config(health_settings(60_000))
+        templatelet.Memory([])
+        djugular.NoShared
+        djugular.PrintCoroner
+        djugular.cache.Disabled
+        djugular.files.Disabled
+        djugular.tourniquet.Disabled
+        djugular.auth.NoSocial
+        djugular.auth.DefaultSocialHook
+        djugular.auth.DefaultAccountHook
+        djugular.ribosome.Disabled
+        CountingReadiness(calls)
+        health_visitors.Server
+    } {
+        // 1. /healthz bypasses allowed_hosts (internal IP Host) and ssl_redirect (plain HTTP)
+        let live = provide { djugular.Serving } { http.call(.Get, "/healthz", "Host: 10.0.0.7\r\n", "") }
+        assert live.status == 200
+        assert std.text.from_utf8_lossy(live.body.as_bytes().to_vec()) == "{\"status\":\"ok\"}"
+        assert live.header("Cache-Control") == .Some("no-store")
+        let live_head = provide { djugular.Serving } { http.call(.Head, "/healthz", "Host: 10.0.0.7\r\n", "") }
+        assert live_head.status == 200 && live_head.body.as_bytes().is_empty()
+
+        // 2. Non-GET/HEAD on exact health path returns 405
+        let post_live = provide { djugular.Serving } { http.call(.Post, "/healthz", "Host: 10.0.0.7\r\n", "") }
+        assert post_live.status == 405
+
+        // 3. Exact match ONLY: /healthz-extra and /readyz/sub do NOT bypass allowed_hosts!
+        let prefix_attack = provide { djugular.Serving } { http.call(.Get, "/healthz-extra", "Host: 10.0.0.7\r\n", "") }
+        assert prefix_attack.status == 400
+        let normal_bad_host = provide { djugular.Serving } { http.call(.Get, "/protected/", "Host: 10.0.0.7\r\n", "") }
+        assert normal_bad_host.status == 400
+        // Valid host without HTTPS gets 301 ssl_redirect
+        let normal_http = provide { djugular.Serving } { http.call(.Get, "/protected/", "Host: camp.example.com\r\n", "") }
+        assert normal_http.status == 301
+
+        // 4. /readyz succeeds, bypasses allowed_hosts & ssl_redirect, and caches result across bursts
+        let r1 = provide { djugular.Serving } { http.call(.Get, "/readyz", "Host: 10.0.0.7\r\n", "") }
+        let r2 = provide { djugular.Serving } { http.call(.Get, "/readyz", "Host: 10.0.0.7\r\n", "") }
+        assert r1.status == 200 && r2.status == 200
+        let invoked = std.sync.Shared.with_mutex<u64, u64>(calls) { mut n => n }
+        assert invoked == 1
+
+        // 5. Draining immediately flips /readyz to 503 while /healthz stays 200
+        djugular.Configuration.set_draining(true)
+        let draining_ready = provide { djugular.Serving } { http.call(.Get, "/readyz", "Host: 10.0.0.7\r\n", "") }
+        let draining_live = provide { djugular.Serving } { http.call(.Get, "/healthz", "Host: 10.0.0.7\r\n", "") }
+        assert draining_ready.status == 503
+        assert draining_live.status == 200
+
+        // 6. check_manifest catches Settings drift
+        let ok_manifest = Manifest { app: "camp", domain: .Some("camp.example.com") }
+        assert check_manifest(ok_manifest).is_empty()
+        let drifted = Manifest { app: "camp", domain: .Some("other.example.com"), with_worker: true, health_ready_path: "/ready" }
+        let drift_errors = check_manifest(drifted)
+        assert drift_errors.len() == 3
+    }
+}
+
+test "failing Readiness returns 503 with generic public body and logs details to Coroner only" {
+    let errors = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move errors)
+    provide {
+        std.sys.Host
+        hemorm.Memory
+        djugular.Config(health_settings(0))
+        templatelet.Memory([])
+        djugular.NoShared
+        QuietCoroner(errors)
+        djugular.cache.Disabled
+        djugular.files.Disabled
+        djugular.tourniquet.Disabled
+        djugular.auth.NoSocial
+        djugular.auth.DefaultSocialHook
+        djugular.auth.DefaultAccountHook
+        djugular.ribosome.Disabled
+        FailingReadiness
+        health_visitors.Server
+    } {
+        let res = provide { djugular.Serving } { http.call(.Get, "/readyz", "Host: 10.0.0.7\r\n", "") }
+        assert res.status == 503
+        let body = std.text.from_utf8_lossy(res.body.as_bytes().to_vec())
+        assert body == "{\"status\":\"unavailable\"}"
+        assert !body.contains("redis-internal-host")
+        let logged = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(errors) { mut list => list.clone() }
+        assert logged.len() == 1 && logged[0].contains("redis-internal-host")
+    }
+}

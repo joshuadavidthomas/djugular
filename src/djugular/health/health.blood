@@ -1,0 +1,83 @@
+namespace djugular.health
+
+// Exact-match `/healthz` (liveness) and `/readyz` (readiness) endpoints with composable `Readiness` service,
+// short-lived result caching, drain awareness, and generic public error bodies.
+
+/// Application-level readiness checks run on `Settings.health.ready_path` (`/readyz`).
+/// Wrap `Readiness` with a layer in `main` to check cache, queue depth, storage, or upstream services.
+pub service Readiness default Healthy {
+    fn check() -> Result<(), str>
+}
+
+pub layer Healthy: Readiness {
+    fn check() -> Result<(), str> { .Ok(()) }
+}
+
+priv fn json_response(status: u16, head_only: bool, body: str) -> http.Response {
+    let base = if head_only { http.Response.text(status, "") } else { http.Response.text(status, body.clone()) }
+    base.with_header("Content-Type", "application/json").with_header("Cache-Control", "no-store")
+}
+
+/// Handles exact-match liveness and readiness paths before `allowed_hosts`, `ssl_redirect`, CSRF, and auth.
+/// Returns `None` for every other path (never matches by prefix).
+pub fn serve_health(method: http.Method, path: str) -> Option<http.Response> needs { djugular.Configuration, djugular.Coroner, hemorm.Db, Readiness } {
+    let opts = djugular.Configuration.health()
+    if !opts.enabled { return .None }
+    let is_live = !opts.live_path.is_empty() && path == opts.live_path
+    let is_ready = !opts.ready_path.is_empty() && path == opts.ready_path
+    if !is_live && !is_ready { return .None }
+
+    if !(method is .Get | .Head) {
+        return .Some(http.Response.status(405)
+            .with_header("Allow", "GET, HEAD")
+            .with_header("Cache-Control", "no-store"))
+    }
+    let head_only = method is .Head
+    if is_live {
+        return .Some(json_response(200u16, head_only, "{\"status\":\"ok\"}"))
+    }
+
+    // Readiness check: fail immediately during graceful SIGTERM drain.
+    if djugular.Configuration.is_draining() {
+        return .Some(json_response(503u16, head_only, "{\"status\":\"unavailable\"}"))
+    }
+
+    let now_ms = djugular.Configuration.now().ns / 1_000_000
+    if opts.cache_ms > 0 {
+        if djugular.Configuration.health_cached_ready(now_ms) is .Some(ok) {
+            return .Some(if ok {
+                json_response(200u16, head_only, "{\"status\":\"ok\"}")
+            } else {
+                json_response(503u16, head_only, "{\"status\":\"unavailable\"}")
+            })
+        }
+    }
+
+    let failure: Option<str> = .None
+    if opts.check_db {
+        let db_res: Result<Vec<Vec<hemorm.Val>>, hemorm.Error> = try hemorm.raw_rows("SELECT 1", [])
+        if db_res is .Err(e) {
+            failure = .Some("database readiness ping failed: ${hemorm.Error.message(e)}")
+        }
+    }
+    if failure is .None {
+        if Readiness.check() is .Err(reason) {
+            failure = .Some("readiness check failed: $reason")
+        }
+    }
+
+    let ok = failure is .None
+    if opts.cache_ms > 0 {
+        djugular.Configuration.health_cache_store(now_ms, ok)
+    }
+    if failure is .Some(reason) {
+        djugular.Coroner.failed(djugular.Report {
+            method: http.method_name(method)
+            path: path.clone()
+            route: .Some(path.clone())
+            error: reason
+        })
+        return .Some(json_response(503u16, head_only, "{\"status\":\"unavailable\"}"))
+    }
+    .Some(json_response(200u16, head_only, "{\"status\":\"ok\"}"))
+}

@@ -1,0 +1,667 @@
+namespace djugular.deploy
+
+// Built-in Pass 1 platform adapters:
+//   - vps                   (Tier 1: systemd + Caddy + single binary + SQLite/bloodbank)
+//   - docker                (Tier 2: multi-stage Linux Dockerfile + docker-compose.yml)
+//   - fly                   (Tier 2: Dockerfile + fly.toml + volume + release_command + stdin secrets)
+//   - kamal                 (Tier 2: Dockerfile + config/deploy.yml + .kamal/secrets)
+//   - cloudflare-containers (Tier 2: Dockerfile + wrangler.jsonc + worker/index.ts Container router)
+
+pub layer Builtins: Platforms {
+    fn list() -> Vec<PlatformInfo> {
+        [
+            PlatformInfo { name: "vps", tier: .Vps, summary: "Single Linux VPS with systemd, Caddy auto-HTTPS, and single-binary supervision" }
+            PlatformInfo { name: "docker", tier: .Container, summary: "Multi-stage Linux Dockerfile and docker-compose.yml" }
+            PlatformInfo { name: "fly", tier: .Container, summary: "Fly.io app with release migrations, persistent SQLite volume, and stdin secret import" }
+            PlatformInfo { name: "kamal", tier: .Container, summary: "Kamal container deploy with proxy /readyz healthcheck and zero-downtime rollout" }
+            PlatformInfo { name: "cloudflare-containers", tier: .Container, summary: "Cloudflare Containers edge-routed Linux container (full native Blood binary)" }
+        ]
+    }
+
+    fn probes(target: str, manifest: Manifest) -> Option<Vec<Probe>> {
+        match target {
+            "vps" => .Some([
+                .ToolAvailable { program: "ssh", hint: "OpenSSH client is required for automated VPS deploys." }
+                .ToolAvailable { program: "rsync", hint: "rsync is required to sync source or binaries to the VPS." }
+                .ToolAvailable { program: "docker", hint: "Docker builds Linux binaries cleanly from macOS." }
+                .ReadFile { path: "deploy/${manifest.app}.service" }
+                .ReadFile { path: "deploy/Caddyfile" }
+            ])
+            "docker" => .Some([
+                .ToolAvailable { program: "docker", hint: "Install Docker Desktop or Docker Engine." }
+                .ReadFile { path: "Dockerfile" }
+                .ReadFile { path: "docker-compose.yml" }
+            ])
+            "fly" => .Some([
+                .ToolAvailable { program: "flyctl", hint: "Install Fly CLI (`brew install flyctl`)." }
+                .Command { label: "fly_auth", program: "flyctl", args: ["auth", "whoami"] }
+                .ReadFile { path: "fly.toml" }
+                .ReadFile { path: "Dockerfile" }
+            ])
+            "kamal" => .Some([
+                .ToolAvailable { program: "kamal", hint: "Install Kamal (`gem install kamal`)." }
+                .ToolAvailable { program: "docker", hint: "Docker is required by Kamal." }
+                .ReadFile { path: "config/deploy.yml" }
+            ])
+            "cloudflare-containers" => .Some([
+                .ToolAvailable { program: "wrangler", hint: "Install Cloudflare Wrangler (`npm i -g wrangler`)." }
+                .ToolAvailable { program: "docker", hint: "Docker is required to build Cloudflare Container images." }
+                .Command { label: "wrangler_auth", program: "wrangler", args: ["whoami"] }
+                .ReadFile { path: "wrangler.jsonc" }
+            ])
+            _ => .None
+        }
+    }
+
+    fn plan(target: str, manifest: Manifest, snapshot: ProbeSnapshot) -> Option<Result<DeployPlan, Vec<str>>> {
+        match target {
+            "vps" => .Some(plan_vps(manifest, snapshot))
+            "docker" => .Some(plan_docker(manifest, snapshot))
+            "fly" => .Some(plan_fly(manifest, snapshot))
+            "kamal" => .Some(plan_kamal(manifest, snapshot))
+            "cloudflare-containers" => .Some(plan_cf_containers(manifest, snapshot))
+            _ => .None
+        }
+    }
+}
+
+priv fn validate_app_slug(app: str) -> Option<str> {
+    let a = app.trim()
+    if a.is_empty() { return .Some("`Manifest.app` must not be empty.") }
+    for i in 0..a.len() {
+        let b = a.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' {
+            return .Some("`Manifest.app` (`$a`) may only contain ASCII letters, digits, `-`, and `_`.")
+        }
+    }
+    .None
+}
+
+priv fn reject_edge_only_db(target: str, db: DbTopology) -> Option<str> {
+    match db {
+        .D1 { .. } => .Some("`$target` runs a Linux binary and cannot bind directly to Cloudflare D1; use `.Sqlite` or `.Postgres` (or `.Turso` / `.NeonHttp`).")
+        _ => .None
+    }
+}
+
+priv fn dockerignore_content() -> str {
+    std.text.join([
+        ".git"
+        ".djugular"
+        ".blood"
+        "node_modules"
+        ".env"
+        ".env.*"
+        "!.env.schema"
+        "*.db"
+        "*.db-wal"
+        "*.db-shm"
+        "src/stubs/build"
+        ""
+    ], "\n")
+}
+
+priv fn dockerfile_content(m: Manifest) -> str {
+    let app = m.app.clone()
+    let pkg = m.package_dir.clone()
+    let port = m.port
+    let build_target = if pkg == "." || pkg.is_empty() { "." } else { pkg.clone() }
+    let extra_builds: Vec<str> = []
+    if m.with_vite {
+        extra_builds.push("RUN blood run $build_target -- build --collectstatic")
+    } else {
+        extra_builds.push("RUN blood run $build_target -- collectstatic")
+    }
+    if m.with_ribosome {
+        extra_builds.push("RUN blood run $build_target -- compilemessages")
+    }
+    let worker_flag = if m.with_worker { "\", \"--with-worker" } else { "" }
+    let lines: Vec<str> = [
+        "FROM debian:bookworm-slim AS builder"
+        "WORKDIR /app"
+        "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl clang lld && rm -rf /var/lib/apt/lists/*"
+        "# Install Blood toolchain (override BLOOD_INSTALL_URL if mirrored)"
+        "ARG BLOOD_VERSION=0.0.21"
+        "COPY . ."
+        "RUN blood build $build_target --release -o /out/$app"
+    ]
+    for eb in extra_builds { lines.push(eb.clone()) }
+    lines.push("")
+    lines.push("FROM debian:bookworm-slim AS runtime")
+    lines.push("RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*")
+    lines.push("RUN useradd --system --create-home app")
+    lines.push("WORKDIR /srv/$app")
+    lines.push("COPY --from=builder /out/$app /usr/local/bin/$app")
+    lines.push("COPY --from=builder /app /srv/$app")
+    lines.push("USER app")
+    lines.push("EXPOSE $port")
+    lines.push("HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \\")
+    lines.push("  CMD [\"sh\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/$port && printf 'GET ${m.health_ready_path} HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q '200'\"]")
+    lines.push("CMD [\"/usr/local/bin/$app\", \"runserver\", \"0.0.0.0:$port$worker_flag\"]")
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+// ---- Tier 1: VPS (systemd + Caddy) ----
+
+priv fn plan_vps(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str>> {
+    let errors: Vec<str> = []
+    if validate_app_slug(m.app) is .Some(e) { errors.push(e) }
+    if reject_edge_only_db("vps", m.db) is .Some(e) { errors.push(e) }
+    let domain = match m.domain {
+        .Some(d) if !d.trim().is_empty() => d.trim()
+        _ => { errors.push("`vps` requires `Manifest.domain` (or `--domain example.com`) for Caddy HTTPS and SSH."); "" }
+    }
+    if !errors.is_empty() { return .Err(errors) }
+
+    let app = m.app.clone()
+    let port = m.port
+    let ssh_user = option_value(m, "ssh_user") ?? "deploy"
+    let ssh_host = option_value(m, "ssh_host") ?? domain.clone()
+    let remote = "$ssh_user@$ssh_host"
+    let worker_flag = if m.with_worker { " --with-worker" } else { "" }
+
+    let warnings: Vec<str> = []
+    let sqlite_note = match m.db {
+        .Sqlite { path, backups } => {
+            if !backups {
+                warnings.push("SQLite on a single VPS without `bloodbank` backups risks data loss if the disk fails.")
+            }
+            path.clone()
+        }
+        _ => ""
+    }
+
+    let unit_lines: Vec<str> = [
+        "[Unit]"
+        "Description=$app (djugular)"
+        "After=network-online.target"
+        "Wants=network-online.target"
+        ""
+        "[Service]"
+        "Type=simple"
+        "User=$ssh_user"
+        "WorkingDirectory=/srv/$app"
+        "EnvironmentFile=/etc/$app.env"
+    ]
+    if !sqlite_note.is_empty() && m.db is .Sqlite { backups: true, .. } {
+        unit_lines.push("ExecStartPre=/srv/$app/$app transfusion $sqlite_note --if-missing")
+    }
+    unit_lines.push("ExecStartPre=/srv/$app/$app migrate")
+    unit_lines.push("ExecStart=/srv/$app/$app runserver 127.0.0.1:$port$worker_flag")
+    unit_lines.push("Restart=on-failure")
+    unit_lines.push("RestartSec=3")
+    unit_lines.push("TimeoutStopSec=30")
+    unit_lines.push("")
+    unit_lines.push("[Install]")
+    unit_lines.push("WantedBy=multi-user.target")
+    unit_lines.push("")
+
+    let caddy = std.text.join([
+        "$domain {"
+        "    encode zstd gzip"
+        "    reverse_proxy 127.0.0.1:$port {"
+        "        health_uri ${m.health_ready_path}"
+        "        health_interval 15s"
+        "    }"
+        "}"
+        ""
+    ], "\n")
+
+    let secrets = secret_names_from_manifest(m)
+    let steps: Vec<DeployStep> = [
+        .Build {
+            label: "Build Linux release binary via Docker"
+            program: "docker"
+            args: ["build", "-f", "deploy/Dockerfile.build", "--output", "type=local,dest=.djugular/out", "."]
+        }
+        .Run {
+            label: "Upload release binary and unit files"
+            program: "rsync"
+            args: ["-az", ".djugular/out/$app", "deploy/$app.service", "deploy/Caddyfile", "$remote:/srv/$app/"]
+        }
+        .Migrate {
+            label: "Run database migrations on VPS"
+            program: "ssh"
+            args: [remote.clone(), "/srv/$app/$app migrate"]
+        }
+        .Run {
+            label: "Install systemd unit, reload Caddy, and restart service"
+            program: "ssh"
+            args: [remote.clone(), "sudo install -m 0644 /srv/$app/$app.service /etc/systemd/system/$app.service && sudo install -m 0644 /srv/$app/Caddyfile /etc/caddy/Caddyfile && sudo systemctl daemon-reload && sudo systemctl enable --now $app && sudo systemctl restart $app && sudo systemctl reload caddy"]
+        }
+        .Verify {
+            label: "Verify live readiness endpoint"
+            url: "https://$domain${m.health_ready_path}"
+        }
+    ]
+    for s in secrets {
+        steps.push(.PushSecret {
+            label: "Push secret $s to /etc/$app.env"
+            var_name: s.clone()
+            program: "ssh"
+            args: [remote.clone(), "sudo sh -c 'umask 077 && grep -v \"^$s=\" /etc/$app.env 2>/dev/null > /etc/$app.env.tmp || true; cat >> /etc/$app.env.tmp; mv /etc/$app.env.tmp /etc/$app.env'"]
+            stdin_format: .KeyValue
+        })
+    }
+
+    let checks: Vec<DoctorCheck> = [
+        .{ name: "git working tree", status: if snap.git_clean { .Pass } else { .Warn }, detail: if snap.git_clean { "clean" } else { "uncommitted changes (pass --allow-dirty to override)" } }
+        .{ name: "ssh CLI", status: if snap.has_tool("ssh") { .Pass } else { .Fail }, detail: "OpenSSH client for remote VPS deploy" }
+        .{ name: "rsync CLI", status: if snap.has_tool("rsync") { .Pass } else { .Fail }, detail: "rsync for uploading artifacts" }
+        .{ name: "docker CLI", status: if snap.has_tool("docker") { .Pass } else { .Warn }, detail: "recommended for reproducible Linux builds from macOS" }
+    ]
+
+    .Ok(DeployPlan {
+        files: [
+            FileSpec { path: "deploy/$app.service", content: std.text.join(unit_lines, "\n") }
+            FileSpec { path: "deploy/Caddyfile", content: caddy }
+            FileSpec { path: "deploy/Dockerfile.build", content: dockerfile_content(m) }
+        ]
+        steps
+        required_secrets: secrets
+        checks
+        warnings
+        next_steps: [
+            "Review deploy/$app.service and deploy/Caddyfile."
+            "Push secrets with `blood run -- deploy env push vps --env-file .env.prod`."
+            "Deploy with `blood run -- deploy up vps`."
+        ]
+    })
+}
+
+// ---- Tier 2: Docker & docker-compose ----
+
+priv fn plan_docker(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str>> {
+    let errors: Vec<str> = []
+    if validate_app_slug(m.app) is .Some(e) { errors.push(e) }
+    if reject_edge_only_db("docker", m.db) is .Some(e) { errors.push(e) }
+    if !errors.is_empty() { return .Err(errors) }
+
+    let app = m.app.clone()
+    let port = m.port
+    let compose_lines: Vec<str> = [
+        "services:"
+        "  web:"
+        "    build: ."
+        "    ports:"
+        "      - \"$port:$port\""
+        "    env_file:"
+        "      - .env"
+        "    restart: unless-stopped"
+    ]
+    match m.db {
+        .Sqlite { path, .. } => {
+            let dir = parent_dir(path)
+            compose_lines.push("    volumes:")
+            compose_lines.push("      - ${app}_data:$dir")
+            compose_lines.push("")
+            compose_lines.push("volumes:")
+            compose_lines.push("  ${app}_data:")
+        }
+        .Postgres => {
+            compose_lines.push("    depends_on:")
+            compose_lines.push("      db:")
+            compose_lines.push("        condition: service_healthy")
+            compose_lines.push("  db:")
+            compose_lines.push("    image: postgres:17-alpine")
+            compose_lines.push("    environment:")
+            compose_lines.push("      POSTGRES_DB: $app")
+            compose_lines.push("      POSTGRES_USER: $app")
+            compose_lines.push("      POSTGRES_PASSWORD: $${POSTGRES_PASSWORD:-changeme}")
+            compose_lines.push("    healthcheck:")
+            compose_lines.push("      test: [\"CMD-SHELL\", \"pg_isready -U $app\"]")
+            compose_lines.push("      interval: 5s")
+            compose_lines.push("      timeout: 3s")
+            compose_lines.push("      retries: 10")
+            compose_lines.push("    volumes:")
+            compose_lines.push("      - ${app}_pg:/var/lib/postgresql/data")
+            compose_lines.push("")
+            compose_lines.push("volumes:")
+            compose_lines.push("  ${app}_pg:")
+        }
+        _ => ()
+    }
+    compose_lines.push("")
+
+    let checks: Vec<DoctorCheck> = [
+        .{ name: "git working tree", status: if snap.git_clean { .Pass } else { .Warn }, detail: if snap.git_clean { "clean" } else { "uncommitted changes" } }
+        .{ name: "docker CLI", status: if snap.has_tool("docker") { .Pass } else { .Fail }, detail: "Docker is required to build and run containers" }
+    ]
+
+    .Ok(DeployPlan {
+        files: [
+            FileSpec { path: "Dockerfile", content: dockerfile_content(m) }
+            FileSpec { path: ".dockerignore", content: dockerignore_content() }
+            FileSpec { path: "docker-compose.yml", content: std.text.join(compose_lines, "\n") }
+        ]
+        steps: [
+            .Build { label: "Build Docker image", program: "docker", args: ["build", "-t", "$app:latest", "."] }
+            .Verify { label: "Verify local container readiness", url: "http://127.0.0.1:$port${m.health_ready_path}" }
+        ]
+        required_secrets: secret_names_from_manifest(m)
+        checks
+        warnings: []
+        next_steps: [
+            "Build locally with `docker build -t $app:latest .` or `docker compose up --build`."
+            "Run migrations with `docker compose run --rm web /usr/local/bin/$app migrate`."
+        ]
+    })
+}
+
+// ---- Tier 2: Fly.io ----
+
+priv fn plan_fly(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str>> {
+    let errors: Vec<str> = []
+    if validate_app_slug(m.app) is .Some(e) { errors.push(e) }
+    if reject_edge_only_db("fly", m.db) is .Some(e) { errors.push(e) }
+    if !errors.is_empty() { return .Err(errors) }
+
+    let app = m.app.clone()
+    let loc = m.location ?? "iad"
+    let port = m.port
+    let warnings: Vec<str> = []
+
+    let fly_lines: Vec<str> = [
+        "app = \"$app\""
+        "primary_region = \"$loc\""
+        ""
+        "[build]"
+        "  dockerfile = \"Dockerfile\""
+        ""
+        "[deploy]"
+        "  release_command = \"/usr/local/bin/$app migrate\""
+        ""
+        "[http_service]"
+        "  internal_port = $port"
+        "  force_https = true"
+        "  auto_stop_machines = \"off\""
+        "  auto_start_machines = true"
+        "  min_machines_running = 1"
+        ""
+        "  [[http_service.checks]]"
+        "    grace_period = \"10s\""
+        "    interval = \"15s\""
+        "    method = \"GET\""
+        "    timeout = \"3s\""
+        "    path = \"${m.health_ready_path}\""
+    ]
+    match m.db {
+        .Sqlite { path, backups } => {
+            let dir = parent_dir(path)
+            fly_lines.push("")
+            fly_lines.push("[[mounts]]")
+            fly_lines.push("  source = \"${app.replace("-", "_")}_data\"")
+            fly_lines.push("  destination = \"$dir\"")
+            if !backups {
+                warnings.push("SQLite on a Fly volume should enable `bloodbank` backups to S3/R2 for point-in-time recovery.")
+            }
+            warnings.push("SQLite requires a single writer machine (`min_machines_running = 1`, `max_machines = 1`).")
+        }
+        _ => ()
+    }
+    fly_lines.push("")
+
+    let secrets = secret_names_from_manifest(m)
+    let verify_host = m.domain ?? "$app.fly.dev"
+    let steps: Vec<DeployStep> = []
+    for s in secrets {
+        steps.push(.PushSecret {
+            label: "Import secret $s to Fly.io"
+            var_name: s.clone()
+            program: "flyctl"
+            args: ["secrets", "import", "--app", app.clone()]
+            stdin_format: .KeyValue
+        })
+    }
+    steps.push(.Run {
+        label: "Deploy to Fly.io"
+        program: "flyctl"
+        args: ["deploy", "--app", app.clone()]
+    })
+    steps.push(.Verify {
+        label: "Verify Fly.io readiness"
+        url: "https://$verify_host${m.health_ready_path}"
+    })
+
+    let authed = snap.command_output("fly_auth").is_some()
+    let checks: Vec<DoctorCheck> = [
+        .{ name: "git working tree", status: if snap.git_clean { .Pass } else { .Warn }, detail: if snap.git_clean { "clean" } else { "uncommitted changes" } }
+        .{ name: "flyctl CLI", status: if snap.has_tool("flyctl") { .Pass } else { .Fail }, detail: "Install flyctl to provision and deploy" }
+        .{ name: "flyctl authentication", status: if authed { .Pass } else { .Warn }, detail: if authed { "authenticated" } else { "run `flyctl auth login`" } }
+    ]
+
+    .Ok(DeployPlan {
+        files: [
+            FileSpec { path: "Dockerfile", content: dockerfile_content(m) }
+            FileSpec { path: ".dockerignore", content: dockerignore_content() }
+            FileSpec { path: "fly.toml", content: std.text.join(fly_lines, "\n") }
+        ]
+        steps
+        required_secrets: secrets
+        checks
+        warnings
+        next_steps: [
+            "Review fly.toml and Dockerfile."
+            "Push secrets via stdin: `blood run -- deploy env push fly --env-file .env.prod`."
+            "Deploy with `blood run -- deploy up fly`."
+        ]
+    })
+}
+
+// ---- Tier 2: Kamal ----
+
+priv fn plan_kamal(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str>> {
+    let errors: Vec<str> = []
+    if validate_app_slug(m.app) is .Some(e) { errors.push(e) }
+    if reject_edge_only_db("kamal", m.db) is .Some(e) { errors.push(e) }
+    let domain = match m.domain {
+        .Some(d) if !d.trim().is_empty() => d.trim()
+        _ => { errors.push("`kamal` requires `Manifest.domain` (or `--domain example.com`) for kamal-proxy TLS."); "" }
+    }
+    if !errors.is_empty() { return .Err(errors) }
+
+    let app = m.app.clone()
+    let port = m.port
+    let registry_user = option_value(m, "registry_user") ?? "YOUR_REGISTRY_USER"
+    let server_ip = option_value(m, "server_ip") ?? "192.0.2.10"
+    let secrets = secret_names_from_manifest(m)
+
+    let yml_lines: Vec<str> = [
+        "service: $app"
+        "image: $registry_user/$app"
+        ""
+        "servers:"
+        "  web:"
+        "    - $server_ip"
+        ""
+        "proxy:"
+        "  ssl: true"
+        "  host: $domain"
+        "  app_port: $port"
+        "  healthcheck:"
+        "    path: ${m.health_ready_path}"
+        "    interval: 3"
+        ""
+        "registry:"
+        "  username: $registry_user"
+        "  password:"
+        "    - KAMAL_REGISTRY_PASSWORD"
+    ]
+    if !secrets.is_empty() {
+        yml_lines.push("")
+        yml_lines.push("env:")
+        yml_lines.push("  secret:")
+        for s in secrets { yml_lines.push("    - $s") }
+    }
+    match m.db {
+        .Sqlite { path, .. } => {
+            let dir = parent_dir(path)
+            yml_lines.push("")
+            yml_lines.push("volumes:")
+            yml_lines.push("  - \"${app}_data:$dir\"")
+        }
+        _ => ()
+    }
+    yml_lines.push("")
+
+    let secret_tmpl: Vec<str> = [
+        "# Populated from environment or secret manager (never commit real values!)"
+        "KAMAL_REGISTRY_PASSWORD=$$KAMAL_REGISTRY_PASSWORD"
+    ]
+    for s in secrets { secret_tmpl.push("$s=$$s") }
+    secret_tmpl.push("")
+
+    let checks: Vec<DoctorCheck> = [
+        .{ name: "git working tree", status: if snap.git_clean { .Pass } else { .Warn }, detail: if snap.git_clean { "clean" } else { "uncommitted changes" } }
+        .{ name: "kamal CLI", status: if snap.has_tool("kamal") { .Pass } else { .Fail }, detail: "Install Kamal (`gem install kamal`)" }
+        .{ name: "docker CLI", status: if snap.has_tool("docker") { .Pass } else { .Fail }, detail: "Docker is required to build container images" }
+    ]
+
+    .Ok(DeployPlan {
+        files: [
+            FileSpec { path: "Dockerfile", content: dockerfile_content(m) }
+            FileSpec { path: ".dockerignore", content: dockerignore_content() }
+            FileSpec { path: "config/deploy.yml", content: std.text.join(yml_lines, "\n") }
+            FileSpec { path: ".kamal/secrets.example", content: std.text.join(secret_tmpl, "\n") }
+        ]
+        steps: [
+            .Run { label: "Deploy with Kamal", program: "kamal", args: ["deploy"] }
+            .Verify { label: "Verify Kamal readiness", url: "https://$domain${m.health_ready_path}" }
+        ]
+        required_secrets: secrets
+        checks
+        warnings: []
+        next_steps: [
+            "Set `registry_user` and `server_ip` (via Manifest.options or `--set server_ip=...`)."
+            "Copy .kamal/secrets.example to .kamal/secrets and wire your secret manager."
+            "Run `kamal setup` on first deploy, then `blood run -- deploy up kamal`."
+        ]
+    })
+}
+
+// ---- Tier 2: Cloudflare Containers ----
+
+priv fn plan_cf_containers(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str>> {
+    let errors: Vec<str> = []
+    if validate_app_slug(m.app) is .Some(e) { errors.push(e) }
+    if !errors.is_empty() { return .Err(errors) }
+
+    let app = m.app.clone()
+    let port = m.port
+    let warnings: Vec<str> = []
+    match m.db {
+        .Sqlite { backups: false, .. } => {
+            warnings.push("Cloudflare Container disks are ephemeral across restarts — enable `bloodbank` backups to R2 (or use Postgres/Turso/NeonHttp).")
+        }
+        .Sqlite { backups: true, .. } => {
+            warnings.push("Ensure `djugular.bloodbank.restore_if_missing` (or `Backups` before `sql.sqlite.Open`) points to an R2 bucket so cold container restarts recover state.")
+        }
+        _ => ()
+    }
+
+    let wrangler = std.text.join([
+        "{"
+        "  \"name\": \"$app\","
+        "  \"main\": \"worker/index.ts\","
+        "  \"compatibility_date\": \"2026-12-01\","
+        "  \"containers\": ["
+        "    {"
+        "      \"class_name\": \"AppContainer\","
+        "      \"image\": \"./Dockerfile\","
+        "      \"max_instances\": 1"
+        "    }"
+        "  ],"
+        "  \"durable_objects\": {"
+        "    \"bindings\": ["
+        "      {"
+        "        \"name\": \"APP_CONTAINER\","
+        "        \"class_name\": \"AppContainer\""
+        "      }"
+        "    ]"
+        "  },"
+        "  \"migrations\": ["
+        "    {"
+        "      \"tag\": \"v1\","
+        "      \"new_sqlite_classes\": [\"AppContainer\"]"
+        "    }"
+        "  ]"
+        "}"
+        ""
+    ], "\n")
+
+    let worker_ts = std.text.join([
+        "import { Container, getContainer } from \"@cloudflare/containers\";"
+        ""
+        "export class AppContainer extends Container {"
+        "  defaultPort = $port;"
+        "  sleepAfter = \"10m\";"
+        "}"
+        ""
+        "export default {"
+        "  async fetch(request: Request, env: { APP_CONTAINER: DurableObjectNamespace<AppContainer> }): Promise<Response> {"
+        "    const container = getContainer(env.APP_CONTAINER, \"primary\");"
+        "    return container.fetch(request);"
+        "  },"
+        "};"
+        ""
+    ], "\n")
+
+    let secrets = secret_names_from_manifest(m)
+    let steps: Vec<DeployStep> = []
+    for s in secrets {
+        steps.push(.PushSecret {
+            label: "Upload Worker secret $s"
+            var_name: s.clone()
+            program: "wrangler"
+            args: ["secret", "put", s.clone()]
+            stdin_format: .RawValue
+        })
+    }
+    steps.push(.Run {
+        label: "Deploy Cloudflare Container via Wrangler"
+        program: "wrangler"
+        args: ["deploy"]
+    })
+    if m.domain is .Some(d) {
+        steps.push(.Verify {
+            label: "Verify Cloudflare Container readiness"
+            url: "https://$d${m.health_ready_path}"
+        })
+    }
+
+    let authed = snap.command_output("wrangler_auth").is_some()
+    let checks: Vec<DoctorCheck> = [
+        .{ name: "git working tree", status: if snap.git_clean { .Pass } else { .Warn }, detail: if snap.git_clean { "clean" } else { "uncommitted changes" } }
+        .{ name: "wrangler CLI", status: if snap.has_tool("wrangler") { .Pass } else { .Fail }, detail: "Install Cloudflare Wrangler (`npm i -g wrangler`)" }
+        .{ name: "docker CLI", status: if snap.has_tool("docker") { .Pass } else { .Fail }, detail: "Docker builds the Cloudflare Container image" }
+        .{ name: "wrangler authentication", status: if authed { .Pass } else { .Warn }, detail: if authed { "authenticated" } else { "run `wrangler login`" } }
+    ]
+
+    .Ok(DeployPlan {
+        files: [
+            FileSpec { path: "Dockerfile", content: dockerfile_content(m) }
+            FileSpec { path: ".dockerignore", content: dockerignore_content() }
+            FileSpec { path: "wrangler.jsonc", content: wrangler }
+            FileSpec { path: "worker/index.ts", content: worker_ts }
+        ]
+        steps
+        required_secrets: secrets
+        checks
+        warnings
+        next_steps: [
+            "Review wrangler.jsonc, worker/index.ts, and Dockerfile."
+            "Install `@cloudflare/containers` if not present in package.json."
+            "Push secrets with `blood run -- deploy env push cloudflare-containers --env-file .env.prod`."
+            "Deploy with `blood run -- deploy up cloudflare-containers`."
+        ]
+    })
+}
+
+priv fn parent_dir(path: str) -> str {
+    let slash: Option<u64> = try path.rfind("/")
+    match slash {
+        .Some(pos) if pos > 0 => path[0..pos].clone()
+        _ => "/data"
+    }
+}

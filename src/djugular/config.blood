@@ -120,6 +120,11 @@ pub service Configuration {
     fn skipped_short_secrets() -> Vec<str>
     fn max_upload_bytes() -> u64
     fn max_upload_files() -> u64
+    fn health() -> HealthOptions
+    fn is_draining() -> bool
+    fn set_draining(v: bool)
+    fn health_cached_ready(now_ms: i64) -> Option<bool>
+    fn health_cache_store(now_ms: i64, ok: bool)
 }
 
 pub layer Config(move settings: Settings): Configuration needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
@@ -133,6 +138,8 @@ pub layer Config(move settings: Settings): Configuration needs { std.sys.Random,
     defer djugular.vitals.drop_store_slot(move vitals_store)
     let secret_slot: std.sync.Shared<std.sync.Mutex<SecretSlot>> = new_secret_slot()
     defer drop_secret_slot(move secret_slot)
+    let health_slot: std.sync.Shared<std.sync.Mutex<HealthState>> = new_health_state()
+    defer drop_health_state(move health_slot)
     fn debug() -> bool { settings.debug }
     fn allows(host: str) -> bool { host_allowed(host, settings.allowed_hosts, settings.debug) }
     fn https() -> bool { settings.https }
@@ -221,6 +228,11 @@ pub layer Config(move settings: Settings): Configuration needs { std.sys.Random,
         guard_http_slot(secret_slot, settings.env_secrets, settings.secret_guard, path, settings.debug, move res)
     }
     fn skipped_short_secrets() -> Vec<str> { skipped_short_slot(secret_slot, settings.env_secrets, settings.secret_guard) }
+    fn health() -> HealthOptions { settings.health.clone() }
+    fn is_draining() -> bool { health_is_draining(health_slot) }
+    fn set_draining(v: bool) { health_set_draining(health_slot, v) }
+    fn health_cached_ready(now_ms: i64) -> Option<bool> { health_read_cache(health_slot, now_ms, settings.health.cache_ms.to_i64()) }
+    fn health_cache_store(now_ms: i64, ok: bool) { health_write_cache(health_slot, now_ms, ok) }
 }
 
 /// A project with no apps and no URLs.
@@ -296,6 +308,11 @@ pub layer Config.Default: Configuration {
     fn skipped_short_secrets() -> Vec<str> { [] }
     fn max_upload_bytes() -> u64 { 26_214_400 }
     fn max_upload_files() -> u64 { 20 }
+    fn health() -> HealthOptions { HealthOptions {} }
+    fn is_draining() -> bool { false }
+    fn set_draining(_v: bool) { () }
+    fn health_cached_ready(_now_ms: i64) -> Option<bool> { .None }
+    fn health_cache_store(_now_ms: i64, _ok: bool) { () }
 }
 
 priv fn app_installed(apps: [App], name: str) -> bool {
@@ -411,6 +428,25 @@ priv fn new_address() -> std.sync.Shared<std.sync.Mutex<str>> { std.sync.Shared.
 priv fn drop_address(move place: std.sync.Shared<std.sync.Mutex<str>>) { std.sync.Shared.release_mutex(move place) }
 priv fn noted_address(place: std.sync.Shared<std.sync.Mutex<str>>) -> str { std.sync.Shared.with_mutex(place) { mut p => p.clone() } }
 priv fn note_address(place: std.sync.Shared<std.sync.Mutex<str>>, address: str) { std.sync.Shared.with_mutex(place) { mut p => p = address.clone() } }
+
+priv struct HealthState {
+    draining: bool = false
+    has_cached: bool = false
+    cached_ok: bool = false
+    cached_at_ms: i64 = 0
+}
+priv fn new_health_state() -> std.sync.Shared<std.sync.Mutex<HealthState>> { std.sync.Shared.new_mutex(HealthState {}) }
+priv fn drop_health_state(move s: std.sync.Shared<std.sync.Mutex<HealthState>>) { std.sync.Shared.release_mutex(move s) }
+priv fn health_is_draining(s: std.sync.Shared<std.sync.Mutex<HealthState>>) -> bool { std.sync.Shared.with_mutex(s) { mut st => st.draining } }
+priv fn health_set_draining(s: std.sync.Shared<std.sync.Mutex<HealthState>>, v: bool) { std.sync.Shared.with_mutex(s) { mut st => st.draining = v; st.has_cached = false } }
+priv fn health_read_cache(s: std.sync.Shared<std.sync.Mutex<HealthState>>, now_ms: i64, ttl_ms: i64) -> Option<bool> {
+    std.sync.Shared.with_mutex<HealthState, Option<bool>>(s) { mut st =>
+        if st.has_cached && now_ms >= st.cached_at_ms && (now_ms - st.cached_at_ms) < ttl_ms { .Some(st.cached_ok) } else { .None }
+    }
+}
+priv fn health_write_cache(s: std.sync.Shared<std.sync.Mutex<HealthState>>, now_ms: i64, ok: bool) {
+    std.sync.Shared.with_mutex(s) { mut st => st.has_cached = true; st.cached_ok = ok; st.cached_at_ms = now_ms }
+}
 
 /// With `debug` on, a site that doesn't say where it is is on this computer.
 priv fn site_address(set: str, debug: bool, here: str) -> str {

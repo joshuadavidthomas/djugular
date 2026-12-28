@@ -1,0 +1,241 @@
+namespace djugular.deploy
+
+// Core data model, `Platforms` service contract, and Manifest<->Settings drift checker.
+
+/// Deployment target tier.
+@derive(Copy, Eq, Show)
+pub enum Tier {
+    Vps
+    Container
+    Serverless
+    EdgeWasm
+}
+
+/// Database topology declared by a project's `Manifest`.
+@derive(Eq, Show)
+pub enum DbTopology {
+    Sqlite { path: str, backups: bool = true }
+    Postgres
+    D1 { binding: str }
+    Turso
+    NeonHttp
+}
+
+/// How templates, static files, and compiled `.mo` catalogs are delivered at runtime.
+@derive(Copy, Eq, Show)
+pub enum AssetMode {
+    Disk
+    Embedded
+    Cdn
+}
+
+/// Pre-boot deployment description. Plain Blood data — requires no live database or secrets.
+@derive(Eq, Show)
+pub struct Manifest {
+    pub app: str
+    pub package_dir: str = "."
+    pub entry: str = "main"
+    pub domain: Option<str> = .None
+    /// Provider region or datacenter code (e.g. `"iad"`, `"ord"`, `"nbg1"`).
+    pub location: Option<str> = .None
+    pub port: u16 = 8080
+    pub db: DbTopology = DbTopology.Sqlite { path: "app.db", backups: true }
+    pub assets: AssetMode = .Disk
+    pub with_worker: bool = false
+    pub with_vite: bool = false
+    pub with_ribosome: bool = false
+    pub health_live_path: str = "/healthz"
+    pub health_ready_path: str = "/readyz"
+    pub env_schema: Option<djugular.EnvSchemaSpec> = .None
+    /// Plugin-specific options (also settable via CLI `--set key=value`).
+    pub options: Vec<(str, str)> = []
+}
+
+/// Read-only inspection declared by a platform plugin before planning.
+@derive(Eq, Show)
+pub enum Probe {
+    FileExists { path: str }
+    ReadFile { path: str }
+    ToolAvailable { program: str, hint: str = "" }
+    Command { label: str, program: str, args: Vec<str> }
+}
+
+/// Immutable snapshot of read-only probe results passed into `Platforms.plan`.
+@derive(Eq, Show)
+pub struct ProbeSnapshot {
+    pub git_clean: bool = true
+    pub files: Vec<(str, str)> = []
+    pub existing: Vec<str> = []
+    pub tools: Vec<(str, bool)> = []
+    pub commands: Vec<(str, str)> = []
+}
+
+pub fn ProbeSnapshot.has_tool(s: ProbeSnapshot, program: str) -> bool {
+    for pair in s.tools {
+        if pair.0 == program { return pair.1 }
+    }
+    false
+}
+
+pub fn ProbeSnapshot.file(s: ProbeSnapshot, path: str) -> Option<str> {
+    for pair in s.files {
+        if pair.0 == path { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+pub fn ProbeSnapshot.exists(s: ProbeSnapshot, path: str) -> bool {
+    for p in s.existing {
+        if p == path { return true }
+    }
+    for pair in s.files {
+        if pair.0 == path { return true }
+    }
+    false
+}
+
+pub fn ProbeSnapshot.command_output(s: ProbeSnapshot, label: str) -> Option<str> {
+    for pair in s.commands {
+        if pair.0 == label { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+/// One generated deployment file owned by `djugular.deploy` via 3-way SHA-256 reconciliation.
+@derive(Eq, Show)
+pub struct FileSpec {
+    pub path: str
+    pub content: str
+    pub mode: u32 = 420
+}
+
+/// How a secret value is piped over stdin to a provider CLI (never placed in CLI args).
+@derive(Copy, Eq, Show)
+pub enum SecretStdin {
+    /// Pipe the raw secret value (`<value>\n`), e.g. `wrangler secret put NAME`.
+    RawValue
+    /// Pipe `NAME=VALUE\n`, e.g. `fly secrets import`.
+    KeyValue
+}
+
+/// Typed deployment step executed by the core engine during `deploy up` or `deploy env push`.
+@derive(Eq, Show)
+pub enum DeployStep {
+    Build { label: str, program: str, args: Vec<str>, workdir: str = "" }
+    PushSecret { label: str, var_name: str, program: str, args: Vec<str>, stdin_format: SecretStdin = .RawValue }
+    Migrate { label: str, program: str, args: Vec<str> }
+    Run { label: str, program: str, args: Vec<str>, workdir: str = "", allow_failure: bool = false }
+    Verify { label: str, url: str, expected_status: u16 = 200, timeout_secs: u64 = 30 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CheckStatus { Pass, Warn, Fail }
+
+/// One diagnostic reported by `blood run -- deploy doctor <target>`.
+@derive(Eq, Show)
+pub struct DoctorCheck {
+    pub name: str
+    pub status: CheckStatus
+    pub detail: str
+}
+
+/// Complete declarative plan returned by a platform plugin.
+@derive(Eq, Show)
+pub struct DeployPlan {
+    pub files: Vec<FileSpec> = []
+    pub steps: Vec<DeployStep> = []
+    pub required_secrets: Vec<str> = []
+    pub checks: Vec<DoctorCheck> = []
+    pub warnings: Vec<str> = []
+    pub next_steps: Vec<str> = []
+}
+
+/// Metadata returned by `Platforms.list()`.
+@derive(Eq, Show)
+pub struct PlatformInfo {
+    pub name: str
+    pub tier: Tier
+    pub summary: str
+}
+
+/// Structured deployment errors.
+@derive(Eq, Show)
+pub enum DeployError {
+    UnknownPlatform { name: str }
+    ValidationFailed { problems: Vec<str> }
+    FileConflict { path: str, message: str }
+    UnsafePath { path: str, reason: str }
+    DirtyGit { message: str }
+    MissingSecret { var_name: str }
+    StepFailed { label: str, message: str }
+    Io { message: str }
+}
+
+pub fn DeployError.message(e: DeployError) -> str {
+    match e {
+        .UnknownPlatform { name } => "unknown deployment platform `$name`. Run `deploy list` to see installed platforms."
+        .ValidationFailed { problems } => "deployment validation failed:\n  - ${std.text.join(problems, "\n  - ")}"
+        .FileConflict { path, message } => "file conflict on `$path`: $message"
+        .UnsafePath { path, reason } => "unsafe managed file path `$path`: $reason"
+        .DirtyGit { message } => message.clone()
+        .MissingSecret { var_name } => "missing required secret `$var_name` for secret push"
+        .StepFailed { label, message } => "step `$label` failed: $message"
+        .Io { message } => message.clone()
+    }
+}
+
+/// Stacked service registry of deployment platform plugins.
+/// Wrap `Builtins` with custom layers in `main` (e.g. `provide { HetznerBox("cx22") } { ... }`).
+pub service Platforms default Builtins {
+    fn list() -> Vec<PlatformInfo>
+    fn probes(target: str, manifest: Manifest) -> Option<Vec<Probe>>
+    fn plan(target: str, manifest: Manifest, snapshot: ProbeSnapshot) -> Option<Result<DeployPlan, Vec<str>>>
+}
+
+/// Returns the names of all secret variables declared in `manifest.env_schema` (never their values).
+pub fn secret_names_from_manifest(manifest: Manifest) -> Vec<str> {
+    let out: Vec<str> = []
+    if manifest.env_schema is .Some(schema) {
+        for f in schema.fields {
+            if f.is_secret { out.push(f.var_name.clone()) }
+        }
+    }
+    out
+}
+
+/// Looks up a plugin-specific option in `manifest.options`.
+pub fn option_value(manifest: Manifest, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for pair in manifest.options {
+        if pair.0 == key { found = .Some(pair.1.clone()) }
+    }
+    found
+}
+
+/// Validates that a `Manifest` matches the running site's `Configuration` so topology and `Settings` never drift.
+pub fn check_manifest(manifest: Manifest) -> Vec<str> needs { djugular.Configuration } {
+    let problems: Vec<str> = []
+    if manifest.app.trim().is_empty() {
+        problems.push("Manifest.app must not be empty.")
+    }
+    if manifest.domain is .Some(d) {
+        if !djugular.Configuration.allows(d) {
+            problems.push("Manifest.domain `$d` is not accepted by `Settings.allowed_hosts`.")
+        }
+    }
+    let h = djugular.Configuration.health()
+    if !h.enabled {
+        problems.push("Settings.health.enabled is false, but deployment targets probe `${manifest.health_ready_path}`.")
+    } else {
+        if h.live_path != manifest.health_live_path {
+            problems.push("Manifest.health_live_path (`${manifest.health_live_path}`) does not match Settings.health.live_path (`${h.live_path}`).")
+        }
+        if h.ready_path != manifest.health_ready_path {
+            problems.push("Manifest.health_ready_path (`${manifest.health_ready_path}`) does not match Settings.health.ready_path (`${h.ready_path}`).")
+        }
+    }
+    if manifest.with_worker && !djugular.Configuration.has_app("drip") {
+        problems.push("Manifest.with_worker is true, but `djugular.drip.app()` is not in `Settings.apps`.")
+    }
+    problems
+}

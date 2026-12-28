@@ -8,6 +8,7 @@ New here? Start with [the tutorial](tutorial.md), and bring a flashlight. The ex
 **The basics**
 
 - [Project](project.md): settings, apps, commands, static files and deployment
+- [Deployment](deploy.md): `django-simple-deploy`-style plugin engine, health checks, supervised single-binary mode, and platform adapters
 - [Environment and secrets](env.md): typed `.env`, Varlock `@env-spec`, `Secret`, and runtime leak guard
 - [Models and queries](hemorm.md), with hemorm
 - [Migrations](bloodline.md), with bloodline

@@ -450,3 +450,33 @@ test "late merges, and somebody else at the last moment" {
         in_a_folder(|dir| { provide { sql.sqlite.Open("$dir/camp.db", readers: 2), hemorm.Sql } { odd_moments(dir)? } })?
     }
 }
+
+test "restore_if_missing restores absent db, no-ops when present, and refuses blank db over existing backup" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        in_a_folder(|dir| {
+            std.sys.Fs.create_dir("$dir/vault")?
+            let opts = BackupOptions { to: .Folder("$dir/vault") }
+            // Seed a real backup in vault from camp.db
+            let src_path = "$dir/camp.db"
+            let w = Wanted { path: src_path.clone(), shelf: Shelf { place: .Folder("$dir/vault"), name: "camp.db" }, keep_days: 7 }
+            provide { sql.sqlite.Open(src_path, readers: 2), hemorm.Sql } {
+                write("CREATE TABLE line (id INTEGER PRIMARY KEY, note TEXT)")?
+                write("INSERT INTO line (note) VALUES ('survivor')")?
+                until_the_end(w)?
+            }
+            // Remove local db files and restore pre-open
+            for suffix in ["", "-wal", "-shm", "-bloodbank"] { let _: Option<()> = try std.sys.Fs.remove("$src_path$suffix") }
+            assert restore_if_missing(src_path, opts)? == true
+            assert all_of(src_path)?.contains("survivor")
+
+            // Calling restore_if_missing when db is already present is a clean no-op
+            assert restore_if_missing(src_path, opts)? == false
+
+            // If SQLite accidentally opened a blank file before restore, restore_if_missing refuses loudly
+            for suffix in ["", "-wal", "-shm"] { let _: Option<()> = try std.sys.Fs.remove("$src_path$suffix") }
+            std.sys.write_text(src_path, "")?
+            let blocked: Result<bool, djugular.Error> = try restore_if_missing(src_path, opts)
+            assert blocked is .Err(_)
+        })?
+    }
+}

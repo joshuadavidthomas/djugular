@@ -1,0 +1,217 @@
+namespace djugular.deploy
+
+// 3-way SHA-256 managed-file reconciliation, path safety checks, unified diff rendering,
+// `.djugular/deploy.state.json` persistence, and secret redaction.
+
+/// Recorded ownership state for one managed file in `.djugular/deploy.state.json`.
+@derive(Eq, Show, std.Json)
+pub struct ManagedEntry {
+    pub path: str
+    pub sha256: str
+    pub mode: u32 = 420
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StateFile {
+    pub version: u64 = 1
+    pub target: str = ""
+    pub entries: Vec<ManagedEntry> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileActionKind { Create, Update, Unchanged }
+
+@derive(Eq, Show)
+pub struct FileAction {
+    pub path: str
+    pub kind: FileActionKind
+    pub mode: u32
+}
+
+@derive(Eq, Show)
+pub struct ReconcileResult {
+    pub actions: Vec<FileAction> = []
+    pub files: Vec<(str, str)> = []
+    pub state: Vec<ManagedEntry> = []
+    pub diffs: Vec<str> = []
+}
+
+/// Validates that a generated file path stays strictly inside the project root.
+pub fn validate_managed_path(path: str) -> Result<str, DeployError> {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return .Err(.UnsafePath { path: path.clone(), reason: "path is empty" })
+    }
+    if trimmed.starts_with("/") || trimmed.contains("\\") || trimmed.contains("\0") || trimmed.contains(":") {
+        return .Err(.UnsafePath { path: path.clone(), reason: "path must be a clean relative path inside the project" })
+    }
+    for part in trimmed.split("/") {
+        if part.is_empty() || part == "." || part == ".." {
+            return .Err(.UnsafePath { path: path.clone(), reason: "path must not contain `.`, `..`, or empty segments" })
+        }
+    }
+    .Ok(trimmed)
+}
+
+/// Computes lowercase hex SHA-256 of `text`.
+pub fn sha256_hex(text: str) -> str {
+    let digest = std.crypto.sha256(text)
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..digest.len() {
+        let b = digest[i].to_u64()
+        let hi = (b >> 4) & 0x0f
+        let lo = b & 0x0f
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+    out
+}
+
+/// Pure 3-way SHA-256 reconciliation between `proposed` files, `existing_files` on disk, and `prev_state`.
+/// - Absent on disk -> Create
+/// - Disk equals proposed -> Unchanged
+/// - Disk equals previous managed hash -> Update
+/// - Disk differs from both -> FileConflict unless `overwrite_modified` is true
+pub fn reconcile_files(
+    proposed: Vec<FileSpec>,
+    existing_files: Vec<(str, str)>,
+    prev_state: Vec<ManagedEntry>,
+    overwrite_modified: bool,
+) -> Result<ReconcileResult, DeployError> {
+    let actions: Vec<FileAction> = []
+    let out_files: Vec<(str, str)> = existing_files.clone()
+    let next_state: Vec<ManagedEntry> = prev_state.clone()
+    let diffs: Vec<str> = []
+
+    for f in proposed {
+        let clean = match validate_managed_path(f.path) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        let proposed_hash = sha256_hex(f.content)
+        let disk_opt = find_file(existing_files, clean)
+        let prev_opt = find_state(prev_state, clean)
+
+        match disk_opt {
+            .None => {
+                actions.push(FileAction { path: clean.clone(), kind: .Create, mode: f.mode })
+                set_file(mut out_files, clean.clone(), f.content.clone())
+                set_state(mut next_state, ManagedEntry { path: clean.clone(), sha256: proposed_hash, mode: f.mode })
+                diffs.push(render_diff(clean, .None, f.content))
+            }
+            .Some(current) => {
+                let current_hash = sha256_hex(current)
+                if current_hash == proposed_hash {
+                    actions.push(FileAction { path: clean.clone(), kind: .Unchanged, mode: f.mode })
+                    set_state(mut next_state, ManagedEntry { path: clean.clone(), sha256: proposed_hash, mode: f.mode })
+                } else {
+                    let managed_clean = match prev_opt {
+                        .Some(prev) => prev.sha256 == current_hash
+                        .None => false
+                    }
+                    if !managed_clean && !overwrite_modified {
+                        return .Err(.FileConflict {
+                            path: clean.clone()
+                            message: "modified locally (or not managed by djugular). Commit/back up your changes or pass `--overwrite-modified`."
+                        })
+                    }
+                    actions.push(FileAction { path: clean.clone(), kind: .Update, mode: f.mode })
+                    set_file(mut out_files, clean.clone(), f.content.clone())
+                    set_state(mut next_state, ManagedEntry { path: clean.clone(), sha256: proposed_hash, mode: f.mode })
+                    diffs.push(render_diff(clean, .Some(current), f.content))
+                }
+            }
+        }
+    }
+
+    .Ok(ReconcileResult { actions, files: out_files, state: next_state, diffs })
+}
+
+/// Renders a clean line-by-line unified-style diff for `--dry-run` and `deploy diff`.
+pub fn render_diff(path: str, old: Option<str>, new_content: str) -> str {
+    let lines: Vec<str> = []
+    match old {
+        .None => {
+            lines.push("--- /dev/null")
+            lines.push("+++ b/$path")
+            for l in new_content.split("\n") { lines.push("+$l") }
+        }
+        .Some(prev) => {
+            if prev == new_content { return "" }
+            lines.push("--- a/$path")
+            lines.push("+++ b/$path")
+            let a = prev.split("\n")
+            let b = new_content.split("\n")
+            let max_len = if a.len() > b.len() { a.len() } else { b.len() }
+            for i in 0..max_len {
+                if i < a.len() && i < b.len() {
+                    if a[i] == b[i] {
+                        lines.push(" ${a[i]}")
+                    } else {
+                        lines.push("-${a[i]}")
+                        lines.push("+${b[i]}")
+                    }
+                } else if i < a.len() {
+                    lines.push("-${a[i]}")
+                } else {
+                    lines.push("+${b[i]}")
+                }
+            }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Redacts every non-empty secret value from logs, stdout, and stderr.
+pub fn redact_text(text: str, secrets: Vec<(str, djugular.Secret)>) -> str {
+    let out = text.clone()
+    for pair in secrets {
+        let raw = pair.1.expose()
+        if raw.len() >= 4 {
+            out = out.replace(raw, "[REDACTED:${pair.0}]")
+        }
+    }
+    out
+}
+
+/// Serializes `StateFile` to JSON for `.djugular/deploy.state.json`.
+pub fn encode_state(state: StateFile) -> str {
+    std.json.encode(state)
+}
+
+/// Parses `.djugular/deploy.state.json`, returning an empty `StateFile` if malformed.
+pub fn decode_state(raw: str) -> StateFile {
+    let parsed: Option<StateFile> = try std.json.decode<StateFile>(raw)
+    parsed ?? StateFile {}
+}
+
+priv fn find_file(files: Vec<(str, str)>, path: str) -> Option<str> {
+    for f in files { if f.0 == path { return .Some(f.1.clone()) } }
+    .None
+}
+
+priv fn set_file(mut files: Vec<(str, str)>, path: str, content: str) {
+    for i in 0..files.len() {
+        if files[i].0 == path {
+            files[i] = (path.clone(), content.clone())
+            return
+        }
+    }
+    files.push((path.clone(), content.clone()))
+}
+
+priv fn find_state(entries: Vec<ManagedEntry>, path: str) -> Option<ManagedEntry> {
+    for e in entries { if e.path == path { return .Some(e.clone()) } }
+    .None
+}
+
+priv fn set_state(mut entries: Vec<ManagedEntry>, entry: ManagedEntry) {
+    for i in 0..entries.len() {
+        if entries[i].path == entry.path {
+            entries[i] = entry.clone()
+            return
+        }
+    }
+    entries.push(entry.clone())
+}

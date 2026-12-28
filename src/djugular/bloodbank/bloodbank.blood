@@ -24,6 +24,21 @@ pub layer Backups(path: str, options: BackupOptions): Copies needs { std.sys.Fs,
     fn wanted() -> Option<Wanted> { what.clone() }
 }
 
+/// Restores `path` from the newest backup in `options.to` if `path` does not yet exist.
+/// Call this **before** `sql.sqlite.Open(path, ...)` so SQLite cannot create a blank file first.
+/// Returns `true` if a backup was restored, `false` if `path` already existed or no copies exist yet.
+/// Fails closed on unreachable buckets, auth errors, or a blank local file when remote copies exist.
+pub fn restore_if_missing(path: str, options: BackupOptions) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { djugular.Error } {
+    if options.to is .Nowhere { return false }
+    let parts = path.split("/")
+    let shelf = Shelf { place: options.to.clone(), name: parts[parts.len() - 1].clone() }
+    let existed = std.sys.Fs.exists(path) catch { _ => false }
+    provide { std.tasks.Tasks.Deterministic, http.DnsLookup, http.Client.Reactor(connections(shelf)) } {
+        fetch_if_missing(path, shelf) catch { t => fail djugular.Error.Broken { message: "the backups of $path in ${shelf.called()} can't be checked: ${t.message()}" } }
+    }
+    !existed && (std.sys.Fs.exists(path) catch { _ => false })
+}
+
 priv fn prepare(path: str, options: BackupOptions) -> Option<Wanted> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { djugular.Error } {
     if options.to is .Nowhere { return .None }
     let parts = path.split("/")
@@ -115,8 +130,14 @@ fn ago(ms: i64) -> str {
 priv fn restore(w: Wanted, words: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, http.Client, std.sys.Clock } fails { Trouble } {
     let to: Option<str> = .None
     let at: Option<i64> = .None
+    let if_missing = false
     let i: u64 = 0
     while i < words.len() {
+        if words[i] == "--if-missing" {
+            if_missing = true
+            i += 1
+            continue
+        }
         if words[i] == "--at" {
             let text = if i + 1 < words.len() { words[i + 1].clone() } else { "" }
             at = .Some(read_time(text) ?? fail Trouble.Stuck { why: "`--at` needs a time in UTC, such as \"2026-12-24 21:39\"" })
@@ -128,6 +149,10 @@ priv fn restore(w: Wanted, words: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, h
         i += 1
     }
     let .Some(path) = to else { fail Trouble.Stuck { why: "say where to put it, such as `transfusion before.db`" } }
+    if if_missing && at is .None {
+        fetch_if_missing(path, w.shelf)?
+        return
+    }
     for end in ["", "-wal", "-shm"] { if there("$path$end")? { fail Trouble.Stuck { why: "$path$end is there already. `transfusion` never writes over a file" } } }
     let known = everything(w.shelf)?
     if plan(known, std.u64.MAX).is_empty() { fail Trouble.Stuck { why: "there are no copies of ${w.path} in ${w.shelf.called()}" } }
