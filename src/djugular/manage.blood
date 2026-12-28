@@ -3,10 +3,10 @@ namespace djugular
 /// The first word after the program's name.
 pub fn command() -> Option<str> needs { std.sys.Env } { std.sys.Env.arg(0) }
 
-priv const COMMANDS: str = "Commands:\n  runserver [port]                Serve the site, on port 8000 unless you say\n  runserver [address:port]        Serve it to other computers too, with 0.0.0.0\n  runworker [--queues a,b] [--concurrency N] [--once]  Run queued and scheduled background jobs (drip)\n  makemigrations [app]            Write a migration for whatever changed in your models\n  migrate [app] [name]            Apply the migrations that haven't run, or go to one\n  showmigrations [app]            List them, and which have run\n  sqlmigrate app name             Print a migration's SQL\n  createsuperuser                 Make somebody who can do everything\n  changepassword username         Change somebody's password\n  sendtestemail address           Send a message, to see whether mail works\n  collectstatic [--clear] [--dry-run]  Export hashed and compressed static files into static_root\n  build [--collectstatic]         Regenerate TypeScript, build Vite/SSR assets, and export static files\n  typescript [--check] [path]     Write TypeScript types, Inertia props, routes, and API client\n  clearsessions                   Remove sessions that have run out\n  backups                         Say what's backed up, and how far back it goes\n  restore file [--at time]        Put a backup in a new file: the newest, or the one from a time in UTC\n"
+priv const COMMANDS: str = "Commands:\n  runserver [port]                Serve the site, on port 8000 unless you say\n  runserver [address:port]        Serve it to other computers too, with 0.0.0.0\n  runworker [--queues a,b] [--concurrency N] [--once]  Run queued and scheduled background jobs (drip)\n  makemigrations [app]            Write a migration for whatever changed in your models\n  migrate [app] [name]            Apply the migrations that haven't run, or go to one\n  showmigrations [app]            List them, and which have run\n  sqlmigrate app name             Print a migration's SQL\n  createsuperuser                 Make somebody who can do everything\n  changepassword username         Change somebody's password\n  sendtestemail address           Send a message, to see whether mail works\n  collectstatic [--clear] [--dry-run]  Export hashed and compressed static files into static_root\n  build [--collectstatic]         Regenerate TypeScript, build Vite/SSR assets, and export static files\n  typescript [--check] [path]     Write TypeScript types, Inertia props, routes, and API client\n  clearsessions                   Remove sessions that have run out\n  backups                         Say what's backed up, and how far back it goes\n  transfusion file [--at time]    Restore a backup into a new file: the newest, or from a UTC time (alias: restore)\n"
 
 /// Does what the command line says.
-pub fn manage() needs { Website, hemorm.Db, templatelet.Templates, Configuration, Reports, djugular.mail.ErrorLetters, djugular.bloodbank.Copies, http.SseHub, djugular.api.Broker, djugular.api.Sockets, djugular.vite.Runtime, djugular.drip.Worker, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Error } {
+pub fn manage() needs { Website, hemorm.Db, templatelet.Templates, Configuration, Coroner, djugular.capillary.ErrorLetters, djugular.bloodbank.Copies, http.SseHub, djugular.pulse.Broker, djugular.pulse.Sockets, djugular.vite.Runtime, djugular.drip.Worker, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Error } {
     match command() {
         .Some("runserver") => {
             if !Configuration.has_secret() { fail Error.Broken { message: "`secret_key` is empty in your settings, so anybody could make a session of their own. Give it 50 random letters" } }
@@ -17,19 +17,19 @@ pub fn manage() needs { Website, hemorm.Db, templatelet.Templates, Configuration
             djugular.morgue.check()?
             if Configuration.has_app("drip") { djugular.drip.check()? }
             Configuration.prepare_static()?
-            let mails = djugular.mail.check_site()?
+            let mails = djugular.capillary.check_site()?
             remind()
-            provide { Serving, djugular.mail.SiteMail } { serve_all(std.sys.Env.arg(1) ?? "8000", mails)? }
+            provide { Serving, djugular.capillary.SiteMail } { serve_all(std.sys.Env.arg(1) ?? "8000", mails)? }
         }
         .Some("runworker") => djugular.drip.runworker_command(words_after())?
         .None | .Some("help") => std.sys.Stdio.eprintln(COMMANDS)
         .Some(name) if bloodline.has_command(name) => migrations_command(name)?
         .Some(name) if name == "createsuperuser" || name == "changepassword" || name == "clearsessions" => users_command(name)?
-        .Some("sendtestemail") => provide { djugular.mail.SiteMail } { djugular.mail.send_test(words_after())? }
+        .Some("sendtestemail") => provide { djugular.capillary.SiteMail } { djugular.capillary.send_test(words_after())? }
         .Some("collectstatic") => collectstatic_command(words_after())?
         .Some("build") => djugular.vite.build_command(words_after())?
         .Some("typescript") => djugular.api.typescript_command(words_after())?
-        .Some(name) if name == "backups" || name == "restore" => djugular.bloodbank.command(name, words_after())?
+        .Some(name) if name == "backups" || name == "transfusion" || name == "restore" => djugular.bloodbank.command(name, words_after())?
         .Some(other) => fail Error.Broken { message: "there's no command called $other. Run `help` for a list" }
     }
 }
@@ -75,9 +75,9 @@ priv fn remind() needs { hemorm.Db, Configuration, std.sys.Stdio } {
 }
 
 /// Serves the site. All the while, it sends the mail that's waiting, and backs up the database if `main` says to.
-priv fn serve_all(to: str, mails: bool) needs { http.App, hemorm.Db, templatelet.Templates, Configuration, Reports, djugular.mail.Mailer, djugular.mail.ErrorLetters, djugular.bloodbank.Copies, http.SseHub, djugular.api.Broker, djugular.api.Sockets, djugular.vite.Runtime, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Error } {
+priv fn serve_all(to: str, mails: bool) needs { http.App, hemorm.Db, templatelet.Templates, Configuration, Coroner, djugular.capillary.Mailer, djugular.capillary.ErrorLetters, djugular.bloodbank.Copies, http.SseHub, djugular.pulse.Broker, djugular.pulse.Sockets, djugular.vite.Runtime, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Error } {
     let backups = djugular.bloodbank.Copies.wanted()
-    let writes = mails || djugular.mail.ErrorLetters.wanted()
+    let writes = mails || djugular.capillary.ErrorLetters.wanted()
     if backups is .None && !writes { run_server(to)?; return }
     // The server listens for these too, but on Linux only the threads that start after somebody does leave them alone.
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Error.Broken { message: "can't listen for Control-C: ${e.kind.message()}" } }
@@ -88,7 +88,7 @@ priv fn serve_all(to: str, mails: bool) needs { http.App, hemorm.Db, templatelet
     defer std.sync.Shared.release(move posted)
     let served: Result<(), Error> = .Ok(())
     scope {
-        let post = fork { if writes { djugular.mail.rounds_until(stop, mails) } }
+        let post = fork { if writes { djugular.capillary.rounds_until(stop, mails) } }
         let copier = fork { if backups is .Some(w) { djugular.bloodbank.copy_until(posted, w) } }
         served = try run_server(to)
         std.sync.Shared.with(stop) { l => l.count_down() }
@@ -100,7 +100,7 @@ priv fn serve_all(to: str, mails: bool) needs { http.App, hemorm.Db, templatelet
     if served is .Err(e) { fail e.clone() }
 }
 
-priv fn run_server(to: str) needs { http.App, Configuration, http.SseHub, djugular.api.Broker, djugular.api.Sockets, djugular.vite.Runtime, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Error } {
+priv fn run_server(to: str) needs { http.App, Configuration, http.SseHub, djugular.pulse.Broker, djugular.pulse.Sockets, djugular.vite.Runtime, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Error } {
     let (addr, shown, port) = place_to_listen(to)?
     Configuration.served_at("http://${if shown == "0.0.0.0" { "localhost" } else { shown }}:$port")
 

@@ -238,36 +238,36 @@ priv fn hand_over(inner: LaneInner, id: u64, conn: http.ConnId, mut given: Optio
     }
 }
 
-priv struct WsInbox { inner: std.sync.Shared<std.sync.Channel<djugular.api.AcceptedSocket>> }
-priv fn WsInbox.new(cap: u64) -> WsInbox { WsInbox { inner: std.sync.Shared.new(std.sync.Channel.new<djugular.api.AcceptedSocket>(cap)) } }
-priv fn WsInbox.push(inbox: WsInbox, move item: djugular.api.AcceptedSocket) needs { std.sys.Net } {
-    let holder: Option<djugular.api.AcceptedSocket> = .Some(move item)
+priv struct WsInbox { inner: std.sync.Shared<std.sync.Channel<djugular.pulse.AcceptedSocket>> }
+priv fn WsInbox.new(cap: u64) -> WsInbox { WsInbox { inner: std.sync.Shared.new(std.sync.Channel.new<djugular.pulse.AcceptedSocket>(cap)) } }
+priv fn WsInbox.push(inbox: WsInbox, move item: djugular.pulse.AcceptedSocket) needs { std.sys.Net } {
+    let holder: Option<djugular.pulse.AcceptedSocket> = .Some(move item)
     std.sync.Shared.with(inbox.inner) { ch =>
-        let .Some(sock) = std.mem.replace<Option<djugular.api.AcceptedSocket>>(mut holder, .None) else { return }
+        let .Some(sock) = std.mem.replace<Option<djugular.pulse.AcceptedSocket>>(mut holder, .None) else { return }
         match ch.try_send(move sock) {
             .Ok(_) => ()
             .Err(e) => {
                 let back = match move e { .Full { item } => move item, .Closed { item } => move item }
-                djugular.api.AcceptedSocket.close(move back)
+                djugular.pulse.AcceptedSocket.close(move back)
             }
         }
     }
     match move holder {
-        .Some(sock) => djugular.api.AcceptedSocket.close(move sock)
+        .Some(sock) => djugular.pulse.AcceptedSocket.close(move sock)
         .None => ()
     }
 }
-priv fn WsInbox.next(inbox: WsInbox) -> Option<djugular.api.AcceptedSocket> from {} {
-    std.sync.Shared.with<std.sync.Channel<djugular.api.AcceptedSocket>, Option<djugular.api.AcceptedSocket>>(inbox.inner) { ch =>
+priv fn WsInbox.next(inbox: WsInbox) -> Option<djugular.pulse.AcceptedSocket> from {} {
+    std.sync.Shared.with<std.sync.Channel<djugular.pulse.AcceptedSocket>, Option<djugular.pulse.AcceptedSocket>>(inbox.inner) { ch =>
         try { Option.Some(ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Option.None }
     }
 }
 priv fn WsInbox.close(inbox: WsInbox) { std.sync.Shared.with(inbox.inner) { ch => ch.close() } }
 priv fn WsInbox.release(move inbox: WsInbox) needs { std.sys.Net } {
     let WsInbox { inner } = move inbox
-    std.sync.Shared.release_with(move inner, |move ch: std.sync.Channel<djugular.api.AcceptedSocket>| {
-        ch.close_drain(|move sock: djugular.api.AcceptedSocket| {
-            djugular.api.AcceptedSocket.close(move sock)
+    std.sync.Shared.release_with(move inner, |move ch: std.sync.Channel<djugular.pulse.AcceptedSocket>| {
+        ch.close_drain(|move sock: djugular.pulse.AcceptedSocket| {
+            djugular.pulse.AcceptedSocket.close(move sock)
         })
     })
 }
@@ -404,7 +404,7 @@ priv fn build_vite_pipe_request(target: str, req: http.Request) -> http.ClientRe
 
 /// Sends ordinary requests to workers, while streaming SSE via `SseHub`, NDJSON via `Outcome.Pull`,
 /// WebSocket routes via `Outcome.Upgrade` + `http.Duplex`, and managed Vite `/__vite/*` via `Outcome.Pipe` + HMR tunnel.
-priv layer AllOfThem(pulls: PullStore, upgrades: UpgradeStore, ws_inbox: WsInbox, tunnels: TunnelStore, tunnel_inbox: TunnelInbox, vite_target: Option<str>): http.Exchange needs { djugular.api.Broker, djugular.api.Sockets, std.sys.Net } {
+priv layer AllOfThem(pulls: PullStore, upgrades: UpgradeStore, ws_inbox: WsInbox, tunnels: TunnelStore, tunnel_inbox: TunnelInbox, vite_target: Option<str>): http.Exchange needs { djugular.pulse.Broker, djugular.pulse.Sockets, std.sys.Net } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         if vite_target.is_some() {
             let vid = VITE_ROUTE_BASE
@@ -413,7 +413,7 @@ priv layer AllOfThem(pulls: PullStore, upgrades: UpgradeStore, ws_inbox: WsInbox
                 b.add(method, "${djugular.vite.DEV_PREFIX}/*rest", vid, http.RoutePolicy { body_plan: .Buffer {} })?; vid += 1
             }
         }
-        let ws_paths = djugular.api.Sockets.paths()
+        let ws_paths = djugular.pulse.Sockets.paths()
         for i in 0..ws_paths.len() {
             b.add(http.Method.Get, ws_paths[i], WS_ROUTE_BASE + i.to_u32(), http.RoutePolicy { body_plan: .Buffer {} })?
         }
@@ -442,10 +442,10 @@ priv layer AllOfThem(pulls: PullStore, upgrades: UpgradeStore, ws_inbox: WsInbox
         }
         if meta.route_id >= WS_ROUTE_BASE && meta.route_id < VITE_ROUTE_BASE {
             let idx = (meta.route_id - WS_ROUTE_BASE).to_u64()
-            let ws_paths = djugular.api.Sockets.paths()
+            let ws_paths = djugular.pulse.Sockets.paths()
             if idx < ws_paths.len() {
                 let path = ws_paths[idx].clone()
-                return match djugular.api.Sockets.handshake(path.clone(), req) {
+                return match djugular.pulse.Sockets.handshake(path.clone(), req) {
                     .Accepted { head } => {
                         let flight = upgrades.put(path, meta.conn_id.raw())
                         http.Outcome.Upgrade { head, flight }
@@ -457,11 +457,11 @@ priv layer AllOfThem(pulls: PullStore, upgrades: UpgradeStore, ws_inbox: WsInbox
         .Reply(http.Response.status(503))
     }
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        if head.headers.get(djugular.api.SSE_TOPIC_HEADER) is .Some(topic) {
-            let last_id = head.headers.get(djugular.api.SSE_LAST_ID_HEADER) ?? ""
-            head.headers.remove(djugular.api.SSE_TOPIC_HEADER)
-            head.headers.remove(djugular.api.SSE_LAST_ID_HEADER)
-            let _ = djugular.api.Broker.attach_sse(meta.conn_id, topic, last_id)
+        if head.headers.get(djugular.pulse.SSE_TOPIC_HEADER) is .Some(topic) {
+            let last_id = head.headers.get(djugular.pulse.SSE_LAST_ID_HEADER) ?? ""
+            head.headers.remove(djugular.pulse.SSE_TOPIC_HEADER)
+            head.headers.remove(djugular.pulse.SSE_LAST_ID_HEADER)
+            let _ = djugular.pulse.Broker.attach_sse(meta.conn_id, topic, last_id)
         }
     }
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
@@ -475,7 +475,7 @@ priv layer AllOfThem(pulls: PullStore, upgrades: UpgradeStore, ws_inbox: WsInbox
         }
         let .Some((path, conn_id)) = upgrades.take(flight) else { return .Some(move detached) }
         let duplex = http.Duplex.from_detached(move detached)
-        ws_inbox.push(djugular.api.AcceptedSocket.new(path, conn_id, move duplex))
+        ws_inbox.push(djugular.pulse.AcceptedSocket.new(path, conn_id, move duplex))
         .None
     }
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
@@ -504,22 +504,22 @@ priv fn response_head_from(answer: http.Response, keep_sse_internal: bool) -> ht
         let k = line[0..colon].trim()
         let v = line[colon + 1..line.len()].trim()
         let lk = std.text.lower(k)
-        if lk == std.text.lower(djugular.api.SSE_KEEPALIVE_HEADER) || lk == std.text.lower(djugular.api.NDJSON_PULL_HEADER) { continue }
-        if !keep_sse_internal && (lk == std.text.lower(djugular.api.SSE_TOPIC_HEADER) || lk == std.text.lower(djugular.api.SSE_LAST_ID_HEADER)) { continue }
+        if lk == std.text.lower(djugular.pulse.SSE_KEEPALIVE_HEADER) || lk == std.text.lower(djugular.pulse.NDJSON_PULL_HEADER) { continue }
+        if !keep_sse_internal && (lk == std.text.lower(djugular.pulse.SSE_TOPIC_HEADER) || lk == std.text.lower(djugular.pulse.SSE_LAST_ID_HEADER)) { continue }
         let _: Option<()> = try headers.append(k, v)
     }
     http.ResponseHead { status: answer.status, headers }
 }
 
 priv fn answer_to_outcome(move answer: http.Response, conn: http.ConnId, pulls: PullStore) -> http.Outcome {
-    if answer.status == 200u16 && response_header(answer, djugular.api.SSE_TOPIC_HEADER).is_some() {
-        let keepalive_str = response_header(answer, djugular.api.SSE_KEEPALIVE_HEADER) ?? "15000"
+    if answer.status == 200u16 && response_header(answer, djugular.pulse.SSE_TOPIC_HEADER).is_some() {
+        let keepalive_str = response_header(answer, djugular.pulse.SSE_KEEPALIVE_HEADER) ?? "15000"
         let keepalive_opt: Option<u64> = try std.num.parse_u64(keepalive_str)
         let keepalive_ms: u64 = keepalive_opt ?? 15000u64
         let head = response_head_from(answer, true)
         return http.Outcome.Sse { head, config: http.SseConfig { heartbeat_ms: keepalive_ms } }
     }
-    if answer.status == 200u16 && response_header(answer, djugular.api.NDJSON_PULL_HEADER).is_some() {
+    if answer.status == 200u16 && response_header(answer, djugular.pulse.NDJSON_PULL_HEADER).is_some() {
         let body = match answer.body {
             .Text(t) => t.clone()
             .Bytes(b) => std.text.from_utf8_lossy(b.clone())
@@ -546,12 +546,12 @@ priv fn work(lane: Lane, router: std.sync.Shared<http.Router>, pulls: PullStore)
 }
 
 /// Drives upgraded WebSocket connections on dedicated tasks off the HTTP worker pool.
-priv fn ws_work(ws_inbox: WsInbox) needs { djugular.api.Sockets, std.sys.Net } {
+priv fn ws_work(ws_inbox: WsInbox) needs { djugular.pulse.Sockets, std.sys.Net } {
     loop {
         let next = ws_inbox.next()
         let .Some(sock) = move next else { break }
-        let (path, conn_id, duplex) = djugular.api.AcceptedSocket.into_parts(move sock)
-        match djugular.api.Sockets.serve(path, conn_id, move duplex) {
+        let (path, conn_id, duplex) = djugular.pulse.AcceptedSocket.into_parts(move sock)
+        match djugular.pulse.Sockets.serve(path, conn_id, move duplex) {
             .Some(d) => http.Duplex.close(move d)
             .None => ()
         }
@@ -559,7 +559,7 @@ priv fn ws_work(ws_inbox: WsInbox) needs { djugular.api.Sockets, std.sys.Net } {
 }
 
 /// Drives `/__vite/*` HMR WebSocket tunnels on dedicated tasks off the HTTP worker pool.
-priv fn tunnel_work(tunnel_inbox: TunnelInbox) needs { djugular.api.Broker, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn tunnel_work(tunnel_inbox: TunnelInbox) needs { djugular.pulse.Broker, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     loop {
         let next = tunnel_inbox.next()
         let .Some(t) = move next else { break }
@@ -568,7 +568,7 @@ priv fn tunnel_work(tunnel_inbox: TunnelInbox) needs { djugular.api.Broker, std.
 }
 
 /// Serves the site until the program is asked to stop. Then it finishes what it has.
-priv fn serve_with_workers(addr: u32, port: u16, workers: u64, vite_proxy: Option<str> = .None) needs { http.App, http.SseHub, djugular.api.Broker, djugular.api.Sockets, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+priv fn serve_with_workers(addr: u32, port: u16, workers: u64, vite_proxy: Option<str> = .None) needs { http.App, http.SseHub, djugular.pulse.Broker, djugular.pulse.Sockets, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _: Option<()> = try signals.close() }
     let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port })?
@@ -577,7 +577,7 @@ priv fn serve_with_workers(addr: u32, port: u16, workers: u64, vite_proxy: Optio
 }
 
 /// `room` is how many requests can wait for a worker.
-pub fn serve_on(move server: http.BoundServer, signals: std.sys.SignalWatcher, workers: u64, room: u64, vite_proxy: Option<str> = .None) needs { http.App, http.SseHub, djugular.api.Broker, djugular.api.Sockets, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+pub fn serve_on(move server: http.BoundServer, signals: std.sys.SignalWatcher, workers: u64, room: u64, vite_proxy: Option<str> = .None) needs { http.App, http.SseHub, djugular.pulse.Broker, djugular.pulse.Sockets, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
     let router = std.sync.Shared.new(try { http.compile_app()? } catch { e => { server.close(); fail e } })
     defer std.sync.Shared.release(move router)
     let lane = Lane.new(workers + room)
@@ -593,9 +593,9 @@ pub fn serve_on(move server: http.BoundServer, signals: std.sys.SignalWatcher, w
     let tunnel_inbox = TunnelInbox.new(64)
     defer tunnel_inbox.release()
     let wake_handle = server.handle()
-    djugular.api.Broker.bind_handle(wake_handle)
+    djugular.pulse.Broker.bind_handle(wake_handle)
     wake_handle.release()
-    let has_sockets = !djugular.api.Sockets.paths().is_empty()
+    let has_sockets = !djugular.pulse.Sockets.paths().is_empty()
     let has_vite = vite_proxy.is_some()
     let failed: Option<std.sys.IoKind> = .None
     let clash: Option<http.RouteConflict> = .None
@@ -616,7 +616,7 @@ pub fn serve_on(move server: http.BoundServer, signals: std.sys.SignalWatcher, w
         provide { Handing(lane), AllOfThem(pulls, upgrades, ws_inbox, tunnels, tunnel_inbox, vite_proxy), http.Ticker.None, LoopbackLookup, http.PipeLane.Live(pipe_cfg) } {
             try { server.run_on_signals(signals)? } catch { std.sys.IoError { kind, .. } => failed = .Some(kind), e => clash = .Some(e) }
         }
-        djugular.api.Broker.unbind_handle()
+        djugular.pulse.Broker.unbind_handle()
         tunnel_inbox.close()
         ws_inbox.close()
         lane.close()

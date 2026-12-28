@@ -23,7 +23,7 @@ Two built-in apps register models of their own:
 - **`djugular.auth.app()`** registers `User` (searchable by `username` and `email`) and `Group` (searchable by `name`), so staff can manage accounts and hand out permissions.
   - Adding a user asks for a password twice, checked with `password_problems` and stored hashed. Editing a user never shows the password hash; it links to a separate "Change password" page that logs out their other sessions (and keeps yours active if you change your own).
   - **Superuser-only privilege management:** only superusers can grant or change `is_superuser`, `is_staff`, `groups`, `user.permissions` or `Group.permissions`, or edit, delete, run actions on, or change the password of a superuser account. These guards and password handling stay enforced even if you replace `User`'s or `Group`'s `ModelAdmin`.
-- **`djugular.mail.app()`** registers waiting mail (`Waiting`) with `can_add: false` and `can_change: false`, a **Try sending again** action (scoped to rows whose state is `"gave up"`) and **Delete selected**, so staff can see who a failed message was for, why it gave up, and retry or remove it.
+- **`djugular.capillary.app()`** registers waiting mail (`Waiting`) with `can_add: false` and `can_change: false`, a **Try sending again** action (scoped to rows whose state is `"gave up"`) and **Delete selected**, so staff can see who a failed message was for, why it gave up, and retry or remove it.
 
 To replace a built-in model's admin with your own, put a `ModelAdmin` for it in an app listed after that one in `settings.apps`. The later one wins, while the model keeps its original app's URL and permissions.
 

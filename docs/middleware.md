@@ -19,7 +19,7 @@ fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
 
 The last line finds the view and runs it. Anything above it happens before the view, and can answer instead. `turned_away` gives you the redirect to the login page, or `.None` for somebody who's logged in.
 
-`visitors` can use whatever a view can: the request, the user, the database and your settings. If it needs something else, such as `djugular.mail.Mailer`, add that to its `needs`.
+`visitors` can use whatever a view can: the request, the user, the database and your settings. If it needs something else, such as `djugular.capillary.Mailer`, add that to its `needs`.
 
 To change what goes back, keep the answer:
 

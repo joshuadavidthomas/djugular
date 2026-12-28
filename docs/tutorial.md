@@ -280,7 +280,7 @@ pub service Site {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-layer Urls: Site needs { djugular.Web, djugular.mail.Mailer } {
+layer Urls: Site needs { djugular.Web, djugular.capillary.Mailer } {
     fn camp(mut r: http.At<Incidents.Routes>) -> http.Response {
         provide { IncidentViews } { Incidents.handle(mut r) }
     }
@@ -309,7 +309,7 @@ Every request goes through one function, which passes it on to those URLs:
 
 ```blood
 @derive(djugular.Serve)
-fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.mail.Mailer } {
+fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.capillary.Mailer } {
     provide { Urls, Site.App } { http.App.handle(mut req) }
 }
 ```
@@ -321,7 +321,7 @@ Then the settings, and `main`:
 ```blood
 pub fn settings(secret_key: str) -> djugular.Settings {
     djugular.Settings {
-        apps: [djugular.auth.app(), djugular.mail.app(), djugular.morgue.app(), app()]
+        apps: [djugular.auth.app(), djugular.capillary.app(), djugular.morgue.app(), app()]
         urls: Site.urls()
         secret_key: secret_key.clone()
         debug: true
@@ -336,7 +336,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
-        djugular.mail.Sender(.Console, from: "Camp Redwater <office@example.com>")
+        djugular.capillary.Sender(.Console, from: "Camp Redwater <office@example.com>")
         visitors.Server
     } {
         djugular.manage()?
@@ -371,7 +371,7 @@ test "an incident needs a title" {
         djugular.Config(settings("test"))
         hemorm.Memory
         templatelet.Dir("templates")
-        djugular.mail.Memory
+        djugular.capillary.Memory
         visitors.Server
     } {
         djugular.testing.create_tables()?

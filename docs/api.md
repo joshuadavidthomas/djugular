@@ -248,60 +248,7 @@ See [Middleware](middleware.md#let-other-sites-in) for CORS details.
 
 Ordinary views run on djugular's 8-worker pool, which is built for short request/response work. Long-lived streams and sockets run off the worker pool on Blood's `http.SseHub`, `http.Outcome.Pull`, and `http.Outcome.Upgrade` / `http.Duplex`, so thousands of open tabs won't stall the site or hold database readers idle.
 
-### Live updates with Server-Sent Events
-
-Define a typed `djugular.api.Topic<T>` for events. Publish from a view (after the transaction commits), and subscribe on an SSE route after checking auth:
-
-```blood
-@derive(intake.Schema)
-@intake.Schema(tag: "type")
-pub enum IncidentEvent {
-    Reported { incident: IncidentOut }
-    Explained { id: i64 }
-}
-
-fn announce(incident: Incident) needs { djugular.Web, djugular.api.Broker } fails { djugular.Error } {
-    djugular.api.publish("incidents", IncidentEvent.Reported { incident: shown(incident) })?
-}
-```
-
-SSE streams support `Last-Event-ID` resumption, automatic keepalive comments, and clean disconnect handling without polling the database. Because browser `EventSource` cannot send `Authorization` headers, browser SSE routes use sessions with automatic `Origin` checks.
-
-### Stream rows as NDJSON
-
-For finite streams such as exports or incremental generation, a streaming handler writes records directly to a `djugular.api.StreamWriter<T>` without buffering the whole response in memory.
-
-### WebSockets
-
-WebSockets use a dedicated lifecycle service deriving `djugular.Socket`, keeping long-lived connections separate from request/response views:
-
-```blood
-@derive(intake.Schema)
-@intake.Schema(tag: "type")
-pub enum CounselorIn {
-    CheckIn { @intake.Schema(min_length: 1, max_length: 50) cabin: str, @intake.Schema(min: 0) campers: i64 }
-    Ping
-}
-
-@derive(intake.Schema)
-@intake.Schema(tag: "type")
-pub enum CounselorOut {
-    Welcome { counselor: str }
-    CheckedIn { cabin: str, campers: i64, by: str }
-    Pong
-}
-
-@derive(djugular.Socket)
-pub service CounselorSocket {
-    fn on_connect(conn: djugular.api.Conn<CounselorOut>) fails { djugular.Error, hemorm.Error }
-    fn on_message(conn: djugular.api.Conn<CounselorOut>, msg: CounselorIn) fails { djugular.Error, hemorm.Error }
-    fn on_close(conn: djugular.api.Conn<CounselorOut>)
-}
-```
-
-- **Auth before upgrade:** session or token checks and `Origin` verification run before the `101 Switching Protocols` handshake, so rejected connections receive a real `401` or `403`.
-- **Broadcast:** `conn.join("cabin-checkins")?` and `djugular.api.broadcast("cabin-checkins", msg)?` reach every connected counselor.
-- **Database safety:** handlers run on the worker pool while idle sockets wait on the network reactor, so a database query never blocks other connections.
+- **[pulse](pulse.md)**, real-time and streaming: typed Server-Sent Events (`Topic<T>`), NDJSON streams (`StreamWriter<T>`), and WebSockets (`@derive(djugular.pulse.Socket)`), with typed clients from `blood run -- typescript`.
 
 ## Describe it and generate clients
 

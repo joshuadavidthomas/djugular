@@ -10,7 +10,7 @@
 
 1. Add `djugular.auth.app()` to `apps` in your settings. It has the tables for users, groups, permissions and sessions.
 2. Run `blood run -- migrate`, then `blood run -- createsuperuser`.
-3. [Mount](views.md#mount-an-app) `djugular.auth.Accounts` at `/accounts`, for [the login pages](#login-pages). They send mail, so [set that up](email.md#set-it-up) too.
+3. [Mount](views.md#mount-an-app) `djugular.auth.Accounts` at `/accounts`, for [the login pages](#login-pages). They send mail, so [set that up](capillary.md#set-it-up) too.
 
 ## Who is asking
 
@@ -84,7 +84,7 @@ fn log_out() needs { djugular.Web } fails { hemorm.Error } {
 
 ## Forgotten passwords
 
-The login page links to `/accounts/password_reset/`, which asks for an address and sends a link to it. The page comes with `djugular.auth.Accounts`, which needs [a way to send mail](email.md#set-it-up), or it doesn't compile. [The tutorial](tutorial.md#put-it-together) shows where that goes.
+The login page links to `/accounts/password_reset/`, which asks for an address and sends a link to it. The page comes with `djugular.auth.Accounts`, which needs [a way to send mail](capillary.md#set-it-up), or it doesn't compile. [The tutorial](tutorial.md#put-it-together) shows where that goes.
 
 - **A link works once,** for an hour, or `password_reset_timeout`. Opening it doesn't use it up, but choosing a password does. It also stops working if the person logs in, or changes their password or address.
 - **A new password logs them out everywhere,** and they log in with it.
@@ -126,7 +126,7 @@ A newcomer gets an account. Somebody whose address already has one has to log in
 Anybody can type anybody's address. To find out whether it's theirs, send them a link when they sign up:
 
 ```blood
-fn sign_up(data: SignUpForm) -> http.Response needs { djugular.Web, djugular.mail.Mailer } fails { djugular.Error, hemorm.Error } {
+fn sign_up(data: SignUpForm) -> http.Response needs { djugular.Web, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
     let user = djugular.auth.create_user(data.email, data.email, data.password)?
     djugular.auth.send_confirmation(user)?
     djugular.messages.info("Check your mail. Do it before dark.")?
@@ -139,7 +139,7 @@ The link opens a page of `djugular.auth.Accounts` with a button to press, becaus
 When somebody moves, call `change_email`:
 
 ```blood
-fn new_address(address: str) needs { djugular.Web, djugular.mail.Mailer } fails { djugular.Error, hemorm.Error } {
+fn new_address(address: str) needs { djugular.Web, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
     let user = djugular.auth.login_required()?
     djugular.auth.change_email(user, address)?
 }

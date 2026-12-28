@@ -171,7 +171,7 @@ priv fn cancel_batch_callbacks(bid: i64, now: std.time.Timestamp) needs { hemorm
 }
 
 /// Reclaims jobs whose worker lease expired (`state == "running"` and `claimed_until <= now`).
-priv fn reclaim_expired(now: std.time.Timestamp) needs { hemorm.Db, djugular.Reports } fails { djugular.Error } {
+priv fn reclaim_expired(now: std.time.Timestamp) needs { hemorm.Db, djugular.Coroner } fails { djugular.Error } {
     let stale = try {
         JobRecord.objects()
             .filter { j => j.state.eq("running").and(j.claimed_until.lte(now)) }
@@ -196,7 +196,7 @@ priv fn reclaim_expired(now: std.time.Timestamp) needs { hemorm.Db, djugular.Rep
                 e => fail djugular.Error.Broken { message: "drip: lease fail update failed: ${hemorm.Error.message(e)}" }
             }
             if updated > 0 {
-                djugular.Reports.failed(djugular.Report {
+                djugular.Coroner.failed(djugular.Report {
                     method: "DRIP"
                     path: "drip://${row.queue}/${row.kind}#${row.id}"
                     error: "Job #${row.id} (${row.kind}) permanently failed: $err_msg"
@@ -237,7 +237,7 @@ priv fn lock_is_busy(lock_key: str, now: std.time.Timestamp) -> bool needs { hem
 }
 
 /// Atomically claims and executes one due job (respecting `queues`, `priority`, and `lock_key` exclusivity).
-pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Configuration, djugular.Reports, Worker, std.sys.Stdio } fails { djugular.Error } {
+pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio } fails { djugular.Error } {
     let now = djugular.Configuration.now()
     reclaim_expired(now)?
 
@@ -329,11 +329,11 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
         djugular.Error.BadRequest => { exec_err = .Some("BadRequest") }
         djugular.Error.Validation { .. } => { exec_err = .Some("Validation") }
         djugular.Error.Answered { .. } => { exec_err = .Some("Answered") }
-        djugular.mail.Error.Invalid { message } => { exec_err = .Some("mail invalid: $message") }
-        djugular.mail.Error.Refused { message, .. } => { exec_err = .Some("mail refused: $message") }
-        djugular.mail.Error.Login { message } => { exec_err = .Some("mail login failed: $message") }
-        djugular.mail.Error.Unreachable { message } => { exec_err = .Some("mail unreachable: $message") }
-        djugular.mail.Error.Unsure { message } => { exec_err = .Some("mail unsure: $message") }
+        djugular.capillary.Error.Invalid { message } => { exec_err = .Some("mail invalid: $message") }
+        djugular.capillary.Error.Refused { message, .. } => { exec_err = .Some("mail refused: $message") }
+        djugular.capillary.Error.Login { message } => { exec_err = .Some("mail login failed: $message") }
+        djugular.capillary.Error.Unreachable { message } => { exec_err = .Some("mail unreachable: $message") }
+        djugular.capillary.Error.Unsure { message } => { exec_err = .Some("mail unsure: $message") }
         hemorm.Error.DoesNotExist => { exec_err = .Some("DoesNotExist") }
         hemorm.Error.MultipleObjectsReturned => { exec_err = .Some("MultipleObjectsReturned") }
         hemorm.Error.IntegrityError { message } => { exec_err = .Some("integrity error: $message") }
@@ -354,7 +354,7 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
             } catch {
                 e => fail djugular.Error.Broken { message: "drip: failed to dead-letter #$jid: ${hemorm.Error.message(e)}" }
             }
-            djugular.Reports.failed(djugular.Report {
+            djugular.Coroner.failed(djugular.Report {
                 method: "DRIP"
                 path: "drip://${job.queue}/${job.kind}#${job.id}"
                 error: "Job #${job.id} (${job.kind}) failed after ${job.tries} attempt(s): $msg"
@@ -456,7 +456,7 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
             } catch {
                 e => fail djugular.Error.Broken { message: "drip: failed to release unrouted #$jid: ${hemorm.Error.message(e)}" }
             }
-            djugular.Reports.failed(djugular.Report {
+            djugular.Coroner.failed(djugular.Report {
                 method: "DRIP"
                 path: "drip://${job.queue}/${job.kind}#${job.id}"
                 error: "Job #${job.id}: $note"
@@ -627,7 +627,7 @@ pub fn tick_schedules() -> u64 needs { hemorm.Db, djugular.Configuration } fails
 
 /// Runs all currently due scheduled ticks and queued jobs (including newly unblocked callbacks) until idle.
 /// Stops cleanly without looping on `.Unrouted` jobs.
-pub fn drain(queues: Vec<str> = []) -> u64 needs { hemorm.Db, djugular.Configuration, djugular.Reports, Worker, std.sys.Stdio } fails { djugular.Error } {
+pub fn drain(queues: Vec<str> = []) -> u64 needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio } fails { djugular.Error } {
     let _ = tick_schedules()?
     let ran: u64 = 0
     loop {
@@ -698,7 +698,7 @@ pub fn check() needs { djugular.Configuration } fails { djugular.Error } {
 }
 
 /// CLI handler for `blood run -- runworker [--queues a,b] [--concurrency N] [--once] [--shutdown-timeout 30]`.
-pub fn runworker_command(args: [str]) needs { hemorm.Db, djugular.Configuration, djugular.Reports, Worker, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { djugular.Error } {
+pub fn runworker_command(args: [str]) needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { djugular.Error } {
     let queues: Vec<str> = []
     let once = false
     let concurrency: u64 = 1
@@ -781,7 +781,7 @@ pub fn runworker_command(args: [str]) needs { hemorm.Db, djugular.Configuration,
     }
 }
 
-priv fn run_pool(rem: u64, stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, is_leader: bool) needs { hemorm.Db, djugular.Configuration, djugular.Reports, Worker, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_pool(rem: u64, stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, is_leader: bool) needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio, std.tasks.Tasks } {
     if rem <= 1 {
         worker_loop(stop, queues, is_leader)
         return
@@ -794,7 +794,7 @@ priv fn run_pool(rem: u64, stop: std.sync.Shared<std.sync.Latch>, queues: Vec<st
     }
 }
 
-priv fn worker_loop(stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, is_leader: bool) needs { hemorm.Db, djugular.Configuration, djugular.Reports, Worker, std.sys.Stdio } {
+priv fn worker_loop(stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, is_leader: bool) needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio } {
     let ticks: u64 = 0
     while !stopped(stop, 0) {
         let busy = try {

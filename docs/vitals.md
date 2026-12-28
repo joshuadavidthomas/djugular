@@ -1,6 +1,6 @@
 # Debug toolbar and profiler
 
-vitals is a live debug toolbar, standalone request inspector, and test query profiler. Check it while a page is alive, browse JSON/redirect history at `/__vitals/`, and inspect the same captured panels on [the autopsy](views.md#stop-early) when a view fails.
+vitals is a server-side debug toolbar, standalone request inspector, and test query profiler (your site's live health on the server, not browser Core Web Vitals). Check it while a page is alive, browse JSON/redirect history at `/__vitals/`, and inspect the same captured panels on [the autopsy](views.md#stop-early) when a view fails.
 
 > [!CAUTION]
 > vitals shows SQL queries, headers, and session keys. It runs only when `debug` is on **and** the visitor's peer address is in `internal_ips` (`["127.0.0.1", "::1"]` by default). Never turn on `debug` for a site other people can reach.

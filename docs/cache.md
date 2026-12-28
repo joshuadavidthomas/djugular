@@ -136,7 +136,7 @@ Every backend is a Blood layer, named by protocol/storage rather than locked to 
 | `djugular.cache.CloudflareKv(.{ account_id, namespace_id, api_token })` | Cloudflare Workers KV REST API (`api_token` is a `djugular.Secret`) | `Cache` only | `http.Client`, `Clock` |
 | `djugular.cache.Disabled` | Default no-op layer (`get` misses, `set` is a no-op) | `Cache` only | none |
 
-All network and database backends also support `fail_open: true` (default `true` on `fetch`), logging backend outages via `Reports` and falling back to recomputing cleanly rather than returning a 500.
+All network and database backends also support `fail_open: true` (default `true` on `fetch`), logging backend outages via `Coroner` and falling back to recomputing cleanly rather than returning a 500.
 
 ## Observability in `vitals`
 

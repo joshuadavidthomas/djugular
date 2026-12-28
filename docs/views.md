@@ -37,7 +37,7 @@ pub layer IncidentViews: Incidents needs { djugular.Web } {
 
 `{id}` in a path becomes the argument with that name. Its type is checked, so `/incidents/abc/` is a 404.
 
-`needs { djugular.Web }` gives a view the request, the database, templates and settings. A view that also sends mail says `needs { djugular.Web, djugular.mail.Mailer }`.
+`needs { djugular.Web }` gives a view the request, the database, templates and settings. A view that also sends mail says `needs { djugular.Web, djugular.capillary.Mailer }`.
 
 ## Read the request
 
@@ -105,7 +105,7 @@ A view that gives back [data](api.md) fails with RFC 9457 Problem Details (in JS
 
 A `hemorm.Error` that reaches the end of a view is a 500. With `debug` on you get the autopsy, a page with the error, the request that caused it, and [what the page did before it died](vitals.md#read-it). Otherwise people get your own `500.html`. Add `404.html`, `403.html` and `400.html` for the others.
 
-Why a page was a 500 is also printed in the terminal, or wherever your server keeps what a program prints, whether `debug` is on or not. To send it somewhere else too, see [Hear about errors](email.md#hear-about-errors).
+Why a page was a 500 is also printed in the terminal, or wherever your server keeps what a program prints, whether `debug` is on or not. To send it somewhere else too, see [Hear about errors](capillary.md#hear-about-errors).
 
 Your own errors can have answers too:
 
@@ -183,7 +183,7 @@ If a page needs several slow things that don't depend on each other, do them in 
 
 ```blood
 @derive(djugular.Views)
-pub service Reports {
+pub service Coroner {
     @http.get(path: "/")
     fn index() -> http.Response fails { djugular.Error, hemorm.Error }
 }
@@ -192,7 +192,7 @@ fn how_many(status: Status) -> u64 needs { hemorm.Db } fails { hemorm.Error } {
     Incident.objects().filter { i => i.status.eq(status) }.count()?
 }
 
-layer ReportViews: Reports needs { djugular.Web, djugular.Workers } {
+layer ReportViews: Coroner needs { djugular.Web, djugular.Workers } {
     fn index() -> http.Response fails { djugular.Error, hemorm.Error } {
         let (open, closed) = all { how_many(.Unexplained)?, how_many(.Explained)? }
         http.Response.ok("$open unexplained, $closed explained away")

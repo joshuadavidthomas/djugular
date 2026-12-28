@@ -82,13 +82,13 @@ Full copies: 8
 
 **On a new computer,** start your site as usual. If `camp.db` isn't there, `djugular.bloodbank.Backups` fetches the newest copy, whichever command you run first. If there's no copy either, this is a new camp, and it starts with an empty database.
 
-**After a mistake,** such as deleting the whole cabin, go back to just before it:
+**After a mistake,** such as deleting the whole cabin, give the database a transfusion from just before it:
 
 ```sh
-./camp-site restore before.db --at "2026-12-24 21:39"
+./camp-site transfusion before.db --at "2026-12-24 21:39"
 ```
 
-The time is in UTC, like the ones from `backups`. Leave out `--at` for the newest copy. `restore` never writes over a file, so you can look through `before.db` while the site runs.
+The time is in UTC, like the ones from `backups`. Leave out `--at` for the newest copy. `transfusion` (`restore` also works as an alias) never writes over a file, so you can look through `before.db` while the site runs.
 
 To use it as your database, stop the site first. Then move the old files out of the way, and put the new one in their place:
 

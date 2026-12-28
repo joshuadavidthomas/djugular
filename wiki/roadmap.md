@@ -23,7 +23,7 @@ Josh picked format-agnostic APIs, streaming, WebSockets, and TypeScript client g
 - [x] **Pass 1:** `intake.Schema` (JSON, MessagePack, CBOR, NDJSON codecs, single-pass multi-error validation, `impl intake.Check`, `SchemaGraph` IR).
 - [x] **Pass 1:** `derive_views` schema registry + `Content-Type`/`Accept` negotiation, RFC 9457 Problem Details, Bearer tokens + CSRF exemption, cursor & offset pagination, `djugular.Cors`, and `djugular.RateLimit`.
 - [x] **Pass 1:** `/openapi.json` (OpenAPI 3.1), `/docs/` (Scalar UI in debug), and `blood run -- typescript` (types + typed fetch client).
-- [x] **Pass 2:** Upgrade `server.blood` to wire Blood's `http.SseHub` / `Outcome.Sse` (`Topic<T>` SSE with `Last-Event-ID` & keepalives), `Outcome.Pull` (chunked NDJSON `StreamWriter<T>`), and `Outcome.Upgrade` / `http.Duplex` (`@derive(djugular.Socket)` WebSockets with pre-upgrade auth/`Origin` checks), plus SSE/WS codegen in `blood run -- typescript`.
+- [x] **Pass 2:** Upgrade `server.blood` to wire Blood's `http.SseHub` / `Outcome.Sse` (`Topic<T>` SSE with `Last-Event-ID` & keepalives), `Outcome.Pull` (chunked NDJSON `StreamWriter<T>`), and `Outcome.Upgrade` / `http.Duplex` (`@derive(djugular.pulse.Socket)` WebSockets with pre-upgrade auth/`Origin` checks) under `djugular.pulse` ([docs/pulse.md](../docs/pulse.md)), plus SSE/WS codegen in `blood run -- typescript`.
 
 ## Next: Inertia and Vite
 
@@ -63,7 +63,7 @@ Josh picked `.env` / secret management next and asked to explore Varlock and run
 - [x] `djugular.Secret` opaque wrapper (`Show`, `std.Json`, and `templatelet.Context` always emit `"[REDACTED]"`; constant-time `Eq`; explicit `.expose()`).
 - [x] `@derive(djugular.Env)` with `Secret`, `Option<Secret>`, `str`, `bool`, `i64`, `u64`, `f64`, `Vec<str>`, `Option<T>`, unit enums, `kind: .Url/.Email/.Port/.Host`, `min_length`/`max_length`/`min`/`max`, `public: true`, `dev_default`, `required_in`, and `{T}.schema()` / `{T}.secrets()`.
 - [x] Layered `.env` / Varlock `@env-spec` loader (`read_env`, `read_env_with`, `read_env_opts`, `read_env_from`, `EnvSources`) with strict precedence (`.env.schema` < `.env` < `.env.<env>` < `.env.local` [skipped in `production`/`test`/`CI` or `# @disable=forEnv(...)`] < OS env), lazy winning-layer resolvers (`file(...)`, `if(forEnv(...), ...)`, `${VAR}` with cycle & taint checks, capability-gated `exec(...)`), and seamless upstream `varlock run -- ...` interop.
-- [x] Always-on runtime Secret Guard (`Settings.env_secrets`, `Settings.secret_guard`) scanning buffered text responses and outgoing headers (with embedded URL password extraction, URL/JSON/HTML-escaped variants, `min_secret_len: 12`, binary skip, and `exempt_paths`), plus automatic scrubbing of 500 `Reports`, debug autopsy pages, and `djugular.vitals` traces.
+- [x] Always-on runtime Secret Guard (`Settings.env_secrets`, `Settings.secret_guard`) scanning buffered text responses and outgoing headers (with embedded URL password extraction, URL/JSON/HTML-escaped variants, `min_secret_len: 12`, binary skip, and `exempt_paths`), plus automatic scrubbing of 500 `Coroner` reports, debug autopsy pages, and `djugular.vitals` traces.
 - [x] Pre-startup `djugular.manage_env<T>()` CLI (`env schema [--check] [--ts <path>]`, `env check`, `env scan`) and removal of the `@derive(djugular.Env)` / `read_env` stub.
 
 ## Next: Caching
@@ -93,7 +93,7 @@ Josh wants the API right in the README and docs before any code ([source](source
 - [x] Draft the rest: a [tutorial](../docs/tutorial.md), views, middleware, forms, users, the admin, projects, testing and the smaller parts. Josh [agreed to the main choices](sources/2026-12-23-josh-whole-framework.md#what-josh-decided).
 - [x] Move the README and tutorial to [the summer camp](what-djugular-is.md#theme).
 - [x] Move the other pages, and make all of them [darker](sources/2026-12-23-josh-dark-and-intake.md).
-- [x] Draft [the first packages](packages.md#first): [JSON APIs](../docs/api.md), [feature flags](../docs/flags.md), `.env` files, CORS, static files, social login, cloud storage, schedules and htmx.
+- [x] Draft [the first packages](packages.md#first): [JSON APIs](../docs/api.md), [tourniquet](../docs/tourniquet.md) (feature flags), `.env` files, CORS, static files, social login, cloud storage, schedules and htmx.
 - [x] Draft [Inertia](../docs/inertia.md) and [Vite](../docs/project.md#build-scripts-and-styles-with-vite), which Josh [asked for](sources/2026-12-23-josh-inertia.md), and match [dj-inertiajs](parts/inertia.md#from-dj-inertiajs).
 - [x] Name the admin [morgue](../docs/morgue.md) and background tasks [drip](../docs/drip.md), and draft [vitals](../docs/vitals.md) and [specimens](../docs/specimens.md).
 - [ ] Josh reviews the API.

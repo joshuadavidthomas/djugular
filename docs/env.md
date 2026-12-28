@@ -169,7 +169,7 @@ Whenever `Settings.env_secrets` is populated, djugular's **Secret Guard** is **o
   - Ignores values shorter than `min_secret_len` (default `12` characters) and never registers booleans, numbers, or enums — preventing false-positive 500s and reflected-input guessing oracles.
   - Skips binary and static responses (`image/*`, `video/*`, `audio/*`, `font/*`, `application/octet-stream`, `application/pdf`).
   - When a leak is caught in production (`debug: false`), djugular replaces the response with a generic 500 and files a redacted `Report` naming **only** the leaked variable name. In development (`debug: true`), it shows a **Secret leak blocked** page naming the variable without printing its value.
-- **Diagnostic redaction (`redact_logs: true`):** automatically scrubs registered secret values from 500 error `Reports`, debug autopsy pages, and `djugular.vitals` profiler traces.
+- **Diagnostic redaction (`redact_logs: true`):** automatically scrubs registered secret values from 500 error `Coroner`, debug autopsy pages, and `djugular.vitals` profiler traces.
 
 Configure it in `Settings.secret_guard` when you need a per-route exemption (for example, a page that displays a newly minted API key once):
 

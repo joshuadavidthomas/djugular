@@ -124,27 +124,28 @@ Then open <http://127.0.0.1:8000/camp/>, and log in to file an incident. Don't u
 
 - **[hemorm](docs/hemorm.md)**, the ORM: models, typed queries, relations, transactions and database layers, checked when you compile.
 - **[bloodline](docs/bloodline.md)**, migrations: change a model, and it writes the migration.
-- **[bloodbank](docs/bloodbank.md)**, backups: SQLite copied somewhere safe as it changes, in Litestream's format.
+- **[bloodbank](docs/bloodbank.md)**, backups: SQLite copied somewhere safe as it changes, in Litestream's format—with `transfusion` to restore.
 - **[templatelet](docs/templatelet.md)**, templates: Jinja, without the Python, plus Django's filters and `{% cache %}`.
 - **[intake](docs/intake.md)**, forms and schemas: HTML forms and format-agnostic API validation (`intake.Schema`).
 - **[Views](docs/views.md)**, **[middleware](docs/middleware.md)** and **[static files](docs/project.md#static-files)**, on Blood's own HTTP server.
-- **[APIs](docs/api.md)**: format-agnostic REST (JSON, MessagePack, CBOR, NDJSON), OpenAPI 3.1 + Scalar, SSE, WebSockets and generated TypeScript clients.
+- **[APIs](docs/api.md)**: format-agnostic REST (JSON, MessagePack, CBOR, NDJSON), OpenAPI 3.1 + Scalar and generated TypeScript clients.
+- **[pulse](docs/pulse.md)**, real-time and streaming: typed Server-Sent Events (`Topic<T>`), NDJSON streams and WebSockets (`@derive(djugular.pulse.Socket)`).
 - **[React, Vue and Svelte](docs/inertia.md)**, through Inertia and managed Vite: a component where the template was, and no API to write.
 - **[Users, sessions and permissions](docs/auth.md)**, with login, logout, password reset and email confirmation pages.
 - **[morgue](docs/morgue.md)**, the admin: built from your models, and staff only.
 - **[drip](docs/drip.md)**, background tasks and cron schedules: a little at a time, after the response.
-- **[vitals](docs/vitals.md)**, a debug toolbar, request profiler and test query budgets: check it while the page is alive.
+- **[vitals](docs/vitals.md)**, a server-side debug toolbar, request profiler and test query budgets: check it while the page is alive.
 - **[Environment and secrets](docs/env.md)**: `@derive(djugular.Env)`, Varlock `@env-spec`, `djugular.Secret` and runtime Secret Guard.
 - **[Caching](docs/cache.md)**: typed `@derive(djugular.cache.Key)`, atomic `Counters`, `Memory`, `Database`, `RespStore` (Valkey/Redis/Dragonfly), `Memcached`, `CloudflareKv`, `{% cache %}` and HTTP `page()`.
 - **[Uploaded files and storage](docs/files.md)**: shared `djugular.storage` (`Local`, `S3`/R2, `Memory`), byte-safe multipart uploads, `@derive(djugular.files.Policy)`, staged cleanup and two-step direct uploads.
-- **[Email](docs/email.md)**: transactional SMTP/console/memory delivery with background outbox.
+- **[capillary](docs/capillary.md)**, email and error reporting (`djugular.Coroner`): transactional SMTP/console/memory delivery with background outbox.
 
 ### Planned
 
 - **[specimens](docs/specimens.md)**, sample rows for your tests.
-- **[Feature flags](docs/flags.md)**, enum-checked switches and rollouts.
+- **[tourniquet](docs/tourniquet.md)**, feature flags: enum-checked switches and rollouts.
 - **[Social login and two-factor auth](docs/auth.md#log-in-with-another-site)** (OAuth2/OIDC providers and second step).
-- **[Translation](docs/i18n.md)** (`gettext`, `ngettext` and `{% trans %}`).
+- **[ribosome](docs/ribosome.md)**, translation (`gettext`, `ngettext` and `{% trans %}`).
 - **[Feeds and sitemaps](docs/feeds.md)** (RSS, Atom and XML sitemaps).
 
 Start with [the docs](docs/README.md), or go straight to [coming from Django](docs/README.md#coming-from-django).

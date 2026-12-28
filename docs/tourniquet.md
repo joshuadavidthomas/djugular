@@ -1,9 +1,9 @@
 # Feature flags
 
 > [!WARNING]
-> Feature flags aren't built yet. This page describes the plan.
+> tourniquet isn't built yet. This page describes the plan.
 
-A flag turns part of your site on or off while it's running. Open the lake to a few counselors, see how many come back, and close it again without a deploy.
+tourniquet is feature flags: cut off a feature in an emergency or roll it out gradually while your site is running. Open the lake to a few counselors, see how many come back, and close it again without a deploy.
 
 ## Add a flag
 
@@ -13,13 +13,13 @@ Flags are an enum:
 @derive(Eq, Show, hemorm.Choices)
 pub enum Flag { NightSwimming, BuddySystem }
 
-pub fn night_swim() -> http.Response needs { djugular.Web, djugular.flags.Switches } fails { djugular.Error, hemorm.Error } {
-    if !djugular.flags.is_on(Flag.NightSwimming)? { fail djugular.Error.NotFound }
+pub fn night_swim() -> http.Response needs { djugular.Web, djugular.tourniquet.Switches } fails { djugular.Error, hemorm.Error } {
+    if !djugular.tourniquet.is_on(Flag.NightSwimming)? { fail djugular.Error.NotFound }
     http.Response.text(200, "Stay where the lifeguard can see you.")
 }
 ```
 
-Add `djugular.flags.app<Flag>()` to `apps`, and provide `djugular.flags.Database` in `main`. Every flag starts off.
+Add `djugular.tourniquet.app<Flag>()` to `apps`, and provide `djugular.tourniquet.Database` in `main`. Every flag starts off.
 
 When you're done with one, delete it from the enum. Each place that still asks about it stops compiling, so you can't leave one behind.
 
@@ -56,10 +56,10 @@ test "the lake can be opened" {
         hemorm.Memory
         templatelet.Dir("templates")
         djugular.Request.Of(djugular.testing.get("/lake/"))
-        djugular.flags.On(["NightSwimming"])
+        djugular.tourniquet.On(["NightSwimming"])
     } {
-        assert djugular.flags.is_on(Flag.NightSwimming)?
-        assert !djugular.flags.is_on(Flag.BuddySystem)?
+        assert djugular.tourniquet.is_on(Flag.NightSwimming)?
+        assert !djugular.tourniquet.is_on(Flag.BuddySystem)?
     }
 }
 ```

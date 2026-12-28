@@ -1,8 +1,10 @@
 # Email
 
+capillary is email and outbound delivery: transactional SMTP, console, and memory delivery with a database-backed outbox.
+
 ```blood
-fn welcome(user: djugular.auth.User) needs { hemorm.Db, djugular.mail.Mailer } fails { djugular.Error, hemorm.Error } {
-    djugular.mail.send_later(.{
+fn welcome(user: djugular.auth.User) needs { hemorm.Db, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
+    djugular.capillary.send_later(.{
         to: [user.email.clone()]
         subject: "Welcome to Camp Redwater"
         body: "Hello, ${user.username}. You have the last counselor's cabin. Please don't move anything."
@@ -23,21 +25,21 @@ A message that was taken can still bounce, or land in spam.
 
 ## Set it up
 
-1. Add `djugular.mail.app()` to `apps` in your [settings](project.md#settings). It has the table where messages wait.
+1. Add `djugular.capillary.app()` to `apps` in your [settings](project.md#settings). It has the table where messages wait.
 2. Set `site_url` to your site's address, such as `https://camp.example.com`. Links in mail start with it. With `debug` on you can leave it out, and they go to your own computer.
-3. Provide `djugular.mail.Sender` in `main`, and tell it which way your mail goes and who it's from:
+3. Provide `djugular.capillary.Sender` in `main`, and tell it which way your mail goes and who it's from:
 
 ```blood
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     let settings = settings()
-    let way: djugular.mail.Way = if settings.debug { .Console } else { .Smtp(djugular.env("EMAIL_URL")?) }
+    let way: djugular.capillary.Way = if settings.debug { .Console } else { .Smtp(djugular.env("EMAIL_URL")?) }
     provide {
         djugular.Config(settings)
         djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)
         hemorm.Sql
         templatelet.Dir("templates")
-        djugular.mail.Sender(way, from: "Camp Redwater <office@example.com>")
+        djugular.capillary.Sender(way, from: "Camp Redwater <office@example.com>")
         visitors.Server
     } {
         djugular.manage()?
@@ -50,7 +52,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 | `.Smtp("smtp://user:password@mail.example.com")` | Your mail service sends it |
 | `.Console` | It's printed, while you work on your site. With `debug` off the program stops, because mail can have links in it that let people in |
 
-In a test, provide [`djugular.mail.Memory`](testing.md#test-what-a-view-does-elsewhere) instead, and look at what would have been sent.
+In a test, provide [`djugular.capillary.Memory`](testing.md#test-what-a-view-does-elsewhere) instead, and look at what would have been sent.
 
 An address for `.Smtp` starts with one of these. Your mail service says which it wants:
 
@@ -87,9 +89,9 @@ blood run -- sendtestemail office@example.com
 An address is `robin@example.com`, or `Robin <robin@example.com>`. When the name is one somebody typed, let `address` put them together, because names have commas and quotes in them:
 
 ```blood
-fn condolences(user: djugular.auth.User, form: Vec<u8>) needs { hemorm.Db, djugular.mail.Mailer } fails { djugular.Error, hemorm.Error } {
-    djugular.mail.send_later(.{
-        to: [djugular.mail.address(user.full_name(), user.email)]
+fn condolences(user: djugular.auth.User, form: Vec<u8>) needs { hemorm.Db, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
+    djugular.capillary.send_later(.{
+        to: [djugular.capillary.address(user.full_name(), user.email)]
         reply_to: ["office@example.com"]
         subject: "About your son's canoe"
         body: "We found the canoe. The form is attached. Please sign both copies."
@@ -112,11 +114,11 @@ Put the text in `templates/email/welcome.txt`. If you want HTML too, put it next
 @derive(templatelet.Context)
 struct Welcome { user: djugular.auth.User, cabin: str }
 
-fn settle_in(user: djugular.auth.User) needs { hemorm.Db, templatelet.Templates, djugular.Configuration, djugular.mail.Mailer } fails { djugular.Error, hemorm.Error } {
-    djugular.mail.send_later(.{
+fn settle_in(user: djugular.auth.User) needs { hemorm.Db, templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
+    djugular.capillary.send_later(.{
         to: [user.email.clone()]
         subject: "Your cabin"
-        ..djugular.mail.template("email/welcome", Welcome { user: user.clone(), cabin: "Heron" })?
+        ..djugular.capillary.template("email/welcome", Welcome { user: user.clone(), cabin: "Heron" })?
     })?
 }
 ```
@@ -128,7 +130,7 @@ fn settle_in(user: djugular.auth.User) needs { hemorm.Db, templatelet.Templates,
 
 ## When it can't be sent
 
-`send` fails with a `djugular.mail.Error`:
+`send` fails with a `djugular.capillary.Error`:
 
 | Error | |
 |---|---|
@@ -141,12 +143,12 @@ fn settle_in(user: djugular.auth.User) needs { hemorm.Db, templatelet.Templates,
 **If the server refuses one address, nobody gets the message.** Django sends it to the others and doesn't tell you. This way you can fix the address and send it again, and nobody gets it twice.
 
 ```blood
-fn invite(address: str) -> str needs { djugular.mail.Mailer } fails { djugular.mail.Error } {
+fn invite(address: str) -> str needs { djugular.capillary.Mailer } fails { djugular.capillary.Error } {
     try {
-        djugular.mail.send(.{ to: [address.clone()], subject: "Come back to camp", body: "The new counselors are lovely." })?
+        djugular.capillary.send(.{ to: [address.clone()], subject: "Come back to camp", body: "The new counselors are lovely." })?
         "Sent."
     } catch {
-        djugular.mail.Error.Refused { temporary, .. } => if temporary { "Try $address again later." } else { "Nobody lives at $address any more." }
+        djugular.capillary.Error.Refused { temporary, .. } => if temporary { "Try $address again later." } else { "Nobody lives at $address any more." }
         e => fail e
     }
 }
@@ -154,7 +156,7 @@ fn invite(address: str) -> str needs { djugular.mail.Mailer } fails { djugular.m
 
 A server that says nothing for 10 seconds counts as `Unreachable`. Once it has the whole message it gets a minute to answer.
 
-`send_later` fails at once, with a `djugular.Error`, only if something is wrong with the message. After that there's nobody to tell, so djugular tries again itself: after a minute, and then less and less often for a day. If the server refuses for good, it doesn't. Either way, when it gives up it says so in the terminal and in [your error reports](#hear-about-errors), and keeps the message, in the table `mail_waiting`. After an `Unsure` it tries again too, so once in a while somebody gets the same message twice.
+`send_later` fails at once, with a `djugular.Error`, only if something is wrong with the message. After that there's nobody to tell, so djugular tries again itself: after a minute, and then less and less often for a day. If the server refuses for good, it doesn't. Either way, when it gives up it says so in the terminal and in [your error reports](#hear-about-errors), and keeps the message, in the table `capillary_waiting`. After an `Unsure` it tries again too, so once in a while somebody gets the same message twice.
 
 ## Hear about errors
 
@@ -162,15 +164,15 @@ When a page fails with a 500, `runserver` prints why. `ErrorReports` also writes
 
 ```blood
 let settings = settings()
-let way: djugular.mail.Way = if settings.debug { .Console } else { .Smtp(djugular.env("EMAIL_URL")?) }
+let way: djugular.capillary.Way = if settings.debug { .Console } else { .Smtp(djugular.env("EMAIL_URL")?) }
 provide {
     djugular.Config(settings)
     djugular.Workers
     sql.sqlite.Open("camp.db", readers: 4)
     hemorm.Sql
     templatelet.Dir("templates")
-    djugular.mail.Sender(way, from: "Camp Redwater <office@example.com>")
-    djugular.mail.ErrorReports(["robin@example.com"])
+    djugular.capillary.Sender(way, from: "Camp Redwater <office@example.com>")
+    djugular.capillary.ErrorReports(["robin@example.com"])
     visitors.Server
 } {
     djugular.manage()?
@@ -185,13 +187,13 @@ A mistake that ends the program, such as dividing by zero, leaves nobody to writ
 
 It also hears about messages that djugular gives up on. Those have no `method` or `path`.
 
-To send errors somewhere else, write a layer for `djugular.Reports`, and provide it in the same place:
+To send errors somewhere else, write a layer for `djugular.Coroner`, and provide it in the same place:
 
 ```blood
-pub layer Flagpole: djugular.Reports needs { djugular.Reports, std.sys.Fs } {
+pub layer Flagpole: djugular.Coroner needs { djugular.Coroner, std.sys.Fs } {
     fn failed(report: djugular.Report) {
         // Still print it.
-        djugular.Reports.failed(report)
+        djugular.Coroner.failed(report)
         let _: Option<()> = try std.sys.Fs.write("flagpole.txt", std.bytes.of_str("${report.method} ${report.path}: ${report.error}"))
     }
 }
@@ -201,24 +203,24 @@ pub layer Flagpole: djugular.Reports needs { djugular.Reports, std.sys.Fs } {
 
 ## Send it another way
 
-Some mail services would rather you used their API than SMTP. Write a layer for `djugular.mail.Mailer`, and provide it in place of `Sender`:
+Some mail services would rather you used their API than SMTP. Write a layer for `djugular.capillary.Mailer`, and provide it in place of `Sender`:
 
 ```blood
 @derive(std.Json)
 struct Letter { from: str, to: Vec<str>, subject: str, text: str }
 
-pub layer CarrierPigeon(key: str, from: str): djugular.mail.Mailer needs { http.Client } {
-    fn send(m: djugular.mail.Message) -> () fails { djugular.mail.Error } {
+pub layer CarrierPigeon(key: str, from: str): djugular.capillary.Mailer needs { http.Client } {
+    fn send(m: djugular.capillary.Message) -> () fails { djugular.capillary.Error } {
         let letter = Letter { from: m.from_email.clone() ?? from.clone(), to: m.to.clone(), subject: m.subject.clone(), text: m.body.clone() }
         let request = http.ClientRequest.post("https://api.pigeon.example/send").with_json(letter)
         let answer = try { http.Client.execute(request.with_bearer(key)?)? } catch {
-            _ => fail djugular.mail.Error.Unreachable { message: "the pigeons didn't answer" }
+            _ => fail djugular.capillary.Error.Unreachable { message: "the pigeons didn't answer" }
         }
         if answer.status >= 400 {
-            fail djugular.mail.Error.Refused { addresses: [], message: "the pigeons said ${answer.status}", temporary: answer.status >= 500 }
+            fail djugular.capillary.Error.Refused { addresses: [], message: "the pigeons said ${answer.status}", temporary: answer.status >= 500 }
         }
     }
 }
 ```
 
-`send_later`, templates and error reports all work with it. The message has been checked by the time it gets here. If the service would rather have the whole message as mail servers see it, `djugular.mail.as_bytes(m)` makes it, and needs `djugular.Configuration`.
+`send_later`, templates and error reports all work with it. The message has been checked by the time it gets here. If the service would rather have the whole message as mail servers see it, `djugular.capillary.as_bytes(m)` makes it, and needs `djugular.Configuration`.

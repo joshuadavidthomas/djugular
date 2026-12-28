@@ -1,6 +1,6 @@
 # Background tasks
 
-drip is background tasks and scheduled jobs. A task is work to do after the response, such as making a report or calling another site, and drip gets through them reliably with retries, locks, workflows, and cron schedules. For a single message there's [`send_later`](email.md), which needs none of this.
+drip is background tasks and scheduled jobs. A task is work to do after the response, such as making a report or calling another site, and drip gets through them reliably with retries, locks, workflows, and cron schedules. For a single message there's [`send_later`](capillary.md), which needs none of this.
 
 ## Declare jobs
 
@@ -99,15 +99,15 @@ Implement `djugular.drip.Worker` to dispatch decoded jobs. Return `Option<djugul
 
 - `.Done` — succeeded (unblocks chained and batch callbacks).
 - `.Snooze { secs }` — reschedules after `secs` without burning an attempt.
-- `.Discard { reason }` — permanently marks `discarded` without retrying or alerting `Reports`.
+- `.Discard { reason }` — permanently marks `discarded` without retrying or alerting `Coroner`.
 - `.Cancelled` — marks `cancelled` cleanly when `ctx.is_cancelled()` is true.
-- `.None` — unknown job kind. The worker never discards `.None`; it releases the job without burning an attempt and notifies `Reports`, keeping rolling deploys safe.
+- `.None` — unknown job kind. The worker never discards `.None`; it releases the job without burning an attempt and notifies `Coroner`, keeping rolling deploys safe.
 
-Any error raised with `?` retries with backoff up to `max_attempts`, then marks the job `failed` and reports it to `djugular.Reports`. Jobs are delivered **at least once**, so write handlers to be idempotent.
+Any error raised with `?` retries with backoff up to `max_attempts`, then marks the job `failed` and reports it to `djugular.Coroner`. Jobs are delivered **at least once**, so write handlers to be idempotent.
 
 ```blood
-pub layer CampWorker: djugular.drip.Worker needs { hemorm.Db, djugular.mail.Mailer } {
-    fn perform(raw: djugular.drip.RawJob, ctx: djugular.drip.Ctx) -> Option<djugular.drip.Outcome> fails { djugular.Error, hemorm.Error, djugular.mail.Error } {
+pub layer CampWorker: djugular.drip.Worker needs { hemorm.Db, djugular.capillary.Mailer } {
+    fn perform(raw: djugular.drip.RawJob, ctx: djugular.drip.Ctx) -> Option<djugular.drip.Outcome> fails { djugular.Error, hemorm.Error, djugular.capillary.Error } {
         if CampJob.try_decode(raw)? is .Some(job) {
             return .Some(match job {
                 .SendWelcome(j) => {
@@ -115,7 +115,7 @@ pub layer CampWorker: djugular.drip.Worker needs { hemorm.Db, djugular.mail.Mail
                     match found {
                         .None => .Discard { reason: "user ${j.user_id} no longer exists" }
                         .Some(user) => {
-                            djugular.mail.send(.{ to: [user.email], subject: "Welcome", body: "Lights out at nine." })?
+                            djugular.capillary.send(.{ to: [user.email], subject: "Welcome", body: "Lights out at nine." })?
                             .Done
                         }
                     }

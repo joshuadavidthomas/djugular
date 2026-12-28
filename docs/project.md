@@ -83,9 +83,9 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `x_frame_options`, `ssl_redirect`, `hsts_seconds` | `DENY`, `false`, `0` | See [security headers](middleware.md#security-headers) |
 | `csp`, `csp_report_only` | `[]` | See [Content Security Policy](middleware.md#content-security-policy) |
 | `csrf_exempt`, `csrf_trusted_origins` | `[]` | Paths that don't need a [CSRF token](middleware.md#csrf), and other sites that may post to yours |
-| `time_zone`, `language`, `languages`, `locale_dirs` | `UTC`, `en`, `["en"]`, `["locale"]` | See [translation](i18n.md) |
+| `time_zone`, `language`, `languages`, `locale_dirs` | `UTC`, `en`, `["en"]`, `["locale"]` | See [translation](ribosome.md) |
 | `internal_ips` | `["127.0.0.1", "::1"]` | Who sees [the debug toolbar](vitals.md) when `debug` is on |
-| `site_url` | | Your site's address, such as `https://camp.example.com`. Links in [mail](email.md#set-it-up) start with it. If your site sends mail, `runserver` stops when it's empty, unless `debug` is on |
+| `site_url` | | Your site's address, such as `https://camp.example.com`. Links in [mail](capillary.md#set-it-up) start with it. If your site sends mail, `runserver` stops when it's empty, unless `debug` is on |
 | `password_reset_timeout` | `3600` | How long a link to [reset a password](auth.md#forgotten-passwords) works. An hour, in seconds |
 | `confirm_email` | `false` | Nobody can log in before they've [confirmed their address](auth.md#confirm-an-email-address) |
 
@@ -95,8 +95,8 @@ What Django puts in settings as a class name, you provide:
 |---|---|
 | `DATABASES` | [`hemorm.Postgres(..)`, `hemorm.Sql` on a SQLite file, `hemorm.Memory`](hemorm.md#connect-to-a-database) |
 | `TEMPLATES` | `templatelet.Dir(..)`, `templatelet.Engine(..)`, `templatelet.Memory(..)` |
-| `EMAIL_BACKEND`, `DEFAULT_FROM_EMAIL` | [`djugular.mail.Sender(..)`, `djugular.mail.Memory`](email.md#set-it-up) |
-| `ADMINS` | [`djugular.mail.ErrorReports(..)`](email.md#hear-about-errors) |
+| `EMAIL_BACKEND`, `DEFAULT_FROM_EMAIL` | [`djugular.capillary.Sender(..)`, `djugular.capillary.Memory`](capillary.md#set-it-up) |
+| `ADMINS` | [`djugular.capillary.ErrorReports(..)`](capillary.md#hear-about-errors) |
 | `CACHES` | [`djugular.cache.Memory(..)`, `.Database(..)`, `.RespStore(..)`, `.Memcached(..)`, `.CloudflareKv(..)`, `.Disabled`](cache.md#backends) |
 | `TASKS` | `djugular.drip.Database`, `.Immediate` |
 | `STORAGES` | [`djugular.files.Dir(..)`, `.S3(..)`, `.Stores(..)`, `.FromStore(..)`, `.Memory`](files.md#configure-stores) |
@@ -134,12 +134,12 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 | `backups`, `restore` | See [backups](bloodbank.md) |
 | `dumpdata`, `loaddata`, `flush` | Save rows as JSON, load them, or delete them all |
 | `runworker` | Runs [background tasks](drip.md), and queues the ones on a schedule |
-| `flag` | Turns [a feature flag](flags.md) on or off |
+| `flag` | Turns [a feature flag](tourniquet.md) on or off |
 | `clearsessions` | Removes old sessions |
 | `typescript` | Writes `frontend/djugular.ts` with [API clients](api.md#typescript-client), [Inertia page types](inertia.md#typescript), and typed route helpers (`--check` fails if stale) |
-| `makemessages`, `compilemessages` | See [translation](i18n.md) |
+| `makemessages`, `compilemessages` | See [translation](ribosome.md) |
 | `env` | `env schema [--check] [--ts path]`, `env check`, and `env scan`. See [environment and secrets](env.md) |
-| `sendtestemail` | Checks that [mail](email.md) works |
+| `sendtestemail` | Checks that [mail](capillary.md) works |
 
 To add one, look at the command before `manage` does:
 
@@ -244,6 +244,6 @@ The program is one file, but it reads `templates/` and `static/` (even when ngin
 
 Unlike Django's, `runserver` is the real server. There's no Gunicorn to add. Run it under something that starts it again if it stops, such as systemd or your container's restart policy. In Python a mistake like dividing by zero ends one request. In Blood it ends the program, and every request it was answering.
 
-Keep what the program prints. When a page fails with a 500, that's where it says why. It can also [write to you](email.md#hear-about-errors).
+Keep what the program prints. When a page fails with a 500, that's where it says why. It can also [write to you](capillary.md#hear-about-errors).
 
 When you stop it, with Control-C or as systemd and containers do, it takes no new requests and finishes the ones it has. If it's in the middle of sending a message, it finishes that too, which can take 10 seconds when the mail server doesn't answer.

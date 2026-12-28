@@ -1,16 +1,16 @@
 # Translation
 
 > [!WARNING]
-> Translation isn't built yet. This page describes the plan.
+> ribosome isn't built yet. This page describes the plan.
 
-djugular uses Django's translation files, so a `.po` file you already have still works.
+ribosome is translation (internationalization). It uses Django's translation files, so a `.po` file you already have still works.
 
 Mark text in Blood with `gettext`:
 
 ```blood
 fn roll_call(count: u64) -> str needs { djugular.Web } {
-    let title = djugular.i18n.gettext("Missing counselors")
-    let detail = djugular.i18n.ngettext("One missing", "Several missing", count)
+    let title = djugular.ribosome.gettext("Missing counselors")
+    let detail = djugular.ribosome.ngettext("One missing", "Several missing", count)
     "$title: $detail"
 }
 ```

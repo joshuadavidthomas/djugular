@@ -42,7 +42,7 @@ test "strangers are sent to log in" {
         djugular.Config(settings())
         hemorm.Memory
         templatelet.Dir("templates")
-        djugular.mail.Memory
+        djugular.capillary.Memory
         visitors.Server
     } {
         djugular.testing.create_tables()?
@@ -75,16 +75,16 @@ Provide something that remembers instead of acting:
 
 | Provide | Then look at |
 |---|---|
-| `djugular.mail.Memory` | `djugular.mail.outbox()` |
+| `djugular.capillary.Memory` | `djugular.capillary.outbox()` |
 | `djugular.cache.Memory(.{})` | `djugular.cache.get(..)?` / `fetch(..)?` |
 | `djugular.drip.Immediate` | What the task did. It runs right away |
 | `djugular.files.Memory` | The name you got back |
 
 ```blood
 test "new counselors get a welcome" {
-    provide { djugular.mail.Memory } {
+    provide { djugular.capillary.Memory } {
         welcome("robin@example.com")?
-        assert djugular.mail.outbox()[0].subject == "Welcome"
+        assert djugular.capillary.outbox()[0].subject == "Welcome"
     }
 }
 ```
@@ -100,17 +100,17 @@ test "somebody forgot their password" {
         djugular.Config(settings())
         hemorm.Memory
         templatelet.Dir("templates")
-        djugular.mail.Memory
+        djugular.capillary.Memory
         visitors.Server
     } {
         djugular.testing.create_tables()?
         let _ = djugular.auth.create_user("robin", "robin@example.com", "correct horse")?
         let client = djugular.testing.client()
         let _ = client.post("/accounts/password_reset/", [("email", "robin@example.com")])
-        assert djugular.mail.outbox().is_empty()
+        assert djugular.capillary.outbox().is_empty()
 
         djugular.testing.deliver_mail()?
-        assert djugular.mail.outbox()[0].to == ["robin@example.com"]
+        assert djugular.capillary.outbox()[0].to == ["robin@example.com"]
     }
 }
 ```

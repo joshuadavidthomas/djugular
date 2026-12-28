@@ -14,7 +14,8 @@ New here? Start with [the tutorial](tutorial.md), and bring a flashlight. The ex
 - [SQLite in production](sqlite.md)
 - [Backups](bloodbank.md), with bloodbank
 - [Views](views.md): URLs, requests and responses
-- [APIs](api.md): JSON, MessagePack, CBOR, OpenAPI, SSE, WebSockets and TypeScript clients
+- [APIs](api.md): JSON, MessagePack, CBOR, OpenAPI and TypeScript clients
+- [Real-time and streaming](pulse.md), with pulse: SSE, NDJSON streams and WebSockets
 - [Templates](templatelet.md), in Jinja, with templatelet
 - [React, Vue and Svelte pages](inertia.md), with Inertia
 - [Forms](intake.md), with intake
@@ -29,12 +30,12 @@ New here? Start with [the tutorial](tutorial.md), and bring a flashlight. The ex
 
 **When you need them**
 
-- [Email](email.md)
+- [Email](capillary.md), with capillary
 - [Caching](cache.md)
 - [Background tasks](drip.md), with drip
-- [Feature flags](flags.md)
+- [Feature flags](tourniquet.md), with tourniquet
 - [Uploaded files](files.md)
-- [Translation](i18n.md)
+- [Translation](ribosome.md), with ribosome
 - [Feeds and sitemaps](feeds.md)
 
 ## Coming from Django
@@ -64,7 +65,7 @@ Most of what you know carries over. This is what looks different, and why.
 | `form.is_valid()` and `form.cleaned_data["title"]` | `match form.clean()` and `data.title` | You can't read the data without checking the form. |
 | `admin.site.register(Incident, IncidentAdmin)` | A `djugular.morgue.ModelAdmin` in the app's `admin` list | |
 | `settings.py` | A function that returns `djugular.Settings` | |
-| `DATABASES`, `EMAIL_BACKEND`, `CACHES` | `provide { hemorm.Postgres(..), djugular.mail.Sender(..) }` | In a test, provide something else. |
+| `DATABASES`, `EMAIL_BACKEND`, `CACHES` | `provide { hemorm.Postgres(..), djugular.capillary.Sender(..) }` | In a test, provide something else. |
 | `python manage.py migrate` | `blood run -- migrate` | Your program is its own `manage.py`. |
 | Exceptions | `fails { hemorm.Error }`, and `?` to pass one on | A function's failures are part of its signature. |
 

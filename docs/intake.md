@@ -48,7 +48,7 @@ pub service Waiver {
 @derive(templatelet.Context)
 struct WaiverPage { form: intake.Bound<WaiverForm> }
 
-pub layer WaiverViews: Waiver needs { djugular.Web, djugular.mail.Mailer } {
+pub layer WaiverViews: Waiver needs { djugular.Web, djugular.capillary.Mailer } {
     fn show() -> http.Response fails { djugular.Error, hemorm.Error } {
         djugular.render("waiver.html", WaiverPage { form: WaiverForm.blank() })?
     }
@@ -57,7 +57,7 @@ pub layer WaiverViews: Waiver needs { djugular.Web, djugular.mail.Mailer } {
         let form = WaiverForm.bind(djugular.Request.post())
         match form.clean() {
             .Some(data) => {
-                djugular.mail.send_later(.{
+                djugular.capillary.send_later(.{
                     to: ["office@example.com"]
                     subject: "Waiver: ${data.name}"
                     body: data.last_words
