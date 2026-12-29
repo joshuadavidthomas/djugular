@@ -102,6 +102,9 @@ test "RFC 6238 TOTP vectors, pure-Blood SVG QR, Crockford normalization, and sec
 
     // Crockford recovery code normalization
     assert normalize_recovery_code(" abcd-o1il-efgh-jkmn ") == "ABCD0111EFGHJKMN"
+    // Letters outside ASCII pass through whole (a one-byte slice used to trap inside `é`).
+    assert normalize_recovery_code("é-abcd-€ol") == "éABCD€01"
+    assert format_secret_groups("ABCDéFGH") == "ABCD éFGH"
 
     // Key rotation via `secret_key_fallbacks`
     let old_key = "old-secret-key-at-least-fifty-characters-long-111111111"
@@ -390,6 +393,56 @@ test "admin_second_step on morgue, last-device recovery cleanup, reset2fa recove
             // 4. Built-in CSP-safe `/static/auth/passkeys.js` is served
             let js = c.get("/static/auth/passkeys.js")
             assert js.status == 200 && said(js).contains("navigator.credentials")
+        }
+    }
+}
+
+test "a passwordless user can't remove their only passkey, and recovery codes survive the refusal" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(tf_settings(false))
+            hemorm.Memory
+            templatelet.Memory([])
+            djugular.capillary.Memory
+            tf_visitors.Server
+        } {
+            djugular.testing.create_tables()?
+            let solo = User.create(User { username: "solo", email: "solo@camp.example", password: "", is_active: true })?
+            let c = djugular.testing.client()
+            c.login(solo.clone())?
+            let key = FakeAuthenticator.new("localhost", "http://localhost:8000")
+            let reg_opts = said(c.post_json("/accounts/two_factor/passkey/register/begin/", "{}"))
+            assert c.post_json("/accounts/two_factor/passkey/register/finish/", key.create(reg_opts, "Only key")).status == 200
+            let only = Passkey.objects().filter { p => p.user.eq(solo.key()) }.get()?
+            assert RecoveryCode.objects().filter { rc => rc.user.eq(solo.key()) }.count()? == 10
+
+            // No password, no linked provider, no email login: removing the last passkey is refused.
+            let c2 = djugular.testing.client()
+            c2.login_2fa(solo.clone())?
+            let refused = c2.post("/accounts/two_factor/passkey/delete/${only.id}/", [])
+            assert refused.status == 302
+            assert Passkey.objects().filter { p => p.user.eq(solo.key()) }.count()? == 1
+            assert RecoveryCode.objects().filter { rc => rc.user.eq(solo.key()) }.count()? == 10
+            assert said(c2.get("/accounts/two_factor/")).contains("You cannot remove your only passkey")
+
+            // With a second passkey, one of them can go.
+            let spare = FakeAuthenticator.from_seed("localhost", "http://localhost:8000", 7)
+            let reg2 = said(c2.post_json("/accounts/two_factor/passkey/register/begin/", "{}"))
+            assert c2.post_json("/accounts/two_factor/passkey/register/finish/", spare.create(reg2, "Spare")).status == 200
+            let _ = c2.post("/accounts/two_factor/passkey/delete/${only.id}/", [])
+            assert Passkey.objects().filter { p => p.user.eq(solo.key()) }.count()? == 1
+            let last = Passkey.objects().filter { p => p.user.eq(solo.key()) }.get()?
+            assert last.id != only.id
+
+            // Once they have a password, the last passkey can go too.
+            let fresh = User.objects().filter { u => u.id.eq(solo.id) }.get()?
+            fresh.set_password("a long camp password 42")?
+            fresh.save()?
+            // A new password ends the old sessions, so sign in again.
+            let c3 = djugular.testing.client()
+            c3.login_2fa(fresh.clone())?
+            let _ = c3.post("/accounts/two_factor/passkey/delete/${last.id}/", [])
+            assert Passkey.objects().filter { p => p.user.eq(solo.key()) }.count()? == 0
         }
     }
 }

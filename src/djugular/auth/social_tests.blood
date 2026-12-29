@@ -776,3 +776,100 @@ test "SocialProviders executes real OIDC discovery, JWKS verification, userinfo 
         }
     }
 }
+
+test "link_verified_email never adopts a passwordless account that claimed somebody's address with a passkey" {
+    let sso = Provider.oidc("headquarters", "https://sso.campredwater.org", "hq-id", djugular.Secret.new("hq-secret"))
+        .allowed_domains(["campredwater.org"])
+        .allow_signup(false)
+        .link_verified_email(true)
+    let exchanges: Vec<FakeExchange> = [
+        FakeExchange {
+            provider: "headquarters"
+            code: "c-victim"
+            identity: SocialIdentity { provider: "headquarters", issuer: "https://sso.campredwater.org", uid: "hq-victim", email: "victim@campredwater.org", email_verified: true, username: "victim" }
+        }
+        FakeExchange {
+            provider: "headquarters"
+            code: "c-victim2"
+            identity: SocialIdentity { provider: "headquarters", issuer: "https://sso.campredwater.org", uid: "hq-victim2", email: "victim2@campredwater.org", email_verified: true, username: "victim2" }
+        }
+    ]
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(social_test_settings())
+            hemorm.Memory
+            templatelet.Memory([("home.html", HOME)])
+            djugular.capillary.Memory
+            FakeSocial([sso], exchanges)
+            on_the_grounds.Server
+        } {
+        djugular.testing.create_tables()?
+        let now = djugular.Configuration.now()
+        // An attacker signed up with a passkey under the victim's unconfirmed address, signed in,
+        // and then removed the passkey (which also removes its recovery codes): no password, no factor.
+        let squatter = User.create(User { username: "squatter", email: "victim@campredwater.org", password: "", is_active: true, last_login: .Some(now) })?
+        assert !squatter.has_usable_password() && !squatter.has_second_step()? && !squatter.has_confirmed_email()
+        // Another still holds its passkey and has never signed in (`confirm_email` kept it out).
+        let holder = User.create(User { username: "holder", email: "victim2@campredwater.org", password: "", is_active: true })?
+        let _ = Passkey.create(Passkey { user: holder.key(), credential_id: "cred-holder", public_key_cose: "cose", created_at: now })?
+
+        let c = djugular.testing.client()
+        let st = start_social(mut c, "/accounts/social/headquarters/", "")
+        let r = c.get("/accounts/social/headquarters/callback/?code=c-victim&state=$st")
+        assert r.status == 302 && to(r) == "/accounts/login/"
+        assert said(c.get("/")).contains("Who's there?")
+
+        let c2 = djugular.testing.client()
+        let st2 = start_social(mut c2, "/accounts/social/headquarters/", "")
+        let r2 = c2.get("/accounts/social/headquarters/callback/?code=c-victim2&state=$st2")
+        assert r2.status == 302 && to(r2) == "/accounts/login/"
+
+        assert SocialAccount.objects().count()? == 0
+        assert User.objects().filter { u => u.id.eq(squatter.id) }.get()?.confirmed_email.is_empty()
+        assert User.objects().filter { u => u.id.eq(holder.id) }.get()?.confirmed_email.is_empty()
+        }
+    }
+}
+
+test "a later sign-in without refresh_token keeps the stored one, and one without tokens keeps both" {
+    let identity = SocialIdentity { provider: "github", issuer: "https://github.com", uid: "777", email: "tok@example.com", email_verified: true, username: "tok" }
+    let exchanges: Vec<FakeExchange> = [
+        FakeExchange {
+            provider: "github"
+            code: "c-first"
+            identity: identity.clone()
+            access_token: .Some(djugular.Secret.new("gho_first"))
+            refresh_token: .Some(djugular.Secret.new("ghr_keep_me"))
+            expires_in_secs: .Some(3600)
+        }
+        FakeExchange {
+            provider: "github"
+            code: "c-again"
+            identity: identity.clone()
+            access_token: .Some(djugular.Secret.new("gho_second"))
+            expires_in_secs: .Some(3600)
+        }
+        FakeExchange { provider: "github", code: "c-bare", identity: identity.clone() }
+    ]
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(social_test_settings())
+            hemorm.Memory
+            templatelet.Memory([("home.html", HOME)])
+            djugular.capillary.Memory
+            FakeSocial(camp_test_providers(), exchanges)
+            on_the_grounds.Server
+        } {
+        djugular.testing.create_tables()?
+        for code in ["c-first", "c-again", "c-bare"] {
+            let c = djugular.testing.client()
+            let st = start_social(mut c, "/accounts/social/github/", "")
+            let r = c.get("/accounts/social/github/callback/?code=$code&state=$st")
+            assert r.status == 303
+        }
+        let acc = SocialAccount.objects().filter { a => a.provider_uid.eq("777") }.get()?
+        assert (social_access_token(acc.clone())?.map { move s => s.expose() }) == .Some("gho_second")
+        assert (social_refresh_token(acc.clone())?.map { move s => s.expose() }) == .Some("ghr_keep_me")
+        }
+    }
+}

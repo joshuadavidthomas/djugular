@@ -467,6 +467,16 @@ fn replace_recovery_codes(u: User) -> Vec<str> needs { hemorm.Db, djugular.Confi
     raw_codes
 }
 
+/// Whether `u` could still sign in with every passkey gone: a usable password, a linked
+/// provider that's still configured, or an email login to a confirmed address.
+priv fn can_sign_in_without_passkey(u: User, configured: Vec<ProviderPolicy>) -> bool needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    if u.has_usable_password() { return true }
+    if djugular.Configuration.account().email_login != .Disabled && u.has_confirmed_email() { return true }
+    if !hemorm.table_names()?.contains("auth_socialaccount") { return false }
+    let rows = SocialAccount.objects().filter { a => a.user.eq(u.key()) }.all()?
+    count_usable_social_accounts(rows, configured) > 0
+}
+
 priv fn cleanup_recovery_if_no_devices(u: User) needs { hemorm.Db } fails { hemorm.Error } {
     if !u.has_second_step()? {
         let _ = RecoveryCode.objects().filter { c => c.user.eq(u.key()) }.delete()?
@@ -815,12 +825,21 @@ priv fn two_factor_totp_delete_view(device_id: i64) -> http.Response needs { dju
 priv fn two_factor_passkey_delete_view(passkey_id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
     let u = guard_factor_change()?
     let base = mount_root_from_path("/two_factor/passkey/delete/$passkey_id/")
-    let deleted = hemorm.atomic(|| {
-        let n = Passkey.objects().filter { p => p.id.eq(passkey_id).and(p.user.eq(u.key())) }.delete()?
-        if n > 0 { cleanup_recovery_if_no_devices(u.clone())? }
-        n
+    let configured = Social.providers()
+    // Checked inside the transaction so two deletes at once can't each think another passkey is left.
+    let deleted: i64 = hemorm.atomic(|| {
+        let .Some(fresh_u) = User.objects().filter { x => x.id.eq(u.id) }.first()? else { return 0 }
+        let mine = Passkey.objects().filter { p => p.user.eq(fresh_u.key()) }.all()?
+        let owned = false
+        for p in mine { if p.id == passkey_id { owned = true } }
+        if owned && mine.len() == 1 && !can_sign_in_without_passkey(fresh_u, configured)? { return -1 }
+        let n = Passkey.objects().filter { p => p.id.eq(passkey_id).and(p.user.eq(fresh_u.key())) }.delete()?
+        if n > 0 { cleanup_recovery_if_no_devices(fresh_u.clone())? }
+        n.to_i64()
     })?
-    if deleted > 0 {
+    if deleted < 0 {
+        djugular.messages.error("You cannot remove your only passkey: it's the only way you can sign in. Set a password or connect another sign-in method first.")?
+    } else if deleted > 0 {
         revoke_other_sessions(u.clone())?
         if !u.has_second_step()? {
             djugular.session.delete(SESS_2FA_AT)?

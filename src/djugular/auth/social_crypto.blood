@@ -91,6 +91,30 @@ pub fn encrypt_social_tokens(
     "$TOKEN_ENC_VERSION${b64url_encode(nonce)}.${b64url_encode(sealed.view_of())}"
 }
 
+/// Seals a later sign-in's tokens for an account that may already hold some. Most providers
+/// send `refresh_token` only the first time, so a grant without one keeps the stored refresh
+/// token, and a grant with no tokens at all leaves the stored ones as they were.
+pub fn reseal_social_tokens(
+    account: SocialAccount,
+    access_token: Option<djugular.Secret>,
+    refresh_token: Option<djugular.Secret>,
+    expires_at: i64,
+) -> str needs { djugular.Configuration } fails { djugular.Error } {
+    let access = match access_token { .Some(s) => s.expose(), .None => "" }
+    let refresh = match refresh_token { .Some(s) => s.expose(), .None => "" }
+    if access.is_empty() && refresh.is_empty() { return account.encrypted_tokens.clone() }
+    if refresh.is_empty() && !account.encrypted_tokens.is_empty() {
+        // Stored tokens that no longer open (a rotated `secret_key`) have nothing to keep.
+        let stored: Option<StoredTokens> = try { decrypt_social_tokens(account)? } catch { _ => .None }
+        if stored is .Some(old) { refresh = old.refresh_token.clone() }
+    }
+    let access_opt: Option<djugular.Secret> = if access.is_empty() { .None } else { .Some(djugular.Secret.new(access)) }
+    let refresh_opt: Option<djugular.Secret> = if refresh.is_empty() { .None } else { .Some(djugular.Secret.new(refresh)) }
+    try { encrypt_social_tokens(account.provider, account.issuer, account.provider_uid, access_opt, refresh_opt, expires_at)? } catch {
+        e => fail djugular.Error.Broken { message: "Could not store ${account.provider} tokens: ${social_error_message(e)}" }
+    }
+}
+
 priv fn decrypt_social_tokens(account: SocialAccount) -> Option<StoredTokens> needs { djugular.Configuration } fails { djugular.Error } {
     if account.encrypted_tokens.is_empty() { return .None }
     if !account.encrypted_tokens.starts_with(TOKEN_ENC_VERSION) {

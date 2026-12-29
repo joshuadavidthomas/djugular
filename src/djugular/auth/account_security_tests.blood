@@ -78,6 +78,18 @@ layer InviteHook: AccountHook {
     fn on_event(_event: AuthEvent) {}
 }
 
+/// Stands in for a second request that deletes the other superuser after this one's early
+/// check passed but before its delete runs.
+layer RacingSuperuserDelete: AccountHook needs { hemorm.Db } {
+    fn before_signup(_req: SignupRequest) -> Option<(str, str)> fails { hemorm.Error } { .None }
+    fn after_signup(_user: User, _req: SignupRequest) fails { djugular.Error, hemorm.Error } {}
+    fn before_delete(user: User) -> Option<str> fails { hemorm.Error } {
+        let _ = User.objects().filter { x => x.is_superuser.eq(true).and(x.id.eq(user.id).not()) }.delete()?
+        .None
+    }
+    fn on_event(_event: AuthEvent) {}
+}
+
 fn sec_extract_link(body: str) -> str {
     for line in body.split("\n") {
         let t = line.trim()
@@ -444,6 +456,33 @@ test "verified email change, duplicate rejection, last-superuser protection, acc
                 let res: Result<(), djugular.Error> = try check()
                 assert res is .Err(_)
             }
+        }
+    }
+}
+
+test "the last-superuser check runs again inside the delete, so a concurrent delete can't remove both" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(sec_settings())
+            hemorm.Memory
+            templatelet.Memory([])
+            djugular.capillary.Memory
+            RacingSuperuserDelete
+            sec_visitors.Server
+        } {
+            djugular.testing.create_tables()?
+            let boss = create_user("boss", "boss@camp.example", "correct horse")?
+            boss.is_superuser = true; boss.is_staff = true; boss.confirmed_email = "boss@camp.example"; boss.save()?
+            let deputy = create_user("deputy", "deputy@camp.example", "correct horse")?
+            deputy.is_superuser = true; deputy.is_staff = true; deputy.confirmed_email = "deputy@camp.example"; deputy.save()?
+
+            // The early check sees `deputy`, then the hook removes `deputy` as another request would.
+            let bc = djugular.testing.client()
+            bc.login(boss.clone())?
+            let del = bc.post("/accounts/delete/", [("username", "boss")])
+            assert del.status == 200 && said(del).contains("last active superuser")
+            assert User.objects().filter { u => u.id.eq(boss.id) }.exists()?
+            assert !User.objects().filter { u => u.id.eq(deputy.id) }.exists()?
         }
     }
 }

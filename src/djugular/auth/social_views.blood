@@ -260,9 +260,15 @@ priv fn social_callback_get_view(provider_name: str) -> http.Response needs { dj
         }
     }
 
+    // A token that can't be encrypted fails the sign-in: storing `""` would wipe the account's tokens.
+    let exp_at = match grant.expires_in_secs { .Some(sec) => now_secs + sec, .None => 0 }
     let enc_tokens = if policy.store_tokens {
-        let exp_at = match grant.expires_in_secs { .Some(sec) => now_secs + sec, .None => 0 }
-        try { encrypt_social_tokens(identity.provider, identity.issuer, identity.uid, grant.access_token, grant.refresh_token, exp_at)? } catch { _ => "" }
+        try { encrypt_social_tokens(identity.provider, identity.issuer, identity.uid, grant.access_token, grant.refresh_token, exp_at)? } catch {
+            e => {
+                djugular.messages.error("${policy.label} sign-in failed: ${social_error_message(e)}")?
+                return private(djugular.redirect(fail_redirect))
+            }
+        }
     } else {
         ""
     }
@@ -290,7 +296,7 @@ priv fn social_callback_get_view(provider_name: str) -> http.Response needs { dj
                         acc.email = norm_email.clone()
                         acc.email_verified = effective_verified
                         acc.display_name = identity.name.clone()
-                        if policy.store_tokens { acc.encrypted_tokens = enc_tokens.clone() }
+                        if policy.store_tokens { acc.encrypted_tokens = reseal_social_tokens(acc.clone(), grant.access_token.clone(), grant.refresh_token.clone(), exp_at)? }
                         acc.save()?
                         SocialHook.on_connect(current_u.clone(), acc.clone(), identity.clone())?
                         "ok"
@@ -362,7 +368,7 @@ priv fn social_callback_get_view(provider_name: str) -> http.Response needs { dj
                 acc.email = norm_email.clone()
                 acc.email_verified = effective_verified
                 acc.display_name = identity.name.clone()
-                if policy.store_tokens { acc.encrypted_tokens = enc_tokens.clone() }
+                if policy.store_tokens { acc.encrypted_tokens = reseal_social_tokens(acc.clone(), grant.access_token.clone(), grant.refresh_token.clone(), exp_at)? }
                 acc.save()?
                 SocialHook.on_login(owner.clone(), acc.clone(), identity.clone())?
                 return LoginOutcome.SignedIn { user_id: owner.id }
@@ -373,8 +379,9 @@ priv fn social_callback_get_view(provider_name: str) -> http.Response needs { dj
                 let matches = users_with_email(norm_email)?
                 if !matches.is_empty() {
                     // Anti-pre-hijack: only auto-link when the existing account either already confirmed its email
-                    // or is a passwordless pre-provisioned account (never adopt an unconfirmed passworded account).
-                    let safe_to_link = matches.len() == 1 && matches[0].is_active && (matches[0].has_confirmed_email() || !matches[0].has_usable_password())
+                    // or was pre-provisioned and never used. Being passwordless isn't enough: a passkey signup
+                    // with somebody else's unconfirmed address is passwordless too.
+                    let safe_to_link = matches.len() == 1 && matches[0].is_active && (matches[0].has_confirmed_email() || never_used_provisioned(matches[0])?)
                     if policy.link_verified_email && effective_verified && safe_to_link {
                         let owner = matches[0].clone()
                         if owner.confirmed_email.is_empty() {
@@ -555,6 +562,14 @@ priv fn disconnect_social_view(account_id: i64) -> http.Response needs { djugula
         djugular.messages.error("Connected account not found.")?
     }
     djugular.redirect("$mount_prefix/connections/")
+}
+
+/// An account an admin created with no way in yet: no password, no passkey, authenticator or
+/// recovery codes, and no sign-in ever.
+priv fn never_used_provisioned(u: User) -> bool needs { hemorm.Db } fails { hemorm.Error } {
+    if u.has_usable_password() || u.last_login.is_some() || u.has_second_step()? { return false }
+    if !hemorm.table_names()?.contains("auth_recoverycode") { return true }
+    !RecoveryCode.objects().filter { c => c.user.eq(u.key()) }.exists()?
 }
 
 priv fn is_provider_configured(configured: Vec<ProviderPolicy>, name: str) -> bool {

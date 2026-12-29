@@ -162,22 +162,29 @@ pub fn post_ssr_http(url: str, page_json: str) -> Option<(str, str)> needs { std
     let buf = std.bytes.Bytes.new()
     while (std.sys.Net.recv(fd, mut buf) ?? 0) > 0 {}
     std.sys.Net.close_quiet(move fd)
-    let raw = std.text.from_utf8_lossy(buf.view_of().to_vec())
-    let sep: Option<u64> = try raw.find("\r\n\r\n")
-    let .Some(at) = sep else {
+    // Keep the response as bytes until the body is whole: a letter can be split across
+    // chunks, and decoding before un-chunking would cut it.
+    let raw = buf.view_of().to_vec()
+    let at = std.bytes.find(raw, 0, raw.len(), std.bytes.of_str("\r\n\r\n"))
+    if at == raw.len() {
         std.sys.Stdio.eprintln("Inertia SSR warning: empty response from $url; falling back to CSR.")
         return .None
     }
-    let head = raw[0..at]
+    let head = std.text.from_utf8_lossy(raw[0..at].to_vec())
     if !head.contains(" 200 ") {
         std.sys.Stdio.eprintln("Inertia SSR warning: non-200 status from $url; falling back to CSR.")
         return .None
     }
-    let body_raw = raw[at + 4..raw.len()]
-    let body_text = if std.text.lower(head).contains("transfer-encoding: chunked") {
+    let body_raw = raw[at + 4..raw.len()].to_vec()
+    let body_bytes = if std.text.ascii_lower_str(head).contains("transfer-encoding: chunked") {
         decode_chunked_body(body_raw)
     } else {
-        body_raw.clone()
+        body_raw
+    }
+    let decoded: Option<str> = try std.text.from_utf8(body_bytes)
+    let .Some(body_text) = decoded else {
+        std.sys.Stdio.eprintln("Inertia SSR warning: response from $url is not UTF-8; falling back to CSR.")
+        return .None
     }
     let parsed: Option<std.json.Value> = try std.json.Value.parse(body_text)
     let .Some(val) = parsed else {
@@ -224,28 +231,31 @@ pub fn parse_http_url(url: str) -> Option<(str, u16, str)> {
     .Some((host, port, if path.is_empty() { "/" } else { path }))
 }
 
-priv fn decode_chunked_body(raw: str) -> str {
-    let out = ""
-    let rest = raw.clone()
+/// Joins the chunks of an HTTP/1.1 `Transfer-Encoding: chunked` body, byte for byte.
+priv fn decode_chunked_body(raw: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let crlf = std.bytes.of_str("\r\n")
+    let pos: u64 = 0
     loop {
-        let crlf: Option<u64> = try rest.find("\r\n")
-        let .Some(at) = crlf else { break }
-        let line = rest[0..at].clone()
+        let at = std.bytes.find(raw, pos, raw.len(), crlf)
+        if at == raw.len() { break }
+        let line = std.text.from_utf8_lossy(raw[pos..at].to_vec())
         let hex_line = line.split(";")[0].trim()
         let size = parse_hex_u64(hex_line) ?? break
         if size == 0 { break }
         let start = at + 2
-        if start + size > rest.len() { break }
-        out.push(rest[start..start + size])
+        if size > raw.len() - start { break }
+        for i in start..start + size { out.push(raw[i]) }
         let next_start = start + size + 2
-        if next_start >= rest.len() { break }
-        rest = rest[next_start..rest.len()].clone()
+        if next_start >= raw.len() { break }
+        pos = next_start
     }
     out
 }
 
 priv fn parse_hex_u64(s: str) -> Option<u64> {
-    if s.is_empty() { return .None }
+    // More than 15 hex digits would overflow `u64`, which traps.
+    if s.is_empty() || s.len() > 15 { return .None }
     let val: u64 = 0
     for i in 0..s.len() {
         let b = s.byte(i)

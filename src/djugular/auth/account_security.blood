@@ -1287,8 +1287,17 @@ priv fn delete_account_post_view(with_mail: bool) -> http.Response needs { djugu
                 let uid = u.id
                 let uname = u.username.clone()
                 let uemail = u.email.clone()
-                let del_res: Result<(), hemorm.Error> = try {
+                let del_res: Result<bool, hemorm.Error> = try {
                     hemorm.atomic(|| {
+                        // Checked again under lock inside the delete: two last superusers deleting
+                        // themselves at once would each see the other one still there.
+                        let .Some(fresh) = User.objects().filter { x => x.id.eq(uid) }.first()? else { return true }
+                        if fresh.is_superuser {
+                            let supers = User.objects().filter { x => x.is_superuser.eq(true).and(x.is_active.eq(true)) }.select_for_update().all()?
+                            let others: u64 = 0
+                            for x in supers { if x.id != uid { others += 1 } }
+                            if others == 0 { return false }
+                        }
                         if hemorm.table_names()?.contains("auth_session") {
                             let _ = Session.objects().filter { s => s.user_id.eq(uid) }.delete()?
                         }
@@ -1296,10 +1305,14 @@ priv fn delete_account_post_view(with_mail: bool) -> http.Response needs { djugu
                             let _ = AuthLockout.objects().filter { l => l.key.eq(norm_key(uname)).and(l.scope.eq("ip").not()) }.delete()?
                         }
                         let _ = User.objects().filter { x => x.id.eq(uid) }.delete()?
+                        true
                     })?
                 }
                 match del_res {
-                    .Ok(()) => {
+                    .Ok(false) => {
+                        form.add_error("", "You cannot delete the last active superuser account.")
+                    }
+                    .Ok(true) => {
                         logout()?
                         let ev = AuthEvent.AccountDeleted { user_id: uid, username: uname.clone(), email: uemail.clone() }
                         if with_mail {
