@@ -31,6 +31,12 @@ Open when configuring authentication, `morgue` admin, `env` secrets, `capillary`
 - Derive `Eq, Show, djugular.tourniquet.Flags` on a unit enum (`description`, `default_on`, `expose`, `key`). Register `djugular.tourniquet.app(Flag.specs())` in `Settings.apps` and provide `djugular.tourniquet.Database` in `main` (omitting `Database` when the app is installed fails startup).
 - Check with `is_on(Flag.X)?`, `require(Flag.X)?` (404 when off), `is_on_for(Flag.X, Context.entity("cabin", id))?`, or `Context.user(user)?` in jobs. Pass `active_exposed<Flag>()?` to templates/Inertia. Emergency stop: `blood run -- tourniquet <flag> kill` (`killed` overrides every rule and `default_on`).
 
+## Error Tracking (`djugular.coroner`)
+
+- Provide `djugular.coroner.Sqlite("coroner.db", .{ release: env.release, test_helper: "ask" })` and `djugular.coroner.Capture` in `main` (isolated WAL SQLite handle; never shares the app DB or calls `capillary.Mailer` inside the store). Add `djugular.coroner.Sentry(.{ dsn: env.sentry_dsn })` for external Sentry/GlitchTip/Bugsink export alongside or instead of local storage.
+- Request tracing (`Scope`, safe parameterized `ObserveDb`, `ObserveSwitches`) activates automatically inside `@derive(djugular.Serve)` when `Store.active()` is true. Record context with `crumb`, `tag`, `extra`, or `with_scope { mut s => ... }` (pops on success, retains on failure).
+- Agent triage loop: `blood run -- coroner list --json`, `show <id> --json` (dossier with `untrusted` prompt-injection quarantine and prior resolution notes), `repro <id> --json` (honest `captured`/`missing`/`assumed` scaffold + `specimens` hints), `verify <id> --test "<name>" --json`, and `resolve <id> --test "<name>" --note "..."` (or `--unproven --note "..."`).
+
 ## Deployment (`djugular.deploy`, `djugular.lambda`, `djugular.edge`)
 
 - Build a `djugular.deploy.Manifest` (setting `env_schema: .Some(CampEnv.schema())`), call `if djugular.deploy.manage(manifest)? { return }` before `read_env()`, and call `check_manifest(manifest)` after `Config`.

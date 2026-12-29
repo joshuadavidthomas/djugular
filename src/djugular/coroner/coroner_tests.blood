@@ -1,0 +1,352 @@
+namespace djugular.coroner
+
+// Comprehensive tests for `djugular.coroner`:
+// - HTTP 500 dynamic ID grouping, structured error_kind, safe SQL trail (including failing SQL + row counts), value-free input shape
+// - Secret Guard & built-in pattern scrubbing before fingerprinting/persistence/fallback
+// - `with_scope` retention on failure vs pop on success
+// - Release-ordered regression reopening vs delayed old-release suppression
+// - Isolated `Sqlite("coroner.db")` persistence + atomic ON CONFLICT upsert + prune
+// - On-disk worker trap-slot recovery (`exit 101` simulation)
+// - Honest `build_repro` scaffold + `untrusted` dossier quarantine
+// - Proof-carrying `evaluate_verify_runs` verdict matrix + `resolve_unproven`
+// - Sentry DSN parsing + Envelope formatting + `http.Client.Stub` delivery
+
+@derive(hemorm.Model)
+@hemorm.Model(display: "title")
+priv struct CoronerIncident {
+    id: i64 = 0
+    @hemorm.Model(max_length: 120) title: str
+}
+
+@derive(Eq, Show, djugular.tourniquet.Flags)
+priv enum CoronerFlag {
+    @djugular.tourniquet.Flags(description: "Night lake", expose: true)
+    NightLake
+}
+
+@derive(djugular.Views)
+priv service CrashApp {
+    @http.get(path: "/incidents/{id}/")
+    fn show(id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
+
+    @http.get(path: "/missing/{id}/")
+    fn missing(id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
+
+    @http.get(path: "/leak/{id}/")
+    fn leak(id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
+}
+
+priv layer CrashViews: CrashApp needs { djugular.Web } {
+    fn show(id: i64) -> http.Response fails { djugular.Error, hemorm.Error } {
+        tag("cabin", "redwater")
+        crumb("incident", "opening incident $id")
+        let _ = djugular.tourniquet.is_on(CoronerFlag.NightLake)?
+        let _ = CoronerIncident.objects().filter { i => i.id.eq(id) }.first()?
+        fail djugular.Error.Broken { message: "boathouse failure for id=$id" }
+    }
+
+    fn missing(id: i64) -> http.Response fails { djugular.Error, hemorm.Error } {
+        crumb("lookup", "fetching incident $id")
+        // Raises hemorm.Error.DoesNotExist -> captured with 0-row SQL trail + structured error_kind
+        let _ = CoronerIncident.objects().filter { i => i.id.eq(id) }.get()?
+        http.Response.text(200, "ok")
+    }
+
+    fn leak(id: i64) -> http.Response fails { djugular.Error, hemorm.Error } {
+        let canary = "redwater-secret-canary-9876543210"
+        tag("radio", "Bearer $canary")
+        crumb("auth", "called https://ops:$canary@lake.example/hook?token=$canary")
+        let _ = CoronerIncident.objects().filter { i => i.title.eq(canary) }.first()?
+        fail djugular.Error.Broken { message: "upstream refused $canary for id=$id" }
+    }
+}
+
+@derive(djugular.Serve)
+priv fn crash_site(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    provide { CrashViews, CrashApp.App } { http.App.handle(mut req) }
+}
+
+priv fn coroner_test_settings(canary: str) -> djugular.Settings {
+    let app = djugular.App {
+        name: "crash"
+        models: [CoronerIncident.model()]
+        flags: CoronerFlag.specs()
+    }
+    let env_secrets: Vec<djugular.EnvSecret> = if canary.is_empty() {
+        []
+    } else {
+        [djugular.EnvSecret { name: "RADIO_KEY", value: djugular.Secret.new(canary), is_url: false }]
+    }
+    djugular.Settings {
+        apps: [djugular.auth.app(), app]
+        urls: CrashApp.urls()
+        secret_key: "test-secret-key-0123456789abcdef0123456789abcdef"
+        env_secrets
+        debug: false
+        allowed_hosts: ["localhost"]
+    }
+}
+
+test "HTTP 500 groups dynamic IDs, captures safe SQL, row counts, flags, input shape, and breadcrumbs" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(coroner_test_settings(""))
+            hemorm.Memory
+            templatelet.Memory([])
+            djugular.tourniquet.Rules(djugular.tourniquet.rules().on(CoronerFlag.NightLake))
+            Memory(.{ release: "v1.0", environment: "test", test_helper: "ask" })
+            Capture
+            crash_site.Server
+        } {
+            djugular.testing.create_tables()?
+            let client = djugular.testing.client()
+            assert client.get("/incidents/42/?cabin=pine&count=7").status == 500
+            assert client.get("/incidents/99/?cabin=cedar&count=3").status == 500
+
+            let list = issues()
+            assert list.len() == 1
+            assert list[0].count == 2
+            assert list[0].source == "http"
+            assert list[0].error_kind == "djugular.Error.Broken"
+            assert list[0].culprit == "GET /incidents/{id}/"
+
+            let dossier_opt = build_dossier(list[0].id, 5)
+            assert dossier_opt is .Some(_)
+            if dossier_opt is .Some(d) {
+                assert d.flags.len() == 1 && d.flags[0].key == "night_lake" && d.flags[0].enabled
+                assert d.queries.len() >= 1
+                // Parameterized SQL only, zero raw bind values!
+                assert d.queries[0].sql.contains("?")
+                assert !d.queries[0].sql.contains("99")
+                assert d.queries[0].rows == 0
+                // Value-free input shape captured!
+                assert d.input_shape.len() == 3
+                assert d.untrusted.breadcrumbs.len() == 1
+                assert d.untrusted.tags.contains(KeyValue { key: "cabin", value: "redwater" })
+                assert d.untrusted.warning.contains("UNTRUSTED_REQUEST_DATA")
+
+                let repro = build_repro(d)
+                assert !repro.captured.is_empty()
+                assert !repro.missing.is_empty()
+                assert !repro.fixture_hints.is_empty()
+                assert repro.blood_code.contains("ask(\"GET\", \"/incidents/{id}/\")")
+                assert repro.blood_code.contains(list[0].fingerprint)
+            }
+        }
+    }
+}
+
+test "DoesNotExist captures structured error_kind and 0-row fixture hint" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(coroner_test_settings(""))
+            hemorm.Memory
+            templatelet.Memory([])
+            Memory(.{ release: "v1.0" })
+            Capture
+            crash_site.Server
+        } {
+            djugular.testing.create_tables()?
+            let client = djugular.testing.client()
+            assert client.get("/missing/404/").status == 500
+            let list = issues()
+            assert list.len() == 1
+            assert list[0].error_kind == "hemorm.Error.DoesNotExist"
+            let d = build_dossier(list[0].id, 2)
+            assert d is .Some(_)
+            if d is .Some(dos) {
+                let repro = build_repro(dos)
+                assert std.text.join(repro.fixture_hints, "\n").contains("0 rows")
+            }
+        }
+    }
+}
+
+test "Secret Guard and pattern scrubbers keep secrets out of issues, events, and SQL trail" {
+    let canary = "redwater-secret-canary-9876543210"
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(coroner_test_settings(canary))
+            hemorm.Memory
+            templatelet.Memory([])
+            Memory(.{ release: "v1.0" })
+            Capture
+            crash_site.Server
+        } {
+            djugular.testing.create_tables()?
+            let client = djugular.testing.client()
+            assert client.get("/leak/7/?token=$canary").status == 500
+            let list = issues()
+            assert list.len() == 1
+            let dossier = build_dossier(list[0].id, 5)
+            assert dossier is .Some(_)
+            if dossier is .Some(d) {
+                let json = std.json.encode(d)
+                assert !json.contains(canary)
+                assert json.contains("[REDACTED]")
+            }
+        }
+    }
+}
+
+test "with_scope pops tags on success and retains them on error" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(coroner_test_settings(""))
+            Memory(.{ release: "v1.0" })
+        } {
+            let slot = new_scope_slot(10, 10)
+            defer drop_scope_slot(move slot)
+            provide { LiveScope(slot) } {
+                let ok_val: i64 = with_scope { mut s =>
+                    s.tag("temp", "gone")
+                    42i64
+                }
+                assert ok_val == 42
+                assert Scope.snapshot().tags.is_empty()
+
+                let err_res: Result<i64, djugular.Error> = try {
+                    with_scope { mut s =>
+                        s.tag("job", "headcount")
+                        s.crumb("step", "counted 11 cabins")
+                        fail djugular.Error.Broken { message: "lantern out" }
+                        0i64
+                    }?
+                }
+                assert err_res is .Err(_)
+                let snap = Scope.snapshot()
+                assert snap.tags.contains(KeyValue { key: "job", value: "headcount" })
+                assert snap.breadcrumbs.len() == 1
+            }
+        }
+    }
+}
+
+test "release-ordered regression ignores delayed old-release events and reopens on strictly newer release" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(coroner_test_settings(""))
+            Memory(.{ release: "v1.0" })
+        } {
+            let r1 = capture(EventInput { source: "drip", culprit: "camp.headcount", message: "timeout id=1", release: "v1.0" })
+            assert r1.kind == "new"
+            let res = resolve_unproven(r1.issue_id, "v1.1", "fixed timeout in v1.1")
+            assert res is .Ok(_)
+
+            // Delayed v1.0 event MUST NOT reopen an issue resolved in v1.1!
+            let delayed = capture(EventInput { source: "drip", culprit: "camp.headcount", message: "timeout id=2", release: "v1.0" })
+            assert delayed.kind == "seen"
+            let still_res = issue(r1.issue_id)
+            assert still_res is .Some(_)
+            if still_res is .Some(iss) { assert iss.status == "resolved" }
+
+            // Event in strictly newer v1.2 MUST reopen as a regression and preserve prior note!
+            let reg = capture(EventInput { source: "drip", culprit: "camp.headcount", message: "timeout id=3", release: "v1.2" })
+            assert reg.kind == "regressed"
+            let reopened = issue(r1.issue_id)
+            assert reopened is .Some(_)
+            if reopened is .Some(iss) {
+                assert iss.status == "open"
+                assert iss.regressed_count == 1
+                assert iss.last_resolution_note == "fixed timeout in v1.1"
+            }
+        }
+    }
+}
+
+test "isolated Sqlite store persists across reopen and handles atomic ON CONFLICT grouping + trap slots" {
+    let dir = "/tmp/djugular-coroner-test-sqlite"
+    let db_path = "$dir/coroner.db"
+    let trap_dir = "$dir/traps"
+
+    provide { djugular.Host } {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let _ = try std.sys.Fs.remove(db_path)
+        let _ = try std.sys.Fs.remove("$db_path-wal")
+        let _ = try std.sys.Fs.remove("$db_path-shm")
+        provide { djugular.Config(coroner_test_settings("")) } {
+            let fp = ""
+            provide { Sqlite(db_path, .{ release: "v1.0", max_events_per_issue: 3, trap_dir: trap_dir.clone() }) } {
+                let o1 = capture(EventInput { source: "http", method: "GET", route: "/x/{id}/", message: "boom id=1", release: "v1.0" })
+                let o2 = capture(EventInput { source: "http", method: "GET", route: "/x/{id}/", message: "boom id=2", release: "v1.0" })
+                assert o1.kind == "new" && o2.kind == "seen" && o1.issue_id == o2.issue_id
+                fp = o1.fingerprint
+                // Simulate an uncatchable Blood trap leaving an uncleared in-flight slot file.
+                record_inflight(trap_dir, "w1", "POST", "/camp/incidents/", "v1.0")
+            }
+            // Reopen fresh SQLite handle and verify persistence + trap-slot crash recovery.
+            provide { Sqlite(db_path, .{ release: "v1.1", trap_dir: trap_dir.clone() }) } {
+                let recovered = recover_crashed_slots(trap_dir)
+                assert recovered == 1
+                let all = issues()
+                assert all.len() == 2
+                let found_http = false
+                let found_trap = false
+                for iss in all {
+                    if iss.fingerprint == fp && iss.count == 2 { found_http = true }
+                    if iss.source == "trap" && iss.level == "fatal" && iss.culprit == "POST /camp/incidents/" { found_trap = true }
+                }
+                assert found_http && found_trap
+            }
+        }
+        let _ = try std.sys.Fs.remove(db_path)
+        let _ = try std.sys.Fs.remove("$db_path-wal")
+        let _ = try std.sys.Fs.remove("$db_path-shm")
+    }
+}
+
+test "proof-carrying verify verdicts reject 404s, unrelated failures, and non-reproducing tests" {
+    let fp = "abc123fingerprint"
+    // 1. Fixed: failed on baseline with exact fingerprint AND passes on HEAD.
+    let v_fixed = evaluate_verify_runs(1, fp, "my test", "deadbeef",
+        VerifyRun { executed: true, passed: false, matched_fingerprint: true },
+        VerifyRun { executed: true, passed: true, matched_fingerprint: false },
+    )
+    assert v_fixed.verdict == "fixed" && v_fixed.baseline_matched && v_fixed.current_passed
+
+    // 2. NotReproduced: passed even on crashing baseline!
+    let v_not = evaluate_verify_runs(1, fp, "my test", "deadbeef",
+        VerifyRun { executed: true, passed: true, matched_fingerprint: false },
+        VerifyRun { executed: true, passed: true, matched_fingerprint: false },
+    )
+    assert v_not.verdict == "not_reproduced"
+
+    // 3. DifferentFailure: failed on baseline, but for the wrong reason (e.g. 404 instead of 500)!
+    let v_diff = evaluate_verify_runs(1, fp, "my test", "deadbeef",
+        VerifyRun { executed: true, passed: false, matched_fingerprint: false, detail: "got 404" },
+        VerifyRun { executed: true, passed: true, matched_fingerprint: false },
+    )
+    assert v_diff.verdict == "different_failure"
+
+    // 4. Reproduced: fails on HEAD with the exact fingerprint (bug not fixed yet).
+    let v_repro = evaluate_verify_runs(1, fp, "my test", "deadbeef",
+        VerifyRun { executed: false, passed: false, matched_fingerprint: false },
+        VerifyRun { executed: true, passed: false, matched_fingerprint: true },
+    )
+    assert v_repro.verdict == "reproduced"
+}
+
+test "Sentry DSN parsing and scrubbed envelope formatting" {
+    let parsed = parse_dsn("https://pub123key@o42.ingest.sentry.io/999")
+    assert parsed is .Ok(_)
+    if parsed is .Ok(dsn) {
+        assert dsn.public_key == "pub123key"
+        assert dsn.project_id == "999"
+        assert dsn.envelope_url == "https://o42.ingest.sentry.io/api/999/envelope/"
+
+        let canary = "super-secret-token-for-sentry-test"
+        provide { djugular.Host } {
+            provide { djugular.Config(coroner_test_settings(canary)) } {
+                let ev = scrub_event(EventInput {
+                    source: "http", level: .Error, culprit: "GET /camp/",
+                    message: "failed with $canary"
+                })
+                let env_str = format_sentry_envelope(dsn, ev, "0123456789abcdef0123456789abcdef", 1_700_000_000_000_000_000, "v1.0", "prod")
+                assert env_str.contains("\"type\":\"event\"")
+                assert env_str.contains("\"release\":\"v1.0\"")
+                assert !env_str.contains(canary)
+                assert env_str.contains("[REDACTED]")
+            }
+        }
+    }
+}

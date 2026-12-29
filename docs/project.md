@@ -134,6 +134,7 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 | `dumpdata`, `loaddata`, `flush` | Save rows as JSON, load them, or delete them all |
 | `runworker` | Runs [background tasks](drip.md), and queues the ones on a schedule |
 | `tourniquet` | Controls [feature flags](tourniquet.md) (`status [--json]`, `sync`, `kill`, `unkill`, `on`, `off`, `percent`, `staff`) |
+| `coroner` | Error dossiers, test scaffolds, and proof-carrying resolution (`list`, `show`, `repro`, `verify`, `resolve`, `reopen`, `prune`, `test-event`). See [error tracking](coroner.md) |
 | `clearsessions` | Removes old sessions |
 | `typescript` | Writes `frontend/djugular.ts` with [API clients](api.md#typescript-client), [Inertia page types](inertia.md#typescript), and typed route helpers (`--check` fails if stale) |
 | `makemessages`, `compilemessages` | See [translation](ribosome.md) |

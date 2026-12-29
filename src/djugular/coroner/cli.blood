@@ -1,0 +1,215 @@
+namespace djugular.coroner
+
+// CLI command handler for `blood run -- coroner ...` (all subcommands support `--json`).
+
+priv const CLI_USAGE: str = "Coroner commands:\n  coroner list [--status open|resolved|all] [--release R] [--json]\n  coroner show <id> [--events N] [--json]\n  coroner repro <id> [--helper fn] [--json]\n  coroner verify <id> --test <name> [--json]\n  coroner resolve <id> (--test <name> | --unproven) [--release R] [--note text] [--json]\n  coroner reopen <id> [--json]\n  coroner prune [--days 30] [--json]\n  coroner test-event [--json]\n"
+
+@derive(std.Json)
+priv struct PruneResult { pruned_events: u64, days: i64 }
+
+pub fn command(words: Vec<str>) needs { Store, Scope, Scrubber, djugular.Configuration, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Random } fails { djugular.Error } {
+    if words.is_empty() || words[0] == "help" || words[0] == "--help" {
+        std.sys.Stdio.eprintln(CLI_USAGE)
+        return
+    }
+    if !Store.active() {
+        fail djugular.Error.Broken { message: "coroner store is not configured. Provide `djugular.coroner.Sqlite(\"coroner.db\", .{ ... })` in `main`." }
+    }
+    let sub = words[0]
+    match sub {
+        "list" => {
+            let status = "open"
+            let release = ""
+            let as_json = false
+            let i: u64 = 1
+            while i < words.len() {
+                let a = words[i]
+                if a == "--json" { as_json = true }
+                else if a == "--status" && i + 1 < words.len() { status = words[i + 1].clone(); i += 1 }
+                else if a == "--release" && i + 1 < words.len() { release = words[i + 1].clone(); i += 1 }
+                else { fail djugular.Error.Broken { message: "unknown `coroner list` option `$a`" } }
+                i += 1
+            }
+            let rows = Store.list_issues(status, release)
+            if as_json {
+                djugular.write_stdout_line(std.json.encode(rows))
+                return
+            }
+            if rows.is_empty() {
+                djugular.write_stdout_line("No coroner issues ($status).")
+                return
+            }
+            for r in rows {
+                let reg = if r.regressed_count > 0 { " regressed=${r.regressed_count}" } else { "" }
+                djugular.write_stdout_line("#${r.id} [${r.status}/${r.level}] count=${r.count}$reg (${r.source}) ${r.culprit} — ${r.title}")
+            }
+        }
+        "show" => {
+            if words.len() < 2 { fail djugular.Error.Broken { message: "usage: `coroner show <id> [--events N] [--json]`" } }
+            let id = parse_issue_id(words[1])?
+            let max_events: u64 = 5
+            let as_json = false
+            let i: u64 = 2
+            while i < words.len() {
+                let a = words[i]
+                if a == "--json" { as_json = true }
+                else if a == "--events" && i + 1 < words.len() {
+                    let parsed: Option<u64> = try std.num.parse_u64(words[i + 1])
+                    max_events = parsed ?? fail djugular.Error.Broken { message: "invalid `--events` count `${words[i + 1]}`" }
+                    i += 1
+                } else { fail djugular.Error.Broken { message: "unknown `coroner show` option `$a`" } }
+                i += 1
+            }
+            let .Some(dossier) = build_dossier(id, max_events) else {
+                fail djugular.Error.Broken { message: "no coroner issue with id $id" }
+            }
+            if as_json {
+                djugular.write_stdout_line(std.json.encode(dossier))
+                return
+            }
+            let iss = dossier.issue
+            djugular.write_stdout_line("Issue #${iss.id} [${iss.status}/${iss.level}] fingerprint=${iss.fingerprint}")
+            djugular.write_stdout_line("  culprit: ${iss.culprit}  source=${iss.source}  count=${iss.count}  release=${iss.release}")
+            if !iss.last_resolution_note.is_empty() {
+                djugular.write_stdout_line("  prior resolution: ${iss.last_resolution_note} (test=${iss.proving_test})")
+            }
+            djugular.write_stdout_line("  message (untrusted): ${dossier.untrusted.message}")
+            djugular.write_stdout_line("  queries: ${dossier.queries.len()}  flags: ${dossier.flags.len()}  input_fields: ${dossier.input_shape.len()}")
+        }
+        "repro" => {
+            if words.len() < 2 { fail djugular.Error.Broken { message: "usage: `coroner repro <id> [--helper fn] [--json]`" } }
+            let id = parse_issue_id(words[1])?
+            let helper = ""
+            let as_json = false
+            let i: u64 = 2
+            while i < words.len() {
+                let a = words[i]
+                if a == "--json" { as_json = true }
+                else if a == "--helper" && i + 1 < words.len() { helper = words[i + 1].clone(); i += 1 }
+                else { fail djugular.Error.Broken { message: "unknown `coroner repro` option `$a`" } }
+                i += 1
+            }
+            let .Some(dossier) = build_dossier(id, 3) else {
+                fail djugular.Error.Broken { message: "no coroner issue with id $id" }
+            }
+            let repro = build_repro(dossier, helper)
+            if as_json {
+                djugular.write_stdout_line(std.json.encode(repro))
+            } else {
+                djugular.write_stdout_line(repro.blood_code)
+            }
+        }
+        "verify" => {
+            if words.len() < 2 { fail djugular.Error.Broken { message: "usage: `coroner verify <id> --test <name> [--json]`" } }
+            let id = parse_issue_id(words[1])?
+            let test_name = ""
+            let as_json = false
+            let i: u64 = 2
+            while i < words.len() {
+                let a = words[i]
+                if a == "--json" { as_json = true }
+                else if a == "--test" && i + 1 < words.len() { test_name = words[i + 1].clone(); i += 1 }
+                else { fail djugular.Error.Broken { message: "unknown `coroner verify` option `$a`" } }
+                i += 1
+            }
+            if test_name.is_empty() { fail djugular.Error.Broken { message: "`coroner verify` requires `--test <name>`" } }
+            let vr = match verify_issue(id, test_name) {
+                .Ok(r) => r
+                .Err(msg) => fail djugular.Error.Broken { message: msg }
+            }
+            if as_json {
+                djugular.write_stdout_line(std.json.encode(vr))
+            } else {
+                djugular.write_stdout_line("Issue #${vr.issue_id} verify: ${vr.verdict} — ${vr.detail}")
+            }
+            if vr.verdict != "fixed" {
+                fail djugular.Error.Broken { message: "verification verdict: ${vr.verdict}" }
+            }
+        }
+        "resolve" => {
+            if words.len() < 2 { fail djugular.Error.Broken { message: "usage: `coroner resolve <id> (--test <name> | --unproven) [--release R] [--note text] [--json]`" } }
+            let id = parse_issue_id(words[1])?
+            let test_name = ""
+            let unproven = false
+            let release = ""
+            let note = ""
+            let as_json = false
+            let i: u64 = 2
+            while i < words.len() {
+                let a = words[i]
+                if a == "--json" { as_json = true }
+                else if a == "--unproven" { unproven = true }
+                else if a == "--test" && i + 1 < words.len() { test_name = words[i + 1].clone(); i += 1 }
+                else if a == "--release" && i + 1 < words.len() { release = words[i + 1].clone(); i += 1 }
+                else if a == "--note" && i + 1 < words.len() { note = words[i + 1].clone(); i += 1 }
+                else { fail djugular.Error.Broken { message: "unknown `coroner resolve` option `$a`" } }
+                i += 1
+            }
+            let resolved = if unproven {
+                match resolve_unproven(id, release, note) {
+                    .Ok(iss) => iss
+                    .Err(msg) => fail djugular.Error.Broken { message: msg }
+                }
+            } else if !test_name.is_empty() {
+                match resolve_proven(id, test_name, release, note) {
+                    .Ok(pair) => pair.0
+                    .Err(msg) => fail djugular.Error.Broken { message: msg }
+                }
+            } else {
+                fail djugular.Error.Broken { message: "`coroner resolve` requires `--test <name>` for proof-carrying resolution, or `--unproven --note \"...\"`." }
+            }
+            if as_json {
+                djugular.write_stdout_line(std.json.encode(resolved))
+            } else {
+                djugular.write_stdout_line("Resolved issue #${resolved.id} in release `${resolved.resolved_in_release}`.")
+            }
+        }
+        "reopen" => {
+            if words.len() < 2 { fail djugular.Error.Broken { message: "usage: `coroner reopen <id> [--json]`" } }
+            let id = parse_issue_id(words[1])?
+            let as_json = words.len() >= 3 && words[2] == "--json"
+            let iss = match Store.reopen_issue(id) {
+                .Ok(x) => x
+                .Err(msg) => fail djugular.Error.Broken { message: msg }
+            }
+            if as_json { djugular.write_stdout_line(std.json.encode(iss)) }
+            else { djugular.write_stdout_line("Reopened issue #${iss.id}.") }
+        }
+        "prune" => {
+            let days = Store.options().retain_days
+            let as_json = false
+            let i: u64 = 1
+            while i < words.len() {
+                let a = words[i]
+                if a == "--json" { as_json = true }
+                else if a == "--days" && i + 1 < words.len() {
+                    let parsed: Option<i64> = try std.num.parse_i64(words[i + 1])
+                    days = parsed ?? fail djugular.Error.Broken { message: "invalid `--days` value `${words[i + 1]}`" }
+                    i += 1
+                } else { fail djugular.Error.Broken { message: "unknown `coroner prune` option `$a`" } }
+                i += 1
+            }
+            let pruned = Store.prune_old(days)
+            if as_json { djugular.write_stdout_line(std.json.encode(PruneResult { pruned_events: pruned, days })) }
+            else { djugular.write_stdout_line("Pruned $pruned event(s) older than $days day(s).") }
+        }
+        "test-event" => {
+            let as_json = words.len() >= 2 && words[1] == "--json"
+            let out = capture(EventInput {
+                source: "manual"
+                level: .Warning
+                culprit: "coroner.test_event"
+                error_kind: "djugular.coroner.TestEvent"
+                message: "Synthetic test event from `coroner test-event`"
+            })
+            if as_json { djugular.write_stdout_line(std.json.encode(out)) }
+            else { djugular.write_stdout_line("Recorded test event ${out.event_id} on issue #${out.issue_id} (${out.kind}).") }
+        }
+        _ => fail djugular.Error.Broken { message: "unknown coroner command `$sub`.\n$CLI_USAGE" }
+    }
+}
+
+priv fn parse_issue_id(raw: str) -> i64 fails { djugular.Error } {
+    let parsed: Option<i64> = try std.num.parse_i64(raw)
+    parsed ?? fail djugular.Error.Broken { message: "invalid issue id `$raw` (expected integer)" }
+}

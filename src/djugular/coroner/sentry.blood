@@ -1,0 +1,178 @@
+namespace djugular.coroner
+
+// Lean Sentry / GlitchTip / Bugsink envelope exporter (`djugular.coroner.Sentry`).
+// Sends scrubbed standard Sentry Envelopes over `http.Client`, falling back to inner `Coroner` on error.
+
+pub struct SentryOptions {
+    pub dsn: djugular.Secret
+    pub release: str = ""
+    pub environment: str = "production"
+    pub timeout_ms: u64 = 3000
+}
+
+@derive(Eq, Show)
+pub struct ParsedDsn {
+    pub scheme: str
+    pub public_key: str
+    pub host: str
+    pub path_prefix: str
+    pub project_id: str
+    pub envelope_url: str
+}
+
+/// Parses a standard Sentry DSN (`https://<public_key>@<host>[/<prefix>]/<project_id>`).
+pub fn parse_dsn(raw: str) -> Result<ParsedDsn, str> {
+    let trimmed = raw.trim()
+    let scheme_idx: Option<u64> = try trimmed.find("://")
+    let .Some(spos) = scheme_idx else { return .Err("Sentry DSN must start with http:// or https://") }
+    let scheme = trimmed[0..spos].clone()
+    if scheme != "https" && scheme != "http" { return .Err("Sentry DSN scheme must be http or https") }
+    let rest = trimmed[spos + 3..trimmed.len()].clone()
+    let at_idx: Option<u64> = try rest.find("@")
+    let .Some(apos) = at_idx else { return .Err("Sentry DSN missing `<public_key>@`") }
+    let userinfo = rest[0..apos].clone()
+    let colon_idx: Option<u64> = try userinfo.find(":")
+    let public_key = if colon_idx is .Some(cpos) { userinfo[0..cpos].clone() } else { userinfo }
+    if public_key.is_empty() { return .Err("Sentry DSN public key is empty") }
+
+    let host_and_path = rest[apos + 1..rest.len()].clone()
+    let slash_idx: Option<u64> = try host_and_path.find("/")
+    let .Some(sl) = slash_idx else { return .Err("Sentry DSN missing `/<project_id>`") }
+    let host = host_and_path[0..sl].clone()
+    let path_part = host_and_path[sl + 1..host_and_path.len()].trim()
+    while path_part.ends_with("/") { path_part = path_part[0..path_part.len() - 1].clone() }
+    if host.is_empty() || path_part.is_empty() { return .Err("Sentry DSN missing host or project id") }
+
+    let segs = path_part.split("/")
+    let project_id = segs[segs.len() - 1].clone()
+    let prefix_segs: Vec<str> = []
+    for i in 0..(segs.len() - 1) {
+        if !segs[i].is_empty() { prefix_segs.push(segs[i].clone()) }
+    }
+    let path_prefix = if prefix_segs.is_empty() { "" } else { "/${std.text.join(prefix_segs, "/")}" }
+    let envelope_url = "$scheme://$host$path_prefix/api/$project_id/envelope/"
+    .Ok(ParsedDsn { scheme, public_key, host, path_prefix, project_id, envelope_url })
+}
+
+@derive(std.Json)
+priv struct SentryEnvHeader {
+    event_id: str
+    dsn: str
+    sent_at: str
+}
+
+@derive(std.Json)
+priv struct SentryItemHeader {
+    type_field: str
+    content_type: str
+    length: u64
+}
+
+@derive(std.Json)
+priv struct SentryCrumb {
+    category: str
+    message: str
+    level: str
+}
+
+@derive(std.Json)
+priv struct SentryPayload {
+    event_id: str
+    timestamp: f64
+    platform: str
+    level: str
+    release: str
+    environment: str
+    culprit: str
+    message: str
+    fingerprint: Vec<str>
+    breadcrumbs: Vec<SentryCrumb>
+}
+
+/// Builds a standard newline-delimited Sentry Envelope string for a scrubbed `EventInput`.
+pub fn format_sentry_envelope(dsn: ParsedDsn, ev: EventInput, event_id: str, now_ns: i64, opts_release: str, opts_env: str) -> str {
+    let rel = if !ev.release.is_empty() { ev.release.clone() } else { opts_release.clone() }
+    let crumbs: Vec<SentryCrumb> = []
+    if ev.context is .Some(c) {
+        for b in c.breadcrumbs {
+            crumbs.push(SentryCrumb { category: b.category.clone(), message: b.message.clone(), level: b.level.clone() })
+        }
+    }
+    let fp: Vec<str> = if !ev.fingerprint.is_empty() { ev.fingerprint.clone() } else { ["{{ default }}"] }
+    let payload = SentryPayload {
+        event_id: event_id.clone()
+        timestamp: (now_ns / 1_000_000_000).to_f64()
+        platform: "other"
+        level: level_name(ev.level)
+        release: rel
+        environment: opts_env.clone()
+        culprit: ev.culprit.clone()
+        message: ev.message.clone()
+        fingerprint: fp
+        breadcrumbs: crumbs
+    }
+    let body = std.json.encode(payload)
+    let sent_at = std.time.format_rfc3339(std.time.Timestamp { ns: now_ns })
+    let safe_dsn = "${dsn.scheme}://${dsn.public_key}@${dsn.host}${dsn.path_prefix}/${dsn.project_id}"
+    let env_hdr = std.json.encode(SentryEnvHeader { event_id: event_id.clone(), dsn: safe_dsn, sent_at })
+    let item_hdr = "{\"type\":\"event\",\"content_type\":\"application/json\",\"length\":${body.len()}}"
+    "$env_hdr\n$item_hdr\n$body\n"
+}
+
+/// Sends a scrubbed `EventInput` to Sentry / GlitchTip / Bugsink over `http.Client`.
+pub fn send_to_sentry(opts: SentryOptions, ev: EventInput) -> Result<str, str> needs { http.Client, djugular.Configuration, std.sys.Clock, std.sys.Random } {
+    let parsed = parse_dsn(opts.dsn.expose())?
+    let scrubbed = scrub_event(ev)
+    let event_id = make_event_id()
+    let now_ns = std.sys.Clock.wall().ns
+    let body = format_sentry_envelope(parsed.clone(), scrubbed, event_id.clone(), now_ns, opts.release, opts.environment)
+    let timeout = if opts.timeout_ms == 0 { 3000u64 } else { opts.timeout_ms }
+    let headers = http.ClientHeaders.new()
+    let _: Option<()> = try headers.set("Content-Type", "application/x-sentry-envelope")
+    let _: Option<()> = try headers.set("X-Sentry-Auth", "Sentry sentry_version=7, sentry_client=djugular-coroner/1.0, sentry_key=${parsed.public_key}")
+    let req = http.ClientRequest {
+        method: .Post
+        url: parsed.envelope_url.clone()
+        headers
+        body: .Bytes(std.bytes.of_str(body))
+        timeout: http.ClientTimeout { connect_ms: timeout, headers_ms: timeout, total_ms: timeout, idle_ms: timeout }
+        max_response_bytes: 8192
+    }
+    let res = http.Client.execute(req) catch { e => return .Err("Sentry transport error: ${std.text.show(e)}") }
+    if res.status >= 200 && res.status < 300 {
+        .Ok(event_id)
+    } else {
+        .Err("Sentry ingest returned HTTP ${res.status}")
+    }
+}
+
+/// `djugular.Coroner` exporter layer forwarding scrubbed reports to Sentry, GlitchTip, or Bugsink.
+/// Never recurses on delivery failure; forwards a scrubbed report to the inner `Coroner` instead.
+pub layer Sentry(opts: SentryOptions): djugular.Coroner needs { djugular.Coroner, djugular.Configuration, Scrubber, http.Client, std.sys.Clock, std.sys.Random } {
+    fn failed(report: djugular.Report) {
+        let ev = EventInput {
+            source: if !report.source.is_empty() { report.source.clone() } else if !report.method.is_empty() { "http" } else { "internal" }
+            level: parse_level(report.level)
+            culprit: if !report.culprit.is_empty() { report.culprit.clone() } else { report.route.clone() ?? report.path.clone() }
+            error_kind: report.error_kind.clone()
+            table: report.table.clone()
+            message: report.error.clone()
+            method: report.method.clone()
+            path: report.path.clone()
+            route: report.route.clone() ?? ""
+            release: report.release.clone()
+            fingerprint: report.fingerprint.clone()
+            context: report.context.clone()
+        }
+        let .Some(after_user) = Scrubber.scrub(ev) else { return }
+        let sent = send_to_sentry(opts.clone(), after_user.clone())
+        if sent is .Err(_) {
+            let clean = scrub_event(after_user)
+            djugular.Coroner.failed(djugular.Report {
+                method: clean.method, path: clean.path,
+                route: if clean.route.is_empty() { .None } else { .Some(clean.route) },
+                error: clean.message, source: clean.source, level: level_name(clean.level), culprit: clean.culprit
+            })
+        }
+    }
+}

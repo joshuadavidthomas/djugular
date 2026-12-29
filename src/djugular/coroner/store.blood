@@ -1,0 +1,905 @@
+namespace djugular.coroner
+
+// Isolated `bsqlite` SQLite store (`coroner.db`), synchronous in-memory store (`Memory`),
+// atomic release-ordered grouping & regression logic, `Capture` bridge on `djugular.Coroner`,
+// and worker in-flight trap-slot crash recovery.
+
+pub service Store default Disabled {
+    fn active() -> bool
+    fn options() -> Options
+    fn record(ev: EventInput) -> RecordOutcome
+    fn list_issues(status: str, release: str) -> Vec<Issue>
+    fn get_issue(id: i64) -> Option<Issue>
+    fn get_events(issue_id: i64, limit: u64) -> Vec<Event>
+    fn get_resolutions(issue_id: i64) -> Vec<ResolutionRecord>
+    fn mark_resolved(id: i64, release: str, test_name: str, fix_commit: str, note: str, proven: bool) -> Result<Issue, str>
+    fn reopen_issue(id: i64) -> Result<Issue, str>
+    fn prune_old(days: i64) -> u64
+    fn clear_all()
+}
+
+pub layer Disabled: Store {
+    fn active() -> bool { false }
+    fn options() -> Options { Options {} }
+    fn record(_ev: EventInput) -> RecordOutcome { RecordOutcome { kind: "dropped", issue_id: 0, event_id: "", fingerprint: "" } }
+    fn list_issues(_status: str, _release: str) -> Vec<Issue> { [] }
+    fn get_issue(_id: i64) -> Option<Issue> { .None }
+    fn get_events(_issue_id: i64, _limit: u64) -> Vec<Event> { [] }
+    fn get_resolutions(_issue_id: i64) -> Vec<ResolutionRecord> { [] }
+    fn mark_resolved(_id: i64, _release: str, _test_name: str, _fix_commit: str, _note: str, _proven: bool) -> Result<Issue, str> { .Err("coroner store is disabled") }
+    fn reopen_issue(_id: i64) -> Result<Issue, str> { .Err("coroner store is disabled") }
+    fn prune_old(_days: i64) -> u64 { 0 }
+    fn clear_all() {}
+}
+
+pub fn is_active() -> bool needs { Store } { Store.active() }
+pub fn issues(status: str = "all", release: str = "") -> Vec<Issue> needs { Store } { Store.list_issues(status, release) }
+pub fn issue(id: i64) -> Option<Issue> needs { Store } { Store.get_issue(id) }
+pub fn events(issue_id: i64, limit: u64 = 20) -> Vec<Event> needs { Store } { Store.get_events(issue_id, limit) }
+pub fn resolutions(issue_id: i64) -> Vec<ResolutionRecord> needs { Store } { Store.get_resolutions(issue_id) }
+pub fn reopen(id: i64) -> Result<Issue, str> needs { Store } { Store.reopen_issue(id) }
+pub fn prune(days: i64 = 30) -> u64 needs { Store } { Store.prune_old(days) }
+pub fn clear() needs { Store } { Store.clear_all() }
+
+/// Captures a manual event into the active `Store` (merging active `Scope` context,
+/// running `Scrubber`, and applying Secret Guard scrubbing before storage).
+pub fn capture(ev: EventInput) -> RecordOutcome needs { Store, Scope, Scrubber, djugular.Configuration } {
+    if !Store.active() {
+        return RecordOutcome { kind: "dropped", issue_id: 0, event_id: "", fingerprint: "" }
+    }
+    let merged = merge_scope_into_event(ev)
+    let .Some(after_user) = Scrubber.scrub(merged) else {
+        return RecordOutcome { kind: "dropped", issue_id: 0, event_id: "", fingerprint: "" }
+    }
+    let scrubbed = scrub_event(after_user)
+    Store.record(scrubbed)
+}
+
+priv fn merge_scope_into_event(ev: EventInput) -> EventInput needs { Scope, djugular.Configuration } {
+    let base_ctx = match ev.context {
+        .Some(c) => c.clone()
+        .None => if Scope.active() { Scope.snapshot() } else { EventContext {} }
+    }
+    if base_ctx.timestamp_ns == 0 {
+        base_ctx.timestamp_ns = djugular.Configuration.now().ns
+    }
+    for t in ev.tags { base_ctx.tags.push(KeyValue { key: t.0.clone(), value: t.1.clone() }) }
+    for x in ev.extra { base_ctx.extra.push(KeyValue { key: x.0.clone(), value: x.1.clone() }) }
+    EventInput {
+        source: ev.source.clone()
+        level: ev.level
+        culprit: ev.culprit.clone()
+        error_kind: ev.error_kind.clone()
+        table: ev.table.clone()
+        message: ev.message.clone()
+        method: ev.method.clone()
+        path: ev.path.clone()
+        route: ev.route.clone()
+        release: ev.release.clone()
+        fingerprint: ev.fingerprint.clone()
+        tags: []
+        extra: []
+        context: .Some(base_ctx)
+    }
+}
+
+/// Bridges `djugular.Coroner.failed(report)` into `djugular.coroner.Store`.
+/// Always forwards a scrubbed report to the inner `Coroner` (e.g. `PrintCoroner`) on fallback
+/// or when `Store` fails, never recursing.
+pub layer Capture: djugular.Coroner needs { djugular.Coroner, Store, Scrubber, djugular.Configuration } {
+    fn failed(report: djugular.Report) {
+        let src = if !report.source.is_empty() {
+            report.source.clone()
+        } else if !report.method.is_empty() {
+            "http"
+        } else {
+            "internal"
+        }
+        let culprit = if !report.culprit.is_empty() {
+            report.culprit.clone()
+        } else if report.route is .Some(r) && !r.is_empty() {
+            if !report.method.is_empty() { "${report.method} $r" } else { r.clone() }
+        } else if !report.path.is_empty() {
+            report.path.clone()
+        } else {
+            src.clone()
+        }
+        let ev = EventInput {
+            source: src
+            level: parse_level(report.level)
+            culprit
+            error_kind: report.error_kind.clone()
+            table: report.table.clone()
+            message: report.error.clone()
+            method: report.method.clone()
+            path: report.path.clone()
+            route: report.route.clone() ?? ""
+            release: report.release.clone()
+            fingerprint: report.fingerprint.clone()
+            context: report.context.clone()
+        }
+        let scrubbed_for_inner = scrub_event(ev.clone())
+        let inner_report = djugular.Report {
+            method: scrubbed_for_inner.method.clone()
+            path: scrubbed_for_inner.path.clone()
+            route: if scrubbed_for_inner.route.is_empty() { .None } else { .Some(scrubbed_for_inner.route.clone()) }
+            error: scrubbed_for_inner.message.clone()
+            source: scrubbed_for_inner.source.clone()
+            level: level_name(scrubbed_for_inner.level)
+            culprit: scrubbed_for_inner.culprit.clone()
+            error_kind: scrubbed_for_inner.error_kind.clone()
+            table: scrubbed_for_inner.table.clone()
+        }
+        if !Store.active() {
+            djugular.Coroner.failed(inner_report)
+            return
+        }
+        let .Some(after_user) = Scrubber.scrub(ev) else { return }
+        let clean = scrub_event(after_user)
+        let out = Store.record(clean)
+        if out.kind == "dropped" {
+            djugular.Coroner.failed(inner_report)
+        }
+    }
+}
+
+priv fn make_event_id() -> str needs { std.sys.Random } {
+    let buf: Vec<u8> = std.sys.Random.bytes(16) ?? [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    std.enc.hex_str(buf.view_of())
+}
+
+priv fn make_title(ev: EventInput) -> str {
+    let base = if !ev.error_kind.is_empty() && !ev.message.is_empty() {
+        "${ev.error_kind}: ${ev.message}"
+    } else if !ev.message.is_empty() {
+        ev.message.clone()
+    } else if !ev.error_kind.is_empty() {
+        ev.error_kind.clone()
+    } else {
+        "Unhandled error"
+    }
+    if base.len() > 200 { base[0..200].clone() } else { base }
+}
+
+// ── Synchronous In-Memory Store (for tests) ─────────────────────────────────
+
+priv struct MemState {
+    opts: Options
+    next_issue_id: i64 = 1
+    next_event_id: i64 = 1
+    next_res_id: i64 = 1
+    releases: Vec<str> = []
+    issues: Vec<Issue> = []
+    events: Vec<Event> = []
+    resolutions: Vec<ResolutionRecord> = []
+}
+
+priv fn mem_release_seq(mut st: MemState, rel: str) -> i64 {
+    if rel.is_empty() { return 0 }
+    for i in 0..st.releases.len() {
+        if st.releases[i] == rel { return (i + 1).to_i64() }
+    }
+    st.releases.push(rel.clone())
+    st.releases.len().to_i64()
+}
+
+priv fn new_mem_slot(opts: Options) -> std.sync.Shared<std.sync.Mutex<MemState>> {
+    let st = MemState { opts: opts.clone() }
+    if !opts.release.is_empty() { let _ = mem_release_seq(mut st, opts.release) }
+    std.sync.Shared.new_mutex(st)
+}
+
+priv fn drop_mem_slot(move slot: std.sync.Shared<std.sync.Mutex<MemState>>) {
+    std.sync.Shared.release_mutex(move slot)
+}
+
+pub layer Memory(opts: Options): Store needs { std.sys.Clock, std.sys.Random } {
+    let slot: std.sync.Shared<std.sync.Mutex<MemState>> = new_mem_slot(opts)
+    defer drop_mem_slot(move slot)
+
+    fn active() -> bool { true }
+    fn options() -> Options {
+        std.sync.Shared.with_mutex<MemState, Options>(slot) { mut st => st.opts.clone() }
+    }
+    fn record(ev: EventInput) -> RecordOutcome {
+        let now_ns = std.sys.Clock.wall().ns
+        let eid = make_event_id()
+        let fp = compute_fingerprint(ev)
+        std.sync.Shared.with_mutex<MemState, RecordOutcome>(slot) { mut st =>
+            let rel = if !ev.release.is_empty() { ev.release.clone() } else { st.opts.release.clone() }
+            let ev_seq = mem_release_seq(mut st, rel)
+            let found_idx: Option<u64> = .None
+            for i in 0..st.issues.len() {
+                if st.issues[i].fingerprint == fp { found_idx = .Some(i); break }
+            }
+            let kind = "seen"
+            let issue_id: i64 = 0
+            match found_idx {
+                .None => {
+                    issue_id = st.next_issue_id
+                    st.next_issue_id += 1
+                    kind = "new"
+                    st.issues.push(Issue {
+                        id: issue_id
+                        fingerprint: fp.clone()
+                        title: make_title(ev)
+                        culprit: ev.culprit.clone()
+                        source: ev.source.clone()
+                        level: level_name(ev.level)
+                        error_kind: ev.error_kind.clone()
+                        table: ev.table.clone()
+                        status: "open"
+                        release: rel.clone()
+                        resolved_in_release: ""
+                        count: 1
+                        regressed_count: 0
+                        first_seen_ns: now_ns
+                        last_seen_ns: now_ns
+                        last_resolution_note: ""
+                        proving_test: ""
+                    })
+                }
+                .Some(idx) => {
+                    issue_id = st.issues[idx].id
+                    st.issues[idx].count += 1
+                    st.issues[idx].last_seen_ns = now_ns
+                    if !rel.is_empty() { st.issues[idx].release = rel.clone() }
+                    if st.issues[idx].status == "resolved" {
+                        let res_seq = mem_release_seq(mut st, st.issues[idx].resolved_in_release)
+                        // Reopen ONLY when a strictly newer release (or empty resolved_in_release) fires.
+                        let should_reopen = st.issues[idx].resolved_in_release.is_empty() || (ev_seq > res_seq && ev_seq > 0)
+                        if should_reopen {
+                            st.issues[idx].status = "open"
+                            st.issues[idx].regressed_count += 1
+                            kind = "regressed"
+                        }
+                    }
+                }
+            }
+            let ctx = ev.context.clone() ?? EventContext { timestamp_ns: now_ns }
+            if ctx.timestamp_ns == 0 { ctx.timestamp_ns = now_ns }
+            let row_id = st.next_event_id
+            st.next_event_id += 1
+            st.events.push(Event {
+                id: row_id
+                issue_id
+                event_id: eid.clone()
+                fingerprint: fp.clone()
+                source: ev.source.clone()
+                level: level_name(ev.level)
+                culprit: ev.culprit.clone()
+                error_kind: ev.error_kind.clone()
+                table: ev.table.clone()
+                message: ev.message.clone()
+                method: ev.method.clone()
+                path: ev.path.clone()
+                route: ev.route.clone()
+                release: rel
+                environment: st.opts.environment.clone()
+                created_ns: now_ns
+                context: ctx
+            })
+            // Cap stored events per issue.
+            let cap = if st.opts.max_events_per_issue == 0 { 50u64 } else { st.opts.max_events_per_issue }
+            let for_issue: u64 = 0
+            for e in st.events { if e.issue_id == issue_id { for_issue += 1 } }
+            if for_issue > cap {
+                let to_drop = for_issue - cap
+                let kept: Vec<Event> = []
+                for e in st.events {
+                    if e.issue_id == issue_id && to_drop > 0 {
+                        to_drop -= 1
+                    } else {
+                        kept.push(e.clone())
+                    }
+                }
+                st.events = kept
+            }
+            RecordOutcome { kind, issue_id, event_id: eid.clone(), fingerprint: fp.clone() }
+        }
+    }
+    fn list_issues(status: str, release: str) -> Vec<Issue> {
+        std.sync.Shared.with_mutex<MemState, Vec<Issue>>(slot) { mut st =>
+            let out: Vec<Issue> = []
+            for iss in st.issues {
+                if !status.is_empty() && status != "all" && iss.status != status { continue }
+                if !release.is_empty() && iss.release != release { continue }
+                out.push(iss.clone())
+            }
+            out
+        }
+    }
+    fn get_issue(id: i64) -> Option<Issue> {
+        std.sync.Shared.with_mutex<MemState, Option<Issue>>(slot) { mut st =>
+            for iss in st.issues { if iss.id == id { return .Some(iss.clone()) } }
+            .None
+        }
+    }
+    fn get_events(issue_id: i64, limit: u64) -> Vec<Event> {
+        std.sync.Shared.with_mutex<MemState, Vec<Event>>(slot) { mut st =>
+            let matching: Vec<Event> = []
+            for e in st.events { if e.issue_id == issue_id { matching.push(e.clone()) } }
+            // Return newest first, up to limit.
+            let out: Vec<Event> = []
+            let i = matching.len()
+            while i > 0 && out.len() < limit {
+                i -= 1
+                out.push(matching[i].clone())
+            }
+            out
+        }
+    }
+    fn get_resolutions(issue_id: i64) -> Vec<ResolutionRecord> {
+        std.sync.Shared.with_mutex<MemState, Vec<ResolutionRecord>>(slot) { mut st =>
+            let out: Vec<ResolutionRecord> = []
+            for r in st.resolutions { if r.issue_id == issue_id { out.push(r.clone()) } }
+            out
+        }
+    }
+    fn mark_resolved(id: i64, release: str, test_name: str, fix_commit: str, note: str, proven: bool) -> Result<Issue, str> {
+        let now_ns = std.sys.Clock.wall().ns
+        std.sync.Shared.with_mutex<MemState, Result<Issue, str>>(slot) { mut st =>
+            for i in 0..st.issues.len() {
+                if st.issues[i].id == id {
+                    let rel = if !release.is_empty() { release.clone() } else { st.issues[i].release.clone() }
+                    let _ = mem_release_seq(mut st, rel)
+                    st.issues[i].status = "resolved"
+                    st.issues[i].resolved_in_release = rel.clone()
+                    if !note.is_empty() { st.issues[i].last_resolution_note = note.clone() }
+                    if !test_name.is_empty() { st.issues[i].proving_test = test_name.clone() }
+                    let rid = st.next_res_id
+                    st.next_res_id += 1
+                    st.resolutions.push(ResolutionRecord {
+                        id: rid, issue_id: id, release: rel, test_name: test_name.clone(),
+                        fix_commit: fix_commit.clone(), note: note.clone(), proven, created_ns: now_ns
+                    })
+                    return .Ok(st.issues[i].clone())
+                }
+            }
+            .Err("no coroner issue with id $id")
+        }
+    }
+    fn reopen_issue(id: i64) -> Result<Issue, str> {
+        std.sync.Shared.with_mutex<MemState, Result<Issue, str>>(slot) { mut st =>
+            for i in 0..st.issues.len() {
+                if st.issues[i].id == id {
+                    st.issues[i].status = "open"
+                    return .Ok(st.issues[i].clone())
+                }
+            }
+            .Err("no coroner issue with id $id")
+        }
+    }
+    fn prune_old(days: i64) -> u64 {
+        let cutoff = std.sys.Clock.wall().ns - (days * 86_400 * 1_000_000_000)
+        std.sync.Shared.with_mutex<MemState, u64>(slot) { mut st =>
+            let kept: Vec<Event> = []
+            let removed: u64 = 0
+            for e in st.events {
+                if e.created_ns < cutoff { removed += 1 } else { kept.push(e.clone()) }
+            }
+            st.events = kept
+            removed
+        }
+    }
+    fn clear_all() {
+        std.sync.Shared.with_mutex<MemState, ()>(slot) { mut st =>
+            st.issues = []
+            st.events = []
+            st.resolutions = []
+        }
+    }
+}
+
+// ── Isolated SQLite Store (`bsqlite.Database` on its own `coroner.db`) ──────
+
+linear struct SqliteHolder {
+    db: Option<bsqlite.Database>
+    opts: Options
+}
+
+priv fn open_sqlite_slot(path: str, opts: Options) -> std.sync.Shared<std.sync.Mutex<SqliteHolder>> needs { std.sys.Fs } {
+    let opened: Option<bsqlite.Database> = try open_and_init_sqlite(path, opts)
+    std.sync.Shared.new_mutex(SqliteHolder { db: move opened, opts: opts.clone() })
+}
+
+priv fn close_sqlite_slot(move slot: std.sync.Shared<std.sync.Mutex<SqliteHolder>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move slot) { move h =>
+        let SqliteHolder { db, .. } = move h
+        match move db {
+            .Some(d) => bsqlite.Database.close(move d)
+            .None => ()
+        }
+    }
+}
+
+priv const SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS coroner_releases (seq INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, first_seen_ns INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS coroner_issues (id INTEGER PRIMARY KEY AUTOINCREMENT, fingerprint TEXT NOT NULL UNIQUE, title TEXT NOT NULL, culprit TEXT NOT NULL, source TEXT NOT NULL, level TEXT NOT NULL, error_kind TEXT NOT NULL, tbl TEXT NOT NULL, status TEXT NOT NULL, release TEXT NOT NULL, resolved_in_release TEXT NOT NULL, count INTEGER NOT NULL, regressed_count INTEGER NOT NULL, first_seen_ns INTEGER NOT NULL, last_seen_ns INTEGER NOT NULL, last_resolution_note TEXT NOT NULL, proving_test TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS coroner_events (id INTEGER PRIMARY KEY AUTOINCREMENT, issue_id INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, source TEXT NOT NULL, level TEXT NOT NULL, culprit TEXT NOT NULL, error_kind TEXT NOT NULL, tbl TEXT NOT NULL, message TEXT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, route TEXT NOT NULL, release TEXT NOT NULL, environment TEXT NOT NULL, created_ns INTEGER NOT NULL, context_json TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_coroner_events_issue ON coroner_events(issue_id, id DESC);
+CREATE TABLE IF NOT EXISTS coroner_resolutions (id INTEGER PRIMARY KEY AUTOINCREMENT, issue_id INTEGER NOT NULL, release TEXT NOT NULL, test_name TEXT NOT NULL, fix_commit TEXT NOT NULL, note TEXT NOT NULL, proven INTEGER NOT NULL, created_ns INTEGER NOT NULL);"
+
+priv fn open_and_init_sqlite(path: str, opts: Options) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    errdefer bsqlite.Database.close(move db)
+    let timeout_ms = if opts.busy_timeout_ms == 0 { 250u64 } else { opts.busy_timeout_ms }
+    db.set_busy_timeout(std.time.millis(timeout_ms.to_i64()))
+    let _ = try db.exec("PRAGMA journal_mode=WAL;")
+    let _ = try db.exec("PRAGMA synchronous=NORMAL;")
+    for stmt in SCHEMA_SQL.split(";") {
+        let s = stmt.trim()
+        if !s.is_empty() {
+            let _ = db.exec("$s;")?
+        }
+    }
+    move db
+}
+
+priv fn cell_str(row: bsqlite.OutRow, idx: u64) -> str {
+    if idx >= row.vals.len() { return "" }
+    match row.vals[idx] {
+        .Text(bytes) => std.text.from_utf8_lossy(bytes.clone())
+        .Int(n) => "$n"
+        _ => ""
+    }
+}
+
+priv fn cell_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
+    if idx >= row.vals.len() { return 0 }
+    match row.vals[idx] {
+        .Int(n) => n
+        _ => 0
+    }
+}
+
+priv fn sqlite_release_seq(mut db: bsqlite.Database, rel: str, now_ns: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if rel.is_empty() { return 0 }
+    let _ = db.exec_params(
+        "INSERT OR IGNORE INTO coroner_releases(name, first_seen_ns) VALUES (?1, ?2)",
+        [bsqlite.OwnedVal.text(rel), bsqlite.OwnedVal.Int(now_ns)],
+    )?
+    let rs = db.query_params("SELECT seq FROM coroner_releases WHERE name = ?1", [bsqlite.OwnedVal.text(rel)])?
+    if rs.rows.is_empty() { 0 } else { cell_i64(rs.rows[0], 0) }
+}
+
+priv fn decode_issue_row(r: bsqlite.OutRow) -> Issue {
+    Issue {
+        id: cell_i64(r, 0)
+        fingerprint: cell_str(r, 1)
+        title: cell_str(r, 2)
+        culprit: cell_str(r, 3)
+        source: cell_str(r, 4)
+        level: cell_str(r, 5)
+        error_kind: cell_str(r, 6)
+        table: cell_str(r, 7)
+        status: cell_str(r, 8)
+        release: cell_str(r, 9)
+        resolved_in_release: cell_str(r, 10)
+        count: cell_i64(r, 11)
+        regressed_count: cell_i64(r, 12)
+        first_seen_ns: cell_i64(r, 13)
+        last_seen_ns: cell_i64(r, 14)
+        last_resolution_note: cell_str(r, 15)
+        proving_test: cell_str(r, 16)
+    }
+}
+
+priv fn sqlite_record_in_db(mut db: bsqlite.Database, opts: Options, ev: EventInput, now_ns: i64, eid: str, fp: str) -> RecordOutcome needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rel = if !ev.release.is_empty() { ev.release.clone() } else { opts.release.clone() }
+    let ev_seq = sqlite_release_seq(mut db, rel, now_ns)?
+    let title = make_title(ev)
+    let lvl = level_name(ev.level)
+
+    // Atomic upsert on unique fingerprint.
+    let rs = db.returning_params(
+        "INSERT INTO coroner_issues(fingerprint, title, culprit, source, level, error_kind, tbl, status, release, resolved_in_release, count, regressed_count, first_seen_ns, last_seen_ns, last_resolution_note, proving_test) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', ?8, '', 1, 0, ?9, ?9, '', '') ON CONFLICT(fingerprint) DO UPDATE SET count = count + 1, last_seen_ns = excluded.last_seen_ns, release = CASE WHEN excluded.release != '' THEN excluded.release ELSE release END RETURNING id, status, resolved_in_release, count",
+        [
+            bsqlite.OwnedVal.text(fp),
+            bsqlite.OwnedVal.text(title),
+            bsqlite.OwnedVal.text(ev.culprit),
+            bsqlite.OwnedVal.text(ev.source),
+            bsqlite.OwnedVal.text(lvl),
+            bsqlite.OwnedVal.text(ev.error_kind),
+            bsqlite.OwnedVal.text(ev.table),
+            bsqlite.OwnedVal.text(rel),
+            bsqlite.OwnedVal.Int(now_ns),
+        ],
+    )?
+    if rs.rows.is_empty() {
+        return RecordOutcome { kind: "dropped", issue_id: 0, event_id: eid.clone(), fingerprint: fp.clone() }
+    }
+    let issue_id = cell_i64(rs.rows[0], 0)
+    let cur_status = cell_str(rs.rows[0], 1)
+    let resolved_rel = cell_str(rs.rows[0], 2)
+    let cnt = cell_i64(rs.rows[0], 3)
+
+    let kind = if cnt == 1 { "new" } else { "seen" }
+    if cur_status == "resolved" {
+        let res_seq = sqlite_release_seq(mut db, resolved_rel, now_ns)?
+        let should_reopen = resolved_rel.is_empty() || (ev_seq > res_seq && ev_seq > 0)
+        if should_reopen {
+            let changed = db.exec_params(
+                "UPDATE coroner_issues SET status = 'open', regressed_count = regressed_count + 1 WHERE id = ?1 AND status = 'resolved'",
+                [bsqlite.OwnedVal.Int(issue_id)],
+            )?
+            if changed > 0 { kind = "regressed" }
+        }
+    }
+
+    let ctx = ev.context.clone() ?? EventContext { timestamp_ns: now_ns }
+    if ctx.timestamp_ns == 0 { ctx.timestamp_ns = now_ns }
+    let ctx_json = std.json.encode(ctx)
+    let _ = db.exec_params(
+        "INSERT INTO coroner_events(issue_id, event_id, fingerprint, source, level, culprit, error_kind, tbl, message, method, path, route, release, environment, created_ns, context_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        [
+            bsqlite.OwnedVal.Int(issue_id),
+            bsqlite.OwnedVal.text(eid),
+            bsqlite.OwnedVal.text(fp),
+            bsqlite.OwnedVal.text(ev.source),
+            bsqlite.OwnedVal.text(lvl),
+            bsqlite.OwnedVal.text(ev.culprit),
+            bsqlite.OwnedVal.text(ev.error_kind),
+            bsqlite.OwnedVal.text(ev.table),
+            bsqlite.OwnedVal.text(ev.message),
+            bsqlite.OwnedVal.text(ev.method),
+            bsqlite.OwnedVal.text(ev.path),
+            bsqlite.OwnedVal.text(ev.route),
+            bsqlite.OwnedVal.text(rel),
+            bsqlite.OwnedVal.text(opts.environment),
+            bsqlite.OwnedVal.Int(now_ns),
+            bsqlite.OwnedVal.text(ctx_json),
+        ],
+    )?
+
+    let cap = if opts.max_events_per_issue == 0 { 50i64 } else { opts.max_events_per_issue.to_i64() }
+    let _ = db.exec_params(
+        "DELETE FROM coroner_events WHERE issue_id = ?1 AND id NOT IN (SELECT id FROM coroner_events WHERE issue_id = ?1 ORDER BY id DESC LIMIT ?2)",
+        [bsqlite.OwnedVal.Int(issue_id), bsqlite.OwnedVal.Int(cap)],
+    )?
+
+    RecordOutcome { kind, issue_id, event_id: eid.clone(), fingerprint: fp.clone() }
+}
+
+priv fn sqlite_mark_resolved_in_db(
+    mut db: bsqlite.Database,
+    id: i64,
+    release: str,
+    test_name: str,
+    fix_commit: str,
+    note: str,
+    proven: bool,
+    now_ns: i64,
+) -> Result<Issue, str> needs { std.sys.Fs } {
+    let found = try db.query_params(
+        "SELECT id, release FROM coroner_issues WHERE id = ?1",
+        [bsqlite.OwnedVal.Int(id)],
+    )
+    let .Ok(rs) = found else { return .Err("failed reading coroner_issues") }
+    if rs.rows.is_empty() { return .Err("no coroner issue with id $id") }
+    let cur_rel = cell_str(rs.rows[0], 1)
+    let rel = if !release.is_empty() { release.clone() } else { cur_rel }
+    let _ = try sqlite_release_seq(mut db, rel, now_ns)
+    let upd = try db.exec_params(
+        "UPDATE coroner_issues SET status = 'resolved', resolved_in_release = ?1, last_resolution_note = CASE WHEN ?2 != '' THEN ?2 ELSE last_resolution_note END, proving_test = CASE WHEN ?3 != '' THEN ?3 ELSE proving_test END WHERE id = ?4",
+        [bsqlite.OwnedVal.text(rel), bsqlite.OwnedVal.text(note), bsqlite.OwnedVal.text(test_name), bsqlite.OwnedVal.Int(id)],
+    )
+    if upd is .Err(_) { return .Err("failed updating coroner_issues") }
+    let _ = try db.exec_params(
+        "INSERT INTO coroner_resolutions(issue_id, release, test_name, fix_commit, note, proven, created_ns) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        [
+            bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.text(rel), bsqlite.OwnedVal.text(test_name),
+            bsqlite.OwnedVal.text(fix_commit), bsqlite.OwnedVal.text(note), bsqlite.OwnedVal.bool(proven), bsqlite.OwnedVal.Int(now_ns),
+        ],
+    )
+    let after = try db.query_params(
+        "SELECT id, fingerprint, title, culprit, source, level, error_kind, tbl, status, release, resolved_in_release, count, regressed_count, first_seen_ns, last_seen_ns, last_resolution_note, proving_test FROM coroner_issues WHERE id = ?1",
+        [bsqlite.OwnedVal.Int(id)],
+    )
+    if after is .Ok(ars) && !ars.rows.is_empty() {
+        .Ok(decode_issue_row(ars.rows[0]))
+    } else { .Err("no coroner issue with id $id") }
+}
+
+priv fn sqlite_reopen_in_db(mut db: bsqlite.Database, id: i64) -> Result<Issue, str> needs { std.sys.Fs } {
+    let changed = try db.exec_params(
+        "UPDATE coroner_issues SET status = 'open' WHERE id = ?1",
+        [bsqlite.OwnedVal.Int(id)],
+    )
+    if changed is .Err(_) { return .Err("failed reopening issue $id") }
+    let after = try db.query_params(
+        "SELECT id, fingerprint, title, culprit, source, level, error_kind, tbl, status, release, resolved_in_release, count, regressed_count, first_seen_ns, last_seen_ns, last_resolution_note, proving_test FROM coroner_issues WHERE id = ?1",
+        [bsqlite.OwnedVal.Int(id)],
+    )
+    if after is .Ok(ars) && !ars.rows.is_empty() {
+        .Ok(decode_issue_row(ars.rows[0]))
+    } else { .Err("no coroner issue with id $id") }
+}
+
+priv fn take_db(mut h: SqliteHolder) -> Option<bsqlite.Database> {
+    std.mem.replace<Option<bsqlite.Database>>(mut h.db, .None)
+}
+
+priv fn put_db(mut h: SqliteHolder, move db: bsqlite.Database) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<bsqlite.Database>>(mut h.db, .Some(move db))
+    match move old {
+        .Some(extra) => bsqlite.Database.close(move extra)
+        .None => ()
+    }
+}
+
+/// Isolated WAL SQLite store backed by its own `bsqlite.Database` handle (never shares `camp.db`).
+pub layer Sqlite(path: str, opts: Options): Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let slot: std.sync.Shared<std.sync.Mutex<SqliteHolder>> = open_sqlite_slot(path, opts)
+    defer close_sqlite_slot(move slot)
+
+    fn active() -> bool {
+        std.sync.Shared.with_mutex<SqliteHolder, bool>(slot) { mut h => h.db.is_some() }
+    }
+    fn options() -> Options {
+        std.sync.Shared.with_mutex<SqliteHolder, Options>(slot) { mut h => h.opts.clone() }
+    }
+    fn record(ev: EventInput) -> RecordOutcome {
+        let now_ns = std.sys.Clock.wall().ns
+        let eid = make_event_id()
+        let fp = compute_fingerprint(ev)
+        std.sync.Shared.with_mutex<SqliteHolder, RecordOutcome>(slot) { mut h =>
+            let taken = take_db(mut h)
+            match move taken {
+                .Some(db) => {
+                    let res = try sqlite_record_in_db(mut db, h.opts.clone(), ev, now_ns, eid.clone(), fp.clone())
+                    put_db(mut h, move db)
+                    match res {
+                        .Ok(o) => o
+                        .Err(_) => RecordOutcome { kind: "dropped", issue_id: 0, event_id: eid, fingerprint: fp }
+                    }
+                }
+                .None => RecordOutcome { kind: "dropped", issue_id: 0, event_id: eid, fingerprint: fp }
+            }
+        }
+    }
+    fn list_issues(status: str, release: str) -> Vec<Issue> {
+        std.sync.Shared.with_mutex<SqliteHolder, Vec<Issue>>(slot) { mut h =>
+            let out: Vec<Issue> = []
+            let taken = take_db(mut h)
+            match move taken {
+                .Some(db) => {
+                    let rs_res = try db.query("SELECT id, fingerprint, title, culprit, source, level, error_kind, tbl, status, release, resolved_in_release, count, regressed_count, first_seen_ns, last_seen_ns, last_resolution_note, proving_test FROM coroner_issues ORDER BY last_seen_ns DESC, id DESC")
+                    put_db(mut h, move db)
+                    if rs_res is .Ok(rs) {
+                        for r in rs.rows {
+                            let iss = decode_issue_row(r)
+                            if !status.is_empty() && status != "all" && iss.status != status { continue }
+                            if !release.is_empty() && iss.release != release { continue }
+                            out.push(iss)
+                        }
+                    }
+                }
+                .None => ()
+            }
+            out
+        }
+    }
+    fn get_issue(id: i64) -> Option<Issue> {
+        std.sync.Shared.with_mutex<SqliteHolder, Option<Issue>>(slot) { mut h =>
+            let taken = take_db(mut h)
+            match move taken {
+                .Some(db) => {
+                    let rs_res = try db.query_params(
+                        "SELECT id, fingerprint, title, culprit, source, level, error_kind, tbl, status, release, resolved_in_release, count, regressed_count, first_seen_ns, last_seen_ns, last_resolution_note, proving_test FROM coroner_issues WHERE id = ?1",
+                        [bsqlite.OwnedVal.Int(id)],
+                    )
+                    put_db(mut h, move db)
+                    if rs_res is .Ok(rs) && !rs.rows.is_empty() {
+                        .Some(decode_issue_row(rs.rows[0]))
+                    } else { .None }
+                }
+                .None => .None
+            }
+        }
+    }
+    fn get_events(issue_id: i64, limit: u64) -> Vec<Event> {
+        std.sync.Shared.with_mutex<SqliteHolder, Vec<Event>>(slot) { mut h =>
+            let out: Vec<Event> = []
+            let taken = take_db(mut h)
+            match move taken {
+                .Some(db) => {
+                    let lim = if limit == 0 { 20i64 } else { limit.to_i64() }
+                    let rs_res = try db.query_params(
+                        "SELECT id, issue_id, event_id, fingerprint, source, level, culprit, error_kind, tbl, message, method, path, route, release, environment, created_ns, context_json FROM coroner_events WHERE issue_id = ?1 ORDER BY id DESC LIMIT ?2",
+                        [bsqlite.OwnedVal.Int(issue_id), bsqlite.OwnedVal.Int(lim)],
+                    )
+                    put_db(mut h, move db)
+                    if rs_res is .Ok(rs) {
+                        for r in rs.rows {
+                            let ctx_raw = cell_str(r, 16)
+                            let ctx_res = try std.json.decode<EventContext>(ctx_raw)
+                            let ctx = match ctx_res {
+                                .Ok(c) => c
+                                .Err(_) => EventContext {}
+                            }
+                            out.push(Event {
+                                id: cell_i64(r, 0)
+                                issue_id: cell_i64(r, 1)
+                                event_id: cell_str(r, 2)
+                                fingerprint: cell_str(r, 3)
+                                source: cell_str(r, 4)
+                                level: cell_str(r, 5)
+                                culprit: cell_str(r, 6)
+                                error_kind: cell_str(r, 7)
+                                table: cell_str(r, 8)
+                                message: cell_str(r, 9)
+                                method: cell_str(r, 10)
+                                path: cell_str(r, 11)
+                                route: cell_str(r, 12)
+                                release: cell_str(r, 13)
+                                environment: cell_str(r, 14)
+                                created_ns: cell_i64(r, 15)
+                                context: ctx
+                            })
+                        }
+                    }
+                }
+                .None => ()
+            }
+            out
+        }
+    }
+    fn get_resolutions(issue_id: i64) -> Vec<ResolutionRecord> {
+        std.sync.Shared.with_mutex<SqliteHolder, Vec<ResolutionRecord>>(slot) { mut h =>
+            let out: Vec<ResolutionRecord> = []
+            let taken = take_db(mut h)
+            match move taken {
+                .Some(db) => {
+                    let rs_res = try db.query_params(
+                        "SELECT id, issue_id, release, test_name, fix_commit, note, proven, created_ns FROM coroner_resolutions WHERE issue_id = ?1 ORDER BY id ASC",
+                        [bsqlite.OwnedVal.Int(issue_id)],
+                    )
+                    put_db(mut h, move db)
+                    if rs_res is .Ok(rs) {
+                        for r in rs.rows {
+                            out.push(ResolutionRecord {
+                                id: cell_i64(r, 0)
+                                issue_id: cell_i64(r, 1)
+                                release: cell_str(r, 2)
+                                test_name: cell_str(r, 3)
+                                fix_commit: cell_str(r, 4)
+                                note: cell_str(r, 5)
+                                proven: cell_i64(r, 6) != 0
+                                created_ns: cell_i64(r, 7)
+                            })
+                        }
+                    }
+                }
+                .None => ()
+            }
+            out
+        }
+    }
+    fn mark_resolved(id: i64, release: str, test_name: str, fix_commit: str, note: str, proven: bool) -> Result<Issue, str> {
+        let now_ns = std.sys.Clock.wall().ns
+        std.sync.Shared.with_mutex<SqliteHolder, Result<Issue, str>>(slot) { mut h =>
+            let taken = take_db(mut h)
+            match move taken {
+                .Some(db) => {
+                    let res = sqlite_mark_resolved_in_db(mut db, id, release, test_name, fix_commit, note, proven, now_ns)
+                    put_db(mut h, move db)
+                    res
+                }
+                .None => .Err("coroner SQLite database could not be opened")
+            }
+        }
+    }
+    fn reopen_issue(id: i64) -> Result<Issue, str> {
+        std.sync.Shared.with_mutex<SqliteHolder, Result<Issue, str>>(slot) { mut h =>
+            let taken = take_db(mut h)
+            match move taken {
+                .Some(db) => {
+                    let res = sqlite_reopen_in_db(mut db, id)
+                    put_db(mut h, move db)
+                    res
+                }
+                .None => .Err("coroner SQLite database could not be opened")
+            }
+        }
+    }
+    fn prune_old(days: i64) -> u64 {
+        let cutoff = std.sys.Clock.wall().ns - (days * 86_400 * 1_000_000_000)
+        std.sync.Shared.with_mutex<SqliteHolder, u64>(slot) { mut h =>
+            let taken = take_db(mut h)
+            match move taken {
+                .Some(db) => {
+                    let res = try db.exec_params(
+                        "DELETE FROM coroner_events WHERE created_ns < ?1",
+                        [bsqlite.OwnedVal.Int(cutoff)],
+                    )
+                    put_db(mut h, move db)
+                    match res {
+                        .Ok(n) => if n < 0 { 0u64 } else { n.to_u64() }
+                        .Err(_) => 0u64
+                    }
+                }
+                .None => 0u64
+            }
+        }
+    }
+    fn clear_all() {
+        std.sync.Shared.with_mutex<SqliteHolder, ()>(slot) { mut h =>
+            let taken = take_db(mut h)
+            match move taken {
+                .Some(db) => {
+                    let _ = try db.exec("DELETE FROM coroner_events;")
+                    let _ = try db.exec("DELETE FROM coroner_resolutions;")
+                    let _ = try db.exec("DELETE FROM coroner_issues;")
+                    put_db(mut h, move db)
+                }
+                .None => ()
+            }
+        }
+    }
+}
+
+// ── On-disk worker trap slots (detects uncatchable `exit 101` Blood traps) ──
+
+@derive(std.Json, Eq, Show)
+pub struct TrapSlot {
+    pub slot_id: str
+    pub method: str
+    pub route: str
+    pub release: str
+    pub started_ns: i64
+}
+
+/// Writes an in-flight worker marker file so an uncatchable Blood trap (`exit 101`)
+/// leaves evidence for the next `runserver` startup to record as a `fatal` issue.
+pub fn record_inflight(trap_dir: str, slot_id: str, method: str, route: str, release: str) needs { std.sys.Fs, std.sys.Clock } {
+    if trap_dir.is_empty() { return }
+    let _ = try std.sys.Fs.make_dir_all(trap_dir)
+    let entry = TrapSlot {
+        slot_id: slot_id.clone()
+        method: method.clone()
+        route: route.clone()
+        release: release.clone()
+        started_ns: std.sys.Clock.wall().ns
+    }
+    let _ = try std.sys.write_text("$trap_dir/slot-$slot_id.json", std.json.encode(entry))
+}
+
+/// Removes the worker marker file on normal request completion.
+pub fn clear_inflight(trap_dir: str, slot_id: str) needs { std.sys.Fs } {
+    if trap_dir.is_empty() { return }
+    let _ = try std.sys.Fs.remove("$trap_dir/slot-$slot_id.json")
+}
+
+/// Scans `trap_dir` on boot, records a `fatal` coroner issue for each uncleared worker slot,
+/// and deletes the stale slot files. Returns the count of recovered crash slots.
+pub fn recover_crashed_slots(trap_dir: str) -> u64 needs { Store, djugular.Configuration, std.sys.Fs } {
+    if trap_dir.is_empty() || !Store.active() { return 0 }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(trap_dir)
+    let .Some(entries) = entries_opt else { return 0 }
+    let count: u64 = 0
+    for ent in entries {
+        if !ent.name.starts_with("slot-") || !ent.name.ends_with(".json") { continue }
+        let full = "$trap_dir/${ent.name}"
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(full)
+        let _ = try std.sys.Fs.remove(full)
+        if txt_opt is .Some(txt) {
+            let parsed: Option<TrapSlot> = try std.json.decode<TrapSlot>(txt)
+            if parsed is .Some(slot) {
+                let target = if !slot.route.is_empty() { "${slot.method} ${slot.route}" } else { slot.method.clone() }
+                let ev = scrub_event(EventInput {
+                    source: "trap"
+                    level: .Fatal
+                    culprit: target.clone()
+                    error_kind: "blood.trap"
+                    message: "Process terminated abnormally while handling $target"
+                    method: slot.method.clone()
+                    route: slot.route.clone()
+                    release: slot.release.clone()
+                })
+                let _ = Store.record(ev)
+                count += 1
+            }
+        }
+    }
+    count
+}

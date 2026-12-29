@@ -444,8 +444,9 @@ pub layer ObserveDb: hemorm.Db needs { hemorm.Db, Trace, std.sys.Clock } {
         if !Trace.active() { return hemorm.Db.run(query)? }
         let info = query.describe()
         let t0 = std.sys.Clock.now().to_i64()
-        let ans = hemorm.Db.run(query)?
+        let res = try hemorm.Db.run(query)
         let dt_us = (std.sys.Clock.now().to_i64() - t0) / 1000
+        let rows: u64 = match res { .Ok(a) => a.row_count(), .Err(_) => 0 }
         if !info.is_internal {
             let params: Vec<str> = if Trace.capture_params() { info.params } else { [] }
             Trace.push_query(QueryEntry {
@@ -456,12 +457,15 @@ pub layer ObserveDb: hemorm.Db needs { hemorm.Db, Trace, std.sys.Clock } {
                 table: info.table
                 kind: kind_label(info.kind)
                 duration_us: if dt_us < 0 { 0 } else { dt_us }
-                rows: ans.row_count()
+                rows
                 span: Trace.current_span()
                 is_pk_lookup: info.is_pk_lookup
             })
         }
-        ans
+        match res {
+            .Ok(a) => a
+            .Err(e) => fail e
+        }
     }
 }
 
@@ -496,10 +500,11 @@ pub layer ObserveCache: djugular.cache.Cache needs { djugular.cache.Cache, Trace
     fn raw_read(key: str) -> Option<str> fails { djugular.Error } {
         if !Trace.active() { return djugular.cache.Cache.raw_read(key)? }
         let t0 = std.sys.Clock.now().to_i64()
-        let res = djugular.cache.Cache.raw_read(key)?
+        let res = try djugular.cache.Cache.raw_read(key)
         let dt_us = (std.sys.Clock.now().to_i64() - t0) / 1000
-        Trace.push_cache(CacheEntry { op: "get", key: key.clone(), hit: res.is_some(), duration_us: if dt_us < 0 { 0 } else { dt_us } })
-        res
+        let hit = match res { .Ok(v) => v.is_some(), .Err(_) => false }
+        Trace.push_cache(CacheEntry { op: "get", key: key.clone(), hit, duration_us: if dt_us < 0 { 0 } else { dt_us } })
+        match res { .Ok(v) => v, .Err(e) => fail e }
     }
     fn raw_write(key: str, value: str, ttl_secs: u64) fails { djugular.Error } {
         if !Trace.active() { djugular.cache.Cache.raw_write(key, value, ttl_secs)?; return }

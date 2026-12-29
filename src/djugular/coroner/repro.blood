@@ -1,0 +1,185 @@
+namespace djugular.coroner
+
+// Agent dossier assembly (`build_dossier`) with explicit untrusted-data quarantine,
+// and honest `blood test` repro scaffold generation (`build_repro`).
+
+/// Builds a self-contained, secret-scrubbed agent dossier for `issue_id`.
+/// Attacker-influenced request fields live strictly under `dossier.untrusted`.
+pub fn build_dossier(issue_id: i64, max_events: u64 = 5) -> Option<Dossier> needs { Store, djugular.Configuration } {
+    let .Some(iss) = Store.get_issue(issue_id) else { return .None }
+    let evs = Store.get_events(issue_id, if max_events == 0 { 5u64 } else { max_events })
+    let ress = Store.get_resolutions(issue_id)
+
+    let route_contract: Option<str> = .None
+    let target_route = if !evs.is_empty() && !evs[0].route.is_empty() { evs[0].route.clone() } else { iss.culprit.clone() }
+    for u in djugular.Configuration.urls() {
+        if u.1 == target_route || "${u.0} ${u.1}" == target_route {
+            let nm = if u.2.is_empty() { "" } else { " [${u.2}]" }
+            route_contract = .Some("${u.0} ${u.1}$nm")
+            break
+        }
+    }
+
+    let (latest_id, latest_rel, latest_env, latest_ts, ctx) = if !evs.is_empty() {
+        let e = evs[0]
+        (e.event_id.clone(), e.release.clone(), e.environment.clone(), e.created_ns, e.context.clone())
+    } else {
+        ("", iss.release.clone(), Store.options().environment.clone(), iss.last_seen_ns, EventContext {})
+    }
+
+    let untrusted = UntrustedData {
+        message: if !evs.is_empty() { evs[0].message.clone() } else { iss.title.clone() }
+        path: if !evs.is_empty() { evs[0].path.clone() } else { "" }
+        headers: ctx.headers.clone()
+        tags: ctx.tags.clone()
+        extra: ctx.extra.clone()
+        breadcrumbs: ctx.breadcrumbs.clone()
+    }
+
+    // Next commands use ONLY trusted numeric issue_id — never untrusted strings.
+    let next_cmds: Vec<str> = [
+        "blood run -- coroner repro ${iss.id}"
+        "blood run -- coroner verify ${iss.id} --test \"<test name>\" --json"
+        "blood run -- coroner resolve ${iss.id} --test \"<test name>\" --note \"<summary>\""
+    ]
+
+    .Some(Dossier {
+        issue: iss
+        route_contract
+        resolutions: ress
+        latest_event_id: latest_id
+        latest_release: latest_rel
+        latest_environment: latest_env
+        latest_timestamp_ns: latest_ts
+        locale: ctx.locale
+        user: ctx.user
+        flags: ctx.flags
+        input_shape: ctx.input_shape
+        queries: ctx.queries
+        untrusted
+        recent_events: evs
+        next_commands: next_cmds
+    })
+}
+
+/// Generates an honest `blood test` scaffold for `dossier`, explicitly separating
+/// `captured`, `missing`, and `assumed` state, with `specimens.tray()` fixture hints
+/// inferred from query row counts. All untrusted strings are escaped via `blood_string_literal`.
+pub fn build_repro(dossier: Dossier, helper_override: str = "") -> ReproScaffold needs { Store } {
+    let iss = dossier.issue
+    let helper = if !helper_override.is_empty() { helper_override.clone() } else { Store.options().test_helper.clone() }
+    let test_name = "coroner repro issue ${iss.id} (${iss.source})"
+
+    let captured: Vec<str> = []
+    let missing: Vec<str> = []
+    let assumed: Vec<str> = []
+    let fixture_hints: Vec<str> = []
+
+    if !iss.culprit.is_empty() { captured.push("culprit: ${iss.culprit}") }
+    if !iss.error_kind.is_empty() { captured.push("error_kind: ${iss.error_kind}") }
+    if dossier.latest_timestamp_ns > 0 { captured.push("timestamp_ns: ${dossier.latest_timestamp_ns}") }
+    if !dossier.locale.is_empty() { captured.push("locale: ${dossier.locale}") }
+    if !dossier.flags.is_empty() { captured.push("tourniquet flags (${dossier.flags.len()} evaluated)") }
+    if !dossier.queries.is_empty() { captured.push("sql trail (${dossier.queries.len()} queries, parameterized only)") }
+    if !dossier.input_shape.is_empty() { captured.push("input shape (${dossier.input_shape.len()} fields, value-free)") }
+
+    if dossier.user.authenticated {
+        captured.push("user role: authenticated=${dossier.user.authenticated} staff=${dossier.user.is_staff} superuser=${dossier.user.is_superuser}")
+        missing.push("specific user permissions/groups beyond staff/superuser flags")
+    }
+    if !dossier.input_shape.is_empty() {
+        missing.push("raw query/form/path parameter values (omitted by design for privacy)")
+    }
+    missing.push("pre-existing database rows and external HTTP responses")
+
+    if helper.is_empty() {
+        assumed.push("standard djugular.testing.client() setup inside provide { djugular.Host } (pass --helper <fn> to call your project's test harness)")
+    } else {
+        assumed.push("project test harness `$helper` provides Config, hemorm.Memory, templates, and visitors.Server")
+    }
+
+    // Derive honest fixture hints from query row counts and failing queries.
+    let seen_tables: Vec<str> = []
+    for q in dossier.queries {
+        if q.failed {
+            fixture_hints.push("FAILING SQL (${q.kind} on `${q.table}`): `${q.sql}`")
+        } else if q.rows == 0 && !q.table.is_empty() && !seen_tables.contains(q.table) {
+            seen_tables.push(q.table.clone())
+            fixture_hints.push("Query on `${q.table}` returned 0 rows (`${q.sql}`) — test with empty table or missing FK row.")
+        } else if q.rows > 0 && !q.table.is_empty() && !seen_tables.contains(q.table) {
+            seen_tables.push(q.table.clone())
+            fixture_hints.push("Query on `${q.table}` returned ${q.rows} row(s) — seed with `tray.create_one<...>()` or `tray.create_many<...>(${q.rows})`.")
+        }
+    }
+
+    // Build safe Blood test code.
+    let lines: Vec<str> = []
+    lines.push("// Coroner repro scaffold for issue #${iss.id}")
+    lines.push("// Fingerprint: ${iss.fingerprint}")
+    if !iss.error_kind.is_empty() { lines.push("// Error kind:  ${iss.error_kind}") }
+    if !iss.last_resolution_note.is_empty() {
+        lines.push("// Prior resolution note: ${iss.last_resolution_note}")
+    }
+    for h in fixture_hints { lines.push("// Hint: $h") }
+    lines.push("test ${blood_string_literal(test_name)} {")
+    lines.push("    provide { djugular.Host } {")
+    lines.push("        provide {")
+    lines.push("            // TODO: provide your project's Config(settings()), hemorm.Memory, templates, and visitors.Server")
+    lines.push("            djugular.coroner.Memory(.{ release: ${blood_string_literal(dossier.latest_release)} })")
+    lines.push("            djugular.coroner.Capture")
+    if !dossier.flags.is_empty() {
+        lines.push("            // Captured feature-flag decisions at crash time:")
+        for fl in dossier.flags {
+            lines.push("            //   flag ${blood_string_literal(fl.key)} => ${fl.enabled}")
+        }
+    }
+    lines.push("        } {")
+    lines.push("            // 1. Seed required rows with `let tray = djugular.specimens.tray()`")
+    if dossier.user.is_superuser {
+        lines.push("            //    let actor = tray.superuser()?")
+    } else if dossier.user.is_staff {
+        lines.push("            //    let actor = tray.staff()?")
+    } else if dossier.user.authenticated {
+        lines.push("            //    let actor = tray.user()?")
+    }
+    let method = if !dossier.recent_events.is_empty() && !dossier.recent_events[0].method.is_empty() {
+        dossier.recent_events[0].method.clone()
+    } else { "GET" }
+    let req_path = if !dossier.recent_events.is_empty() && !dossier.recent_events[0].route.is_empty() {
+        dossier.recent_events[0].route.clone()
+    } else { "/" }
+    if !dossier.input_shape.is_empty() {
+        lines.push("            // Captured input shape (replace placeholders with concrete values):")
+        for f in dossier.input_shape {
+            lines.push("            //   [${f.location}] ${f.name}: empty=${f.empty}, byte_len=${f.byte_len}, parses_int=${f.parses_int}")
+        }
+    }
+    if !helper.is_empty() {
+        lines.push("            let res = $helper(${blood_string_literal(method)}, ${blood_string_literal(req_path)})")
+    } else {
+        lines.push("            let client = djugular.testing.client()")
+        if method == "POST" {
+            lines.push("            let res = client.post(${blood_string_literal(req_path)}, [])")
+        } else {
+            lines.push("            let res = client.get(${blood_string_literal(req_path)})")
+        }
+    }
+    lines.push("            // 2. Assert the fixed behavior (should fail on crashing release with fingerprint ${iss.fingerprint}, and pass after fix):")
+    lines.push("            assert res.status != 500")
+    lines.push("            let recorded = djugular.coroner.issues()")
+    lines.push("            assert recorded.is_empty()")
+    lines.push("        }")
+    lines.push("    }")
+    lines.push("}")
+
+    ReproScaffold {
+        issue_id: iss.id
+        fingerprint: iss.fingerprint.clone()
+        test_name
+        captured
+        missing
+        assumed
+        fixture_hints
+        blood_code: std.text.join(lines, "\n")
+    }
+}

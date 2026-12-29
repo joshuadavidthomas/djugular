@@ -151,6 +151,59 @@ priv fn describe_val_text(v: Val) -> str {
     }
 }
 
+/// Value-free SQL description safe for production crash trails (`djugular.coroner`).
+/// Never materializes bind parameters, never hashes values, and redacts raw SQL literals.
+pub struct SafeQueryInfo {
+    pub kind: QueryKind
+    pub table: str
+    pub sql: str
+    pub is_pk_lookup: bool
+    pub is_internal: bool
+}
+
+/// Renders a value-free parameterized SQL template for `q` without exposing bind values or raw SQL literals.
+pub fn Query.describe_safe(q: Query) -> SafeQueryInfo {
+    match q.other {
+        .Raw { .. } => SafeQueryInfo {
+            kind: .Other
+            table: q.table.clone()
+            sql: "<raw sql>"
+            is_pk_lookup: false
+            is_internal: false
+        }
+        .Begin | .Commit | .Rollback | .Hold | .LetGo | .Which | .Create { .. } => {
+            let label = match q.other {
+                .Begin => "BEGIN"
+                .Commit => "COMMIT"
+                .Rollback => "ROLLBACK"
+                .Hold => "SAVEPOINT"
+                .LetGo => "RELEASE SAVEPOINT"
+                .Which => "DIALECT CHECK"
+                .Create { .. } => "CREATE TABLES"
+                _ => "INTERNAL"
+            }
+            SafeQueryInfo {
+                kind: .Other
+                table: q.table.clone()
+                sql: label
+                is_pk_lookup: false
+                is_internal: true
+            }
+        }
+        .Nothing => {
+            let st = write(q, .Sqlite, std.time.Timestamp { ns: 0 })
+            let pk_lookup = q.kind == .Select && q.wheres.len() == 1 && (q.wheres[0] is .Compare { column: "id", how: "=", .. })
+            SafeQueryInfo {
+                kind: q.kind
+                table: q.table.clone()
+                sql: st.sql
+                is_pk_lookup: pk_lookup
+                is_internal: false
+            }
+        }
+    }
+}
+
 /// Renders a read-only diagnostic summary of `q` using `hemorm`'s own SQL builder.
 pub fn Query.describe(q: Query) -> QueryInfo {
     match q.other {

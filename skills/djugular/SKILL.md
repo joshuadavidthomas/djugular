@@ -1,6 +1,6 @@
 ---
 name: djugular
-description: Use when building, debugging, testing, or deploying a web application with djugular in Blood (.blood files, workspace.blood, package.blood). Covers hemorm models and queries, bloodline migrations, views, intake forms and API schemas, templatelet Jinja templates, Inertia with Vite, pulse SSE/WebSockets, auth and morgue admin, capillary mail, drip jobs, cache, files, tourniquet flags, ribosome i18n, env secrets, vitals profiling, specimens, and deploy plugins. Handles compiler errors about needs/provide/ambiguous_provider, moved_read_param, pure traits, and djugular CLI commands.
+description: Use when building, debugging, testing, or deploying a web application with djugular in Blood (.blood files, workspace.blood, package.blood). Covers hemorm models and queries, bloodline migrations, views, intake forms and API schemas, templatelet Jinja templates, Inertia with Vite, pulse SSE/WebSockets, auth and morgue admin, capillary mail, drip jobs, cache, files, tourniquet flags, ribosome i18n, env secrets, vitals profiling, coroner error tracking, specimens, and deploy plugins. Handles compiler errors about needs/provide/ambiguous_provider, moved_read_param, pure traits, and djugular CLI commands.
 ---
 
 # djugular
@@ -42,7 +42,7 @@ Load only the reference needed for the current task:
 | Wiring `main`, `Settings`, `App`, `Urls`, `Serve`, nested `provide`, custom DB/Coroner/Readiness layers | [references/wiring-and-layers.md](references/wiring-and-layers.md) |
 | Models, queries, relations, `before_save`, transactions, `bloodline` migrations, SQLite & `bloodbank` | [references/models-and-migrations.md](references/models-and-migrations.md) |
 | Views, `templatelet` Jinja, `intake` forms/schemas, REST/OpenAPI/TS, `pulse` SSE/WS, Inertia + Vite, `feeds`, `ribosome` | [references/views-apis-inertia.md](references/views-apis-inertia.md) |
-| Auth (passkeys, 2FA, social, lockout, impersonation), `morgue`, `env`, `capillary`, `drip`, `cache`, `files`, `tourniquet`, `deploy` | [references/auth-and-ops.md](references/auth-and-ops.md) |
+| Auth (passkeys, 2FA, social, lockout, impersonation), `morgue`, `env`, `capillary`, `drip`, `cache`, `files`, `tourniquet`, `coroner`, `deploy` | [references/auth-and-ops.md](references/auth-and-ops.md) |
 | Tests, `specimens` trays, `vitals` query budgets, offline fakes, full CLI & `--json` commands | [references/testing-and-cli.md](references/testing-and-cli.md) |
 
 ## Minimal View + Model Shape

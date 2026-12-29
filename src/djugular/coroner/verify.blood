@@ -1,0 +1,189 @@
+namespace djugular.coroner
+
+// Proof-carrying verification (`coroner verify <id> --test "..."`) and
+// resolution (`coroner resolve <id> --test "..."` / `--unproven --note "..."`).
+
+/// Outcome of running a single candidate test invocation.
+@derive(Eq, Show)
+pub struct VerifyRun {
+    pub executed: bool
+    pub passed: bool
+    pub matched_fingerprint: bool
+    pub detail: str = ""
+}
+
+/// Pure, deterministic verdict evaluator for proof-carrying bug resolution.
+/// Ensures a test cannot be marked `fixed` unless it:
+///   1. Failed on the crashing baseline with the exact issue fingerprint (not a 404 or unrelated error), AND
+///   2. Passed on the current working tree.
+pub fn evaluate_verify_runs(
+    issue_id: i64,
+    fingerprint: str,
+    test_name: str,
+    baseline_release: str,
+    baseline: VerifyRun,
+    current: VerifyRun,
+) -> VerifyResult {
+    if !current.executed {
+        return VerifyResult {
+            issue_id, fingerprint: fingerprint.clone(), test_name: test_name.clone()
+            verdict: verdict_name(.Inconclusive)
+            baseline_release: baseline_release.clone(), baseline_matched: false, current_passed: false
+            detail: "Could not execute test on current tree: ${current.detail}"
+        }
+    }
+    if !current.passed {
+        if current.matched_fingerprint {
+            return VerifyResult {
+                issue_id, fingerprint: fingerprint.clone(), test_name: test_name.clone()
+                verdict: verdict_name(.Reproduced)
+                baseline_release: baseline_release.clone(), baseline_matched: true, current_passed: false
+                detail: "Test reproduced the exact issue fingerprint on the current tree (bug is not fixed yet)."
+            }
+        }
+        return VerifyResult {
+            issue_id, fingerprint: fingerprint.clone(), test_name: test_name.clone()
+            verdict: verdict_name(.DifferentFailure)
+            baseline_release: baseline_release.clone(), baseline_matched: false, current_passed: false
+            detail: "Test failed on the current tree, but did not match fingerprint `$fingerprint`: ${current.detail}"
+        }
+    }
+    // Current tree passed! Now check the crashing baseline to prove the test actually catches the bug.
+    if !baseline.executed {
+        return VerifyResult {
+            issue_id, fingerprint: fingerprint.clone(), test_name: test_name.clone()
+            verdict: verdict_name(.Inconclusive)
+            baseline_release: baseline_release.clone(), baseline_matched: false, current_passed: true
+            detail: "Test passes on current tree, but crashing baseline (`$baseline_release`) could not be checked: ${baseline.detail}. Use `resolve --unproven --note \"...\"` if the release is not a git commit."
+        }
+    }
+    if baseline.passed {
+        return VerifyResult {
+            issue_id, fingerprint: fingerprint.clone(), test_name: test_name.clone()
+            verdict: verdict_name(.NotReproduced)
+            baseline_release: baseline_release.clone(), baseline_matched: false, current_passed: true
+            detail: "Test passed on the crashing baseline `$baseline_release` as well — it does not reproduce this bug."
+        }
+    }
+    if !baseline.matched_fingerprint {
+        return VerifyResult {
+            issue_id, fingerprint: fingerprint.clone(), test_name: test_name.clone()
+            verdict: verdict_name(.DifferentFailure)
+            baseline_release: baseline_release.clone(), baseline_matched: false, current_passed: true
+            detail: "Test failed on baseline `$baseline_release`, but with a different error/fingerprint than `$fingerprint`."
+        }
+    }
+    VerifyResult {
+        issue_id, fingerprint: fingerprint.clone(), test_name: test_name.clone()
+        verdict: verdict_name(.Fixed)
+        baseline_release: baseline_release.clone(), baseline_matched: true, current_passed: true
+        detail: "Verified: test reproduced fingerprint `$fingerprint` on `$baseline_release` and passes on the current tree."
+    }
+}
+
+priv fn run_blood_test(workdir: str, test_name: str, fingerprint: str) -> VerifyRun needs { std.sys.Process } {
+    let cmd = std.sys.command("blood")
+    std.sys.arg(mut cmd, "test")
+    std.sys.arg(mut cmd, "--filter")
+    std.sys.arg(mut cmd, test_name)
+    if !workdir.is_empty() { std.sys.in_dir(mut cmd, workdir) }
+    let res: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    let .Some(out) = res else {
+        return VerifyRun { executed: false, passed: false, matched_fingerprint: false, detail: "`blood test` could not be launched" }
+    }
+    let combined = "${out.stdout}\n${out.stderr}"
+    let ok = out.status is .Code { code: 0 }
+    let matched = !fingerprint.is_empty() && combined.contains(fingerprint)
+    VerifyRun {
+        executed: true
+        passed: ok
+        matched_fingerprint: matched
+        detail: if ok { "passed" } else { summarize_output(combined) }
+    }
+}
+
+priv fn summarize_output(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.len() > 240 { trimmed[0..240].clone() } else { trimmed }
+}
+
+priv fn git_commit_exists(rev: str) -> bool needs { std.sys.Process } {
+    if rev.is_empty() { return false }
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "rev-parse")
+    std.sys.arg(mut cmd, "--verify")
+    std.sys.arg(mut cmd, "--quiet")
+    std.sys.arg(mut cmd, "$rev^{commit}")
+    let res: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    res is .Some(o) && o.status is .Code { code: 0 }
+}
+
+priv fn git_head_sha() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "rev-parse")
+    std.sys.arg(mut cmd, "--short")
+    std.sys.arg(mut cmd, "HEAD")
+    let res: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    match res {
+        .Some(o) if o.status is .Code { code: 0 } => o.stdout.trim()
+        _ => ""
+    }
+}
+
+/// Runs `coroner verify <issue_id> --test <test_name>` against the current working tree and
+/// (when `issue.release` is a reachable git commit) against a detached temporary git worktree.
+pub fn verify_issue(issue_id: i64, test_name: str) -> Result<VerifyResult, str> needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let .Some(iss) = Store.get_issue(issue_id) else {
+        return .Err("no coroner issue with id $issue_id")
+    }
+    let current = run_blood_test("", test_name, iss.fingerprint)
+    let baseline = if current.passed && git_commit_exists(iss.release) {
+        let suffix = make_event_id()
+        let wt_dir = "/tmp/djugular-coroner-verify-${suffix[0..8]}"
+        let add_cmd = std.sys.command("git")
+        std.sys.arg(mut add_cmd, "worktree")
+        std.sys.arg(mut add_cmd, "add")
+        std.sys.arg(mut add_cmd, "--detach")
+        std.sys.arg(mut add_cmd, wt_dir)
+        std.sys.arg(mut add_cmd, iss.release)
+        let added: Option<std.sys.Output> = try std.sys.Process.run_status(add_cmd)
+        if added is .Some(ao) && ao.status is .Code { code: 0 } {
+            defer {
+                let rm = std.sys.command("git")
+                std.sys.arg(mut rm, "worktree")
+                std.sys.arg(mut rm, "remove")
+                std.sys.arg(mut rm, "--force")
+                std.sys.arg(mut rm, wt_dir)
+                let _ = try std.sys.Process.run_status(rm)
+            }
+            run_blood_test(wt_dir, test_name, iss.fingerprint)
+        } else {
+            VerifyRun { executed: false, passed: false, matched_fingerprint: false, detail: "could not create detached worktree for `${iss.release}`" }
+        }
+    } else if !current.passed {
+        VerifyRun { executed: false, passed: false, matched_fingerprint: false, detail: "skipped baseline while current tree fails" }
+    } else {
+        VerifyRun { executed: false, passed: false, matched_fingerprint: false, detail: "release `${iss.release}` is not a git commit SHA" }
+    }
+    .Ok(evaluate_verify_runs(iss.id, iss.fingerprint, test_name, iss.release, baseline, current))
+}
+
+/// Resolves an issue ONLY after proving the fix with `verify_issue` (`verdict == "fixed"`).
+pub fn resolve_proven(issue_id: i64, test_name: str, release: str = "", note: str = "") -> Result<(Issue, VerifyResult), str> needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let vr = verify_issue(issue_id, test_name)?
+    if vr.verdict != "fixed" {
+        return .Err("refused to resolve issue #$issue_id: verification verdict was `${vr.verdict}` (${vr.detail}). Pass `--unproven --note \"...\"` only for non-reproducible outages/races.")
+    }
+    let sha = git_head_sha()
+    let rel = if !release.is_empty() { release.clone() } else if !sha.is_empty() { sha.clone() } else { Store.options().release.clone() }
+    let iss = Store.mark_resolved(issue_id, rel, test_name, sha, note, true)?
+    .Ok((iss, vr))
+}
+
+/// Resolves an issue without a deterministic test proof (requires a non-empty explanation note).
+pub fn resolve_unproven(issue_id: i64, release: str, note: str) -> Result<Issue, str> needs { Store } {
+    if note.trim().is_empty() {
+        return .Err("`resolve --unproven` requires a non-empty `--note` explaining why no regression test was attached.")
+    }
+    Store.mark_resolved(issue_id, release, "", "", note, false)
+}

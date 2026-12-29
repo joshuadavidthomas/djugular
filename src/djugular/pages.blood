@@ -2,24 +2,83 @@ namespace djugular
 
 // An error leaves its view as an answer that says only what went wrong. `finish` and `Middleware` make it a page.
 priv const UNFINISHED: str = "text/x-djugular-error"
+priv const ERROR_KIND_HEADER: str = "X-Djugular-Error-Kind"
 
 fn unfinished(status: u16, detail: str) -> http.Response { http.Response.text(status, detail.clone()).with_content_type(UNFINISHED) }
 
+fn unfinished_kind(status: u16, detail: str, kind: str) -> http.Response {
+    http.Response.text(status, detail.clone()).with_content_type(UNFINISHED).with_header(ERROR_KIND_HEADER, kind.clone())
+}
+
 /// The last step of every answer: errors become pages, or JSON, and what the visitor should keep is saved.
-priv fn finish(move r: http.Response, json: bool, route: Option<str>) -> http.Response needs { Request, hemorm.Db, templatelet.Templates, Configuration, Coroner, djugular.vitals.Trace, djugular.cache.Cache, djugular.files.Storage, djugular.ribosome.Catalog } {
+priv fn finish(move r: http.Response, json: bool, route: Option<str>) -> http.Response needs { Request, hemorm.Db, templatelet.Templates, Configuration, Coroner, djugular.coroner.Scope, djugular.vitals.Trace, djugular.cache.Cache, djugular.files.Storage, djugular.ribosome.Catalog } {
     let page = finished(move r, json, route)
-    let kept = try { with_session(move page)? } catch { e => finished(unfinished(500, hemorm.Error.message(e)), json, route) }
+    let kept = try { with_session(move page)? } catch { e => finished(unfinished_kind(500, hemorm.Error.message(e), "hemorm.Error.Session"), json, route) }
     let done = with_csrf_cookie(move kept)
     // A view that asked about htmx can answer with a piece of a page, and a cache has to keep the two apart.
     if Request.varies(false) { varying(done, "HX-Request") } else { done }
 }
 
-priv fn finished(move r: http.Response, json: bool, route: Option<str>) -> http.Response needs { Request, hemorm.Db, templatelet.Templates, Configuration, Coroner, djugular.vitals.Trace, djugular.cache.Cache, djugular.files.Storage, djugular.ribosome.Catalog } {
+priv fn take_error_kind(headers: str) -> (str, str) {
+    let kind = ""
+    let kept = ""
+    for line in headers.split("\r\n") {
+        if line.is_empty() { continue }
+        let low = std.text.lower(line)
+        if low.starts_with("x-djugular-error-kind:") {
+            let val = line["x-djugular-error-kind:".len()..line.len()].trim()
+            kind = val.clone()
+        } else {
+            kept.push("$line\r\n")
+        }
+    }
+    (kind, kept)
+}
+
+priv fn build_http_context(route: Option<str>) -> djugular.coroner.EventContext needs { Request, Configuration, djugular.coroner.Scope, djugular.ribosome.Catalog } {
+    let ctx = if djugular.coroner.Scope.active() { djugular.coroner.Scope.snapshot() } else { djugular.coroner.EventContext {} }
+    ctx.timestamp_ns = Configuration.now().ns
+    if ctx.locale.is_empty() {
+        ctx.locale = djugular.ribosome.locale().code
+    }
+    let inc = Request.incoming()
+    let allow: Vec<str> = ["accept", "accept-language", "content-type", "hx-request", "hx-target", "x-inertia", "x-inertia-version", "user-agent"]
+    for h in inc.headers {
+        let low = std.text.lower(h.0)
+        if allow.contains(low) && !h.1.is_empty() {
+            ctx.headers.push(djugular.coroner.KeyValue { key: low, value: h.1.clone() })
+        }
+    }
+    ctx.input_shape = djugular.coroner.extract_input_shape(route, Request.path(), inc.query, inc.post)
+    ctx
+}
+
+priv fn finished(move r: http.Response, json: bool, route: Option<str>) -> http.Response needs { Request, hemorm.Db, templatelet.Templates, Configuration, Coroner, djugular.coroner.Scope, djugular.vitals.Trace, djugular.cache.Cache, djugular.files.Storage, djugular.ribosome.Catalog } {
     if r.content_type != UNFINISHED { return r }
+    let (err_kind, clean_headers) = take_error_kind(r.headers)
     let detail = Configuration.scrub_secrets(std.text.from_utf8_lossy(r.body.as_bytes().to_vec()))
-    if r.status == 500 { Coroner.failed(Report { method: http.method_name(Request.method()), path: open_path(route), route: route.clone(), error: detail.clone() }) }
+    if r.status == 500 {
+        let meth = http.method_name(Request.method())
+        let ctx = build_http_context(route.clone())
+        let fail_table = ""
+        for q in ctx.queries {
+            if q.failed && !q.table.is_empty() { fail_table = q.table.clone() }
+        }
+        Coroner.failed(Report {
+            method: meth.clone()
+            path: open_path(route)
+            route: route.clone()
+            error: detail.clone()
+            source: "http"
+            level: "error"
+            culprit: match route { .Some(pat) => "$meth $pat", .None => "$meth ${open_path(route)}" }
+            error_kind: err_kind
+            table: fail_table
+            context: .Some(ctx)
+        })
+    }
     let out = if json { problem(r.status, detail) } else { error_page(r.status, detail, http.method_name(Request.method()), route) }
-    out.headers = r.headers.clone()
+    out.headers = clean_headers
     out
 }
 

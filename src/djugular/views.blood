@@ -16,13 +16,13 @@ pub trait Failure { fn answer(e: Self) -> http.Response }
 impl Failure for Error {
     fn answer(e: Self) -> http.Response {
         match e {
-            .NotFound => unfinished(404, "A view answered with `NotFound`.")
-            .PermissionDenied => unfinished(403, "A view answered with `PermissionDenied`.")
-            .Unauthorized => unfinished(401, "Authentication credentials were not provided.").with_header("WWW-Authenticate", "Bearer")
-            .BadRequest => unfinished(400, "A view answered with `BadRequest`.")
+            .NotFound => unfinished_kind(404, "A view answered with `NotFound`.", "djugular.Error.NotFound")
+            .PermissionDenied => unfinished_kind(403, "A view answered with `PermissionDenied`.", "djugular.Error.PermissionDenied")
+            .Unauthorized => unfinished_kind(401, "Authentication credentials were not provided.", "djugular.Error.Unauthorized").with_header("WWW-Authenticate", "Bearer")
+            .BadRequest => unfinished_kind(400, "A view answered with `BadRequest`.", "djugular.Error.BadRequest")
             .Validation { errors } => djugular.api.validation_response(errors, "")
             .Answered { response } => response.clone()
-            .Broken { message } => unfinished(500, message)
+            .Broken { message } => unfinished_kind(500, message, "djugular.Error.Broken")
         }
     }
 }
@@ -30,15 +30,23 @@ impl Failure for Error {
 impl Failure for hemorm.Error {
     fn answer(e: Self) -> http.Response {
         match e {
-            .Refused { message } => unfinished(403, message)
-            .DoesNotExist => unfinished(500, "A query found no row, and the view didn't expect that. `djugular.get_object_or_404` answers with a 404.")
-            _ => unfinished(500, hemorm.Error.message(e))
+            .Refused { message } => unfinished_kind(403, message, "hemorm.Error.Refused")
+            .DoesNotExist => unfinished_kind(500, "A query found no row, and the view didn't expect that. `djugular.get_object_or_404` answers with a 404.", "hemorm.Error.DoesNotExist")
+            .MultipleObjectsReturned => unfinished_kind(500, hemorm.Error.message(e), "hemorm.Error.MultipleObjectsReturned")
+            .IntegrityError { .. } => unfinished_kind(500, hemorm.Error.message(e), "hemorm.Error.IntegrityError")
+            .DatabaseError { .. } => unfinished_kind(500, hemorm.Error.message(e), "hemorm.Error.DatabaseError")
         }
     }
 }
 
 impl Failure for templatelet.Error {
-    fn answer(e: Self) -> http.Response { unfinished(500, templatelet.Error.message(e)) }
+    fn answer(e: Self) -> http.Response {
+        let kind = match e {
+            .TemplateDoesNotExist { .. } => "templatelet.Error.TemplateDoesNotExist"
+            _ => "templatelet.Error"
+        }
+        unfinished_kind(500, templatelet.Error.message(e), kind)
+    }
 }
 
 pub fn error_answer<E: Failure>(e: E) -> http.Response { E.answer(e) }
@@ -390,8 +398,38 @@ priv fn serve_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let with_defer = std.meta.push_expr(mut b, .Defer { action: drop_action, body: let_resp })
     let slot_init: std.meta.Expr = quote { $new_slot($(cfg_def).vitals_options()) }
     let finalized = std.meta.push_expr(mut b, .Let { name: "__vitals_slot", ty: slot_ty, value: slot_init, body: with_defer })
-    let body: std.meta.Expr = quote {
+    let body_vitals: std.meta.Expr = quote {
         if $should_rec() { $finalized } else { $body_fast }
+    }
+    let cor_active = std.meta.declared_use(s, "djugular.coroner.is_active")?
+    let cor_new_slot = std.meta.declared_use(s, "djugular.coroner.new_scope_slot")?
+    let cor_drop_slot = std.meta.declared_use(s, "djugular.coroner.drop_scope_slot")?
+    let cor_slot_def = std.meta.declared_use(s, "djugular.coroner.ScopeSlot")?
+    let cor_live = std.meta.declared_use(s, "djugular.coroner.LiveScope")?
+    let cor_no = std.meta.declared_use(s, "djugular.coroner.NoScope")?
+    let cor_obs_db = std.meta.declared_use(s, "djugular.coroner.ObserveDb")?
+    let cor_obs_sw = std.meta.declared_use(s, "djugular.coroner.ObserveSwitches")?
+    let cor_slot_ty = std.meta.push_ty(mut b, .Named { def: cor_slot_def, args: [] })
+    let cor_slot_local = std.meta.local(mut b, "__coroner_slot")
+    let cor_live_call: std.meta.Expr = quote { $cor_live($cor_slot_local) }
+    let cor_items: Vec<std.meta.ProvideItem> = [
+        .Wiring { item: std.meta.read_arg(cor_live_call) }
+        .Wiring { item: std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: cor_obs_db, type_args: [] })) }
+    ]
+    if has_switches {
+        cor_items.push(.Wiring { item: std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: cor_obs_sw, type_args: [] })) })
+    }
+    let cor_observed = std.meta.push_expr(mut b, .ProvideItems { items: cor_items, body: body_vitals })
+    let cor_drop: std.meta.Expr = quote { $cor_drop_slot(move $cor_slot_local) }
+    let cor_with_defer = std.meta.push_expr(mut b, .Defer { action: cor_drop, body: cor_observed })
+    let cor_init: std.meta.Expr = quote { $cor_new_slot(30u64, 30u64) }
+    let cor_active_branch = std.meta.push_expr(mut b, .Let { name: "__coroner_slot", ty: cor_slot_ty, value: cor_init, body: cor_with_defer })
+    let cor_fast_branch = std.meta.push_expr(mut b, .ProvideItems {
+        items: [.Wiring { item: std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: cor_no, type_args: [] })) }]
+        body: body_vitals
+    })
+    let body: std.meta.Expr = quote {
+        if $cor_active() { $cor_active_branch } else { $cor_fast_branch }
     }
     let provided = std.meta.push_expr(mut b, .ProvideItems { items: [.Wiring { item: std.meta.read_arg(layer_call) }], body })
     let ops: Vec<std.meta.ImplFn> = [std.meta.ImplFn { name: "routes", overflow: .Default, body: register }, std.meta.ImplFn { name: "handle", overflow: .Default, body: provided }]

@@ -1,0 +1,320 @@
+namespace djugular.coroner
+
+// Fingerprinting, message normalization, and mandatory secret/PII scrubbing
+// applied before fingerprinting, persistence, Sentry export, or stderr fallback.
+
+priv const FINGERPRINT_VERSION: str = "v1"
+
+/// Replaces dynamic IDs, UUIDs, long hex hashes, and ISO timestamps with stable placeholders
+/// while preserving short numeric error/status codes (e.g. HTTP 502, 404).
+pub fn normalize_message(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let out = ""
+    let bytes = std.bytes.of_str(trimmed)
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        // ISO timestamp: YYYY-MM-DDTHH:MM:SS...
+        if i + 19 <= n && is_iso_timestamp_at(bytes, i) {
+            out.push("<ts>")
+            i += 19
+            while i < n && (bytes[i] == '.' || bytes[i] == 'Z' || bytes[i] == '+' || bytes[i] == '-' || bytes[i] == ':' || is_digit(bytes[i])) {
+                i += 1
+            }
+            continue
+        }
+        // UUID: 8-4-4-4-12 hex
+        if i + 36 <= n && is_uuid_at(bytes, i) {
+            out.push("<uuid>")
+            i += 36
+            continue
+        }
+        // Dynamic id=<num> / #123 / /123/
+        if (bytes[i] == '=' || bytes[i] == '#' || bytes[i] == '/') && i + 1 < n && is_digit(bytes[i + 1]) {
+            let j = i + 1
+            while j < n && is_digit(bytes[j]) { j += 1 }
+            let boundary = j == n || !std.text.is_ascii_alnum(bytes[j])
+            if boundary {
+                out.push(trimmed[i..i + 1])
+                out.push("<id>")
+                i = j
+                continue
+            }
+        }
+        // Long hex token (>= 16 contiguous hex chars, not preceded/followed by alnum)
+        if is_hex(bytes[i]) && (i == 0 || !std.text.is_ascii_alnum(bytes[i - 1])) {
+            let j = i
+            while j < n && is_hex(bytes[j]) { j += 1 }
+            if j - i >= 16 && (j == n || !std.text.is_ascii_alnum(bytes[j])) {
+                out.push("<hex>")
+                i = j
+                continue
+            }
+        }
+        // Long integer (>= 5 digits) — preserves HTTP 404/502 and small codes
+        if is_digit(bytes[i]) && (i == 0 || !std.text.is_ascii_alnum(bytes[i - 1])) {
+            let j = i
+            while j < n && is_digit(bytes[j]) { j += 1 }
+            if j - i >= 5 && (j == n || !std.text.is_ascii_alnum(bytes[j])) {
+                out.push("<num>")
+                i = j
+                continue
+            }
+        }
+        out.push(trimmed[i..i + 1])
+        i += 1
+    }
+    out
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_hex(b: u8) -> bool { is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+
+priv fn is_iso_timestamp_at(b: [u8], i: u64) -> bool {
+    is_digit(b[i]) && is_digit(b[i + 1]) && is_digit(b[i + 2]) && is_digit(b[i + 3]) &&
+    b[i + 4] == '-' && is_digit(b[i + 5]) && is_digit(b[i + 6]) &&
+    b[i + 7] == '-' && is_digit(b[i + 8]) && is_digit(b[i + 9]) &&
+    (b[i + 10] == 'T' || b[i + 10] == ' ') &&
+    is_digit(b[i + 11]) && is_digit(b[i + 12]) && b[i + 13] == ':' &&
+    is_digit(b[i + 14]) && is_digit(b[i + 15]) && b[i + 16] == ':' &&
+    is_digit(b[i + 17]) && is_digit(b[i + 18])
+}
+
+priv fn is_uuid_at(b: [u8], i: u64) -> bool {
+    if b[i + 8] != '-' || b[i + 13] != '-' || b[i + 18] != '-' || b[i + 23] != '-' { return false }
+    for off in 0..36u64 {
+        if off == 8 || off == 13 || off == 18 || off == 23 { continue }
+        if !is_hex(b[i + off]) { return false }
+    }
+    true
+}
+
+/// Computes a stable SHA-256 hex fingerprint for a scrubbed `EventInput`.
+pub fn compute_fingerprint(ev: EventInput) -> str {
+    let key = if !ev.fingerprint.is_empty() {
+        "custom|$FINGERPRINT_VERSION|${std.text.join(ev.fingerprint, "|")}"
+    } else {
+        let culprit = if !ev.culprit.is_empty() {
+            ev.culprit.clone()
+        } else if !ev.route.is_empty() {
+            ev.route.clone()
+        } else {
+            normalize_message(ev.path)
+        }
+        let norm = normalize_message(ev.message)
+        "$FINGERPRINT_VERSION|${ev.source}|${ev.method}|$culprit|${ev.error_kind}|${ev.table}|$norm"
+    }
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(key).view_of())[..])
+}
+
+/// Redacts credentials embedded in URLs (`://user:PASS@`), bearer tokens, and common key=value secrets.
+pub fn scrub_patterns(text: str) -> str {
+    if text.is_empty() { return "" }
+    let s = scrub_url_passwords(text)
+    s = scrub_bearer_tokens(s)
+    s = scrub_kv_secrets(s)
+    s
+}
+
+priv fn scrub_url_passwords(text: str) -> str {
+    let out = ""
+    let rest = text.clone()
+    while true {
+        let idx: Option<u64> = try rest.find("://")
+        let .Some(pos) = idx else { out.push(rest); break }
+        out.push(rest[0..pos + 3])
+        let after = rest[pos + 3..rest.len()].clone()
+        // Look for '@' before '/', ' ', '\n', '?', '"'
+        let end_auth = find_authority_end(after)
+        let auth = after[0..end_auth].clone()
+        let at_idx: Option<u64> = try auth.find("@")
+        if at_idx is .Some(at_pos) {
+            let userinfo = auth[0..at_pos].clone()
+            let colon_idx: Option<u64> = try userinfo.find(":")
+            if colon_idx is .Some(cpos) {
+                out.push(userinfo[0..cpos + 1])
+                out.push("[REDACTED]")
+                out.push(auth[at_pos..auth.len()])
+            } else {
+                out.push(auth)
+            }
+        } else {
+            out.push(auth)
+        }
+        rest = after[end_auth..after.len()].clone()
+    }
+    out
+}
+
+priv fn find_authority_end(s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '/' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '?' || c == '"' || c == '\'' {
+            return i
+        }
+    }
+    b.len()
+}
+
+priv fn scrub_bearer_tokens(text: str) -> str {
+    let out = ""
+    let rest = text.clone()
+    while true {
+        let low = std.text.lower(rest)
+        let idx: Option<u64> = try low.find("bearer ")
+        let .Some(pos) = idx else { out.push(rest); break }
+        out.push(rest[0..pos + 7])
+        let after = rest[pos + 7..rest.len()].clone()
+        let b = std.bytes.of_str(after)
+        let j: u64 = 0
+        while j < b.len() && b[j] != ' ' && b[j] != '\n' && b[j] != '\r' && b[j] != '"' && b[j] != '\'' && b[j] != ',' && b[j] != ';' {
+            j += 1
+        }
+        if j > 0 { out.push("[REDACTED]") }
+        rest = after[j..after.len()].clone()
+    }
+    out
+}
+
+priv fn scrub_kv_secrets(text: str) -> str {
+    let keys = ["password=", "passwd=", "secret=", "api_key=", "apikey=", "token=", "access_token=", "refresh_token=", "sessionid="]
+    let cur = text.clone()
+    for k in keys {
+        cur = scrub_single_kv(cur, k)
+    }
+    cur
+}
+
+priv fn scrub_single_kv(text: str, needle: str) -> str {
+    let out = ""
+    let rest = text.clone()
+    let nlen = needle.len()
+    while true {
+        let low = std.text.lower(rest)
+        let idx: Option<u64> = try low.find(needle)
+        let .Some(pos) = idx else { out.push(rest); break }
+        out.push(rest[0..pos + nlen])
+        let after = rest[pos + nlen..rest.len()].clone()
+        let b = std.bytes.of_str(after)
+        let j: u64 = 0
+        while j < b.len() && b[j] != '&' && b[j] != ' ' && b[j] != '\n' && b[j] != '\r' && b[j] != ';' && b[j] != ',' && b[j] != '"' && b[j] != '\'' {
+            j += 1
+        }
+        if j > 0 { out.push("[REDACTED]") }
+        rest = after[j..after.len()].clone()
+    }
+    out
+}
+
+/// Applies built-in pattern scrubbing plus `djugular.Configuration.scrub_secrets`.
+pub fn scrub_text(raw: str) -> str needs { djugular.Configuration } {
+    scrub_patterns(djugular.Configuration.scrub_secrets(raw))
+}
+
+priv fn is_sensitive_key(k: str) -> bool {
+    let low = std.text.lower(k)
+    low.contains("password") || low.contains("passwd") || low.contains("secret") ||
+    low.contains("token") || low.contains("cookie") || low.contains("authorization") ||
+    low.contains("api_key") || low.contains("apikey") || low.contains("private_key")
+}
+
+priv fn scrub_pairs(pairs: Vec<(str, str)>) -> Vec<(str, str)> needs { djugular.Configuration } {
+    let out: Vec<(str, str)> = []
+    for p in pairs {
+        if is_sensitive_key(p.0) {
+            out.push((p.0.clone(), "[REDACTED]"))
+        } else {
+            out.push((p.0.clone(), scrub_text(p.1)))
+        }
+    }
+    out
+}
+
+priv fn scrub_kv(pairs: Vec<KeyValue>) -> Vec<KeyValue> needs { djugular.Configuration } {
+    let out: Vec<KeyValue> = []
+    for p in pairs {
+        if is_sensitive_key(p.key) {
+            out.push(KeyValue { key: p.key.clone(), value: "[REDACTED]" })
+        } else {
+            out.push(KeyValue { key: p.key.clone(), value: scrub_text(p.value) })
+        }
+    }
+    out
+}
+
+/// Scrubs every string field on `ev` (including nested `EventContext`) before fingerprinting or storage.
+pub fn scrub_event(ev: EventInput) -> EventInput needs { djugular.Configuration } {
+    let ctx = match ev.context {
+        .None => Option<EventContext>.None
+        .Some(c) => {
+            let crumbs: Vec<Breadcrumb> = []
+            for b in c.breadcrumbs {
+                crumbs.push(Breadcrumb {
+                    category: scrub_text(b.category)
+                    message: scrub_text(b.message)
+                    level: b.level.clone()
+                    timestamp_ns: b.timestamp_ns
+                })
+            }
+            let qs: Vec<QueryTrailItem> = []
+            for q in c.queries {
+                qs.push(QueryTrailItem {
+                    kind: q.kind.clone()
+                    table: q.table.clone()
+                    sql: scrub_text(q.sql)
+                    rows: q.rows
+                    duration_us: q.duration_us
+                    failed: q.failed
+                    is_pk_lookup: q.is_pk_lookup
+                })
+            }
+            Option<EventContext>.Some(EventContext {
+                timestamp_ns: c.timestamp_ns
+                locale: c.locale.clone()
+                user: c.user
+                headers: scrub_kv(c.headers)
+                input_shape: c.input_shape.clone()
+                flags: c.flags.clone()
+                breadcrumbs: crumbs
+                tags: scrub_kv(c.tags)
+                extra: scrub_kv(c.extra)
+                queries: qs
+            })
+        }
+    }
+    EventInput {
+        source: ev.source.clone()
+        level: ev.level
+        culprit: scrub_text(ev.culprit)
+        error_kind: ev.error_kind.clone()
+        table: ev.table.clone()
+        message: scrub_text(ev.message)
+        method: ev.method.clone()
+        path: scrub_text(ev.path)
+        route: ev.route.clone()
+        release: ev.release.clone()
+        fingerprint: [scrub_text(fp) for fp in ev.fingerprint]
+        tags: scrub_pairs(ev.tags)
+        extra: scrub_pairs(ev.extra)
+        context: ctx
+    }
+}
+
+/// Escapes a string safely for embedding inside a double-quoted Blood string literal.
+pub fn blood_string_literal(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == '\\' { out.push("\\\\") }
+        else if c == '"' { out.push("\\\"") }
+        else if c == '$' { out.push("\\$") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c < ' ' || (c >= '\u{7f}' && c <= '\u{9f}') { out.push("?") }
+        else { out.push_char(c) }
+    }
+    out.push("\"")
+    out
+}

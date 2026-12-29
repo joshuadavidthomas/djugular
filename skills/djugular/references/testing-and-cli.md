@@ -68,6 +68,7 @@ Shorthands: `djugular.vitals.assert_queries(max, || { ... })?`, `djugular.vitals
 | Background jobs | `djugular.drip.Database` + `enqueued_of<J>()`, `inspect`, `run_next`, `drain`, `advance_secs`, `Ctx.fake()` |
 | Cache & files | `djugular.cache.Memory(.{})`, `djugular.files.Memory` |
 | Translations | `djugular.ribosome.Memory([("es", po_source)])` |
+| Error tracking | `djugular.coroner.Memory(.{ release: "v1.0" })` + `djugular.coroner.Capture` |
 | Vite | `djugular.vite.Fake` |
 | Lambda / Edge / Deploy | `djugular.lambda.handle_event(json)`, `djugular.edge.MemoryBindings`, `djugular.deploy.run_plan_in_memory(...)` |
 
@@ -87,6 +88,14 @@ blood run -- makemessages [-l lang | --all] [--check]
 blood run -- compilemessages [--check]
 blood run -- deploy list [--json]
 blood run -- deploy doctor <target> [--json]
+blood run -- coroner list [--status open|resolved|all] [--release R] [--json]
+blood run -- coroner show <id> [--events N] [--json]
+blood run -- coroner repro <id> [--json]
+blood run -- coroner verify <id> --test "<name>" [--baseline <ref>] [--json]
+blood run -- coroner resolve <id> (--test "<name>" | --unproven) --note "..." [--release R] [--json]
+blood run -- coroner reopen <id> [--json]
+blood run -- coroner prune [--days N] [--json]
+blood run -- coroner test-event [--json]
 ```
 
 ### Run and Operate

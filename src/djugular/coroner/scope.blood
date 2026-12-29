@@ -1,0 +1,336 @@
+namespace djugular.coroner
+
+// Request/job-scoped ring buffer (`Scope`), `with_scope` with `errdefer` retention,
+// always-on value-free SQL & feature-flag observers, and composable `Scrubber` layers.
+
+/// Stackable event scrubber run before Secret Guard and before persistence.
+/// Return `.None` to drop an event.
+pub service Scrubber default IdentityScrubber {
+    fn scrub(ev: EventInput) -> Option<EventInput>
+}
+
+pub layer IdentityScrubber: Scrubber {
+    fn scrub(ev: EventInput) -> Option<EventInput> { .Some(ev.clone()) }
+}
+
+/// Request- or job-local breadcrumb, tag, SQL trail, and feature-flag recorder.
+pub service Scope default NoScope {
+    fn active() -> bool
+    fn push_crumb(crumb: Breadcrumb)
+    fn set_tag(key: str, value: str)
+    fn set_extra(key: str, value: str)
+    fn push_query(item: QueryTrailItem)
+    fn push_flag(flag: FlagDecision)
+    fn set_locale(code: str)
+    fn set_user(user: UserSummary)
+    fn snapshot() -> EventContext
+    fn push_frame() -> u64
+    fn pop_frame(mark: u64)
+}
+
+pub layer NoScope: Scope {
+    fn active() -> bool { false }
+    fn push_crumb(_crumb: Breadcrumb) {}
+    fn set_tag(_key: str, _value: str) {}
+    fn set_extra(_key: str, _value: str) {}
+    fn push_query(_item: QueryTrailItem) {}
+    fn push_flag(_flag: FlagDecision) {}
+    fn set_locale(_code: str) {}
+    fn set_user(_user: UserSummary) {}
+    fn snapshot() -> EventContext { EventContext {} }
+    fn push_frame() -> u64 { 0 }
+    fn pop_frame(_mark: u64) {}
+}
+
+@derive(Copy)
+priv struct ScopeFrame {
+    crumbs_len: u64
+    tags_len: u64
+    extra_len: u64
+}
+
+priv struct ScopeState {
+    max_queries: u64
+    max_breadcrumbs: u64
+    locale: str = ""
+    user: UserSummary = UserSummary {}
+    breadcrumbs: Vec<Breadcrumb> = []
+    tags: Vec<KeyValue> = []
+    extra: Vec<KeyValue> = []
+    queries: Vec<QueryTrailItem> = []
+    flags: Vec<FlagDecision> = []
+    frames: Vec<ScopeFrame> = []
+}
+
+/// Owned handle to a request/job scope slot. Created by `new_scope_slot` and freed by `drop_scope_slot`.
+pub struct ScopeSlot {
+    priv inner: std.sync.Shared<std.sync.Mutex<ScopeState>>
+}
+
+pub fn new_scope_slot(max_queries: u64, max_breadcrumbs: u64) -> ScopeSlot {
+    let mq = if max_queries == 0 { 30u64 } else { max_queries }
+    let mb = if max_breadcrumbs == 0 { 30u64 } else { max_breadcrumbs }
+    ScopeSlot {
+        inner: std.sync.Shared.new_mutex(ScopeState { max_queries: mq, max_breadcrumbs: mb })
+    }
+}
+
+pub fn drop_scope_slot(move slot: ScopeSlot) {
+    std.sync.Shared.release_mutex(move slot.inner)
+}
+
+pub layer LiveScope(slot: ScopeSlot): Scope {
+    fn active() -> bool { true }
+    fn push_crumb(crumb: Breadcrumb) {
+        std.sync.Shared.with_mutex<ScopeState, ()>(slot.inner) { mut st =>
+            if st.breadcrumbs.len() >= st.max_breadcrumbs {
+                // Keep last-N ring buffer (drop oldest).
+                let kept: Vec<Breadcrumb> = []
+                for i in 1..st.breadcrumbs.len() { kept.push(st.breadcrumbs[i].clone()) }
+                st.breadcrumbs = kept
+            }
+            st.breadcrumbs.push(crumb.clone())
+        }
+    }
+    fn set_tag(key: str, value: str) {
+        std.sync.Shared.with_mutex<ScopeState, ()>(slot.inner) { mut st =>
+            for i in 0..st.tags.len() {
+                if st.tags[i].key == key { st.tags[i] = KeyValue { key: key.clone(), value: value.clone() }; return }
+            }
+            if st.tags.len() < 64 { st.tags.push(KeyValue { key: key.clone(), value: value.clone() }) }
+        }
+    }
+    fn set_extra(key: str, value: str) {
+        std.sync.Shared.with_mutex<ScopeState, ()>(slot.inner) { mut st =>
+            for i in 0..st.extra.len() {
+                if st.extra[i].key == key { st.extra[i] = KeyValue { key: key.clone(), value: value.clone() }; return }
+            }
+            if st.extra.len() < 64 { st.extra.push(KeyValue { key: key.clone(), value: value.clone() }) }
+        }
+    }
+    fn push_query(item: QueryTrailItem) {
+        std.sync.Shared.with_mutex<ScopeState, ()>(slot.inner) { mut st =>
+            if st.queries.len() >= st.max_queries {
+                let kept: Vec<QueryTrailItem> = []
+                for i in 1..st.queries.len() { kept.push(st.queries[i].clone()) }
+                st.queries = kept
+            }
+            st.queries.push(item.clone())
+        }
+    }
+    fn push_flag(flag: FlagDecision) {
+        std.sync.Shared.with_mutex<ScopeState, ()>(slot.inner) { mut st =>
+            for i in 0..st.flags.len() {
+                if st.flags[i].key == flag.key { st.flags[i] = flag.clone(); return }
+            }
+            if st.flags.len() < 64 { st.flags.push(flag.clone()) }
+        }
+    }
+    fn set_locale(code: str) {
+        std.sync.Shared.with_mutex<ScopeState, ()>(slot.inner) { mut st => st.locale = code.clone() }
+    }
+    fn set_user(user: UserSummary) {
+        std.sync.Shared.with_mutex<ScopeState, ()>(slot.inner) { mut st => st.user = user }
+    }
+    fn snapshot() -> EventContext {
+        std.sync.Shared.with_mutex<ScopeState, EventContext>(slot.inner) { mut st =>
+            EventContext {
+                timestamp_ns: 0
+                locale: st.locale.clone()
+                user: st.user
+                headers: []
+                input_shape: []
+                flags: st.flags.clone()
+                breadcrumbs: st.breadcrumbs.clone()
+                tags: st.tags.clone()
+                extra: st.extra.clone()
+                queries: st.queries.clone()
+            }
+        }
+    }
+    fn push_frame() -> u64 {
+        std.sync.Shared.with_mutex<ScopeState, u64>(slot.inner) { mut st =>
+            let idx = st.frames.len()
+            st.frames.push(ScopeFrame {
+                crumbs_len: st.breadcrumbs.len()
+                tags_len: st.tags.len()
+                extra_len: st.extra.len()
+            })
+            idx
+        }
+    }
+    fn pop_frame(mark: u64) {
+        std.sync.Shared.with_mutex<ScopeState, ()>(slot.inner) { mut st =>
+            if mark >= st.frames.len() { return }
+            let f = st.frames[mark].clone()
+            let new_frames: Vec<ScopeFrame> = []
+            for i in 0..mark { new_frames.push(st.frames[i].clone()) }
+            st.frames = new_frames
+            while st.tags.len() > f.tags_len { let _ = try st.tags.pop() }
+            while st.extra.len() > f.extra_len { let _ = try st.extra.pop() }
+        }
+    }
+}
+
+/// Records a breadcrumb on the active `Scope`.
+pub fn crumb(category: str, message: str, level: Level = .Info) needs { Scope } {
+    if !Scope.active() { return }
+    Scope.push_crumb(Breadcrumb { category: category.clone(), message: message.clone(), level: level_name(level) })
+}
+
+/// Sets a tag on the active `Scope`.
+pub fn tag(key: str, value: str) needs { Scope } {
+    if !Scope.active() { return }
+    Scope.set_tag(key, value)
+}
+
+/// Sets an extra diagnostic key/value pair on the active `Scope`.
+pub fn extra(key: str, value: str) needs { Scope } {
+    if !Scope.active() { return }
+    Scope.set_extra(key, value)
+}
+
+/// Handle passed to `with_scope`.
+pub struct ScopedHandle { priv active: bool }
+
+pub fn ScopedHandle.tag(_h: ScopedHandle, key: str, value: str) needs { Scope } { tag(key, value) }
+pub fn ScopedHandle.extra(_h: ScopedHandle, key: str, value: str) needs { Scope } { extra(key, value) }
+pub fn ScopedHandle.crumb(_h: ScopedHandle, category: str, message: str) needs { Scope } { crumb(category, message) }
+
+/// Runs `f` with temporary tags/extra on `Scope`. On success, restores tags/extra;
+/// on failure, retains them (via `errdefer` NOT popping) so the error handler captures them.
+pub fn with_scope<R>(f: (mut ScopedHandle) -> R from { f } fails E) -> R needs { Scope } fails E {
+    let mark = Scope.push_frame()
+    let handle = ScopedHandle { active: Scope.active() }
+    let res = f(mut handle)?
+    Scope.pop_frame(mark)
+    res
+}
+
+priv fn safe_kind_label(k: hemorm.QueryKind) -> str {
+    match k {
+        .Select => "SELECT"
+        .Insert => "INSERT"
+        .Update => "UPDATE"
+        .Delete => "DELETE"
+        .Other => "SQL"
+    }
+}
+
+/// Cheap production-safe observer wrapping `hemorm.Db`.
+/// Records parameterized SQL templates only (via `describe_safe`), captures row counts,
+/// and ALWAYS records failed queries before propagating the error.
+pub layer ObserveDb: hemorm.Db needs { hemorm.Db, Scope, std.sys.Clock } {
+    fn run(query: hemorm.Query) -> hemorm.Answer fails { hemorm.Error } {
+        if !Scope.active() { return hemorm.Db.run(query)? }
+        let info = query.describe_safe()
+        let t0 = std.sys.Clock.now().to_i64()
+        let res = try hemorm.Db.run(query)
+        let dt_us = (std.sys.Clock.now().to_i64() - t0) / 1000
+        if !info.is_internal {
+            let (rows, failed): (u64, bool) = match res {
+                .Ok(a) => (a.row_count(), false)
+                .Err(_) => (0u64, true)
+            }
+            Scope.push_query(QueryTrailItem {
+                kind: safe_kind_label(info.kind)
+                table: info.table
+                sql: info.sql
+                rows
+                duration_us: if dt_us < 0 { 0 } else { dt_us }
+                failed
+                is_pk_lookup: info.is_pk_lookup
+            })
+        }
+        match res {
+            .Ok(a) => a
+            .Err(e) => fail e
+        }
+    }
+}
+
+/// Cheap observer wrapping `djugular.tourniquet.Switches` to capture active flag evaluations.
+pub layer ObserveSwitches: djugular.tourniquet.Switches needs { djugular.tourniquet.Switches, Scope } {
+    fn evaluate_flag(spec: djugular.tourniquet.FlagSpec, ctx: djugular.tourniquet.Context) -> djugular.tourniquet.Decision fails { djugular.Error } {
+        let dec = djugular.tourniquet.Switches.evaluate_flag(spec.clone(), ctx)?
+        if Scope.active() {
+            Scope.push_flag(FlagDecision { key: spec.key.clone(), enabled: dec.enabled })
+        }
+        dec
+    }
+    fn evaluate_exposed(specs: Vec<djugular.tourniquet.FlagSpec>, ctx: djugular.tourniquet.Context) -> Vec<str> fails { djugular.Error } {
+        let active_keys = djugular.tourniquet.Switches.evaluate_exposed(specs.clone(), ctx)?
+        if Scope.active() {
+            for s in specs {
+                if s.expose {
+                    Scope.push_flag(FlagDecision { key: s.key.clone(), enabled: active_keys.contains(s.key) })
+                }
+            }
+        }
+        active_keys
+    }
+    fn is_configured() -> bool { djugular.tourniquet.Switches.is_configured() }
+}
+
+/// Allowlisted non-secret HTTP request headers safe to include in a crash dossier.
+pub fn safe_request_headers(req: http.Request) -> Vec<KeyValue> {
+    let allow: Vec<str> = ["accept", "accept-language", "content-type", "hx-request", "hx-target", "x-inertia", "x-inertia-version", "user-agent"]
+    let out: Vec<KeyValue> = []
+    for name in allow {
+        if req.header(name) is .Some(v) && !v.is_empty() {
+            out.push(KeyValue { key: name.clone(), value: v.clone() })
+        }
+    }
+    out
+}
+
+/// Extracts value-free input shape (names, presence, emptiness, byte length, parses-as-int)
+/// from query parameters and path parameters without storing raw input values.
+pub fn extract_input_shape(route: Option<str>, raw_path: str, query_pairs: Vec<(str, str)>, form_pairs: Vec<(str, str)>) -> Vec<InputFieldShape> {
+    let out: Vec<InputFieldShape> = []
+    // Path parameters extracted by aligning route template with actual path segments
+    if route is .Some(pat) {
+        let p_segs = pat.split("/")
+        let a_segs = raw_path.split("/")
+        for i in 0..p_segs.len() {
+            if p_segs[i].starts_with("{") && p_segs[i].ends_with("}") && i < a_segs.len() {
+                let pname = p_segs[i].replace("{", "").replace("}", "")
+                let val = a_segs[i]
+                let parsed: Option<i64> = try std.num.parse_i64(val)
+                out.push(InputFieldShape {
+                    location: "path"
+                    name: pname
+                    present: true
+                    empty: val.is_empty()
+                    byte_len: val.len()
+                    parses_int: parsed.is_some()
+                })
+            }
+        }
+    }
+    for pair in query_pairs {
+        let parsed: Option<i64> = try std.num.parse_i64(pair.1)
+        out.push(InputFieldShape {
+            location: "query"
+            name: pair.0.clone()
+            present: true
+            empty: pair.1.is_empty()
+            byte_len: pair.1.len()
+            parses_int: parsed.is_some()
+        })
+    }
+    for pair in form_pairs {
+        let low = std.text.lower(pair.0)
+        if low.contains("csrf") { continue }
+        let parsed: Option<i64> = try std.num.parse_i64(pair.1)
+        out.push(InputFieldShape {
+            location: "form"
+            name: pair.0.clone()
+            present: true
+            empty: pair.1.is_empty()
+            byte_len: pair.1.len()
+            parses_int: parsed.is_some()
+        })
+    }
+    out
+}
