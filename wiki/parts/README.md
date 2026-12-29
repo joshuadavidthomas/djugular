@@ -19,6 +19,7 @@ The parts of djugular, and the piece of Django each one ports. Inertia, bloodban
 - [tourniquet](tourniquet.md): feature flags, emergency kill-switches, monotonic percentage rollouts, `morgue` admin, and CLI.
 - [morgue](morgue.md): the admin, what it needs, and what it can't do in Blood.
 - [vitals](vitals.md): a debug toolbar.
+- [coroner](coroner.md): agent-first error tracking, isolated WAL SQLite dossiers, honest repro scaffolds, proof-carrying resolution, and Sentry envelope export.
 - [specimens](specimens.md): made-up rows for tests.
 - [ribosome](ribosome.md): translation (`@derive(djugular.ribosome.Messages)`, explicit `Locale`, pure-Blood `.po`/`.mo` compiler and plural evaluator, `{% trans %}`, and `makemessages`/`compilemessages`).
 - [Deployment](deploy.md): `django-simple-deploy`-style plugin engine, runtime primitives, four deployment tiers (VPS, containers/Cloudflare Containers, native serverless, edge Wasm), and Blood `wasm32` probe results.
