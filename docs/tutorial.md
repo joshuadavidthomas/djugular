@@ -38,21 +38,21 @@ In `models.blood`:
 ```blood
 namespace camp
 
-@derive(Eq, Show, hemorm.Choices)
+@derive(Eq, Show, djugular.hemorm.Choices)
 pub enum Status { Unexplained, Explained }
 
-@derive(hemorm.Model)
-@hemorm.Model(ordering: "-created_at", display: "title")
+@derive(djugular.hemorm.Model)
+@djugular.hemorm.Model(ordering: "-created_at", display: "title")
 pub struct Incident {
     id: i64 = 0
-    @hemorm.Model(max_length: 200) title: str
+    @djugular.hemorm.Model(max_length: 200) title: str
     report: str
     status: Status = .Unexplained
-    @hemorm.Model(auto_now_add: true) created_at: Option<std.time.Timestamp> = .None
-    @hemorm.Model(on_delete: .Cascade) reporter: hemorm.ForeignKey<djugular.auth.User>
+    @djugular.hemorm.Model(auto_now_add: true) created_at: Option<std.time.Timestamp> = .None
+    @djugular.hemorm.Model(on_delete: .Cascade) reporter: djugular.hemorm.ForeignKey<djugular.auth.User>
 }
 
-pub fn Incident.explained() -> hemorm.QuerySet<Incident, Incident.Fields> {
+pub fn Incident.explained() -> djugular.hemorm.QuerySet<Incident, Incident.Fields> {
     Incident.objects().filter { i => i.status.eq(.Explained) }
 }
 ```
@@ -89,10 +89,10 @@ In `forms.blood`:
 ```blood
 namespace camp
 
-@derive(intake.Form)
+@derive(djugular.intake.Form)
 pub struct IncidentForm {
     title: str
-    @intake.Form(widget: .Textarea) report: str
+    @djugular.intake.Form(widget: .Textarea) report: str
     status: Status
 }
 ```
@@ -109,58 +109,58 @@ namespace camp
 @derive(djugular.Views)
 pub service Incidents {
     @http.get(path: "/")
-    fn index() -> http.Response fails { djugular.Error, hemorm.Error }
+    fn index() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
 
     @http.get(path: "/incidents/{id}/")
-    fn detail(id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
+    fn detail(id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error }
 
     @http.get(path: "/incidents/new/")
-    fn new() -> http.Response fails { djugular.Error, hemorm.Error }
+    fn new() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
     @http.post(path: "/incidents/new/")
-    fn create() -> http.Response fails { djugular.Error, hemorm.Error }
+    fn create() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
 
     @http.get(path: "/incidents/{id}/edit/")
-    fn edit(id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
+    fn edit(id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error }
     @http.post(path: "/incidents/{id}/edit/")
-    fn update(id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
+    fn update(id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error }
 }
 ```
 
 Then what each template gets:
 
 ```blood
-@derive(templatelet.Context)
+@derive(djugular.templatelet.Context)
 struct IndexPage { incidents: djugular.Page<Incident> }
 
-@derive(templatelet.Context)
+@derive(djugular.templatelet.Context)
 struct DetailPage { incident: Incident }
 
-@derive(templatelet.Context)
-struct FormPage { form: intake.Bound<IncidentForm> }
+@derive(djugular.templatelet.Context)
+struct FormPage { form: djugular.intake.Bound<IncidentForm> }
 ```
 
 And the views:
 
 ```blood
 pub layer IncidentViews: Incidents needs { djugular.Web } {
-    fn index() -> http.Response fails { djugular.Error, hemorm.Error } {
+    fn index() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         let incidents = djugular.paginate(Incident.explained().select_related { i => i.reporter }, 10)?
         djugular.render("camp/index.html", IndexPage { incidents })?
     }
 
-    fn detail(id: i64) -> http.Response fails { djugular.Error, hemorm.Error } {
+    fn detail(id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         let incident = djugular.get_object_or_404(
             Incident.explained().filter { i => i.id.eq(id) }.select_related { i => i.reporter },
         )?
         djugular.render("camp/detail.html", DetailPage { incident })?
     }
 
-    fn new() -> http.Response fails { djugular.Error, hemorm.Error } {
+    fn new() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         let _ = djugular.auth.login_required()?
         djugular.render("camp/form.html", FormPage { form: IncidentForm.blank().model(Incident.model()) })?
     }
 
-    fn create() -> http.Response fails { djugular.Error, hemorm.Error } {
+    fn create() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         let user = djugular.auth.login_required()?
         let form = IncidentForm.bind(djugular.Request.post()).model(Incident.model())
         match form.clean() {
@@ -178,13 +178,13 @@ pub layer IncidentViews: Incidents needs { djugular.Web } {
         }
     }
 
-    fn edit(id: i64) -> http.Response fails { djugular.Error, hemorm.Error } {
+    fn edit(id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         let incident = own_incident(id)?
         let form = IncidentForm.initial(IncidentForm { title: incident.title, report: incident.report, status: incident.status })
         djugular.render("camp/form.html", FormPage { form: form.model(Incident.model()) })?
     }
 
-    fn update(id: i64) -> http.Response fails { djugular.Error, hemorm.Error } {
+    fn update(id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         let incident = own_incident(id)?
         let form = IncidentForm.bind(djugular.Request.post()).model(Incident.model())
         match form.clean() {
@@ -202,7 +202,7 @@ pub layer IncidentViews: Incidents needs { djugular.Web } {
 }
 
 /// The incident, if the logged-in counselor reported it. Anyone else gets a 404.
-fn own_incident(id: i64) -> Incident needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+fn own_incident(id: i64) -> Incident needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let user = djugular.auth.login_required()?
     djugular.get_object_or_404(Incident.objects().filter { i => i.id.eq(id).and(i.reporter.eq(user.key())) })?
 }
@@ -297,7 +297,7 @@ Give the app somewhere to keep its [migrations](bloodline.md), in `migrations/al
 ```blood
 namespace camp.migrations
 
-pub fn all() -> Vec<bloodline.Migration> { [] }
+pub fn all() -> Vec<djugular.bloodline.Migration> { [] }
 ```
 
 `Urls` is your root `urls.py`. Each function puts one app's views at its address.
@@ -331,8 +331,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.Config(settings(secret_key))
         djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)
-        hemorm.Sql
-        templatelet.Dir("templates")
+        djugular.hemorm.Sql
+        djugular.templatelet.Dir("templates")
         djugular.capillary.Sender(.Console, from: "Camp Redwater <office@example.com>")
         visitors.Server
     } {
@@ -341,7 +341,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-`sql.sqlite.Open` and `hemorm.Sql` open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it. The account pages can [reset a forgotten password](auth.md#forgotten-passwords), so they need a way to send mail. `.Console` prints it, which will do until you have real counselors. `djugular.Workers` lets the site answer several visitors at once, and `visitors.Server` is the site itself, made from `visitors`. More in [project](project.md).
+`sql.sqlite.Open` and `djugular.hemorm.Sql` open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it. The account pages can [reset a forgotten password](auth.md#forgotten-passwords), so they need a way to send mail. `.Console` prints it, which will do until you have real counselors. `djugular.Workers` lets the site answer several visitors at once, and `visitors.Server` is the site itself, made from `visitors`. More in [project](project.md).
 
 ## Run it
 
@@ -366,8 +366,8 @@ test "an incident needs a title" {
     provide {
         djugular.Host
         djugular.Config(settings("test"))
-        hemorm.Memory
-        templatelet.Dir("templates")
+        djugular.hemorm.Memory
+        djugular.templatelet.Dir("templates")
         djugular.capillary.Memory
         visitors.Server
     } {

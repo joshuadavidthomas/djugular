@@ -21,7 +21,7 @@ Maintainer context and provenance for `skills/djugular/SKILL.md`. This file is n
 Should trigger:
 1. "Add a new hemorm model and migration in this djugular app"
 2. "Why am I getting `ambiguous_provider` when wiring `djugular.Host` in a test?"
-3. "Add a REST endpoint with `intake.Schema` and regenerate the TypeScript client"
+3. "Add a REST endpoint with `djugular.intake.Schema` and regenerate the TypeScript client"
 4. "Set up passkey login and 2FA in `Settings.account`"
 5. "Configure `bloodbank` backups and `deploy init fly`"
 6. "Add a background job with `drip` and a feature flag with `tourniquet`"

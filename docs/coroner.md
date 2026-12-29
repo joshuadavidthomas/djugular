@@ -14,8 +14,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.Config(settings())
         djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)
-        hemorm.Sql
-        templatelet.Dir("templates")
+        djugular.hemorm.Sql
+        djugular.templatelet.Dir("templates")
         djugular.coroner.Sqlite("coroner.db", .{ release: "v1.0", environment: "production" })
         djugular.coroner.Capture
         visitors.Server
@@ -69,7 +69,7 @@ Stack a custom `djugular.coroner.Scrubber` layer (`needs { djugular.coroner.Scru
 
 When `coroner` is active, `@derive(djugular.Serve)` runs a cheap per-request recorder (bounded last-N ring buffer):
 
-- Structured error identity (`source`, `error_kind`, `table`, `culprit`, `release`) so `hemorm.Error.DoesNotExist` and dynamic paths like `/incidents/42/` and `/incidents/99/` group cleanly instead of splintering.
+- Structured error identity (`source`, `error_kind`, `table`, `culprit`, `release`) so `djugular.hemorm.Error.DoesNotExist` and dynamic paths like `/incidents/42/` and `/incidents/99/` group cleanly instead of splintering.
 - Last-N parameterized SQL queries, **including the failing query** and each query's row count (e.g. `SELECT ... FROM camp_incident WHERE id = ? -> 0 rows`), never storing bind values or raw SQL literals.
 - Value-free input shape (query, form, and path parameter names, presence, empty vs non-empty, byte length, and whether a value parses as an integer), never storing raw input values.
 - Active `tourniquet` flag evaluations (`flag -> bool`), active `ribosome` locale, user role flags (`authenticated`, `is_staff`, `is_superuser`, never passwords or session keys), and exact `std.sys.Clock` timestamp.
@@ -130,8 +130,8 @@ fn serve_with_sentry(dsn: djugular.Secret) needs { djugular.Host, std.tasks.Task
     provide {
         djugular.Config(settings())
         sql.sqlite.Open("camp.db", readers: 4)
-        hemorm.Sql
-        templatelet.Dir("templates")
+        djugular.hemorm.Sql
+        djugular.templatelet.Dir("templates")
         djugular.coroner.Sqlite("coroner.db", .{ release: "v1.0" })
         djugular.coroner.Capture
     } {

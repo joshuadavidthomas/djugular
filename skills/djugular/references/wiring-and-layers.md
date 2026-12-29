@@ -19,8 +19,8 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
         djugular.Workers
         // Optional: djugular.bloodbank.Backups("camp.db", .{ to: .S3(bucket) })  // MUST precede sql.sqlite.Open
         sql.sqlite.Open("camp.db", readers: 4)
-        hemorm.Sql
-        templatelet.Dir("templates")
+        djugular.hemorm.Sql
+        djugular.templatelet.Dir("templates")
         // Optional: djugular.capillary.Sender(way, from: "Camp <office@example.com>")
         // Optional: djugular.tourniquet.Database
         // Optional: djugular.cache.Memory(.{})
@@ -43,7 +43,7 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
 
 - `djugular.Host`: machine services (`std.sys.Host`) plus default no-op layers (`NoShared`, `PrintCoroner`, `NoErrorReports`, `NoBackups`, `NoBroker`, `NoSockets`, `NoVite`, `NoWorker`, `NoTrace`, `cache.Disabled`, `files.Disabled`, `tourniquet.Disabled`, `auth.NoSocial`, `ribosome.Disabled`, `health.Healthy`, `deploy.Builtins`).
 - `djugular.Workers`: 8-worker concurrency pool (`std.tasks.PoolTasks`).
-- `djugular.Web`: request-scoped bundle needed by views (`Request`, `hemorm.Db`, `templatelet.Templates`, `Configuration`, `Shared`, `Cache`, `Storage`, `Switches`, `Social`, `Catalog`, `Readiness`).
+- `djugular.Web`: request-scoped bundle needed by views (`Request`, `djugular.hemorm.Db`, `djugular.templatelet.Templates`, `Configuration`, `Shared`, `Cache`, `Storage`, `Switches`, `Social`, `Catalog`, `Readiness`).
 
 Mount app services into a root `Site` service and wrap with `@derive(djugular.Serve)`:
 
@@ -101,7 +101,7 @@ Never put `djugular.Host` and a replacement for one of its bundled services in t
 provide { djugular.Host } {
     provide {
         djugular.Config(settings)
-        hemorm.Memory
+        djugular.hemorm.Memory
         djugular.tourniquet.Rules(rules)
     } {
         // inner layers win cleanly
@@ -111,7 +111,7 @@ provide { djugular.Host } {
 
 ## Custom Layers Instead of Signals
 
-- **Database rules (soft delete, multi-tenancy, audit hooks):** wrap `hemorm.Db` with a layer needing `hemorm.Db` and override `run` / `execute`.
+- **Database rules (soft delete, multi-tenancy, audit hooks):** wrap `djugular.hemorm.Db` with a layer needing `djugular.hemorm.Db` and override `run` / `execute`.
 - **Error reporting:** wrap `djugular.Coroner` and provide before `visitors.Server`.
 - **Template globals:** implement `djugular.Shared` and provide inside `visitors` before `Urls`.
 - **Readiness checks (`/readyz`):** wrap `djugular.health.Readiness` and chain `djugular.health.Readiness.check()?`.

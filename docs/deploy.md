@@ -149,7 +149,7 @@ fn camp_health_options() -> djugular.HealthOptions {
 
 `GET /healthz` runs no database queries and answers `200 OK` with `{"status":"ok"}` and `Cache-Control: no-store`.
 
-`GET /readyz` immediately answers `503 Service Unavailable` while the server is draining on `SIGTERM`. Otherwise it caches its result for `cache_ms` (default 2 seconds) so public probes cannot flood the database, pings `hemorm.Db` when `check_db` is true, and runs the `djugular.health.Readiness` service. The public body is always `{"status":"ok"}` or `{"status":"unavailable"}`; detailed reasons go to `Coroner` and never leak to unauthenticated callers.
+`GET /readyz` immediately answers `503 Service Unavailable` while the server is draining on `SIGTERM`. Otherwise it caches its result for `cache_ms` (default 2 seconds) so public probes cannot flood the database, pings `djugular.hemorm.Db` when `check_db` is true, and runs the `djugular.health.Readiness` service. The public body is always `{"status":"ok"}` or `{"status":"unavailable"}`; detailed reasons go to `Coroner` and never leak to unauthenticated callers.
 
 Add custom readiness checks (for `drip` queue lag, cache reachability, or storage) by wrapping `djugular.health.Readiness` (default `djugular.health.Healthy` on `djugular.Host` and `djugular.Web`):
 

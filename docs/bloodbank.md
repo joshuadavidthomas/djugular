@@ -27,8 +27,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.Workers
         djugular.bloodbank.Backups("camp.db", to: place)
         sql.sqlite.Open("camp.db", readers: 4)
-        hemorm.Sql
-        templatelet.Dir("templates")
+        djugular.hemorm.Sql
+        djugular.templatelet.Dir("templates")
         visitors.Server
     } {
         djugular.manage()?

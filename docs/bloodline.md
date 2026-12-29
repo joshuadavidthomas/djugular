@@ -9,7 +9,7 @@ Migrations go in your app's `migrations` folder. Start it with one file, `migrat
 ```blood
 namespace camp.migrations
 
-pub fn all() -> Vec<bloodline.Migration> { [] }
+pub fn all() -> Vec<djugular.bloodline.Migration> { [] }
 ```
 
 Then have your app list its models and its migrations:
@@ -57,7 +57,7 @@ Only what changes a table makes a migration. A new default, label or choice does
 
 Each migration runs in a transaction. If any of it fails, none of it is kept, and the ones before it stay.
 
-On SQLite, run `migrate` (or `bloodline.migrate_all`) outside `hemorm.atomic`. Some changes make a table again, which needs foreign keys turned off, and SQLite won't turn them off inside a transaction. Rather than let `DROP TABLE` delete the rows that point at the table, such a migration stops before it changes anything.
+On SQLite, run `migrate` (or `djugular.bloodline.migrate_all`) outside `djugular.hemorm.atomic`. Some changes make a table again, which needs foreign keys turned off, and SQLite won't turn them off inside a transaction. Rather than let `DROP TABLE` delete the rows that point at the table, such a migration stops before it changes anything.
 
 ## Read a migration
 
@@ -66,8 +66,8 @@ A migration is a Blood file you commit. This is `camp/migrations/m0001_initial.b
 ```blood
 namespace camp.migrations
 
-pub fn m0001_initial() -> bloodline.Migration {
-    bloodline.Migration {
+pub fn m0001_initial() -> djugular.bloodline.Migration {
+    djugular.bloodline.Migration {
         app: "camp"
         name: "0001_initial"
         dependencies: [("auth", "0001_initial")]
@@ -106,8 +106,8 @@ You can edit a migration before you apply it. An `AddIndex` you write yourself i
 A migration that needs another to run first names it. `default` is what the rows you already have get:
 
 ```blood
-pub fn m0002_incident_screams() -> bloodline.Migration {
-    bloodline.Migration {
+pub fn m0002_incident_screams() -> djugular.bloodline.Migration {
+    djugular.bloodline.Migration {
         app: "camp"
         name: "0002_incident_screams"
         dependencies: [("camp", "0001_initial")]
@@ -123,8 +123,8 @@ pub fn m0002_incident_screams() -> bloodline.Migration {
 Run `makemigrations camp --empty`, and use `RunSql`. Give it the SQL that undoes it, if there is any:
 
 ```blood
-pub fn m0003_reset_screams() -> bloodline.Migration {
-    bloodline.Migration {
+pub fn m0003_reset_screams() -> djugular.bloodline.Migration {
+    djugular.bloodline.Migration {
         app: "camp"
         name: "0003_reset_screams"
         dependencies: [("camp", "0002_incident_screams")]

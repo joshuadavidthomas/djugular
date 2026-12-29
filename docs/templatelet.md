@@ -6,15 +6,15 @@ In a view, use [`djugular.render`](views.md#answer-it). It does what this page d
 
 ## Render a template
 
-A template's values come from a struct that derives `templatelet.Context`:
+A template's values come from a struct that derives `djugular.templatelet.Context`:
 
 ```blood
-@derive(templatelet.Context)
+@derive(djugular.templatelet.Context)
 struct Counselor {
     name: str
 }
 
-@derive(templatelet.Context)
+@derive(djugular.templatelet.Context)
 struct IncidentDetail {
     title: str
     reporter: Counselor
@@ -22,8 +22,8 @@ struct IncidentDetail {
     explanation: Option<str> = .None
 }
 
-fn incident_page() -> str needs { templatelet.Templates } fails { templatelet.Error } {
-    templatelet.render("camp/incident_detail.html", IncidentDetail {
+fn incident_page() -> str needs { djugular.templatelet.Templates } fails { djugular.templatelet.Error } {
+    djugular.templatelet.render("camp/incident_detail.html", IncidentDetail {
         title: "Blood in the boathouse"
         reporter: Counselor { name: "Robin" }
         weapons: ["canoe paddle", "rope"]
@@ -37,11 +37,11 @@ fn incident_page() -> str needs { templatelet.Templates } fails { templatelet.Er
 {% for weapon in weapons %}<a href="/weapons/{{ weapon|urlencode }}/">{{ weapon }}</a>{% endfor %}
 ```
 
-A field can be a `bool`, a number, a `str`, a `std.time.Timestamp`, a [model](hemorm.md), a [form](intake.md), another struct that derives `templatelet.Context`, or a `Vec` or `Option` of any of those. `.None` in Blood is `None` in the template.
+A field can be a `bool`, a number, a `str`, a `std.time.Timestamp`, a [model](hemorm.md), a [form](intake.md), another struct that derives `djugular.templatelet.Context`, or a `Vec` or `Option` of any of those. `.None` in Blood is `None` in the template.
 
 A template never runs a query. `{{ incident.reporter.username }}` works when the view loaded the reporter with [`select_related`](hemorm.md#follow-a-foreign-key), and is an error when it didn't. `{{ incident.reporter_id }}` always works.
 
-Values are escaped in every template, as in Django. For HTML you trust, use the `safe` filter in the template or a `templatelet.Safe` field in the struct.
+Values are escaped in every template, as in Django. For HTML you trust, use the `safe` filter in the template or a `djugular.templatelet.Safe` field in the struct.
 
 ## Reuse a template
 
@@ -102,10 +102,10 @@ They do what [Django's guide](https://docs.djangoproject.com/en/6.1/ref/template
 
 ## Say where templates live
 
-`render` needs `templatelet.Templates`. Provide it once, in `main`:
+`render` needs `djugular.templatelet.Templates`. Provide it once, in `main`:
 
 ```blood
-provide { templatelet.Dir("templates") } {
+provide { djugular.templatelet.Dir("templates") } {
     let html = incident_page()?
 }
 ```
@@ -113,12 +113,12 @@ provide { templatelet.Dir("templates") } {
 For more control, use `Engine`:
 
 ```blood
-let options = templatelet.Options {
+let options = djugular.templatelet.Options {
     dirs: ["templates", "vendor/templates"]
     strict: true
     debug: true
 }
-provide { templatelet.Engine(options) } {
+provide { djugular.templatelet.Engine(options) } {
     let html = incident_page()?
 }
 ```
@@ -133,8 +133,8 @@ Each is a Blood function, and the name you give it is its name in a template. A 
 
 ```blood
 /// `{{ name|scream }}` or `{{ name|scream(end="?") }}`
-@derive(templatelet.Filter)
-fn scream(value: templatelet.Value, args: templatelet.Args) -> templatelet.Value {
+@derive(djugular.templatelet.Filter)
+fn scream(value: djugular.templatelet.Value, args: djugular.templatelet.Args) -> djugular.templatelet.Value {
     let end = match args.get(0, "end") {
         .Some(e) => e.to_text()
         .None => "!"
@@ -143,15 +143,15 @@ fn scream(value: templatelet.Value, args: templatelet.Args) -> templatelet.Value
 }
 
 /// `{{ greeting(user.username) }}`
-@derive(templatelet.Function)
-fn greeting(args: templatelet.Args) -> templatelet.Value {
+@derive(djugular.templatelet.Function)
+fn greeting(args: djugular.templatelet.Args) -> djugular.templatelet.Value {
     let name = args.get(0, "name") ?? .Str { value: "you" }
     .Str { value: "Hello, ${name.to_text()}. We found your flashlight." }
 }
 
 /// `{% if counselor.name is missing %}`
-@derive(templatelet.Test)
-fn missing(value: templatelet.Value, _args: templatelet.Args) -> bool {
+@derive(djugular.templatelet.Test)
+fn missing(value: djugular.templatelet.Value, _args: djugular.templatelet.Args) -> bool {
     value.to_text() == "Robin"
 }
 
@@ -163,7 +163,7 @@ pub bundle Extras = { scream.Filter, greeting.Function, missing.Test }
 Each `@derive` makes a layer, such as `scream.Filter`, and a bundle gives several one name. Provide them after your templates:
 
 ```blood
-provide { templatelet.Dir("templates"), Extras } {
+provide { djugular.templatelet.Dir("templates"), Extras } {
     let html = incident_page()?
 }
 ```
@@ -176,8 +176,8 @@ They can use the database, the clock, or anything else you provide before them. 
 
 ```blood
 /// `{{ unexplained() }}`
-@derive(templatelet.Function)
-fn unexplained(_args: templatelet.Args) -> templatelet.Value needs { hemorm.Db } {
+@derive(djugular.templatelet.Function)
+fn unexplained(_args: djugular.templatelet.Args) -> djugular.templatelet.Value needs { djugular.hemorm.Db } {
     let count = Incident.objects().filter { i => i.status.eq(.Unexplained) }.count() ?? 0
     .Int { value: count.to_i64() }
 }
@@ -187,14 +187,14 @@ A query in a template is easy to lose track of, and in a loop it runs every time
 
 ## Handle errors
 
-`render` fails with a `templatelet.Error`:
+`render` fails with a `djugular.templatelet.Error`:
 
 ```blood
 let html = try { incident_page()? } catch {
-    templatelet.Error.TemplateDoesNotExist { name } => "no template called $name"
-    templatelet.Error.TemplateSyntaxError { template, line, message } => "$template, line $line: $message"
-    templatelet.Error.VariableDoesNotExist { name, template, line } => "$template, line $line: $name isn't there"
-    templatelet.Error.Unreadable { name, reason } => "couldn't read $name: $reason"
+    djugular.templatelet.Error.TemplateDoesNotExist { name } => "no template called $name"
+    djugular.templatelet.Error.TemplateSyntaxError { template, line, message } => "$template, line $line: $message"
+    djugular.templatelet.Error.VariableDoesNotExist { name, template, line } => "$template, line $line: $name isn't there"
+    djugular.templatelet.Error.Unreadable { name, reason } => "couldn't read $name: $reason"
 }
 ```
 
@@ -206,8 +206,8 @@ Provide templates from memory, and no files are needed:
 
 ```blood
 test "names are escaped" {
-    provide { templatelet.Memory([("incident.html", "<h1>{{ name }}</h1>")]) } {
-        assert templatelet.render("incident.html", Counselor { name: "<Robin>" })? == "<h1>&lt;Robin&gt;</h1>"
+    provide { djugular.templatelet.Memory([("incident.html", "<h1>{{ name }}</h1>")]) } {
+        assert djugular.templatelet.render("incident.html", Counselor { name: "<Robin>" })? == "<h1>&lt;Robin&gt;</h1>"
     }
 }
 ```

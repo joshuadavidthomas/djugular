@@ -5,11 +5,11 @@ intake is forms. A form is a struct with the fields a person fills in. intake sh
 ## Define a form
 
 ```blood
-@derive(intake.Form)
+@derive(djugular.intake.Form)
 pub struct WaiverForm {
-    @intake.Form(max_length: 100) name: str
-    @intake.Form(kind: .Email, help_text: "We'll only write to them once.") next_of_kin: str
-    @intake.Form(widget: .Textarea) last_words: str
+    @djugular.intake.Form(max_length: 100) name: str
+    @djugular.intake.Form(kind: .Email, help_text: "We'll only write to them once.") next_of_kin: str
+    @djugular.intake.Form(widget: .Textarea) last_words: str
     can_swim: bool = false
 }
 ```
@@ -22,10 +22,10 @@ Every field is required unless its type is `Option<T>` or `bool`. A field's defa
 | `i64`, `i32`, `i16`, `f64` | Number |
 | `bool` | Checkbox |
 | `std.time.Timestamp` | Date and time, in UTC |
-| An enum that derives `hemorm.Choices` | Menu. `StillMissing` is shown as "Still Missing" |
-| `hemorm.ForeignKey<T>` | Menu, with [the choices you give it](#choose-from-rows) |
+| An enum that derives `djugular.hemorm.Choices` | Menu. `StillMissing` is shown as "Still Missing" |
+| `djugular.hemorm.ForeignKey<T>` | Menu, with [the choices you give it](#choose-from-rows) |
 
-Options go in `@intake.Form(..)`: `label`, `help_text`, `min_length`, `max_length`, `min`, `max`, `kind` (`.Email`, `.Url` or `.Slug`) and `widget`: `.Text`, `.Textarea`, `.Password`, `.Hidden`, `.Checkbox`, `.Select`, `.Radio`, `.Number`, `.Date` or `.DateTime`.
+Options go in `@djugular.intake.Form(..)`: `label`, `help_text`, `min_length`, `max_length`, `min`, `max`, `kind` (`.Email`, `.Url` or `.Slug`) and `widget`: `.Text`, `.Textarea`, `.Password`, `.Hidden`, `.Checkbox`, `.Select`, `.Radio`, `.Number`, `.Date` or `.DateTime`.
 
 Spaces around what somebody typed are taken off, except in a `.Password`.
 
@@ -37,20 +37,20 @@ One view shows the form, and another takes what was posted:
 @derive(djugular.Views)
 pub service Waiver {
     @http.get(path: "/waiver/")
-    fn show() -> http.Response fails { djugular.Error, hemorm.Error }
+    fn show() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
     @http.post(path: "/waiver/")
-    fn send() -> http.Response fails { djugular.Error, hemorm.Error }
+    fn send() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
 }
 
-@derive(templatelet.Context)
-struct WaiverPage { form: intake.Bound<WaiverForm> }
+@derive(djugular.templatelet.Context)
+struct WaiverPage { form: djugular.intake.Bound<WaiverForm> }
 
 pub layer WaiverViews: Waiver needs { djugular.Web, djugular.capillary.Mailer } {
-    fn show() -> http.Response fails { djugular.Error, hemorm.Error } {
+    fn show() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         djugular.render("waiver.html", WaiverPage { form: WaiverForm.blank() })?
     }
 
-    fn send() -> http.Response fails { djugular.Error, hemorm.Error } {
+    fn send() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         let form = WaiverForm.bind(djugular.Request.post())
         match form.clean() {
             .Some(data) => {
@@ -104,7 +104,7 @@ Loop over `form` to do the same to every field. `form.hidden_fields` and `form.v
 Use `clean_with` for a check that needs more than one field, or the database:
 
 ```blood
-fn sign_up() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+fn sign_up() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let form = SignUpForm.bind(djugular.Request.post())
     let checked = form.clean_with(|data, mut errors| {
         if data.password != data.again { errors.add("again", "The passwords don't match.") }
@@ -126,13 +126,13 @@ It runs once every field is right on its own. Use `""` as the name for an error 
 Write a struct with the fields people may change, and tell it which model they belong to:
 
 ```blood
-@derive(intake.Form)
+@derive(djugular.intake.Form)
 pub struct IncidentForm {
     title: str
     report: str
 }
 
-fn update(id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+fn update(id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let incident = djugular.get_object_or_404(Incident.objects().filter { i => i.id.eq(id) })?
     let form = IncidentForm.bind(djugular.Request.post()).row(incident)
     match form.clean_unique()? {
@@ -163,7 +163,7 @@ There's no way to ask for every field. When you add `killer` to `Incident`, nobo
 A menu of rows needs the rows:
 
 ```blood
-fn night_watch() -> intake.Bound<NightWatchForm> needs { hemorm.Db } fails { hemorm.Error } {
+fn night_watch() -> djugular.intake.Bound<NightWatchForm> needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
     let form = NightWatchForm.blank()
     form.choices("counselor", User.objects().filter { u => u.is_active.eq(true) }.all()?)
     form

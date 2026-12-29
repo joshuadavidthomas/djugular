@@ -12,7 +12,7 @@ struct Env {
     pub debug: bool = false
 }
 
-pub fn main() needs { djugular.Host } fails { djugular.Error, hemorm.Error } {
+pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.hemorm.Error } {
     if djugular.manage_env<Env>()? { return }
     let env: Env = djugular.read_env()?
     let settings = djugular.Settings {
@@ -26,8 +26,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, hemorm.Error } {
     provide {
         djugular.Config(settings)
         djugular.Workers
-        hemorm.Postgres(env.database_url.expose())
-        templatelet.Dir("templates")
+        djugular.hemorm.Postgres(env.database_url.expose())
+        djugular.templatelet.Dir("templates")
         visitors.Server
     } {
         djugular.manage()?
@@ -91,8 +91,8 @@ What Django puts in settings as a class name, you provide:
 
 | Django | Provide one of |
 |---|---|
-| `DATABASES` | [`hemorm.Postgres(..)`, `hemorm.Sql` on a SQLite file, `hemorm.Memory`](hemorm.md#connect-to-a-database) |
-| `TEMPLATES` | `templatelet.Dir(..)`, `templatelet.Engine(..)`, `templatelet.Memory(..)` |
+| `DATABASES` | [`djugular.hemorm.Postgres(..)`, `djugular.hemorm.Sql` on a SQLite file, `djugular.hemorm.Memory`](hemorm.md#connect-to-a-database) |
+| `TEMPLATES` | `djugular.templatelet.Dir(..)`, `djugular.templatelet.Engine(..)`, `djugular.templatelet.Memory(..)` |
 | `EMAIL_BACKEND`, `DEFAULT_FROM_EMAIL` | [`djugular.capillary.Sender(..)`, `djugular.capillary.Memory`](capillary.md#set-it-up) |
 | `ADMINS` | [`djugular.capillary.ErrorReports(..)`](capillary.md#hear-about-errors) |
 | `CACHES` | [`djugular.cache.Memory(..)`, `.Database(..)`, `.RespStore(..)`, `.Memcached(..)`, `.CloudflareKv(..)`, `.Disabled`](cache.md#backends) |
@@ -146,7 +146,7 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 To add one, look at the command before `manage` does:
 
 ```blood
-fn run() needs { djugular.Host, djugular.Workers, djugular.Website, hemorm.Db, templatelet.Templates, djugular.Configuration } fails { djugular.Error, hemorm.Error } {
+fn run() needs { djugular.Host, djugular.Workers, djugular.Website, djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration } fails { djugular.Error, djugular.hemorm.Error } {
     match djugular.command() {
         .Some("explain_all") => {
             let _ = Incident.objects().update { i => [i.status.set(.Explained)] }?

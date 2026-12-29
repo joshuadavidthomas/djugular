@@ -41,8 +41,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.Config(settings())
         djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)
-        hemorm.Sql
-        templatelet.Dir("templates")
+        djugular.hemorm.Sql
+        djugular.templatelet.Dir("templates")
         visitors.Server
     } {
         djugular.manage()?
@@ -98,8 +98,8 @@ provide {
     djugular.Config(settings())
     djugular.Workers
     sql.sqlite.Open("camp.db", readers: 4)
-    hemorm.Sql
-    templatelet.Dir("templates")
+    djugular.hemorm.Sql
+    djugular.templatelet.Dir("templates")
     visitors.Server
     Lockdown()
     ServedBy("web-1")
@@ -129,10 +129,10 @@ A package gives you a layer. What it wraps says where it goes:
 This is Django's context processors. Write a layer for `djugular.Shared`, and list it in `main`:
 
 ```blood
-pub layer MissingPosters: djugular.Shared needs { hemorm.Db } {
-    fn context() -> Vec<templatelet.Entry> fails { hemorm.Error } {
+pub layer MissingPosters: djugular.Shared needs { djugular.hemorm.Db } {
+    fn context() -> Vec<djugular.templatelet.Entry> fails { djugular.hemorm.Error } {
         let missing = User.objects().filter { u => u.is_active.eq(false) }.all()?
-        [templatelet.entry("missing", missing)]
+        [djugular.templatelet.entry("missing", missing)]
     }
 }
 ```
@@ -168,8 +168,8 @@ provide {
     djugular.Config(settings())
     djugular.Workers
     sql.sqlite.Open("camp.db", readers: 4)
-    hemorm.Sql
-    templatelet.Dir("templates")
+    djugular.hemorm.Sql
+    djugular.templatelet.Dir("templates")
     visitors.Server
     djugular.Cors(djugular.CorsOptions { origins: ["https://parents.example.com"], paths: ["/api/"] })
 } {

@@ -1,0 +1,959 @@
+namespace djugular.templatelet
+
+priv struct Parser {
+    spots: Vec<Spot>
+    at: u64
+    /// The line of the token before.
+    last: u64
+    depth: u64
+    in_loop: bool
+    in_macro: bool
+    t: Template
+}
+
+/// How deep tags and brackets can go inside each other.
+priv const MAX_NESTING: u64 = 150
+
+priv const RESERVED: [str; 8] = ["true", "True", "false", "False", "none", "None", "loop", "self"]
+
+priv fn parse(name: str, source: str) -> Template fails { Error } {
+    let t = Template { name: name.clone(), exprs: [], bodies: [[]], blocks: [], loops: [], macros: [], trans_blocks: [] }
+    let p = Parser { spots: tokenize(source), at: 0, last: 1, depth: 0, in_loop: false, in_macro: false, t }
+    try {
+        let nodes = parse_nodes(mut p, [])?
+        p.t.bodies[0] = nodes
+    } catch {
+        Slip { line, message } => fail Error.TemplateSyntaxError { template: name.clone(), line, message }
+    }
+    p.t
+}
+
+// ── Tokens ──────────────────────────────────────────────────────────────────
+
+/// Fails when the token here isn't one. What's wrong then comes before anything the parser has to say.
+priv fn check_token(p: Parser) fails { Slip } {
+    if p.spots[p.at].token is .Bad { message } { fail Slip { line: p.spots[p.at].line, message: message.clone() } }
+}
+
+priv fn here(p: Parser) -> u64 { p.spots[p.at].line }
+
+priv fn advance(mut p: Parser) {
+    p.last = p.spots[p.at].line
+    if p.at + 1 < p.spots.len() { p.at += 1 }
+}
+
+priv fn wrong(p: Parser, message: str) -> Slip { Slip { line: p.last, message: message.clone() } }
+
+/// Takes the token here to say that something else should have been.
+priv fn unexpected(mut p: Parser, wanted: str) -> Slip {
+    let got = describe(p.spots[p.at].token)
+    if !(p.spots[p.at].token is .End) { advance(mut p) }
+    wrong(p, "unexpected $got, expected $wanted")
+}
+
+priv fn is_name(p: Parser, name: str) -> bool { if p.spots[p.at].token is .Name { name: n } { n == name } else { false } }
+priv fn is_mark(p: Parser, mark: str) -> bool { if p.spots[p.at].token is .Mark { mark: m } { m == mark } else { false } }
+priv fn is_block_end(p: Parser) -> bool { p.spots[p.at].token is .Close { block: true } }
+
+priv fn skip_name(mut p: Parser, name: str) -> bool fails { Slip } {
+    check_token(p)?
+    let found = is_name(p, name)
+    if found { advance(mut p) }
+    found
+}
+
+priv fn skip_mark(mut p: Parser, mark: str) -> bool fails { Slip } {
+    check_token(p)?
+    let found = is_mark(p, mark)
+    if found { advance(mut p) }
+    found
+}
+
+priv fn need_name(mut p: Parser, name: str, called: str) fails { Slip } { if !skip_name(mut p, name)? { fail unexpected(mut p, called) } }
+priv fn need_mark(mut p: Parser, mark: str) fails { Slip } { if !skip_mark(mut p, mark)? { fail unexpected(mut p, "`$mark`") } }
+
+priv fn need_block_end(mut p: Parser) fails { Slip } {
+    check_token(p)?
+    if !is_block_end(p) { fail unexpected(mut p, "end of block") }
+    advance(mut p)
+}
+
+priv fn any_name(mut p: Parser) -> str fails { Slip } {
+    check_token(p)?
+    let name: Option<str> = if p.spots[p.at].token is .Name { name } { .Some(name.clone()) } else { .None }
+    if name is .Some(n) { advance(mut p); return n.clone() }
+    fail unexpected(mut p, "identifier")
+}
+
+// ── Expressions ─────────────────────────────────────────────────────────────
+
+priv fn add_expr(mut p: Parser, move kind: ExprKind, line: u64) -> u64 {
+    p.t.exprs.push(Expr { kind, line })
+    p.t.exprs.len() - 1
+}
+
+priv fn deeper(mut p: Parser) fails { Slip } {
+    p.depth += 1
+    if p.depth > MAX_NESTING { fail wrong(p, "template exceeds maximum recursion limits") }
+}
+
+/// Any expression, `a if b else c` included.
+priv fn parse_expr(mut p: Parser) -> u64 fails { Slip } {
+    deeper(mut p)?
+    let line = here(p)
+    let e = parse_or(mut p)?
+    while skip_name(mut p, "if")? {
+        let cond = parse_or(mut p)?
+        let no: Option<u64> = if skip_name(mut p, "else")? { .Some(parse_expr(mut p)?) } else { .None }
+        e = add_expr(mut p, .IfElse { cond, yes: e, no }, line)
+    }
+    p.depth -= 1
+    e
+}
+
+priv fn parse_or(mut p: Parser) -> u64 fails { Slip } {
+    let line = here(p)
+    let a = parse_and(mut p)?
+    while skip_name(mut p, "or")? {
+        let b = parse_and(mut p)?
+        a = add_expr(mut p, .Pair { op: .Or, a, b }, line)
+    }
+    a
+}
+
+priv fn parse_and(mut p: Parser) -> u64 fails { Slip } {
+    let line = here(p)
+    let a = parse_not(mut p)?
+    while skip_name(mut p, "and")? {
+        let b = parse_not(mut p)?
+        a = add_expr(mut p, .Pair { op: .And, a, b }, line)
+    }
+    a
+}
+
+priv fn parse_not(mut p: Parser) -> u64 fails { Slip } {
+    let line = here(p)
+    if !skip_name(mut p, "not")? { return parse_compare(mut p)? }
+    deeper(mut p)?
+    let a = parse_not(mut p)?
+    p.depth -= 1
+    add_expr(mut p, .Not { a }, line)
+}
+
+priv fn parse_compare(mut p: Parser) -> u64 fails { Slip } {
+    let line = here(p)
+    let first = parse_sum(mut p)?
+    let rest: Vec<(Op, u64)> = []
+    while compare_op(mut p)? is .Some(op) {
+        let b = parse_sum(mut p)?
+        rest.push((op, b))
+    }
+    if rest.is_empty() { first } else { add_expr(mut p, .Compare { first, rest }, line) }
+}
+
+priv fn compare_op(mut p: Parser) -> Option<Op> fails { Slip } {
+    check_token(p)?
+    let op: Op = match p.spots[p.at].token {
+        .Mark { mark } => match mark {
+            "==" => .Equal
+            "!=" => .NotEqual
+            "<" => .Less
+            "<=" => .LessEqual
+            ">" => .Greater
+            ">=" => .GreaterEqual
+            _ => return .None
+        }
+        .Name { name } => match name {
+            "in" => .In
+            "not" => .NotIn
+            _ => return .None
+        }
+        _ => return .None
+    }
+    advance(mut p)
+    if op == .NotIn { need_name(mut p, "in", "in")? }
+    .Some(op)
+}
+
+priv fn parse_sum(mut p: Parser) -> u64 fails { Slip } {
+    let line = here(p)
+    let a = parse_join(mut p)?
+    while true {
+        let op: Op = if skip_mark(mut p, "+")? { .Add } else if skip_mark(mut p, "-")? { .Subtract } else { break }
+        let b = parse_join(mut p)?
+        a = add_expr(mut p, .Pair { op, a, b }, line)
+    }
+    a
+}
+
+priv fn parse_join(mut p: Parser) -> u64 fails { Slip } {
+    let line = here(p)
+    let a = parse_product(mut p)?
+    while skip_mark(mut p, "~")? {
+        let b = parse_product(mut p)?
+        a = add_expr(mut p, .Pair { op: .Join, a, b }, line)
+    }
+    a
+}
+
+priv fn parse_product(mut p: Parser) -> u64 fails { Slip } {
+    let line = here(p)
+    let a = parse_power(mut p)?
+    while true {
+        let op: Op = if skip_mark(mut p, "*")? { .Multiply } else if skip_mark(mut p, "/")? { .Divide } else if skip_mark(mut p, "//")? { .FloorDivide } else if skip_mark(mut p, "%")? { .Remainder } else { break }
+        let b = parse_power(mut p)?
+        a = add_expr(mut p, .Pair { op, a, b }, line)
+    }
+    a
+}
+
+priv fn parse_power(mut p: Parser) -> u64 fails { Slip } {
+    let line = here(p)
+    let a = parse_filtered(mut p)?
+    while skip_mark(mut p, "**")? {
+        let b = parse_filtered(mut p)?
+        a = add_expr(mut p, .Pair { op: .Power, a, b }, line)
+    }
+    a
+}
+
+/// A value with its filters and tests.
+priv fn parse_filtered(mut p: Parser) -> u64 fails { Slip } {
+    let e = parse_value(mut p)?
+    while true {
+        if skip_mark(mut p, "|")? {
+            e = parse_filter(mut p, e)?
+        } else if skip_name(mut p, "is")? {
+            let line = here(p)
+            let negated = skip_name(mut p, "not")?
+            let name = parse_filter_name(mut p)?
+            let args: Vec<Given> = []
+            if is_mark(p, "(") {
+                args = parse_args(mut p)?
+            } else if starts_argument(p)? {
+                args.push(Given { how: .Place, name: "", value: parse_value(mut p)? })
+            }
+            e = add_expr(mut p, .Test { name, value: e, args }, line)
+            if negated { e = add_expr(mut p, .Not { a: e }, line) }
+        } else {
+            break
+        }
+    }
+    e
+}
+
+/// Whether the token here is an argument of the test before it, as in `x is divisibleby 3`.
+priv fn starts_argument(p: Parser) -> bool fails { Slip } {
+    check_token(p)?
+    match p.spots[p.at].token {
+        .Name { name } => name != "and" && name != "or" && name != "else" && name != "is"
+        .Str { .. } | .Int { .. } | .Float { .. } => true
+        .Mark { mark } => mark == "+" || mark == "-" || mark == "[" || mark == "{"
+        _ => false
+    }
+}
+
+priv fn parse_filter(mut p: Parser, value: u64) -> u64 fails { Slip } {
+    let line = here(p)
+    let name = parse_filter_name(mut p)?
+    let args: Vec<Given> = if is_mark(p, "(") { parse_args(mut p)? } else { [] }
+    add_expr(mut p, .Filter { name, value, args }, line)
+}
+
+priv fn parse_filter_name(mut p: Parser) -> str fails { Slip } {
+    let name = any_name(mut p)?
+    while skip_mark(mut p, ".")? {
+        name.push(".")
+        name.push(any_name(mut p)?)
+    }
+    name
+}
+
+/// A value, `-` included, and what's asked of it: `.name`, `[key]` and `(..)`.
+priv fn parse_value(mut p: Parser) -> u64 fails { Slip } {
+    let line = here(p)
+    let e = parse_negative(mut p)?
+    parse_after(mut p, e, line)?
+}
+
+/// `-a.b` is `-(a.b)`.
+priv fn parse_negative(mut p: Parser) -> u64 fails { Slip } {
+    let line = here(p)
+    deeper(mut p)?
+    let e = if skip_mark(mut p, "-")? {
+        let inner = here(p)
+        let a = parse_negative(mut p)?
+        a = parse_after(mut p, a, inner)?
+        // A number is part of the constant, so that `x[-1]` can say so in an error.
+        let negative: Option<Value> = match p.t.exprs[a].kind {
+            .Constant { value: .Int { value } } => .Some(.Int { value: 0 - value })
+            .Constant { value: .Float { value } } => .Some(.Float { value: -value })
+            _ => .None
+        }
+        if negative is .Some(value) { add_expr(mut p, .Constant { value: value.clone() }, line) } else { add_expr(mut p, .Negative { a }, line) }
+    } else {
+        parse_primary(mut p)?
+    }
+    p.depth -= 1
+    e
+}
+
+priv fn parse_after(mut p: Parser, from: u64, line: u64) -> u64 fails { Slip } {
+    let e = from
+    while true {
+        check_token(p)?
+        if skip_mark(mut p, ".")? {
+            check_token(p)?
+            let place: Option<i64> = if p.spots[p.at].token is .Int { value } { .Some(value) } else { .None }
+            if place is .Some(value) {
+                let at = here(p)
+                advance(mut p)
+                let key = add_expr(mut p, .Constant { value: .Int { value } }, at)
+                e = add_expr(mut p, .Item { of: e, key }, line)
+            } else if p.spots[p.at].token is .Name { .. } {
+                let name = any_name(mut p)?
+                e = add_expr(mut p, .Attribute { of: e, name }, line)
+            } else {
+                fail unexpected(mut p, "identifier or integer")
+            }
+        } else if skip_mark(mut p, "[")? {
+            e = parse_subscript(mut p, e, line)?
+        } else if is_mark(p, "(") {
+            let args = parse_args(mut p)?
+            e = add_expr(mut p, .Call { what: e, args }, line)
+        } else {
+            break
+        }
+    }
+    e
+}
+
+/// What's in the brackets of `a[1]` or `a[1:2:3]`.
+priv fn parse_subscript(mut p: Parser, of: u64, line: u64) -> u64 fails { Slip } {
+    check_token(p)?
+    let start: Option<u64> = if is_mark(p, ":") { .None } else { .Some(parse_expr(mut p)?) }
+    if !skip_mark(mut p, ":")? {
+        need_mark(mut p, "]")?
+        return add_expr(mut p, .Item { of, key: start ?? of }, line)
+    }
+    let stop: Option<u64> = .None
+    let step: Option<u64> = .None
+    if !is_mark(p, "]") && !is_mark(p, ":") { stop = .Some(parse_expr(mut p)?) }
+    if skip_mark(mut p, ":")? && !is_mark(p, "]") { step = .Some(parse_expr(mut p)?) }
+    need_mark(mut p, "]")?
+    add_expr(mut p, .Slice { of, start, stop, step }, line)
+}
+
+priv fn parse_args(mut p: Parser) -> Vec<Given> fails { Slip } {
+    need_mark(mut p, "(")?
+    let args: Vec<Given> = []
+    let named = false
+    while !skip_mark(mut p, ")")? {
+        if !args.is_empty() {
+            need_mark(mut p, ",")?
+            if skip_mark(mut p, ")")? { break }
+        }
+        if skip_mark(mut p, "**")? {
+            args.push(Given { how: .SpreadNames, name: "", value: parse_expr(mut p)? })
+            named = true
+        } else if skip_mark(mut p, "*")? {
+            args.push(Given { how: .Spread, name: "", value: parse_expr(mut p)? })
+        } else {
+            let e = parse_expr(mut p)?
+            let name: Option<str> = if p.t.exprs[e].kind is .Name { name } { .Some(name.clone()) } else { .None }
+            if name is .Some(n) && is_mark(p, "=") {
+                advance(mut p)
+                // It was the argument's name, not a variable.
+                p.t.exprs[e].kind = .Piped
+                args.push(Given { how: .Name, name: n.clone(), value: parse_expr(mut p)? })
+                named = true
+            } else {
+                if named { fail wrong(p, "non-keyword arg after keyword arg") }
+                args.push(Given { how: .Place, name: "", value: e })
+            }
+        }
+    }
+    args
+}
+
+priv fn parse_primary(mut p: Parser) -> u64 fails { Slip } {
+    check_token(p)?
+    let line = here(p)
+    let token = p.spots[p.at].token.clone()
+    if token is .End { fail unexpected(mut p, "expression") }
+    advance(mut p)
+    match token {
+        .Name { name } => match name {
+            "true" | "True" => add_expr(mut p, .Constant { value: .Bool { value: true } }, line)
+            "false" | "False" => add_expr(mut p, .Constant { value: .Bool { value: false } }, line)
+            "none" | "None" => add_expr(mut p, .Constant { value: .Null }, line)
+            _ => add_expr(mut p, .Name { name: name.clone() }, line)
+        }
+        .Str { value } => {
+            // Texts next to each other are one.
+            let all = value.clone()
+            while true {
+                check_token(p)?
+                let more: Option<str> = if p.spots[p.at].token is .Str { value: v } { .Some(v.clone()) } else { .None }
+                all.push(more ?? break)
+                advance(mut p)
+            }
+            add_expr(mut p, .Constant { value: .Str { value: all } }, line)
+        }
+        .Int { value } => add_expr(mut p, .Constant { value: .Int { value } }, line)
+        .Float { value } => add_expr(mut p, .Constant { value: .Float { value } }, line)
+        .Mark { mark } if mark == "(" => parse_brackets(mut p, line)?
+        .Mark { mark } if mark == "[" => {
+            let items: Vec<u64> = []
+            while !skip_mark(mut p, "]")? {
+                if !items.is_empty() {
+                    need_mark(mut p, ",")?
+                    if skip_mark(mut p, "]")? { break }
+                }
+                items.push(parse_expr(mut p)?)
+            }
+            add_expr(mut p, .List { items }, line)
+        }
+        .Mark { mark } if mark == "{" => {
+            let pairs: Vec<(u64, u64)> = []
+            while !skip_mark(mut p, "}")? {
+                if !pairs.is_empty() {
+                    need_mark(mut p, ",")?
+                    if skip_mark(mut p, "}")? { break }
+                }
+                let key = parse_expr(mut p)?
+                need_mark(mut p, ":")?
+                pairs.push((key, parse_expr(mut p)?))
+            }
+            add_expr(mut p, .Map { pairs }, line)
+        }
+        other => fail wrong(p, "unexpected ${describe(other)}")
+    }
+}
+
+/// `(a)` is `a`, and `(a,)` and `(a, b)` are tuples.
+priv fn parse_brackets(mut p: Parser, line: u64) -> u64 fails { Slip } {
+    if skip_mark(mut p, ")")? { return add_expr(mut p, .Tuple { items: [] }, line) }
+    let first = parse_expr(mut p)?
+    if skip_mark(mut p, ")")? { return first }
+    let items: Vec<u64> = [first]
+    if !is_mark(p, ",") { fail unexpected(mut p, "`)`") }
+    while !skip_mark(mut p, ")")? {
+        need_mark(mut p, ",")?
+        if skip_mark(mut p, ")")? { break }
+        items.push(parse_expr(mut p)?)
+    }
+    add_expr(mut p, .Tuple { items }, line)
+}
+
+// ── Tags ────────────────────────────────────────────────────────────────────
+
+/// Everything up to a tag whose name is in `ends`. That name is the token here afterwards.
+priv fn parse_nodes(mut p: Parser, ends: [str]) -> Vec<Node> fails { Slip } {
+    let nodes: Vec<Node> = []
+    while true {
+        check_token(p)?
+        let line = here(p)
+        let token = p.spots[p.at].token.clone()
+        if token is .End { return nodes }
+        advance(mut p)
+        match token {
+            .Text { text } => nodes.push(Node { kind: .Text { text: text.clone() }, line })
+            .Open { block } => {
+                if block {
+                    check_token(p)?
+                    if p.spots[p.at].token is .Name { name } { if one_of(ends, name) { return nodes } }
+                    let node = parse_tag(mut p)?
+                    need_block_end(mut p)?
+                    nodes.push(node)
+                } else {
+                    let at = here(p)
+                    let value = parse_expr(mut p)?
+                    check_token(p)?
+                    if !(p.spots[p.at].token is .Close { block: false }) { fail unexpected(mut p, "end of variable block") }
+                    advance(mut p)
+                    nodes.push(Node { kind: .Print { value }, line: at })
+                }
+            }
+            other => fail wrong(p, "unexpected ${describe(other)}")
+        }
+    }
+    nodes
+}
+
+/// The rest of a tag that has something in it, up to the tag that ends it.
+priv fn parse_body(mut p: Parser, ends: [str]) -> u64 fails { Slip } {
+    let nodes = parse_nodes(mut p, ends)?
+    p.t.bodies.push(nodes)
+    p.t.bodies.len() - 1
+}
+
+priv fn parse_tag(mut p: Parser) -> Node fails { Slip } {
+    deeper(mut p)?
+    let line = here(p)
+    if p.spots[p.at].token is .End { fail unexpected(mut p, "block keyword") }
+    let token = p.spots[p.at].token.clone()
+    advance(mut p)
+    let tag = if token is .Name { name } { name.clone() } else { fail wrong(p, "unknown ${describe(token)}, expected statement") }
+    let kind: NodeKind = match tag {
+        "for" => .For { at: parse_for(mut p, line)? }
+        "if" => parse_if(mut p)?
+        "with" => parse_with(mut p)?
+        "set" => parse_set(mut p)?
+        "autoescape" => {
+            let on = parse_expr(mut p)?
+            need_block_end(mut p)?
+            let body = parse_body(mut p, ["endautoescape"])?
+            advance(mut p)
+            .Autoescape { on, body }
+        }
+        "filter" => {
+            let filter = parse_filters(mut p)?
+            need_block_end(mut p)?
+            let body = parse_body(mut p, ["endfilter"])?
+            advance(mut p)
+            .Filter { filter, body }
+        }
+        "block" => .Block { at: parse_block(mut p)? }
+        "extends" => .Extends { name: parse_expr(mut p)? }
+        "include" => {
+            let name = parse_expr(mut p)?
+            skip_context(mut p)?
+            let optional = skip_name(mut p, "ignore")?
+            if optional {
+                need_name(mut p, "missing", "missing keyword")?
+                skip_context(mut p)?
+            }
+            .Include { name, optional }
+        }
+        "import" => {
+            let name = parse_expr(mut p)?
+            need_name(mut p, "as", "as")?
+            let target = parse_target_name(mut p, false)?
+            skip_context(mut p)?
+            .Import { name, target }
+        }
+        "from" => parse_from(mut p)?
+        "macro" => {
+            let name = any_name(mut p)?
+            let from = p.t.exprs.len()
+            need_mark(mut p, "(")?
+            let params = parse_params(mut p)?
+            .Macro { at: parse_macro(mut p, name, params, from, "endmacro")? }
+        }
+        "call" => {
+            let from = p.t.exprs.len()
+            let params: Vec<Param> = if skip_mark(mut p, "(")? { parse_params(mut p)? } else { [] }
+            let call = parse_call(mut p)?
+            .Call { call, at: parse_macro(mut p, "caller", params, from, "endcall")? }
+        }
+        "do" => .Do { call: parse_call(mut p)? }
+        "cache" => {
+            let name = parse_expr(mut p)?
+            need_mark(mut p, ",")?
+            let ttl = parse_expr(mut p)?
+            let vary: Vec<u64> = []
+            let tags: Option<u64> = .None
+            while skip_mark(mut p, ",")? {
+                if p.spots[p.at].token is .Name { name: "tags" } && p.at + 1 < p.spots.len() && p.spots[p.at + 1].token is .Mark { mark: "=" } {
+                    advance(mut p)
+                    advance(mut p)
+                    tags = .Some(parse_expr(mut p)?)
+                } else {
+                    vary.push(parse_expr(mut p)?)
+                }
+            }
+            need_block_end(mut p)?
+            let body = parse_body(mut p, ["endcache"])?
+            advance(mut p)
+            .Cache { name, ttl, vary, tags, body }
+        }
+        "trans" => {
+            let ctx = ""
+            if p.spots[p.at].token is .Str { value } {
+                ctx = value.clone()
+                advance(mut p)
+                let _ = skip_mark(mut p, ",")?
+            }
+            let bindings: Vec<(str, u64)> = []
+            while p.spots[p.at].token is .Name { name } {
+                if p.at + 1 < p.spots.len() && p.spots[p.at + 1].token is .Mark { mark: "=" } {
+                    let bname = name.clone()
+                    advance(mut p)
+                    advance(mut p)
+                    let bexpr = parse_expr(mut p)?
+                    bindings.push((bname, bexpr))
+                    let _ = skip_mark(mut p, ",")?
+                } else {
+                    break
+                }
+            }
+            need_block_end(mut p)?
+            let singular_nodes = parse_nodes(mut p, ["pluralize", "endtrans"])?
+            let vars: Vec<str> = []
+            let singular = trans_body_to_msgid(p, singular_nodes, mut vars)?
+            let plural: Option<str> = .None
+            let count_var = ""
+            if p.spots[p.at].token is .Name { name: "pluralize" } {
+                advance(mut p)
+                if p.spots[p.at].token is .Name { name } {
+                    count_var = name.clone()
+                    advance(mut p)
+                }
+                need_block_end(mut p)?
+                let plural_nodes = parse_nodes(mut p, ["endtrans"])?
+                let many = trans_body_to_msgid(p, plural_nodes, mut vars)?
+                plural = .Some(many)
+                if count_var.is_empty() {
+                    if !bindings.is_empty() { count_var = bindings[0].0.clone() }
+                    else if !vars.is_empty() { count_var = vars[0].clone() }
+                }
+                if !(p.spots[p.at].token is .Name { name: "endtrans" }) {
+                    fail wrong(p, "unclosed `{% trans %}` tag")
+                }
+                advance(mut p)
+            } else if p.spots[p.at].token is .Name { name: "endtrans" } {
+                advance(mut p)
+            } else {
+                fail wrong(p, "unclosed `{% trans %}` tag")
+            }
+            let at = p.t.trans_blocks.len()
+            p.t.trans_blocks.push(TransBlock { ctx, bindings, vars, singular, plural, count_var })
+            .Trans { at }
+        }
+        "break" => {
+            if !p.in_loop { fail wrong(p, "'break' must be placed inside a loop") }
+            .Break
+        }
+        "continue" => {
+            if !p.in_loop { fail wrong(p, "'continue' must be placed inside a loop") }
+            .Continue
+        }
+        _ => fail wrong(p, "unknown statement $tag")
+    }
+    p.depth -= 1
+    Node { kind, line }
+}
+
+/// Extracts every translatable message from a template AST (`{% trans %}` blocks and `_`, `gettext`,
+/// `ngettext`, `pgettext`, `npgettext` calls with string-literal keys).
+pub fn extract_messages(name: str, source: str) -> Vec<ExtractedMessage> fails { Error } {
+    let t = parse(name, source)?
+    let out: Vec<ExtractedMessage> = []
+    for body in t.bodies {
+        for node in body {
+            if node.kind is .Trans { at } {
+                let tb = t.trans_blocks[at]
+                if !tb.singular.is_empty() {
+                    out.push(ExtractedMessage { ctx: tb.ctx.clone(), singular: tb.singular.clone(), plural: tb.plural.clone(), line: node.line })
+                }
+            }
+        }
+    }
+    for e in t.exprs {
+        if e.kind is .Call { what, args } {
+            if t.exprs[what].kind is .Name { name: fname } {
+                let pos: Vec<str> = []
+                let all_str = true
+                for a in args {
+                    if a.how != .Place { all_str = false; break }
+                    match t.exprs[a.value].kind {
+                        .Constant { value: .Str { value: text } } => pos.push(text.clone())
+                        _ => pos.push("")
+                    }
+                }
+                if !all_str { continue }
+                if (fname == "_" || fname == "gettext") && pos.len() >= 1 && !pos[0].is_empty() {
+                    out.push(ExtractedMessage { ctx: "", singular: pos[0].clone(), plural: .None, line: e.line })
+                } else if fname == "ngettext" && pos.len() >= 2 && !pos[0].is_empty() && !pos[1].is_empty() {
+                    out.push(ExtractedMessage { ctx: "", singular: pos[0].clone(), plural: .Some(pos[1].clone()), line: e.line })
+                } else if fname == "pgettext" && pos.len() >= 2 && !pos[1].is_empty() {
+                    out.push(ExtractedMessage { ctx: pos[0].clone(), singular: pos[1].clone(), plural: .None, line: e.line })
+                } else if fname == "npgettext" && pos.len() >= 3 && !pos[1].is_empty() && !pos[2].is_empty() {
+                    out.push(ExtractedMessage { ctx: pos[0].clone(), singular: pos[1].clone(), plural: .Some(pos[2].clone()), line: e.line })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn trans_body_to_msgid(p: Parser, nodes: Vec<Node>, mut vars: Vec<str>) -> str fails { Slip } {
+    let out = ""
+    for n in nodes {
+        match n.kind {
+            .Text { text } => {
+                out.push(text.replace("{", "{{").replace("}", "}}"))
+            }
+            .Print { value } => {
+                match p.t.exprs[value].kind {
+                    .Name { name } => {
+                        out.push("{$name}")
+                        if !vars.contains(name) { vars.push(name.clone()) }
+                    }
+                    _ => fail wrong(p, "only plain text and simple variable names are allowed inside `{% trans %}`; bind expressions in the `{% trans var=expr %}` header")
+                }
+            }
+            _ => fail wrong(p, "tags are not allowed inside `{% trans %}`")
+        }
+    }
+    out
+}
+
+/// `with context` and `without context` are allowed, and change nothing.
+priv fn skip_context(mut p: Parser) -> bool fails { Slip } {
+    if !skip_name(mut p, "with")? && !skip_name(mut p, "without")? { return false }
+    need_name(mut p, "context", "context")?
+    true
+}
+
+/// One name to give a value to. With `dotted`, it can be one in a namespace.
+priv fn parse_target_name(mut p: Parser, dotted: bool) -> Target fails { Slip } {
+    let line = here(p)
+    let name = any_name(mut p)?
+    if one_of(RESERVED, name) { fail wrong(p, "cannot assign to reserved variable name $name") }
+    if !dotted || !is_mark(p, ".") { return .Name { name } }
+    let of = add_expr(mut p, .Name { name }, line)
+    advance(mut p)
+    let last = any_name(mut p)?
+    while skip_mark(mut p, ".")? {
+        of = add_expr(mut p, .Attribute { of, name: last }, line)
+        last = any_name(mut p)?
+    }
+    .Attribute { of, name: last }
+}
+
+/// One or more names, as in `a, (b, c)`.
+priv fn parse_target(mut p: Parser, dotted: bool) -> Target fails { Slip } {
+    deeper(mut p)?
+    let targets: Vec<Target> = []
+    let several = false
+    while true {
+        if !targets.is_empty() { need_mark(mut p, ",")? }
+        check_token(p)?
+        if is_mark(p, ")") || is_name(p, "in") || p.spots[p.at].token is .Close { .. } { break }
+        if skip_mark(mut p, "(")? {
+            targets.push(parse_target(mut p, dotted)?)
+            need_mark(mut p, ")")?
+        } else {
+            targets.push(parse_target_name(mut p, dotted)?)
+        }
+        if !is_mark(p, ",") { break }
+        several = true
+    }
+    p.depth -= 1
+    if !several && targets.len() == 1 { targets.pop() ?? .Several { targets: [] } } else { .Several { targets } }
+}
+
+priv fn parse_for(mut p: Parser, line: u64) -> u64 fails { Slip } {
+    let target = parse_target(mut p, false)?
+    need_name(mut p, "in", "in")?
+    let over = parse_or(mut p)?
+    let only: Option<u64> = if skip_name(mut p, "if")? { .Some(parse_expr(mut p)?) } else { .None }
+    let recursive = skip_name(mut p, "recursive")?
+    need_block_end(mut p)?
+    let was = p.in_loop
+    p.in_loop = true
+    let body = parse_body(mut p, ["endfor", "else"])?
+    let otherwise: Option<u64> = .None
+    if skip_name(mut p, "else")? {
+        need_block_end(mut p)?
+        otherwise = .Some(parse_body(mut p, ["endfor"])?)
+    }
+    p.in_loop = was
+    advance(mut p)
+    p.t.loops.push(ForLoop { target, over, only, recursive, body, otherwise, line })
+    p.t.loops.len() - 1
+}
+
+priv fn parse_if(mut p: Parser) -> NodeKind fails { Slip } {
+    let line = here(p)
+    let cond = parse_or(mut p)?
+    need_block_end(mut p)?
+    let yes = parse_body(mut p, ["elif", "else", "endif"])?
+    let no: Option<u64> = .None
+    if skip_name(mut p, "elif")? {
+        deeper(mut p)?
+        let kind = parse_if(mut p)?
+        p.depth -= 1
+        p.t.bodies.push([Node { kind, line }])
+        no = .Some(p.t.bodies.len() - 1)
+    } else if skip_name(mut p, "else")? {
+        need_block_end(mut p)?
+        no = .Some(parse_body(mut p, ["endif"])?)
+        advance(mut p)
+    } else {
+        advance(mut p)
+    }
+    .If { cond, yes, no }
+}
+
+priv fn parse_with(mut p: Parser) -> NodeKind fails { Slip } {
+    let pairs: Vec<(Target, u64)> = []
+    while true {
+        check_token(p)?
+        if is_block_end(p) { break }
+        if !pairs.is_empty() && !skip_mark(mut p, ",")? { fail unexpected(mut p, "comma") }
+        let target = if skip_mark(mut p, "(")? {
+            let several = parse_target(mut p, false)?
+            need_mark(mut p, ")")?
+            several
+        } else {
+            parse_target_name(mut p, false)?
+        }
+        if !skip_mark(mut p, "=")? { fail unexpected(mut p, "assignment operator") }
+        pairs.push((target, parse_expr(mut p)?))
+    }
+    need_block_end(mut p)?
+    let body = parse_body(mut p, ["endwith"])?
+    advance(mut p)
+    .With { pairs, body }
+}
+
+priv fn parse_set(mut p: Parser) -> NodeKind fails { Slip } {
+    let target = parse_target(mut p, true)?
+    check_token(p)?
+    if is_block_end(p) || is_mark(p, "|") {
+        let filter: Option<u64> = if skip_mark(mut p, "|")? { .Some(parse_filters(mut p)?) } else { .None }
+        need_block_end(mut p)?
+        let body = parse_body(mut p, ["endset"])?
+        advance(mut p)
+        return .SetBlock { target, filter, body }
+    }
+    if !skip_mark(mut p, "=")? { fail unexpected(mut p, "assignment operator") }
+    let line = here(p)
+    let value = parse_expr(mut p)?
+    if !skip_mark(mut p, ",")? { return .Set { target, value } }
+    let items: Vec<u64> = [value]
+    while !is_block_end(p) {
+        items.push(parse_expr(mut p)?)
+        if !skip_mark(mut p, ",")? { break }
+    }
+    .Set { target, value: add_expr(mut p, .Tuple { items }, line) }
+}
+
+/// The filters of `{% filter a|b %}` or `{% set x | a|b %}`.
+priv fn parse_filters(mut p: Parser) -> u64 fails { Slip } {
+    let line = here(p)
+    if is_block_end(p) { fail wrong(p, "expected a filter") }
+    let piped = add_expr(mut p, .Piped, line)
+    let e = parse_filter(mut p, piped)?
+    while !is_block_end(p) {
+        need_mark(mut p, "|")?
+        e = parse_filter(mut p, e)?
+    }
+    e
+}
+
+priv fn parse_block(mut p: Parser) -> u64 fails { Slip } {
+    if p.in_macro { fail wrong(p, "block tags in macros are not allowed") }
+    let name = any_name(mut p)?
+    let _ = skip_name(mut p, "scoped")?
+    let required = skip_name(mut p, "required")?
+    for b in p.t.blocks { if b.name == name { fail wrong(p, "block '$name' defined twice") } }
+    // Its place is taken now, so that a block inside it can't have the same name.
+    let at = p.t.blocks.len()
+    p.t.blocks.push(Block { name: name.clone(), body: 0, required })
+    need_block_end(mut p)?
+    let was = p.in_loop
+    p.in_loop = false
+    let body = parse_body(mut p, ["endblock"])?
+    p.in_loop = was
+    p.t.blocks[at].body = body
+    advance(mut p)
+    if required {
+        for n in p.t.bodies[body] {
+            let blank = if n.kind is .Text { text } { trimmed(text).is_empty() } else { false }
+            if !blank { fail wrong(p, "Required blocks can only contain comments or whitespace") }
+        }
+    }
+    let again: Option<str> = if p.spots[p.at].token is .Name { name: n } { .Some(n.clone()) } else { .None }
+    if again is .Some(n) {
+        if n != name { fail wrong(p, "mismatching name on block. Got `$n`, expected `$name`") }
+        advance(mut p)
+    }
+    at
+}
+
+priv fn parse_from(mut p: Parser) -> NodeKind fails { Slip } {
+    let from = parse_expr(mut p)?
+    need_name(mut p, "import", "import")?
+    let names: Vec<(str, str)> = []
+    while true {
+        if skip_context(mut p)? || is_block_end(p) { break }
+        if !names.is_empty() {
+            need_mark(mut p, ",")?
+            if skip_context(mut p)? || is_block_end(p) { break }
+        }
+        let name = target_name(parse_target_name(mut p, false)?)
+        if name.starts_with("_") { fail wrong(p, "names starting with an underline can not be imported") }
+        let as_name = if skip_name(mut p, "as")? { target_name(parse_target_name(mut p, false)?) } else { name.clone() }
+        names.push((name, as_name))
+    }
+    .From { name: from, names }
+}
+
+priv fn target_name(t: Target) -> str { if t is .Name { name } { name.clone() } else { "" } }
+
+/// A macro's parameters, after the opening bracket.
+priv fn parse_params(mut p: Parser) -> Vec<Param> fails { Slip } {
+    let params: Vec<Param> = []
+    let defaults = false
+    while !skip_mark(mut p, ")")? {
+        if !params.is_empty() {
+            need_mark(mut p, ",")?
+            if skip_mark(mut p, ")")? { break }
+        }
+        let name = target_name(parse_target_name(mut p, false)?)
+        let default: Option<u64> = .None
+        if skip_mark(mut p, "=")? {
+            default = .Some(parse_expr(mut p)?)
+            defaults = true
+        } else if defaults {
+            fail unexpected(mut p, "`=`")
+        }
+        params.push(Param { name, default })
+    }
+    params
+}
+
+/// The rest of a macro or a `{% call %}`. Its expressions start at `from`.
+priv fn parse_macro(mut p: Parser, name: str, move params: Vec<Param>, from: u64, end: str) -> u64 fails { Slip } {
+    need_block_end(mut p)?
+    let was_loop = p.in_loop
+    let was_macro = p.in_macro
+    p.in_loop = false
+    p.in_macro = true
+    let body = parse_body(mut p, [end.clone()])?
+    p.in_loop = was_loop
+    p.in_macro = was_macro
+    advance(mut p)
+    let free: Vec<str> = []
+    let calls_back = false
+    for i in from..p.t.exprs.len() {
+        if p.t.exprs[i].kind is .Name { name: n } {
+            let own = false
+            for q in params { if q.name == n { own = true } }
+            if own || free.contains(n) { continue }
+            if n == "caller" { calls_back = true } else { free.push(n.clone()) }
+        }
+    }
+    p.t.macros.push(Macro { name: name.clone(), params, body, free, calls_back })
+    p.t.macros.len() - 1
+}
+
+priv fn parse_call(mut p: Parser) -> u64 fails { Slip } {
+    let e = parse_expr(mut p)?
+    let got = match p.t.exprs[e].kind {
+        .Call { .. } => return e
+        .Name { .. } => "variable"
+        .Constant { .. } => "constant"
+        .List { .. } => "list literal"
+        .Tuple { .. } => "tuple literal"
+        .Map { .. } => "map literal"
+        .Test { .. } => "test expression"
+        .Filter { .. } => "filter expression"
+        _ => "expression"
+    }
+    fail wrong(p, "expected call expression in call block, got $got")
+}

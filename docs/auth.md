@@ -12,7 +12,7 @@
 ## Who is asking
 
 ```blood
-fn greeting() -> str needs { djugular.Web } fails { hemorm.Error } {
+fn greeting() -> str needs { djugular.Web } fails { djugular.hemorm.Error } {
     match djugular.auth.user()? {
         .Some(user) => "Hello, ${user.username}"
         .None => "Hello, stranger"
@@ -23,7 +23,7 @@ fn greeting() -> str needs { djugular.Web } fails { hemorm.Error } {
 To insist on somebody, use `login_required`. A stranger is sent to log in, and brought back afterwards:
 
 ```blood
-fn my_reports() -> Vec<Incident> needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+fn my_reports() -> Vec<Incident> needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let user = djugular.auth.login_required()?
     Incident.objects().filter { i => i.reporter.eq(user.key()) }.all()?
 }
@@ -77,14 +77,14 @@ After logging in, people go back to the page that sent them, or to `login_redire
 To write your own, there are three functions:
 
 ```blood
-fn log_in(data: LoginForm) -> bool needs { djugular.Web } fails { hemorm.Error } {
+fn log_in(data: LoginForm) -> bool needs { djugular.Web } fails { djugular.hemorm.Error } {
     match djugular.auth.authenticate(data.username, data.password)? {
         .Some(user) => { djugular.auth.login(user)?; true }
         .None => false
     }
 }
 
-fn log_out() needs { djugular.Web } fails { hemorm.Error } {
+fn log_out() needs { djugular.Web } fails { djugular.hemorm.Error } {
     djugular.auth.logout()?
 }
 ```
@@ -161,15 +161,15 @@ Per-provider builder options:
 
 ### Provision profiles and enforce custom rules
 
-Provide a `djugular.auth.SocialHook` layer to create app profiles, read provider claims (`identity.claims: std.json.Value`), sync roles, or reject sign-ins with `djugular.Error.PermissionDenied`. All three hooks run inside `hemorm.atomic` before the session is rotated, so a failure rolls back the `User` and `SocialAccount`:
+Provide a `djugular.auth.SocialHook` layer to create app profiles, read provider claims (`identity.claims: std.json.Value`), sync roles, or reject sign-ins with `djugular.Error.PermissionDenied`. All three hooks run inside `djugular.hemorm.atomic` before the session is rotated, so a failure rolls back the `User` and `SocialAccount`:
 
 ```blood
-pub layer CampSocialHook: djugular.auth.SocialHook needs { hemorm.Db } {
-    fn on_signup(user: djugular.auth.User, _account: djugular.auth.SocialAccount, _identity: djugular.auth.SocialIdentity) fails { djugular.Error, hemorm.Error } {
+pub layer CampSocialHook: djugular.auth.SocialHook needs { djugular.hemorm.Db } {
+    fn on_signup(user: djugular.auth.User, _account: djugular.auth.SocialAccount, _identity: djugular.auth.SocialIdentity) fails { djugular.Error, djugular.hemorm.Error } {
         let _ = user
     }
-    fn on_connect(_user: djugular.auth.User, _account: djugular.auth.SocialAccount, _identity: djugular.auth.SocialIdentity) fails { djugular.Error, hemorm.Error } {}
-    fn on_login(_user: djugular.auth.User, _account: djugular.auth.SocialAccount, _identity: djugular.auth.SocialIdentity) fails { djugular.Error, hemorm.Error } {}
+    fn on_connect(_user: djugular.auth.User, _account: djugular.auth.SocialAccount, _identity: djugular.auth.SocialIdentity) fails { djugular.Error, djugular.hemorm.Error } {}
+    fn on_login(_user: djugular.auth.User, _account: djugular.auth.SocialAccount, _identity: djugular.auth.SocialIdentity) fails { djugular.Error, djugular.hemorm.Error } {}
 }
 ```
 
@@ -200,7 +200,7 @@ fn fake_github() -> djugular.auth.FakeExchange {
 Anybody can type anybody's address. To find out whether it's theirs, send them a link when they sign up:
 
 ```blood
-fn sign_up(data: SignUpForm) -> http.Response needs { djugular.Web, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
+fn sign_up(data: SignUpForm) -> http.Response needs { djugular.Web, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
     let user = djugular.auth.create_user(data.email, data.email, data.password)?
     djugular.auth.send_confirmation(user)?
     djugular.messages.info("Check your mail. Do it before dark.")?
@@ -213,7 +213,7 @@ The link opens a page of `djugular.auth.Accounts` with a button to press, becaus
 When somebody moves, call `change_email`:
 
 ```blood
-fn new_address(address: str) needs { djugular.Web, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
+fn new_address(address: str) needs { djugular.Web, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
     let user = djugular.auth.login_required()?
     djugular.auth.change_email(user, address)?
 }
@@ -236,7 +236,7 @@ The mails are `email/confirm_email` and `email/email_changed`, each with a `.txt
 People can add an authenticator app (TOTP) or a passkey (WebAuthn) from `/accounts/two_factor/`, and get ten single-use recovery codes to print once their first device is confirmed. To insist on a second step for one view:
 
 ```blood
-fn personnel_files() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+fn personnel_files() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.auth.second_step_required()?
 }
 ```
@@ -246,7 +246,7 @@ Somebody who hasn't set up a second step is sent to `/accounts/two_factor/setup/
 For sensitive actions that need recent confirmation, use `fresh_auth_required(max_age_secs)` or combine both checks in one `AuthPolicy`:
 
 ```blood
-fn shred_personnel_files() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+fn shred_personnel_files() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.auth.auth_required(djugular.auth.AuthPolicy {
         second_step: true
         max_age_secs: .Some(300)
@@ -324,18 +324,18 @@ Email change (`/accounts/email/change/`) and account deletion (`/accounts/delete
 When `Accounts` is mounted and `security_alerts: true` (the default), djugular sends post-commit `capillary` alerts (`email/security_alert.txt` and `_subject.txt`) on password change or reset, email change, 2FA changes, token creation or rotation, and account deletion. Provide a `djugular.auth.AccountHook` layer to check invite codes, create app profiles atomically on signup, authorize impersonation (`before_impersonate`), block or clean up deletes, or record `AuthEvent` audit logs (passwords and CSRF tokens are stripped from `req.extra`):
 
 ```blood
-pub layer CampAccountHook: djugular.auth.AccountHook needs { hemorm.Db } {
-    fn before_signup(req: djugular.auth.SignupRequest) -> Option<(str, str)> fails { hemorm.Error } {
+pub layer CampAccountHook: djugular.auth.AccountHook needs { djugular.hemorm.Db } {
+    fn before_signup(req: djugular.auth.SignupRequest) -> Option<(str, str)> fails { djugular.hemorm.Error } {
         let _ = req
         .None
     }
-    fn after_signup(user: djugular.auth.User, _req: djugular.auth.SignupRequest) fails { djugular.Error, hemorm.Error } {
+    fn after_signup(user: djugular.auth.User, _req: djugular.auth.SignupRequest) fails { djugular.Error, djugular.hemorm.Error } {
         let _ = user
     }
-    fn before_impersonate(_actor: djugular.auth.User, _target: djugular.auth.User, reason: str) -> Option<str> fails { hemorm.Error } {
+    fn before_impersonate(_actor: djugular.auth.User, _target: djugular.auth.User, reason: str) -> Option<str> fails { djugular.hemorm.Error } {
         if reason.starts_with("TICKET-") { .None } else { .Some("Enter a support ticket starting with TICKET-.") }
     }
-    fn before_delete(_user: djugular.auth.User) -> Option<str> fails { hemorm.Error } { .None }
+    fn before_delete(_user: djugular.auth.User) -> Option<str> fails { djugular.hemorm.Error } { .None }
     fn on_event(_event: djugular.auth.AuthEvent) {}
 }
 ```
@@ -366,7 +366,7 @@ Only superusers may impersonate by default. Setting `require_superuser: false` a
 
 With `read_only: true` (the default), mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) answer `403` except `POST /accounts/impersonate/stop/` and `POST /accounts/logout/`. Set `allow_writes: true` to offer an explicit per-session "Allow writes" opt-in recorded on `ImpersonationLog`. Even when writes are allowed, `/admin/*` and sensitive account routes (`/accounts/password_change/`, `/email/change/`, `/two_factor/*`, `/connections/*`, `/tokens/*`, `/sessions/*`, `/delete/`) return `403`, and `fresh_auth_required()` and `second_step_required()` fail closed with `403`.
 
-During impersonation, `djugular.auth.user()` returns the impersonated user so views and row-level `hemorm.Db` layers see their exact perspective, `djugular.auth.real_user()` returns the staff actor, and `djugular.auth.is_impersonating()` reports whether impersonation is active. Every request re-checks the actor's active status, password hash, permission, and deadline, ending impersonation if expired or revoked. Starting and stopping write an immutable `ImpersonationLog` row (read-only, superuser-only in `morgue`).
+During impersonation, `djugular.auth.user()` returns the impersonated user so views and row-level `djugular.hemorm.Db` layers see their exact perspective, `djugular.auth.real_user()` returns the staff actor, and `djugular.auth.is_impersonating()` reports whether impersonation is active. Every request re-checks the actor's active status, password hash, permission, and deadline, ending impersonation if expired or revoked. Starting and stopping write an immutable `ImpersonationLog` row (read-only, superuser-only in `morgue`).
 
 Templates receive `impersonation` (`active`, `actor_username`, `target_username`, `read_only`, `stop_url`), and `auto_banner: true` (default) injects a CSP-safe top banner with a CSRF-protected Stop button into full HTML responses (skipping Inertia, htmx, JSON, and redirects). Stopping (`POST /accounts/impersonate/stop/` or `djugular.auth.stop_impersonation()?`) clears target session state, restores the actor's session with a rotated key (without refreshing freshness), and stamps `ImpersonationLog.ended_at`.
 
@@ -375,7 +375,7 @@ Templates receive `impersonation` (`active`, `actor_username`, `target_username`
 `blood run -- createsuperuser` makes the first one. In code:
 
 ```blood
-fn register(data: LoginForm) -> djugular.auth.User needs { djugular.Web } fails { hemorm.Error } {
+fn register(data: LoginForm) -> djugular.auth.User needs { djugular.Web } fails { djugular.hemorm.Error } {
     let user = djugular.auth.create_user(data.username, "robin@example.com", data.password)?
     user.first_name = "Robin"
     user.save()?
@@ -398,10 +398,10 @@ It's Django's rules: at least 8 characters, not only numbers, not one of the com
 `djugular.auth.User` is the same for every project. Put anything else in a model of your own:
 
 ```blood
-@derive(hemorm.Model)
+@derive(djugular.hemorm.Model)
 pub struct Counselor {
     id: i64 = 0
-    @hemorm.Model(on_delete: .Cascade, unique: true) user: hemorm.ForeignKey<djugular.auth.User>
+    @djugular.hemorm.Model(on_delete: .Cascade, unique: true) user: djugular.hemorm.ForeignKey<djugular.auth.User>
     cabin: str = ""
     last_seen: Option<std.time.Timestamp> = .None
 }
@@ -412,7 +412,7 @@ pub struct Counselor {
 Every model has four, which `migrate` makes: `camp.view_incident`, `camp.add_incident`, `camp.change_incident` and `camp.delete_incident`. Give them to a user or a group in the admin. A superuser has them all.
 
 ```blood
-fn explain(incident: Incident) needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+fn explain(incident: Incident) needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let _ = djugular.auth.permission_required("camp.change_incident")?
     let _ = Incident.objects().filter { i => i.id.eq(incident.id) }.update { i => [i.status.set(.Explained)] }?
 }
@@ -425,7 +425,7 @@ Without the permission it's a 403. To ask instead of insist, use `user.has_perm(
 A session keeps text for one visitor between requests:
 
 ```blood
-fn pack(item: str) needs { djugular.Web } fails { hemorm.Error } {
+fn pack(item: str) needs { djugular.Web } fails { djugular.hemorm.Error } {
     let bag = djugular.session.get("bag")? ?? ""
     djugular.session.set("bag", "$bag,$item")?
 }
@@ -438,7 +438,7 @@ fn pack(item: str) needs { djugular.Web } fails { hemorm.Error } {
 A message is shown once, on the next page the visitor sees:
 
 ```blood
-fn saved() -> http.Response needs { djugular.Web } fails { hemorm.Error } {
+fn saved() -> http.Response needs { djugular.Web } fails { djugular.hemorm.Error } {
     djugular.messages.success("Your report is filed. Lock your cabin door.")?
     djugular.redirect("/")
 }

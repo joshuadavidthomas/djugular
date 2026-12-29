@@ -2,11 +2,11 @@
 
 specimens makes sample rows for tests, so you can save an incident without building its counselor and cabin by hand.
 
-`M.specimen(n)` comes with `@derive(hemorm.Model)`. The helpers that save rows (`djugular.specimens.create` and `djugular.specimens.tray`) are in the `djugular.specimens` package, so add `Dep { name: "djugular.specimens", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` (or `test_deps`) in your site's `package.blood`.
+`M.specimen(n)` comes with `@derive(djugular.hemorm.Model)`. The helpers that save rows (`djugular.specimens.create` and `djugular.specimens.tray`) are in the `djugular.specimens` package, so add `Dep { name: "djugular.specimens", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` (or `test_deps`) in your site's `package.blood`.
 
 ## Unsaved deterministic rows
 
-Every `@derive(hemorm.Model)` generates `M.specimen(n: u64)`:
+Every `@derive(djugular.hemorm.Model)` generates `M.specimen(n: u64)`:
 
 ```blood
 test "a specimen has everything it needs" {
@@ -32,8 +32,8 @@ Create a local `djugular.specimens.tray()` in your test. Each tray keeps its own
 
 ```blood
 test "only explained incidents are on the noticeboard" {
-    provide { djugular.Host, hemorm.Memory } {
-        hemorm.create_tables([djugular.auth.User.model(), Weapon.model(), Incident.model()])?
+    provide { djugular.Host, djugular.hemorm.Memory } {
+        djugular.hemorm.create_tables([djugular.auth.User.model(), Weapon.model(), Incident.model()])?
         let tray = djugular.specimens.tray()
         let _ = tray.create_one<Incident>()?
         let _ = tray.create(Incident { status: .Explained, ..tray.build<Incident>() })?
@@ -43,12 +43,12 @@ test "only explained incidents are on the noticeboard" {
 }
 ```
 
-An incident needs a `reporter`. `tray.create` saves a specimen for every blank non-null `ForeignKey<T>` inside a transaction (`hemorm.atomic`), leaving `Option<ForeignKey<T>>` fields as `.None`. If an auto-generated parent collides with an existing `unique` row, `tray` advances its counter and retries. If the row you passed in fails, the transaction rolls back so no orphan parents stay behind.
+An incident needs a `reporter`. `tray.create` saves a specimen for every blank non-null `ForeignKey<T>` inside a transaction (`djugular.hemorm.atomic`), leaving `Option<ForeignKey<T>>` fields as `.None`. If an auto-generated parent collides with an existing `unique` row, `tray` advances its counter and retries. If the row you passed in fails, the transaction rolls back so no orphan parents stay behind.
 
 For a quick one-liner without a `Tray`, `djugular.specimens.create(row)?` uses a fresh tray starting at `1001` so it won't collide with manually saved `specimen(1)` rows:
 
 ```blood
-fn one_incident() -> Incident needs { hemorm.Db } fails { hemorm.Error } {
+fn one_incident() -> Incident needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
     djugular.specimens.create(Incident.specimen(1))?
 }
 ```
@@ -58,7 +58,7 @@ fn one_incident() -> Incident needs { hemorm.Db } fails { hemorm.Error } {
 Use `create_many` for plain batches, `create_many_with` to customize each row in place, or `tray.share(row)?` to reuse one saved parent across many rows instead of creating N parents:
 
 ```blood
-fn ten_reports(mut tray: djugular.specimens.Tray, robin: djugular.auth.User) -> Vec<Incident> needs { hemorm.Db } fails { hemorm.Error } {
+fn ten_reports(mut tray: djugular.specimens.Tray, robin: djugular.auth.User) -> Vec<Incident> needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
     tray.create_many_with<Incident>(10) { mut row, _ =>
         row.reporter = robin.key()
         row.status = .Explained
@@ -71,7 +71,7 @@ fn ten_reports(mut tray: djugular.specimens.Tray, robin: djugular.auth.User) -> 
 `tray.attach(mut incident.weapons, 2)?` creates two `Weapon` specimens and attaches them to a saved row's `ManyToMany` field. Presets are plain Blood functions taking `mut tray`, so they can declare any `needs` and batch with comprehensions:
 
 ```blood
-fn armed_incident(mut tray: djugular.specimens.Tray, weapons: u64) -> Incident needs { hemorm.Db } fails { hemorm.Error } {
+fn armed_incident(mut tray: djugular.specimens.Tray, weapons: u64) -> Incident needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
     let row = tray.create(Incident { status: .Explained, ..tray.build<Incident>() })?
     let _ = tray.attach(mut row.weapons, weapons)?
     row
@@ -89,7 +89,7 @@ Active-path cycle detection stops required foreign-key cycles (such as `A -> B -
 | `tray.user()?` | Active regular `djugular.auth.User` |
 | `tray.staff()?` | Active staff user (`is_staff: true, is_superuser: false`) |
 | `tray.superuser()?` | Active superuser (`is_staff: true, is_superuser: true`) |
-| `tray.user_with_password("secret")?` | Active user with a hashed password (`needs { hemorm.Db, std.sys.Random, djugular.Configuration }`) |
+| `tray.user_with_password("secret")?` | Active user with a hashed password (`needs { djugular.hemorm.Db, std.sys.Random, djugular.Configuration }`) |
 
 ## What's in a specimen
 
@@ -103,7 +103,7 @@ A field with a default keeps it, unless it is `unique: true` or part of `unique_
 | `f64` | `1.0` |
 | `bool` | `false` |
 | `std.time.Timestamp` | Midnight on Friday 13 June 1980, UTC |
-| An enum deriving `hemorm.Choices` | The first variant |
+| An enum deriving `djugular.hemorm.Choices` | The first variant |
 | `Option<T>` | `.None` |
-| `hemorm.ForeignKey<T>` | Blank (`id == 0`), until saved by `specimens` |
-| `hemorm.ManyToMany<T>` | Empty |
+| `djugular.hemorm.ForeignKey<T>` | Blank (`id == 0`), until saved by `specimens` |
+| `djugular.hemorm.ManyToMany<T>` | Empty |

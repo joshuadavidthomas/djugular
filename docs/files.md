@@ -50,14 +50,14 @@ A form that sends files needs `enctype="multipart/form-data"`. CSRF tokens and r
 Validate every uploaded file before writing anything, then write inside a `djugular.files.stage()` so a failed database insert deletes any newly stored objects:
 
 ```blood
-@derive(hemorm.Model)
+@derive(djugular.hemorm.Model)
 pub struct Evidence {
     id: i64 = 0
-    @hemorm.Model(kind: .Image) photo: str = ""
-    @hemorm.Model(kind: .File) report_pdf: str = ""
+    @djugular.hemorm.Model(kind: .Image) photo: str = ""
+    @djugular.hemorm.Model(kind: .File) report_pdf: str = ""
 }
 
-fn add_evidence() -> Evidence needs { djugular.Web } fails { djugular.Error, djugular.files.Error, hemorm.Error } {
+fn add_evidence() -> Evidence needs { djugular.Web } fails { djugular.Error, djugular.files.Error, djugular.hemorm.Error } {
     // 1. Validate all files in memory first (no storage writes yet).
     let checked_photo = djugular.files.check<EvidencePhoto>("photo")?
     let checked_pdf = djugular.files.check_opt<EvidenceReport>("report_pdf")?

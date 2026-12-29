@@ -2,23 +2,23 @@ namespace djugular.capillary
 
 /// Something to send. A message is in here whole. A link that lets somebody in isn't: there's only who it's for, and the
 /// link is made at the last moment, so that nobody finds one in the database or a backup of it.
-@derive(hemorm.Model)
-@hemorm.Model(ordering: "id")
+@derive(djugular.hemorm.Model)
+@djugular.hemorm.Model(ordering: "id")
 pub struct Waiting {
     pub id: i64 = 0
     /// `message`, or a letter that djugular writes itself.
-    @hemorm.Model(max_length: 20) pub kind: str
+    @djugular.hemorm.Model(max_length: 20) pub kind: str
     /// Who it's for, in small letters, if djugular writes it.
-    @hemorm.Model(max_length: 254, blank: true) pub address: str = ""
-    @hemorm.Model(secret: true) pub data: str
+    @djugular.hemorm.Model(max_length: 254, blank: true) pub address: str = ""
+    @djugular.hemorm.Model(secret: true) pub data: str
     /// `waiting`, `sent` or `gave up`.
-    @hemorm.Model(max_length: 10, index: true) pub state: str = "waiting"
-    @hemorm.Model(auto_now_add: true) pub created_at: std.time.Timestamp = std.time.Timestamp { ns: 0 }
+    @djugular.hemorm.Model(max_length: 10, index: true) pub state: str = "waiting"
+    @djugular.hemorm.Model(auto_now_add: true) pub created_at: std.time.Timestamp = std.time.Timestamp { ns: 0 }
     pub tries: i32 = 0
     /// Not before then. Empty until something went wrong.
     pub next_try: Option<std.time.Timestamp> = .None
     /// What went wrong the last time.
-    @hemorm.Model(blank: true) pub problem: str = ""
+    @djugular.hemorm.Model(blank: true) pub problem: str = ""
 }
 
 /// List this in your settings' `apps`, for the messages that wait to be sent.
@@ -49,7 +49,7 @@ pub fn app() -> djugular.App {
 /// Saves a message, and `runserver` sends it a moment later. In a transaction, it's saved with everything else.
 ///
 /// Views that call this need a `Mailer`, though it's `runserver` that uses it. Without one, nothing would ever be sent.
-pub fn send_later(message: Message) needs { hemorm.Db, Mailer } fails { djugular.Error, hemorm.Error } {
+pub fn send_later(message: Message) needs { djugular.hemorm.Db, Mailer } fails { djugular.Error, djugular.hemorm.Error } {
     if problem(message) is .Some(why) { fail djugular.Error.Broken { message: "A message can't be sent. $why" } }
     leave("message", to_summary(message.to), std.json.encode(saved(message)))?
 }
@@ -64,15 +64,15 @@ priv fn to_summary(addresses: [str]) -> str {
 }
 
 /// Leaves something for the next round.
-fn leave(kind: str, address: str, data: str) needs { hemorm.Db } fails { hemorm.Error } {
+fn leave(kind: str, address: str, data: str) needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
     let _ = try { Waiting.create(Waiting { kind: kind.clone(), address: std.text.lower(address), data: data.clone() })? } catch {
-        hemorm.Error.DatabaseError { message } if message.contains("capillary_waiting") => fail hemorm.Error.DatabaseError { message: "$message. Is `djugular.capillary.app()` in your settings' `apps`, and have you run `migrate`?" }
+        djugular.hemorm.Error.DatabaseError { message } if message.contains("capillary_waiting") => fail djugular.hemorm.Error.DatabaseError { message: "$message. Is `djugular.capillary.app()` in your settings' `apps`, and have you run `migrate`?" }
         e => fail e
     }
 }
 
 /// The same, but no more than one a minute, and `max_email_requests_per_hour` (5 unless set) an hour, for an address. The ones that are too many are dropped.
-fn leave_a_few(kind: str, address: str, data: str) needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+fn leave_a_few(kind: str, address: str, data: str) needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
     let now = djugular.Configuration.now().ns
     let low = std.text.lower(address)
     let (minute, hour) = (std.time.Timestamp { ns: now - MINUTE }, std.time.Timestamp { ns: now - 60 * MINUTE })
@@ -125,7 +125,7 @@ const HOLD: i64 = 10 * MINUTE
 enum Went { Nothing, Sent, Later, GaveUp }
 
 /// Sends the next thing that's due, if there is any.
-fn send_next() -> Went needs { hemorm.Db, templatelet.Templates, djugular.Configuration, djugular.Coroner, Mailer, std.sys.Stdio } fails { hemorm.Error } {
+fn send_next() -> Went needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.Coroner, Mailer, std.sys.Stdio } fails { djugular.hemorm.Error } {
     let now = djugular.Configuration.now()
     let due = Waiting.objects().filter { w => w.state.eq("waiting").and(w.next_try.is_null().or(w.next_try.lte(now))) }.first()?
     let .Some(w) = due else { return .Nothing }
@@ -164,13 +164,13 @@ priv fn in_words(wait: i64) -> str {
 }
 
 /// Why something wasn't sent.
-enum Trouble { Database { e: hemorm.Error }, Now { message: str, for_good: bool } }
+enum Trouble { Database { e: djugular.hemorm.Error }, Now { message: str, for_good: bool } }
 
-fn carry_out(w: Waiting) needs { hemorm.Db, templatelet.Templates, djugular.Configuration, Mailer } fails { Trouble } {
+fn carry_out(w: Waiting) needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, Mailer } fails { Trouble } {
     let made = if w.kind == "message" { unsaved(w.data) } else {
         try { djugular.auth.letter(w.kind, w.address, w.data)? } catch {
             djugular.Error.Broken { message } => fail Trouble.Now { message, for_good: false }
-            hemorm.Error.DoesNotExist => .None
+            djugular.hemorm.Error.DoesNotExist => .None
             djugular.Error.NotFound | djugular.Error.PermissionDenied | djugular.Error.Unauthorized | djugular.Error.BadRequest | djugular.Error.Validation { .. } | djugular.Error.Answered { .. } => .None
             e => fail Trouble.Database { e }
         }
@@ -195,19 +195,19 @@ fn carry_out(w: Waiting) needs { hemorm.Db, templatelet.Templates, djugular.Conf
 }
 
 /// A message is gone once it's sent. A letter's row stays for an hour, to count them.
-priv fn finished(w: Waiting) needs { hemorm.Db } fails { hemorm.Error } {
+priv fn finished(w: Waiting) needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
     let id = w.id
     if w.kind == "message" { let _ = Waiting.objects().filter { x => x.id.eq(id) }.delete()?; return }
     let _ = Waiting.objects().filter { x => x.id.eq(id) }.update { x => [x.state.set("sent"), x.data.set("")] }?
 }
-fn clear_sent() needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+fn clear_sent() needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
     let before = std.time.Timestamp { ns: djugular.Configuration.now().ns - 60 * MINUTE }
     let _ = Waiting.objects().filter { w => w.state.eq("sent").and(w.created_at.lt(before)) }.delete()?
 }
 
 /// Sends what's waiting for as long as the site runs, and the letters about errors. `mails` is whether the site has mail
 /// of its own.
-fn rounds_until(stop: std.sync.Shared<std.sync.Latch>, mails: bool) needs { hemorm.Db, templatelet.Templates, djugular.Configuration, djugular.Coroner, Mailer, ErrorLetters, std.sys.Stdio } {
+fn rounds_until(stop: std.sync.Shared<std.sync.Latch>, mails: bool) needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.Coroner, Mailer, ErrorLetters, std.sys.Stdio } {
     let said = ""
     let cleared: i64 = 0
     loop {
@@ -228,7 +228,7 @@ fn rounds_until(stop: std.sync.Shared<std.sync.Latch>, mails: bool) needs { hemo
                 if !said.is_empty() { std.sys.Stdio.eprintln("Mail is being sent again."); said = "" }
             } catch {
                 e => {
-                    let why = hemorm.Error.message(e)
+                    let why = djugular.hemorm.Error.message(e)
                     let missing = why.contains("capillary_waiting") && why.contains("no such table")
                     if why != said { std.sys.Stdio.eprintln(djugular.printed(if missing { "There's no table for mail that waits, so none is sent. Run `migrate`." } else { "Mail that's waiting can't be read, so none is sent. $why" })); said = why }
                     wait = 5000
@@ -245,7 +245,7 @@ fn rounds_until(stop: std.sync.Shared<std.sync.Latch>, mails: bool) needs { hemo
 priv fn stopped(stop: std.sync.Shared<std.sync.Latch>, ms: i64) -> bool { std.sync.Shared.with(stop) { l => l.wait_timeout(std.time.millis(ms)) } }
 
 /// Sends everything that waits, for a test. It doesn't try again.
-fn deliver_all() needs { hemorm.Db, templatelet.Templates, djugular.Configuration, Mailer } fails { Error, hemorm.Error } {
+fn deliver_all() needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, Mailer } fails { Error, djugular.hemorm.Error } {
     while Waiting.objects().filter({ w => w.state.eq("waiting") }).first()? is .Some(w) {
         try { carry_out(w)? } catch {
             Trouble.Database { e } => fail e

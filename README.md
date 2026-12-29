@@ -35,14 +35,14 @@ Camp Redwater has a lake, eleven cabins and trouble keeping counselors. Manageme
 A model is a struct:
 
 ```blood
-@derive(hemorm.Model)
-@hemorm.Model(ordering: "-explained_at", display: "title")
+@derive(djugular.hemorm.Model)
+@djugular.hemorm.Model(ordering: "-explained_at", display: "title")
 pub struct Incident {
     id: i64 = 0
-    @hemorm.Model(max_length: 200) title: str
+    @djugular.hemorm.Model(max_length: 200) title: str
     report: str
     explained_at: Option<std.time.Timestamp> = .None
-    @hemorm.Model(on_delete: .Cascade) reporter: hemorm.ForeignKey<djugular.auth.User>
+    @djugular.hemorm.Model(on_delete: .Cascade) reporter: djugular.hemorm.ForeignKey<djugular.auth.User>
 }
 ```
 
@@ -65,20 +65,20 @@ URLs are a service, and views are what it does. These only show incidents that h
 @derive(djugular.Views)
 pub service Incidents {
     @http.get(path: "/")
-    fn index() -> http.Response fails { djugular.Error, hemorm.Error }
+    fn index() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
 
     @http.get(path: "/incidents/{id}/")
-    fn incident_detail(id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
+    fn incident_detail(id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error }
 }
 
-@derive(templatelet.Context)
+@derive(djugular.templatelet.Context)
 struct Index { incidents: Vec<Incident> }
 
-@derive(templatelet.Context)
+@derive(djugular.templatelet.Context)
 struct IncidentDetail { incident: Incident }
 
 pub layer IncidentViews: Incidents needs { djugular.Web } {
-    fn index() -> http.Response fails { djugular.Error, hemorm.Error } {
+    fn index() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         let incidents = Incident.objects()
             .filter { i => i.explained_at.is_not_null() }
             .select_related { i => i.reporter }
@@ -87,7 +87,7 @@ pub layer IncidentViews: Incidents needs { djugular.Web } {
         djugular.render("camp/index.html", Index { incidents })?
     }
 
-    fn incident_detail(id: i64) -> http.Response fails { djugular.Error, hemorm.Error } {
+    fn incident_detail(id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         let incident = djugular.get_object_or_404(
             Incident.objects()
                 .filter { i => i.id.eq(id).and(i.explained_at.is_not_null()) }
@@ -149,7 +149,7 @@ Read [the docs](docs/README.md) for the full inventory, or start at [coming from
 
 djugular is licensed under the MIT License. See the [LICENSE](./LICENSE) file for more information.
 
-Anything copied or adapted from Django is under Django's BSD 3-Clause License, in [LICENSE-django](./LICENSE-django). bloodbank's file format is adapted from [ltx](https://github.com/superfly/ltx), under [its Apache License 2.0](./src/djugular/bloodbank/LICENSE-ltx). The [test cases](./src/templatelet/cases/README.md) from MiniJinja are under [its Apache License 2.0](./src/templatelet/cases/LICENSE-minijinja).
+Anything copied or adapted from Django is under Django's BSD 3-Clause License, in [LICENSE-django](./LICENSE-django). bloodbank's file format is adapted from [ltx](https://github.com/superfly/ltx), under [its Apache License 2.0](./src/djugular/bloodbank/LICENSE-ltx). The [test cases](./src/djugular.templatelet/cases/README.md) from MiniJinja are under [its Apache License 2.0](./src/djugular.templatelet/cases/LICENSE-minijinja).
 
 ---
 

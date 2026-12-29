@@ -1,31 +1,31 @@
 namespace djugular.cache
 
-// Database-backed cache (`djugular.cache.Database`) using `hemorm.Db`,
+// Database-backed cache (`djugular.cache.Database`) using `djugular.hemorm.Db`,
 // with `bloodline` initial migration, `morgue` admin panels, expired-row pruning,
 // atomic `Counters`, and in-process singleflight coordination.
 
 /// One cached entry stored in the project's SQL database.
-@derive(hemorm.Model)
-@hemorm.Model(table: "cache_entries", ordering: "id", display: "cache_key")
+@derive(djugular.hemorm.Model)
+@djugular.hemorm.Model(table: "cache_entries", ordering: "id", display: "cache_key")
 pub struct CacheEntry {
     pub id: i64 = 0
-    @hemorm.Model(max_length: 255, unique: true, index: true) pub cache_key: str
+    @djugular.hemorm.Model(max_length: 255, unique: true, index: true) pub cache_key: str
     pub value: str = ""
-    @hemorm.Model(index: true) pub expires_at: i64 = 0
+    @djugular.hemorm.Model(index: true) pub expires_at: i64 = 0
 }
 
 /// Tag generation counter row stored in the project's SQL database.
-@derive(hemorm.Model)
-@hemorm.Model(table: "cache_tags", ordering: "id", display: "tag")
+@derive(djugular.hemorm.Model)
+@djugular.hemorm.Model(table: "cache_tags", ordering: "id", display: "tag")
 pub struct CacheTag {
     pub id: i64 = 0
-    @hemorm.Model(max_length: 255, unique: true, index: true) pub tag: str
+    @djugular.hemorm.Model(max_length: 255, unique: true, index: true) pub tag: str
     pub generation: i64 = 1
 }
 
 /// Initial migration creating `cache_entries` and `cache_tags`.
-pub fn initial_migration() -> bloodline.Migration {
-    bloodline.Migration {
+pub fn initial_migration() -> djugular.bloodline.Migration {
+    djugular.bloodline.Migration {
         app: "cache"
         name: "0001_initial"
         operations: [
@@ -54,8 +54,8 @@ pub fn initial_migration() -> bloodline.Migration {
 
 /// `expires_at` and `generation` are `i64` in the models, but 0001 made them 32-bit, so PostgreSQL refused an
 /// expiry in milliseconds and any tag generation past `i32::MAX`.
-pub fn bigint_migration() -> bloodline.Migration {
-    bloodline.Migration {
+pub fn bigint_migration() -> djugular.bloodline.Migration {
+    djugular.bloodline.Migration {
         app: "cache"
         name: "0002_bigint_expiry_and_generation"
         dependencies: [("cache", "0001_initial")]
@@ -91,24 +91,24 @@ pub fn app() -> djugular.App {
 }
 
 /// Deletes all expired rows from `cache_entries` and returns how many were removed.
-pub fn prune_expired() -> u64 needs { hemorm.Db, std.sys.Clock } fails { djugular.Error } {
+pub fn prune_expired() -> u64 needs { djugular.hemorm.Db, std.sys.Clock } fails { djugular.Error } {
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     try {
         CacheEntry.objects().filter { c => c.expires_at.lte(now_s) }.delete()?
     } catch {
-        e => fail djugular.Error.Broken { message: "cache.prune_expired: ${hemorm.Error.message(e)}" }
+        e => fail djugular.Error.Broken { message: "cache.prune_expired: ${djugular.hemorm.Error.message(e)}" }
     }
 }
 
-priv fn db_err(op: str, e: hemorm.Error) -> djugular.Error {
-    djugular.Error.Broken { message: "cache.Database.$op: ${hemorm.Error.message(e)}" }
+priv fn db_err(op: str, e: djugular.hemorm.Error) -> djugular.Error {
+    djugular.Error.Broken { message: "cache.Database.$op: ${djugular.hemorm.Error.message(e)}" }
 }
 
 priv fn db_now_secs() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1_000_000_000
 }
 
-priv fn db_read_one(k: str, now_s: i64) -> Option<str> needs { hemorm.Db } fails { djugular.Error } {
+priv fn db_read_one(k: str, now_s: i64) -> Option<str> needs { djugular.hemorm.Db } fails { djugular.Error } {
     let found = try {
         CacheEntry.objects().filter { c => c.cache_key.eq(k.clone()) }.first()?
     } catch { e => fail db_err("read", e) }
@@ -127,7 +127,7 @@ priv fn db_read_one(k: str, now_s: i64) -> Option<str> needs { hemorm.Db } fails
 
 /// Deletes row `id` if it's expired at `now_s`, and says how many it deleted. Only if it's still expired: somebody may
 /// have written the key again since it was read, and that write must stay.
-priv fn drop_if_expired(id: i64, now_s: i64) -> u64 needs { hemorm.Db } {
+priv fn drop_if_expired(id: i64, now_s: i64) -> u64 needs { djugular.hemorm.Db } {
     let n: Option<u64> = try CacheEntry.objects().filter { c => c.id.eq(id).and(c.expires_at.lte(now_s)) }.delete()
     n ?? 0
 }
@@ -136,31 +136,31 @@ priv fn drop_if_expired(id: i64, now_s: i64) -> u64 needs { hemorm.Db } {
 // a `WHERE` for "only if expired"), never a read in this program followed by a write: under PostgreSQL's
 // READ COMMITTED two of those can both read the old row, and both "win".
 
-priv fn db_write_one(k: str, value: str, ttl_secs: u64, now_s: i64, default_ttl: u64) needs { hemorm.Db } fails { djugular.Error } {
+priv fn db_write_one(k: str, value: str, ttl_secs: u64, now_s: i64, default_ttl: u64) needs { djugular.hemorm.Db } fails { djugular.Error } {
     let eff_ttl = if ttl_secs == 0 { default_ttl } else { ttl_secs }
     let exp = now_s + eff_ttl.to_i64()
     try {
-        let _ = hemorm.execute(
+        let _ = djugular.hemorm.execute(
             "INSERT INTO cache_entries (cache_key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT (cache_key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at"
-            [hemorm.value(k.clone()), hemorm.value(value.clone()), hemorm.value(exp)]
+            [djugular.hemorm.value(k.clone()), djugular.hemorm.value(value.clone()), djugular.hemorm.value(exp)]
         )?
     } catch { e => fail db_err("write", e) }
 }
 
-priv fn db_add_one(k: str, value: str, ttl_secs: u64, now_s: i64, default_ttl: u64) -> bool needs { hemorm.Db } fails { djugular.Error } {
+priv fn db_add_one(k: str, value: str, ttl_secs: u64, now_s: i64, default_ttl: u64) -> bool needs { djugular.hemorm.Db } fails { djugular.Error } {
     let eff_ttl = if ttl_secs == 0 { default_ttl } else { ttl_secs }
     let exp = now_s + eff_ttl.to_i64()
     // Inserts, or takes over a row that has expired. A live row is left alone, and nothing changes.
     let changed = try {
-        hemorm.execute(
+        djugular.hemorm.execute(
             "INSERT INTO cache_entries (cache_key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT (cache_key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at WHERE cache_entries.expires_at <= ?"
-            [hemorm.value(k.clone()), hemorm.value(value.clone()), hemorm.value(exp), hemorm.value(now_s)]
+            [djugular.hemorm.value(k.clone()), djugular.hemorm.value(value.clone()), djugular.hemorm.value(exp), djugular.hemorm.value(now_s)]
         )?
     } catch { e => fail db_err("add", e) }
     changed > 0
 }
 
-priv fn db_text(v: hemorm.Val) -> str {
+priv fn db_text(v: djugular.hemorm.Val) -> str {
     match v {
         .Text { value } => value.clone()
         .Int { value } => "$value"
@@ -168,7 +168,7 @@ priv fn db_text(v: hemorm.Val) -> str {
     }
 }
 
-priv fn db_int(v: hemorm.Val) -> Option<i64> {
+priv fn db_int(v: djugular.hemorm.Val) -> Option<i64> {
     match v {
         .Int { value } => .Some(value)
         .Text { value } => { let n: Option<i64> = try std.num.parse_i64(value.trim()); n }
@@ -176,26 +176,26 @@ priv fn db_int(v: hemorm.Val) -> Option<i64> {
     }
 }
 
-priv fn db_incr_one(k: str, delta: i64, ttl_secs: u64, now_s: i64, default_ttl: u64) -> i64 needs { hemorm.Db } fails { djugular.Error } {
+priv fn db_incr_one(k: str, delta: i64, ttl_secs: u64, now_s: i64, default_ttl: u64) -> i64 needs { djugular.hemorm.Db } fails { djugular.Error } {
     let eff_ttl = if ttl_secs == 0 { default_ttl } else { ttl_secs }
     let exp = now_s + eff_ttl.to_i64()
     let trouble = ""
     let out = try {
-        hemorm.atomic(|| {
+        djugular.hemorm.atomic(|| {
             let result: Option<i64> = .None
             // Each round either changes the row or finds that another writer just did, so two or three are plenty.
             for _ in 0..8 {
                 if result is .Some(_) || !trouble.is_empty() { break }
                 // Lock a live row first. PostgreSQL holds the lock until the transaction ends, and SQLite's
                 // transactions already hold its write lock, so nobody can change the value between the read and the write.
-                let locked = hemorm.execute(
+                let locked = djugular.hemorm.execute(
                     "UPDATE cache_entries SET expires_at = expires_at WHERE cache_key = ? AND expires_at > ?"
-                    [hemorm.value(k.clone()), hemorm.value(now_s)]
+                    [djugular.hemorm.value(k.clone()), djugular.hemorm.value(now_s)]
                 )?
                 // Only an integer is added to, so text in the row is reported, not turned into `delta`.
-                let live = if locked == 0 { [] } else { hemorm.raw_rows(
+                let live = if locked == 0 { [] } else { djugular.hemorm.raw_rows(
                     "SELECT value FROM cache_entries WHERE cache_key = ? AND expires_at > ?"
-                    [hemorm.value(k.clone()), hemorm.value(now_s)]
+                    [djugular.hemorm.value(k.clone()), djugular.hemorm.value(now_s)]
                 )? }
                 if !live.is_empty() && !live[0].is_empty() {
                     let current = db_int(live[0][0].clone())
@@ -203,17 +203,17 @@ priv fn db_incr_one(k: str, delta: i64, ttl_secs: u64, now_s: i64, default_ttl: 
                     let sum: Option<i64> = try std.i64.checked_add(cur, delta)
                     let .Some(next) = sum else { trouble = "would overflow"; break }
                     // `value = ?` makes it a compare-and-set as well, in case a backend doesn't hold the lock.
-                    let moved = hemorm.execute(
+                    let moved = djugular.hemorm.execute(
                         "UPDATE cache_entries SET value = ? WHERE cache_key = ? AND expires_at > ? AND value = ?"
-                        [hemorm.value("$next"), hemorm.value(k.clone()), hemorm.value(now_s), hemorm.value(db_text(live[0][0].clone()))]
+                        [djugular.hemorm.value("$next"), djugular.hemorm.value(k.clone()), djugular.hemorm.value(now_s), djugular.hemorm.value(db_text(live[0][0].clone()))]
                     )?
                     if moved > 0 { result = .Some(next) }
                     continue
                 }
                 // No live row: insert one, or take over the expired one, unless another writer made it live meanwhile.
-                let made = hemorm.execute(
+                let made = djugular.hemorm.execute(
                     "INSERT INTO cache_entries (cache_key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT (cache_key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at WHERE cache_entries.expires_at <= ?"
-                    [hemorm.value(k.clone()), hemorm.value("$delta"), hemorm.value(exp), hemorm.value(now_s)]
+                    [djugular.hemorm.value(k.clone()), djugular.hemorm.value("$delta"), djugular.hemorm.value(exp), djugular.hemorm.value(now_s)]
                 )?
                 if made > 0 { result = .Some(delta) }
             }
@@ -227,16 +227,16 @@ priv fn db_incr_one(k: str, delta: i64, ttl_secs: u64, now_s: i64, default_ttl: 
     }
 }
 
-priv fn db_tag_gen(tag: str, now_ns: i64) -> u64 needs { hemorm.Db } fails { djugular.Error } {
+priv fn db_tag_gen(tag: str, now_ns: i64) -> u64 needs { djugular.hemorm.Db } fails { djugular.Error } {
     let gen = (initial_tag_gen(now_ns) & 0x3FFF_FFFF_FFFF_FFFFu64)
     let safe_gen = if gen == 0u64 { 1u64 } else { gen }
     let rows = try {
         // Two first readers race to create the row; `DO NOTHING` lets the loser read the winner's generation.
-        let _ = hemorm.execute(
+        let _ = djugular.hemorm.execute(
             "INSERT INTO cache_tags (tag, generation) VALUES (?, ?) ON CONFLICT (tag) DO NOTHING"
-            [hemorm.value(tag.clone()), hemorm.value(safe_gen.to_i64())]
+            [djugular.hemorm.value(tag.clone()), djugular.hemorm.value(safe_gen.to_i64())]
         )?
-        hemorm.raw_rows("SELECT generation FROM cache_tags WHERE tag = ?", [hemorm.value(tag.clone())])?
+        djugular.hemorm.raw_rows("SELECT generation FROM cache_tags WHERE tag = ?", [djugular.hemorm.value(tag.clone())])?
     } catch { e => fail db_err("tag_gen", e) }
     let g: Option<i64> = if rows.is_empty() || rows[0].is_empty() { .None } else { db_int(rows[0][0].clone()) }
     match g {
@@ -245,12 +245,12 @@ priv fn db_tag_gen(tag: str, now_ns: i64) -> u64 needs { hemorm.Db } fails { dju
     }
 }
 
-priv fn db_bump_tag(tag: str, now_ns: i64) -> u64 needs { hemorm.Db } fails { djugular.Error } {
+priv fn db_bump_tag(tag: str, now_ns: i64) -> u64 needs { djugular.hemorm.Db } fails { djugular.Error } {
     let gen = (initial_tag_gen(now_ns) & 0x3FFF_FFFF_FFFF_FFFFu64) + 1u64
     let rows = try {
-        hemorm.raw_rows(
+        djugular.hemorm.raw_rows(
             "INSERT INTO cache_tags (tag, generation) VALUES (?, ?) ON CONFLICT (tag) DO UPDATE SET generation = CASE WHEN cache_tags.generation <= 0 THEN 2 ELSE cache_tags.generation + 1 END RETURNING generation"
-            [hemorm.value(tag.clone()), hemorm.value(gen.to_i64())]
+            [djugular.hemorm.value(tag.clone()), djugular.hemorm.value(gen.to_i64())]
         )?
     } catch { e => fail db_err("bump_tag", e) }
     let g: Option<i64> = if rows.is_empty() || rows[0].is_empty() { .None } else { db_int(rows[0][0].clone()) }
@@ -260,8 +260,8 @@ priv fn db_bump_tag(tag: str, now_ns: i64) -> u64 needs { hemorm.Db } fails { dj
     }
 }
 
-/// Database-backed cache layer using `hemorm.Db`. Provides BOTH `Cache` and atomic `Counters`.
-pub layer Database(opts: DatabaseOptions): Cache, Counters needs { hemorm.Db, std.sys.Clock, djugular.Coroner } {
+/// Database-backed cache layer using `djugular.hemorm.Db`. Provides BOTH `Cache` and atomic `Counters`.
+pub layer Database(opts: DatabaseOptions): Cache, Counters needs { djugular.hemorm.Db, std.sys.Clock, djugular.Coroner } {
     let flights: std.sync.Shared<std.sync.Mutex<FlightTable>> = new_flight_table()
     defer drop_flight_table(move flights)
 

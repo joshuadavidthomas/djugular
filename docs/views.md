@@ -6,26 +6,26 @@ An app's URLs are a service that derives `djugular.Views`. Its views are a layer
 @derive(djugular.Views)
 pub service Incidents {
     @http.get(path: "/")
-    fn index() -> http.Response fails { djugular.Error, hemorm.Error }
+    fn index() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
 
     @http.get(path: "/incidents/{id}/")
-    fn detail(id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
+    fn detail(id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error }
 }
 
-@derive(templatelet.Context)
+@derive(djugular.templatelet.Context)
 struct IndexPage { incidents: djugular.Page<Incident>, search: str }
 
-@derive(templatelet.Context)
+@derive(djugular.templatelet.Context)
 struct DetailPage { incident: Incident }
 
 pub layer IncidentViews: Incidents needs { djugular.Web } {
-    fn index() -> http.Response fails { djugular.Error, hemorm.Error } {
+    fn index() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         let search = djugular.Request.get("q") ?? ""
         let found = Incident.objects().filter { i => i.title.icontains(search) }
         djugular.render("camp/index.html", IndexPage { incidents: djugular.paginate(found, 20)?, search })?
     }
 
-    fn detail(id: i64) -> http.Response fails { djugular.Error, hemorm.Error } {
+    fn detail(id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         let incident = djugular.get_object_or_404(Incident.objects().filter { i => i.id.eq(id) })?
         djugular.render("camp/detail.html", DetailPage { incident })?
     }
@@ -62,7 +62,7 @@ A view returns an `http.Response`:
 @derive(std.Json)
 struct HeadCount { expected: i64, found: i64 }
 
-fn answers(move incident: Incident) -> Vec<http.Response> needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+fn answers(move incident: Incident) -> Vec<http.Response> needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
     [
         djugular.render("camp/detail.html", DetailPage { incident })?
         djugular.redirect("/run/")
@@ -89,7 +89,7 @@ Fail with a `djugular.Error`, from the view or from anything it calls:
 | `.Answered { response }` | That response, such as a redirect |
 
 ```blood
-fn explained(id: i64) -> Incident needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+fn explained(id: i64) -> Incident needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let incident = djugular.get_object_or_404(Incident.objects().filter { i => i.id.eq(id) })?
     if incident.explained_at is .None { fail djugular.Error.NotFound }
     incident
@@ -100,7 +100,7 @@ An address with something of the wrong type in it is a 404 too.
 
 A view that gives back [data](api.md) fails with RFC 9457 Problem Details (in JSON or the negotiated format), and every other view with a page. If your view makes its own response, djugular leaves it alone, whatever its status.
 
-A `hemorm.Error` that reaches the end of a view is a 500. With `debug` on you get the autopsy, a page with the error, the request that caused it, and [what the page did before it died](vitals.md#read-it). Otherwise people get your own `500.html`. Add `404.html`, `403.html` and `400.html` for the others.
+A `djugular.hemorm.Error` that reaches the end of a view is a 500. With `debug` on you get the autopsy, a page with the error, the request that caused it, and [what the page did before it died](vitals.md#read-it). Otherwise people get your own `500.html`. Add `404.html`, `403.html` and `400.html` for the others.
 
 Why a page was a 500 is also printed in the terminal, or wherever your server keeps what a program prints, whether `debug` is on or not. To send it somewhere else too, see [Hear about errors](capillary.md#hear-about-errors).
 
@@ -182,15 +182,15 @@ If a page needs several slow things that don't depend on each other, do them in 
 @derive(djugular.Views)
 pub service Coroner {
     @http.get(path: "/")
-    fn index() -> http.Response fails { djugular.Error, hemorm.Error }
+    fn index() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
 }
 
-fn how_many(status: Status) -> u64 needs { hemorm.Db } fails { hemorm.Error } {
+fn how_many(status: Status) -> u64 needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
     Incident.objects().filter { i => i.status.eq(status) }.count()?
 }
 
 layer ReportViews: Coroner needs { djugular.Web, djugular.Workers } {
-    fn index() -> http.Response fails { djugular.Error, hemorm.Error } {
+    fn index() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         let (open, closed) = all { how_many(.Unexplained)?, how_many(.Explained)? }
         http.Response.ok("$open unexplained, $closed explained away")
     }
@@ -214,7 +214,7 @@ Each one has the same request and the same user, but isn't part of the view's [t
 Answer with only that block by adding `#` and its name:
 
 ```blood
-fn noticeboard(page: IndexPage) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+fn noticeboard(page: IndexPage) -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let template = if djugular.Request.htmx() is .Some(_) { "camp/index.html#noticeboard" } else { "camp/index.html" }
     djugular.render(template, page)?
 }

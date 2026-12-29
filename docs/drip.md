@@ -76,7 +76,7 @@ fn alert_soon(incident_id: i64) needs { djugular.drip.Queue } fails { djugular.E
 }
 ```
 
-Enqueue returns a `JobHandle` with `id` and `deduplicated`. Queue a job inside `hemorm.atomic` with `djugular.drip.Database`, and it's committed or rolled back with your transaction.
+Enqueue returns a `JobHandle` with `id` and `deduplicated`. Queue a job inside `djugular.hemorm.atomic` with `djugular.drip.Database`, and it's committed or rolled back with your transaction.
 
 Chain dependent steps with `djugular.drip.chain`, or fan out and wait with `djugular.drip.batch`. The whole workflow saves atomically:
 
@@ -108,8 +108,8 @@ Implement `djugular.drip.Worker` to dispatch decoded jobs. Return `Option<djugul
 Any error raised with `?` retries with backoff up to `max_attempts`, then marks the job `failed` and reports it to `djugular.Coroner`. Jobs run at least once, so write handlers to be idempotent.
 
 ```blood
-pub layer CampWorker: djugular.drip.Worker needs { hemorm.Db, djugular.Configuration, djugular.capillary.Mailer, djugular.coroner.Scope } {
-    fn perform(raw: djugular.drip.RawJob, ctx: djugular.drip.Ctx) -> Option<djugular.drip.Outcome> fails { djugular.Error, hemorm.Error, djugular.capillary.Error } {
+pub layer CampWorker: djugular.drip.Worker needs { djugular.hemorm.Db, djugular.Configuration, djugular.capillary.Mailer, djugular.coroner.Scope } {
+    fn perform(raw: djugular.drip.RawJob, ctx: djugular.drip.Ctx) -> Option<djugular.drip.Outcome> fails { djugular.Error, djugular.hemorm.Error, djugular.capillary.Error } {
         if CampJob.try_decode(raw)? is .Some(job) {
             return .Some(match job {
                 .SendWelcome(j) => {
@@ -151,7 +151,7 @@ Add `djugular.drip.app()` to `settings.apps` (and run `migrate`), register each 
 
 | Provide | What happens |
 |---|---|
-| `djugular.drip.Database` | Jobs wait in your database (inside `hemorm.atomic`) until `runworker` runs them |
+| `djugular.drip.Database` | Jobs wait in your database (inside `djugular.hemorm.atomic`) until `runworker` runs them |
 | `djugular.drip.Immediate` | Jobs run synchronously right away, for quick local development (does not defer to transaction commit) |
 
 Start workers with:
@@ -186,7 +186,7 @@ Times use standard 5-field cron (or `@hourly`, `@daily`, `@weekly`, `@monthly`) 
 
 ## Testing
 
-Use `djugular.drip.Database` with `hemorm.Memory` for transactional, deterministic tests:
+Use `djugular.drip.Database` with `djugular.hemorm.Memory` for transactional, deterministic tests:
 
 | Helper | What it does |
 |---|---|

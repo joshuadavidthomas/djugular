@@ -5,27 +5,27 @@ hemorm is the ORM. A struct is a table, a query is built a step at a time, and t
 ## Define a model
 
 ```blood
-@derive(Eq, Show, hemorm.Choices)
+@derive(Eq, Show, djugular.hemorm.Choices)
 pub enum Status { Unexplained, Explained }
 
-@derive(hemorm.Model)
+@derive(djugular.hemorm.Model)
 pub struct Weapon {
     id: i64 = 0
-    @hemorm.Model(max_length: 50, unique: true) name: str
+    @djugular.hemorm.Model(max_length: 50, unique: true) name: str
 }
 
-@derive(hemorm.Model)
-@hemorm.Model(ordering: "-explained_at", display: "title")
+@derive(djugular.hemorm.Model)
+@djugular.hemorm.Model(ordering: "-explained_at", display: "title")
 pub struct Incident {
     id: i64 = 0
-    @hemorm.Model(max_length: 200) title: str
-    @hemorm.Model(max_length: 200, unique: true, kind: .Slug) slug: str = ""
+    @djugular.hemorm.Model(max_length: 200) title: str
+    @djugular.hemorm.Model(max_length: 200, unique: true, kind: .Slug) slug: str = ""
     report: str = ""
     status: Status = .Unexplained
     screams: i64 = 0
     explained_at: Option<std.time.Timestamp> = .None
-    weapons: hemorm.ManyToMany<Weapon> = hemorm.many()
-    @hemorm.Model(on_delete: .Cascade) reporter: hemorm.ForeignKey<User>
+    weapons: djugular.hemorm.ManyToMany<Weapon> = djugular.hemorm.many()
+    @djugular.hemorm.Model(on_delete: .Cascade) reporter: djugular.hemorm.ForeignKey<User>
 }
 ```
 
@@ -42,13 +42,13 @@ When you add or change a model, [make a migration](bloodline.md).
 | `f64` | Floating point |
 | `bool` | Boolean |
 | `std.time.Timestamp` | Date and time |
-| `hemorm.Date` | Calendar date (`YYYY-MM-DD`, `date` column) |
-| `hemorm.Decimal` | Exact base-10 decimal, every digit kept as written, trailing zeros too (`text` on SQLite, `numeric` on PostgreSQL). SQLite compares and sorts it as text |
-| `hemorm.Json` | Validated JSON document (`text` on SQLite, `jsonb` on PostgreSQL) |
-| `hemorm.Uuid` | Canonical lowercase RFC 4122 UUID (`varchar(36)` on SQLite, `uuid` on PostgreSQL) |
-| An enum that derives `hemorm.Choices` | The name, as text. This is Django's `choices` |
-| `hemorm.ForeignKey<T>` | The other row's `id` |
-| `hemorm.ManyToMany<T>` | A table of its own |
+| `djugular.hemorm.Date` | Calendar date (`YYYY-MM-DD`, `date` column) |
+| `djugular.hemorm.Decimal` | Exact base-10 decimal, every digit kept as written, trailing zeros too (`text` on SQLite, `numeric` on PostgreSQL). SQLite compares and sorts it as text |
+| `djugular.hemorm.Json` | Validated JSON document (`text` on SQLite, `jsonb` on PostgreSQL) |
+| `djugular.hemorm.Uuid` | Canonical lowercase RFC 4122 UUID (`varchar(36)` on SQLite, `uuid` on PostgreSQL) |
+| An enum that derives `djugular.hemorm.Choices` | The name, as text. This is Django's `choices` |
+| `djugular.hemorm.ForeignKey<T>` | The other row's `id` |
+| `djugular.hemorm.ManyToMany<T>` | A table of its own |
 | `Option<T>` | Any of the others, allowing `NULL` |
 
 For one-to-one, use a `ForeignKey` with `unique: true`.
@@ -85,27 +85,27 @@ A name that isn't one of the model's fields doesn't compile.
 In Django you'd write an abstract model or a mixin. Here you put the fields in a struct, and include it:
 
 ```blood
-@derive(hemorm.Mixin)
+@derive(djugular.hemorm.Mixin)
 pub struct Stamps {
-    @hemorm.Model(auto_now_add: true) created_at: Option<std.time.Timestamp> = .None
-    @hemorm.Model(auto_now: true) updated_at: Option<std.time.Timestamp> = .None
+    @djugular.hemorm.Model(auto_now_add: true) created_at: Option<std.time.Timestamp> = .None
+    @djugular.hemorm.Model(auto_now: true) updated_at: Option<std.time.Timestamp> = .None
 }
 
 pub fn Stamps.was_edited(s: Stamps) -> bool { s.created_at != s.updated_at }
 
-@derive(hemorm.Model)
+@derive(djugular.hemorm.Model)
 pub struct Rumor {
     id: i64 = 0
     text: str
-    @hemorm.Model(include: true) stamps: Stamps = Stamps {}
+    @djugular.hemorm.Model(include: true) stamps: Stamps = Stamps {}
 }
 
-fn latest() -> Option<Rumor> needs { hemorm.Db } fails { hemorm.Error } {
+fn latest() -> Option<Rumor> needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
     Rumor.objects().order_by { r => [r.created_at.desc()] }.first()?
 }
 ```
 
-The options are still written `@hemorm.Model(..)`. `created_at` and `updated_at` are columns of the table like any other. Queries, templates, forms and the admin use those names. Only in Blood do you go through the struct: `rumor.stamps.created_at`, and `rumor.stamps.was_edited()`.
+The options are still written `@djugular.hemorm.Model(..)`. `created_at` and `updated_at` are columns of the table like any other. Queries, templates, forms and the admin use those names. Only in Blood do you go through the struct: `rumor.stamps.created_at`, and `rumor.stamps.was_edited()`.
 
 Include as many as you like. Two fields with the same name don't compile, so there's no order to remember.
 
@@ -129,7 +129,7 @@ incident.save()?
 incident.delete()?
 ```
 
-`create` gives you the saved row, with its `id`. The `.{ .. }` is short for `Incident { .. }`, because Blood knows which struct goes there. `robin.key()` is a foreign key to Robin. If you only have an id, use `hemorm.key(id)`. If somebody else has deleted the row, `save` fails with `DoesNotExist`.
+`create` gives you the saved row, with its `id`. The `.{ .. }` is short for `Incident { .. }`, because Blood knows which struct goes there. `robin.key()` is a foreign key to Robin. If you only have an id, use `djugular.hemorm.key(id)`. If somebody else has deleted the row, `save` fails with `DoesNotExist`.
 
 `save` writes every column, as in Django. If two people edit the same row, the later save undoes the earlier one, even in fields the second person didn't touch. To change one field and leave the rest alone, use [`update`](#change-many-rows).
 
@@ -149,14 +149,14 @@ let (weapon, created) = Weapon.objects()
 With `hooks: true`, hemorm calls your `before_save` each time it saves a row with `create`, `bulk_create` or `save`. It can tidy the row, or refuse it:
 
 ```blood
-@derive(hemorm.Model)
-@hemorm.Model(hooks: true)
+@derive(djugular.hemorm.Model)
+@djugular.hemorm.Model(hooks: true)
 pub struct Cabin { id: i64 = 0, name: str, slug: str = "" }
 
-impl hemorm.Hooks for Cabin {
-    fn before_save(mut row: Self) fails { hemorm.Error } {
+impl djugular.hemorm.Hooks for Cabin {
+    fn before_save(mut row: Self) fails { djugular.hemorm.Error } {
         row.name = row.name.trim().clone()
-        if row.name.is_empty() { fail hemorm.Error.Refused { message: "A cabin needs a name." } }
+        if row.name.is_empty() { fail djugular.hemorm.Error.Refused { message: "A cabin needs a name." } }
         if row.slug.is_empty() { row.slug = row.name.lower().replace(" ", "-") }
     }
 }
@@ -229,11 +229,11 @@ if taken { return }
 A function that returns a query does the job of a custom manager. It can be narrowed further like any other:
 
 ```blood
-pub fn Incident.explained() -> hemorm.QuerySet<Incident, Incident.Fields> {
+pub fn Incident.explained() -> djugular.hemorm.QuerySet<Incident, Incident.Fields> {
     Incident.objects().filter { i => i.status.eq(.Explained) }
 }
 
-pub fn User.incidents(user: User) -> hemorm.QuerySet<Incident, Incident.Fields> {
+pub fn User.incidents(user: User) -> djugular.hemorm.QuerySet<Incident, Incident.Fields> {
     Incident.objects().filter { i => i.reporter.eq(user.key()) }
 }
 ```
@@ -328,7 +328,7 @@ let _ = Incident.objects().filter { i => i.id.eq(2) }.update { i => [i.explained
 ## Transactions
 
 ```blood
-hemorm.atomic(|| {
+djugular.hemorm.atomic(|| {
     let robin = User.create(.{ username: "robin", email: "robin@example.com" })?
     let _ = Incident.create(.{ title: "Blood in the boathouse", report: "It isn't mine.", reporter: robin.key() })?
 })?
@@ -342,30 +342,30 @@ If anything in the block fails, none of it is saved. To lock rows until the end 
 
 ## Rules for every query
 
-Everything hemorm does goes through one function, `hemorm.Db.run`. Put a layer around it, and you have a rule nothing in your code can forget, whether it's reading, counting, changing or deleting. It's [middleware](middleware.md#see-every-request) for rows, and it does the job of Django's signals, of overriding `save()`, and of a custom default manager.
+Everything hemorm does goes through one function, `djugular.hemorm.Db.run`. Put a layer around it, and you have a rule nothing in your code can forget, whether it's reading, counting, changing or deleting. It's [middleware](middleware.md#see-every-request) for rows, and it does the job of Django's signals, of overriding `save()`, and of a custom default manager.
 
 ### Hide rows
 
 People keep seeing something in the lake. When they delete a sighting, it stays in the table, and nobody sees it again:
 
 ```blood
-@derive(hemorm.Model)
+@derive(djugular.hemorm.Model)
 pub struct Sighting {
     id: i64 = 0
     what: str
     buried: bool = false
-    @hemorm.Model(on_delete: .Cascade) reporter: hemorm.ForeignKey<djugular.auth.User>
+    @djugular.hemorm.Model(on_delete: .Cascade) reporter: djugular.hemorm.ForeignKey<djugular.auth.User>
 }
 
-pub layer Buried(): hemorm.Db needs { hemorm.Db } {
-    fn run(query: hemorm.Query) -> hemorm.Answer fails { hemorm.Error } {
-        if query.everything { return hemorm.Db.run(query)? }
+pub layer Buried(): djugular.hemorm.Db needs { djugular.hemorm.Db } {
+    fn run(query: djugular.hemorm.Query) -> djugular.hemorm.Answer fails { djugular.hemorm.Error } {
+        if query.everything { return djugular.hemorm.Db.run(query)? }
         let query = query.clone()
         query.only(Sighting.fields().buried.eq(false))
         if query.is_for(Sighting.model()) && query.kind == .Delete {
             query.update_instead([Sighting.fields().buried.set(true)])
         }
-        hemorm.Db.run(query)?
+        djugular.hemorm.Db.run(query)?
     }
 }
 ```
@@ -382,9 +382,9 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.Config(settings())
         djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)
-        hemorm.Sql
+        djugular.hemorm.Sql
         Buried()
-        templatelet.Dir("templates")
+        djugular.templatelet.Dir("templates")
         visitors.Server
     } {
         djugular.manage()?
@@ -399,18 +399,18 @@ The last one is the outermost, and you always write the parentheses.
 A layer can ask who's logged in, if you provide it for each visitor instead of in `main`. This one shows them their own rows, and refuses to put somebody else's name on one, new or old:
 
 ```blood
-pub layer OwnSightings(): hemorm.Db needs { hemorm.Db, djugular.Request, djugular.Configuration } {
-    fn run(query: hemorm.Query) -> hemorm.Answer fails { hemorm.Error } {
-        if djugular.auth.is_auth_query(query) { return hemorm.Db.run(query)? }
-        let user = djugular.auth.user()? ?? fail hemorm.Error.Refused { message: "Log in first." }
-        if user.is_superuser { return hemorm.Db.run(query)? }
+pub layer OwnSightings(): djugular.hemorm.Db needs { djugular.hemorm.Db, djugular.Request, djugular.Configuration } {
+    fn run(query: djugular.hemorm.Query) -> djugular.hemorm.Answer fails { djugular.hemorm.Error } {
+        if djugular.auth.is_auth_query(query) { return djugular.hemorm.Db.run(query)? }
+        let user = djugular.auth.user()? ?? fail djugular.hemorm.Error.Refused { message: "Log in first." }
+        if user.is_superuser { return djugular.hemorm.Db.run(query)? }
 
         for reporter in query.written(Sighting.fields().reporter)? {
-            if reporter != user.key() { fail hemorm.Error.Refused { message: "That isn't your name." } }
+            if reporter != user.key() { fail djugular.hemorm.Error.Refused { message: "That isn't your name." } }
         }
         let query = query.clone()
         query.only(Sighting.fields().reporter.eq(user.key()))
-        hemorm.Db.run(query)?
+        djugular.hemorm.Db.run(query)?
     }
 }
 ```
@@ -427,15 +427,15 @@ Put it where you [mount the app](views.md#mount-an-app), [as here](morgue.md#lim
 Run the query, then look at the answer. `created` gives you the rows it added, with their ids:
 
 ```blood
-pub layer Alarm(): hemorm.Db needs { hemorm.Db, djugular.drip.Queue } {
-    fn run(query: hemorm.Query) -> hemorm.Answer fails { hemorm.Error } {
-        if !query.is_for(Incident.model()) || query.kind != .Insert { return hemorm.Db.run(query)? }
-        hemorm.atomic(|| {
-            let answer = hemorm.Db.run(query)?
+pub layer Alarm(): djugular.hemorm.Db needs { djugular.hemorm.Db, djugular.drip.Queue } {
+    fn run(query: djugular.hemorm.Query) -> djugular.hemorm.Answer fails { djugular.hemorm.Error } {
+        if !query.is_for(Incident.model()) || query.kind != .Insert { return djugular.hemorm.Db.run(query)? }
+        djugular.hemorm.atomic(|| {
+            let answer = djugular.hemorm.Db.run(query)?
             let filed: Vec<Incident> = answer.created()?
             for incident in filed {
                 try { let _ = djugular.drip.enqueue(SoundTheAlarm { incident_id: incident.id })? } catch {
-                    _ => fail hemorm.Error.DatabaseError { message: "couldn't queue the alarm" }
+                    _ => fail djugular.hemorm.Error.DatabaseError { message: "couldn't queue the alarm" }
                 }
             }
             answer
@@ -444,7 +444,7 @@ pub layer Alarm(): hemorm.Db needs { hemorm.Db, djugular.drip.Queue } {
 }
 ```
 
-`atomic` saves the incident and queues the alarm, or does neither. Your views don't change, because they still only need `hemorm.Db`. Only `main` knows what else happens.
+`atomic` saves the incident and queues the alarm, or does neither. Your views don't change, because they still only need `djugular.hemorm.Db`. Only `main` knows what else happens.
 
 `answer.saved()?` also gives you the rows that `save` changed. Neither includes the rows of an [`update`](#change-many-rows), which the database changes without sending back.
 
@@ -459,7 +459,7 @@ A layer's own queries go to the layers inside it, so it never sets itself off.
 | `pre_save`, or overriding `save()` | [`before_save`](#before-a-row-is-saved) for the row itself. In a layer, `query.new_rows()?` or `query.written(field)?` before you run the query |
 | `post_save` with `created=True` | `answer.created()?` in a layer |
 | `post_save` | `answer.saved()?` in a layer |
-| `pre_delete`, `post_delete` | `hemorm.matching(query)?` in a layer, before you run the query. Keep the rows if you need them afterwards |
+| `pre_delete`, `post_delete` | `djugular.hemorm.matching(query)?` in a layer, before you run the query. Keep the rows if you need them afterwards |
 | `m2m_changed` | Nothing yet |
 | `transaction.on_commit` | Queue [a task](drip.md) inside the transaction |
 
@@ -469,21 +469,21 @@ Unlike signals, `created` includes the rows of a `bulk_create`.
 
 ```blood
 let long: i64 = 10000
-let incidents: Vec<Incident> = hemorm.raw(
+let incidents: Vec<Incident> = djugular.hemorm.raw(
     "SELECT * FROM camp_incident WHERE length(report) > ?",
-    [hemorm.value(long)],
+    [djugular.hemorm.value(long)],
 )?
 ```
 
-The answer needs every one of the model's columns. For SQL that doesn't answer with rows, `hemorm.execute(sql, values)?` says how many it changed. Neither runs a `BEGIN`, a `COMMIT` or a `ROLLBACK`. Use [`atomic`](#transactions).
+The answer needs every one of the model's columns. For SQL that doesn't answer with rows, `djugular.hemorm.execute(sql, values)?` says how many it changed. Neither runs a `BEGIN`, a `COMMIT` or a `ROLLBACK`. Use [`atomic`](#transactions).
 
 ## Handle errors
 
-Queries fail with a `hemorm.Error`:
+Queries fail with a `djugular.hemorm.Error`:
 
 ```blood
 let incident = try { Incident.objects().filter { i => i.id.eq(1) }.get()? } catch {
-    hemorm.Error.DoesNotExist => return
+    djugular.hemorm.Error.DoesNotExist => return
     e => fail e
 }
 ```
@@ -492,28 +492,28 @@ The others are `MultipleObjectsReturned`, from `get`; `IntegrityError`, when a c
 
 ## Connect to a database
 
-Any function that queries says `needs { hemorm.Db }`. Provide it once, in `main`:
+Any function that queries says `needs { djugular.hemorm.Db }`. Provide it once, in `main`:
 
 | For | Provide |
 |---|---|
-| A SQLite file | `sql.sqlite.Open("camp.db", readers: 4)`, then `hemorm.Sql` |
-| PostgreSQL | `hemorm.Postgres("postgres://camp@localhost/camp")` |
-| An empty database in memory, for tests | `hemorm.Memory` |
+| A SQLite file | `sql.sqlite.Open("camp.db", readers: 4)`, then `djugular.hemorm.Sql` |
+| PostgreSQL | `djugular.hemorm.Postgres("postgres://camp@localhost/camp")` |
+| An empty database in memory, for tests | `djugular.hemorm.Memory` |
 
-**SQLite** is opened when your program starts, and created if it isn't there. Blood's own `sql` package does that, and `hemorm.Sql` goes on top. [SQLite in production](sqlite.md) has the options, and [backups](bloodbank.md) are built in.
+**SQLite** is opened when your program starts, and created if it isn't there. Blood's own `sql` package does that, and `djugular.hemorm.Sql` goes on top. [SQLite in production](sqlite.md) has the options, and [backups](bloodbank.md) are built in.
 
 **PostgreSQL** is connected to the first time something asks for a row. hemorm keeps up to 10 connections and shares them out.
 
-**`hemorm.Memory`** is SQLite too. It's always noon on 23 December 2026 there, so a test sees the same `auto_now` on every run.
+**`djugular.hemorm.Memory`** is SQLite too. It's always noon on 23 December 2026 there, so a test sees the same `auto_now` on every run.
 
 ```blood
-fn loud_nights() -> u64 needs { hemorm.Db } fails { hemorm.Error } {
+fn loud_nights() -> u64 needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
     Incident.objects().filter { i => i.screams.gte(10) }.count()?
 }
 
 test "the first night is quiet" {
-    provide { std.sys.Host, hemorm.Memory } {
-        hemorm.create_tables([User.model(), Weapon.model(), Incident.model()])?
+    provide { std.sys.Host, djugular.hemorm.Memory } {
+        djugular.hemorm.create_tables([User.model(), Weapon.model(), Incident.model()])?
         assert loud_nights()? == 0
     }
 }
@@ -521,7 +521,7 @@ test "the first night is quiet" {
 
 ## Look at a model while running
 
-`Incident.model()` describes the model: its name, and each field's name, type, label and options. The type is an enum, `hemorm.FieldType`, so when you `match` on it, the compiler tells you which ones you forgot. Migrations, forms and [the admin](morgue.md) are built on it, and yours can be too:
+`Incident.model()` describes the model: its name, and each field's name, type, label and options. The type is an enum, `djugular.hemorm.FieldType`, so when you `match` on it, the compiler tells you which ones you forgot. Migrations, forms and [the admin](morgue.md) are built on it, and yours can be too:
 
 ```blood
 let names = [f.name.clone() for f in Incident.model().fields]

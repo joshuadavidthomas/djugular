@@ -1,0 +1,494 @@
+namespace djugular.bloodline
+
+// ── Models made by hand, so that a test can change them ─────────────────────
+
+fn plain(name: str, kind: djugular.hemorm.FieldType) -> djugular.hemorm.FieldInfo { djugular.hemorm.FieldInfo { name: name.clone(), column: name.clone(), kind } }
+fn text(name: str, most: u64) -> djugular.hemorm.FieldInfo { let f = plain(name, .Str); f.options.max_length = most; f }
+fn with(move f: djugular.hemorm.FieldInfo, default: str) -> djugular.hemorm.FieldInfo { f.default = .Some(default.clone()); f }
+fn maybe_empty(move f: djugular.hemorm.FieldInfo) -> djugular.hemorm.FieldInfo { f.optional = true; f }
+fn points(name: str, to: str, on_delete: djugular.hemorm.OnDelete) -> djugular.hemorm.FieldInfo { let f = plain(name, .ForeignKey); f.column = "${name}_id"; f.to = to.clone(); f.options.on_delete = on_delete; f }
+fn list_of(name: str, to: str, link: str, near: str, far: str) -> djugular.hemorm.FieldInfo { let f = plain(name, .ManyToMany); f.to = to.clone(); f.link = djugular.hemorm.Link.new(link, near, far); f }
+fn model(name: str, move fields: Vec<djugular.hemorm.FieldInfo>) -> djugular.hemorm.ModelInfo {
+    let all: Vec<djugular.hemorm.FieldInfo> = [plain("id", .I64)]
+    for f in fields { all.push(f.clone()) }
+    djugular.hemorm.ModelInfo { name: name.clone(), table: std.text.lower("camp_$name"), fields: all }
+}
+
+/// The camp's models as they change over the summer, with the answers `makemigrations` needs each time.
+fn summer() -> Vec<(Vec<djugular.hemorm.ModelInfo>, str)> {
+    let username = text("username", 50)
+    username.options.unique = true
+    let counselor = model("Counselor", [username.clone()])
+    let weapon = model("Weapon", [text("name", 0)])
+    let first = model("Incident", [text("title", 200), points("reporter", "camp_counselor", .Cascade)])
+
+    let armed = model("Incident", [text("title", 200), points("reporter", "camp_counselor", .Cascade), list_of("weapons", "camp_weapon", "camp_incident_weapons", "incident_id", "weapon_id"), with(plain("screams", .I64), "0"), maybe_empty(text("note", 0))])
+
+    let screams = with(plain("screams", .I64), "0")
+    screams.options.index = true
+    let headline = model("Incident", [text("headline", 200), points("reporter", "camp_counselor", .Cascade), list_of("weapons", "camp_weapon", "camp_incident_weapons", "incident_id", "weapon_id"), screams.clone(), maybe_empty(text("note", 0))])
+    headline.unique_together = ["reporter_id", "headline"]
+
+    let report = headline.clone()
+    report.name = "Report"
+    report.table = "camp_report"
+    report.fields[3] = list_of("weapons", "camp_weapon", "camp_report_weapons", "report_id", "weapon_id")
+
+    let strict = report.clone()
+    strict.fields[1] = text("headline", 300)
+    strict.fields[2] = points("reporter", "camp_counselor", .Protect)
+    strict.fields[5] = with(text("note", 0), "it's $5")
+    let login = username.clone()
+    login.column = "login"
+    let renamed = model("Counselor", [login])
+
+    let short = strict.clone()
+    short.table = "reports"
+    short.unique_together = []
+    short.fields = [strict.fields[0].clone(), strict.fields[1].clone(), strict.fields[2].clone(), strict.fields[4].clone()]
+
+    let last = short.clone()
+    last.fields.push(with(plain("weight", .F64), "0.5"))
+    last.fields.push(with(plain("open", .Bool), "true"))
+    last.fields.push(plain("seen", .Timestamp))
+    last.fields.push(plain("rank", .I16))
+    let boss = model("Counselor", [renamed.fields[1].clone(), maybe_empty(points("boss", "camp_counselor", .SetNull))])
+
+    [
+        ([counselor.clone(), first], "")
+        ([counselor.clone(), weapon.clone(), armed], "")
+        ([counselor.clone(), weapon.clone(), headline], "y\n")
+        ([counselor, weapon.clone(), report], "y\n")
+        ([renamed.clone(), weapon.clone(), strict], "")
+        ([renamed, weapon, short], "")
+        // `seen` gets an answer that doesn't fit first.
+        ([boss, last], "yesterday\nnow\n7\n")
+    ]
+}
+
+/// What the tables are made of, in a form that two databases can be compared by.
+fn shape() -> str needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+    let lines: Vec<str> = []
+    let sql = match djugular.hemorm.dialect()? {
+        .Sqlite => ["SELECT tbl_name || ' ' || sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT IN ('djugular_migrations', 'sqlite_sequence')"].to_vec()
+        .Postgres => [
+            "SELECT table_name || '.' || column_name || ' ' || data_type || ' ' || COALESCE(character_maximum_length, 0) || ' ' || is_nullable || ' ' || COALESCE(column_default, '') FROM information_schema.columns WHERE table_schema = current_schema() AND table_name <> 'djugular_migrations'"
+            "SELECT replace(indexdef, current_schema() || '.', '') FROM pg_indexes WHERE schemaname = current_schema() AND indexname NOT LIKE '%_pkey'"
+            "SELECT conrelid::regclass::text || ' ' || conname || ' ' || pg_get_constraintdef(oid) FROM pg_constraint WHERE connamespace = current_schema()::regnamespace AND contype = 'f'"
+        ].to_vec()
+    }
+    for q in sql { for r in djugular.hemorm.raw_rows(q, [])? { lines.push(evened(djugular.hemorm.Column.from_val<str>(r[0])?)) } }
+    lines.sort()
+    // A constraint keeps the name its migration gave it, whatever happens to the model.
+    std.text.join(lines, "\n").replace("camp_incident_reporter_id_headline_uniq", "camp_report_reporter_id_headline_uniq")
+}
+
+/// `CREATE TABLE` with its columns in order of name, and without the names of constraints, which SQLite can't change.
+fn evened(line: str) -> str {
+    if !line.contains("CREATE TABLE") { return line.clone() }
+    let open = line.find("(") ?? 0
+    let parts = [unnamed(p) for p in line[open + 1..line.len() - 1].clone().split(", ")]
+    parts.sort()
+    "${line[0..open]}(${std.text.join(parts, ", ")})"
+}
+fn unnamed(part: str) -> str {
+    let at = part.find("CONSTRAINT ") ?? return part.clone()
+    let end = part.find("REFERENCES") ?? return part.clone()
+    "${part[0..at]}${part[end..part.len()]}"
+}
+
+/// The same tables, made straight from the models.
+fn fresh_shape(models: Vec<djugular.hemorm.ModelInfo>) -> str needs { djugular.hemorm.Db, std.sys.Clock } fails { djugular.hemorm.Error, sql.Error } {
+    if djugular.hemorm.dialect()? == .Sqlite { return memory_shape(models)? }
+    for sql in ["CREATE SCHEMA expected", "SET search_path TO expected"] { let _ = djugular.hemorm.execute(sql, [])? }
+    djugular.hemorm.create_tables(models)?
+    let found = shape()?
+    for sql in ["SET search_path TO public", "DROP SCHEMA expected CASCADE"] { let _ = djugular.hemorm.execute(sql, [])? }
+    found
+}
+fn memory_shape(models: Vec<djugular.hemorm.ModelInfo>) -> str needs { std.sys.Clock } fails { djugular.hemorm.Error, sql.Error } { provide { djugular.hemorm.Memory } { djugular.hemorm.create_tables(models)?; shape()? } }
+
+/// Stops with what's different.
+fn same(got: str, want: str) fails { Error } {
+    if got == want { return }
+    let (a, b) = (got.split("\n"), want.split("\n"))
+    let more = std.text.join([l.clone() for l in a if !b.contains(l)], "\n  ")
+    let less = std.text.join([l.clone() for l in b if !a.contains(l)], "\n  ")
+    fail stop("\ngot\n  $more\nnot\n  $less")
+}
+fn ask(sql: str) -> str needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } { std.text.join([std.text.join([shown(v) for v in r], " ") for r in djugular.hemorm.raw_rows(sql, [])?], ",") }
+fn shown(v: djugular.hemorm.Val) -> str { match v { .Null => "-", .Int { value } => "$value", .Text { value } => value.clone(), _ => "$v" } }
+
+/// Goes through the whole summer, and back to the start.
+fn a_summer() needs { djugular.hemorm.Db, std.sys.Clock } fails { Error, djugular.hemorm.Error, sql.Error } {
+    provide { std.sys.Stdio.Capture, std.sys.Fs.Empty } {
+        let app = App { name: "camp" }
+        let shapes: Vec<str> = []
+        for (models, answers) in summer() {
+            std.sys.Stdio.Capture.feed_text(answers)
+            app.models = models.clone()
+            let made = changes([app.clone()], [], "", .Ask)?
+            same("${made.len()} ${std.sys.Stdio.Capture.stdin_left()}", "1 0")?
+            app.migrations.push(made[0].clone())
+            command("migrate", [], [app.clone()])?
+            let want = fresh_shape(models)?
+            same("${app.migrations.len()}\n${shape()?}", "${app.migrations.len()}\n$want")?
+            shapes.push(want)
+            // There's nothing left to change.
+            same("${changes([app.clone()], [], "", .Stop)?.len()}", "0")?
+            if app.migrations.len() == 1 { for sql in ["INSERT INTO camp_counselor (username) VALUES ('robin')", "INSERT INTO camp_incident (title, reporter_id) VALUES ('Blood in the boathouse', 1)", "INSERT INTO camp_incident (title, reporter_id) VALUES ('Lights', 1)"] { let _ = djugular.hemorm.execute(sql, [])? } }
+            if app.migrations.len() == 2 { for sql in ["INSERT INTO camp_weapon (name) VALUES ('rope')", "INSERT INTO camp_incident_weapons (incident_id, weapon_id) VALUES (1, 1)", "UPDATE camp_incident SET note = 'mopped', screams = 3 WHERE id = 1"] { let _ = djugular.hemorm.execute(sql, [])? } }
+            if app.migrations.len() == 5 { same(ask("SELECT headline, reporter_id, screams, note FROM camp_report ORDER BY id")?, "Blood in the boathouse 1 3 mopped,Lights 1 0 it's $5")?; same(ask("SELECT report_id, weapon_id FROM camp_report_weapons")?, "1 1")? }
+        }
+        same(std.text.join([m.name.clone() for m in app.migrations], " "), "0001_initial 0002_weapon_incident_weapons_incident_screams_and_more 0003_rename_title_incident_headline_and_more 0004_rename_incident_report 0005_alter_counselor_username_alter_report_headline_and_more 0006_alter_report_table_and_more 0007_counselor_boss_report_weight_report_open_report_seen_and_more")?
+        same(ask("SELECT headline, screams, rank FROM reports ORDER BY id")?, "Blood in the boathouse 3 7,Lights 0 7")?
+        same(ask("SELECT COUNT(*) FROM reports WHERE seen IS NULL")?, "0")?
+        for back in 1..app.migrations.len() {
+            let n = app.migrations.len() - back
+            command("migrate", ["camp", padded(n)], [app.clone()])?
+            same("$n\n${shape()?}", "$n\n${shapes[n - 1]}")?
+        }
+        same(ask("SELECT title, reporter_id FROM camp_incident ORDER BY id")?, "Blood in the boathouse 1,Lights 1")?
+        command("migrate", ["camp", "zero"], [app.clone()])?
+        same(shape()?, "")?
+        // And all of it in one go.
+        migrate_all([app.clone()])?
+        same(shape()?, shapes[shapes.len() - 1])?
+    }
+}
+
+test "seven versions, there and back" {
+    let why = provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } { try { a_summer()?; "" } catch { Error.Stopped { message } | djugular.hemorm.Error.DatabaseError { message } | djugular.hemorm.Error.IntegrityError { message } => message, _ => "something else" } }
+    assert why == ""
+}
+
+/// Needs a PostgreSQL with nothing in it worth keeping, as hemorm's tests do.
+test "seven versions on PostgreSQL" {
+    provide { std.sys.Host } {
+        let url = djugular.hemorm.test_postgres()?
+        if url.is_empty() { return }
+        provide { djugular.hemorm.Postgres(url) } {
+            for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = djugular.hemorm.execute(sql, [])? }
+            let why = try { a_summer()?; "" } catch { Error.Stopped { message } | djugular.hemorm.Error.DatabaseError { message } | djugular.hemorm.Error.IntegrityError { message } => message, _ => "something else" }
+            assert why == ""
+        }
+    }
+}
+
+// ── What can go wrong, and what it says ─────────────────────────────────────
+
+fn step_of(app: str, name: str, needs: Vec<(str, str)>, operations: Vec<Operation>) -> Migration { Migration { app: app.clone(), name: name.clone(), dependencies: needs.clone(), operations: operations.clone() } }
+fn id() -> Column { Column { name: "id", kind: .BigAuto } }
+fn one_model(name: str) -> Operation { .CreateModel { name: name.clone(), fields: [id(), Column { name: "name", kind: .Text }] } }
+fn camp_with(migrations: Vec<Migration>) -> App { App { name: "camp", migrations: migrations.clone() } }
+
+/// What a command prints, and what stops it.
+fn said(name: str, args: Vec<str>, apps: Vec<App>) -> str needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+    provide { std.sys.Stdio.Capture, std.sys.Fs.Empty } {
+        let why = try { command(name, args, apps)?; "" } catch { Error.Stopped { message } => "! $message", e => fail e }
+        let printed: Option<str> = try std.sys.Stdio.Capture.stdout_text()
+        "${(printed ?? "").trim()}$why"
+    }
+}
+
+test "a migration that fails leaves nothing behind" {
+    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+        let apps: Vec<App> = [camp_with([
+            step_of("camp", "0001_initial", [], [one_model("Cabin")])
+            step_of("camp", "0002_bad", [("camp", "0001_initial")], [one_model("Lake"), .RunSql { sql: "INSERT INTO camp_cabin (name) VALUES ('a;b'); -- not; this\nINSERT INTO nowhere VALUES (1)", reverse: .None }])
+        ])]
+        let first = said("migrate", [], apps)?
+        assert first.contains("Applying camp.0001_initial") && first.contains("! camp.0002_bad failed, and nothing it did was kept")
+        assert djugular.hemorm.table_names()? == ["camp_cabin", "djugular_migrations", "sqlite_sequence"]
+        assert said("showmigrations", [], apps)? == "camp\n [X] 0001_initial\n [ ] 0002_bad"
+        assert ask("SELECT COUNT(*) FROM camp_cabin")? == "0"
+    }
+}
+
+test "a key that points nowhere stops a migration" {
+    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+        let key: Kind = .ForeignKey { to: "camp.Lake", on_delete: .Cascade }
+        let apps: Vec<App> = [camp_with([
+            step_of("camp", "0001_initial", [], [one_model("Lake"), one_model("Cabin"), .RunSql { sql: "INSERT INTO camp_cabin (name) VALUES ('Heron')", reverse: .None }])
+            step_of("camp", "0002_cabin_lake", [("camp", "0001_initial")], [.AddField { model: "Cabin", field: Column { name: "lake", kind: key, default: .Some("7") } }])
+        ])]
+        assert said("migrate", [], apps)?.contains("a row of camp_cabin has a value in lake_id that isn't the id of any row in camp_lake")
+        assert said("migrate", ["camp", "zero"], apps)?.contains("! camp.0001_initial can't be undone, because it has a `RunSql` with no `reverse`. Nothing was changed")
+        assert ask("SELECT name FROM camp_cabin")? == "Heron"
+    }
+}
+
+test "a key in another app that points nowhere stops a migration" {
+    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+        let key: Kind = .ForeignKey { to: "camp.Lake", on_delete: .Cascade }
+        let apps: Vec<App> = [
+            camp_with([
+                step_of("camp", "0001_initial", [], [one_model("Lake"), .RunSql { sql: "INSERT INTO camp_lake (name) VALUES ('Heron')", reverse: .None }])
+                // Changing the column makes the table again, so deleting from it doesn't cascade.
+                step_of("camp", "0002_drain", [("camp", "0001_initial"), ("rental", "0001_initial")], [.AlterField { model: "Lake", field: Column { name: "name", kind: .Char { max_length: 40 } } }, .RunSql { sql: "DELETE FROM camp_lake", reverse: .None }])
+            ])
+            App { name: "rental", folder: "", installed: false, models: [], migrations: [
+                step_of("rental", "0001_initial", [("camp", "0001_initial")], [.CreateModel { name: "Boat", fields: [id(), Column { name: "lake", kind: key }] }, .RunSql { sql: "INSERT INTO rental_boat (lake_id) VALUES (1)", reverse: .None }])
+            ] }
+        ]
+        assert said("migrate", [], apps)?.contains("! camp.0002_drain failed, and nothing it did was kept: a row of rental_boat has a value in lake_id that isn't the id of any row in camp_lake")
+        assert ask("SELECT COUNT(*) FROM camp_lake")? == "1"
+    }
+}
+
+test "SQL is split where its statements end" {
+    let trigger = "CREATE TEMP TRIGGER t AFTER INSERT ON a BEGIN UPDATE a SET b = CASE WHEN c THEN 1 END; DELETE FROM a; end"
+    for (sql, parts) in [
+        ("SELECT 1; SELECT ';' ;; SELECT \";\"", ["SELECT 1", "SELECT ';'", "SELECT \";\""].to_vec())
+        ("SELECT 1 /* a; b */; -- c; d\nSELECT 2", ["SELECT 1 /* a; b */", "-- c; d\nSELECT 2"].to_vec())
+        ("$trigger; SELECT 1", [trigger, "SELECT 1"].to_vec())
+        ("CREATE TRIGGER t BEFORE UPDATE ON a FOR EACH ROW EXECUTE FUNCTION f(); SELECT 1", ["CREATE TRIGGER t BEFORE UPDATE ON a FOR EACH ROW EXECUTE FUNCTION f()", "SELECT 1"].to_vec())
+        ("CREATE FUNCTION f() RETURNS int AS $$$$ BEGIN; END; $$$$ LANGUAGE plpgsql; SELECT 1", ["CREATE FUNCTION f() RETURNS int AS $$$$ BEGIN; END; $$$$ LANGUAGE plpgsql", "SELECT 1"].to_vec())
+        ("SELECT 'é; /*", ["SELECT 'é; /*"].to_vec())
+        ("/* ", ["/*"].to_vec())
+    ] { assert std.text.join(djugular.hemorm.statements(sql), "|") == std.text.join(parts, "|") }
+}
+
+test "a migration can't end its own transaction" {
+    for bad in ["COMMIT", "commit;", "END TRANSACTION", "ROLLBACK TO x", "begin immediate", "SAVEPOINT x", "RELEASE x", "/* hush */ -- shh\n COMMIT", "ABORT/* now */", "START TRANSACTION"] {
+        provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+            let apps: Vec<App> = [camp_with([
+                step_of("camp", "0001_initial", [], [one_model("Cabin")])
+                step_of("camp", "0002_bad", [("camp", "0001_initial")], [.RunSql { sql: "INSERT INTO camp_cabin (name) VALUES ('Heron'); $bad; INSERT INTO nowhere VALUES (1)", reverse: .None }])
+            ])]
+            // It's found before anything runs.
+            let word = std.text.upper(bad.replace("/* hush */ -- shh\n ", "").replace("/", " ").split(" ")[0].replace(";", ""))
+            let got = said("migrate", [], apps)?
+            assert got == "! camp.0002_bad has a `$word` in a `RunSql`. All of a migration is saved, or none of it, so it can't have a transaction of its own. Nothing was changed"
+        }
+    }
+    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+        // The words are fine anywhere else, such as in a trigger.
+        let trigger = "CREATE TRIGGER t AFTER INSERT ON camp_cabin BEGIN UPDATE camp_cabin SET name = CASE WHEN id = 9 THEN 'COMMIT; END' ELSE name END; SELECT 1; END"
+        let apps: Vec<App> = [camp_with([step_of("camp", "0001_initial", [], [one_model("Cabin"), .RunSql { sql: trigger, reverse: .Some("DROP TRIGGER t") }, .RunSql { sql: "INSERT INTO camp_cabin (name) VALUES ('commit;'); UPDATE camp_cabin SET name = CASE WHEN id = 1 THEN 'x' END", reverse: .Some("ROLLBACK") }])])]
+        assert said("migrate", [], apps)? == "Applying camp.0001_initial\nDone."
+        assert said("migrate", ["camp", "zero"], apps)?.contains("has a `ROLLBACK` in a `RunSql`")
+    }
+}
+
+test "deleting rows in a migration takes the ones that point at them" {
+    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+        let key: Kind = .ForeignKey { to: "camp.Lake", on_delete: .Cascade }
+        let apps: Vec<App> = [camp_with([
+            step_of("camp", "0001_initial", [], [one_model("Lake"), .CreateModel { name: "Cabin", fields: [id(), Column { name: "lake", kind: key }] }])
+            step_of("camp", "0002_rows", [("camp", "0001_initial")], [.RunSql { sql: "INSERT INTO camp_lake (name) VALUES ('Heron'); INSERT INTO camp_cabin (lake_id) VALUES (1)", reverse: .Some("DELETE FROM camp_lake") }])
+        ])]
+        assert said("migrate", [], apps)?.ends_with("Done.") && ask("SELECT COUNT(*) FROM camp_cabin")? == "1"
+        assert said("migrate", ["camp", "0001"], apps)?.ends_with("Done.") && ask("SELECT COUNT(*) FROM camp_cabin")? == "0"
+    }
+}
+
+/// A lake with a cabin on it, then a change to the lake that SQLite can only make by making its table again.
+fn lake_with_a_cabin() -> Vec<App> {
+    let key: Kind = .ForeignKey { to: "camp.Lake", on_delete: .Cascade }
+    [camp_with([
+        step_of("camp", "0001_initial", [], [one_model("Lake"), .CreateModel { name: "Cabin", fields: [id(), Column { name: "lake", kind: key }] }, .RunSql { sql: "INSERT INTO camp_lake (name) VALUES ('Heron'); INSERT INTO camp_cabin (lake_id) VALUES (1)", reverse: .None }])
+        step_of("camp", "0002_lake_name", [("camp", "0001_initial")], [.AlterField { model: "Lake", field: Column { name: "name", kind: .Char { max_length: 40 } } }])
+    ])].to_vec()
+}
+
+test "making a table again inside a transaction stops before it deletes the rows that point at it" {
+    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+        let apps = lake_with_a_cabin()
+        assert said("migrate", ["camp", "0001"], apps)?.ends_with("Done.") && ask("SELECT COUNT(*) FROM camp_cabin")? == "1"
+        // SQLite won't turn foreign keys off in a transaction, so `DROP TABLE camp_lake` would cascade to the cabin.
+        let why = try { djugular.hemorm.atomic(|| { migrate_all(apps)? })?; "" } catch { Error.Stopped { message } | djugular.hemorm.Error.DatabaseError { message } | djugular.hemorm.Error.IntegrityError { message } => message, _ => "something else" }
+        assert why == "camp.0002_lake_name has to make a table again, and SQLite can only do that safely outside a transaction. Inside one it can't turn foreign keys off, so dropping the table would delete the rows that point at it. Run the migration outside `djugular.hemorm.atomic`. Nothing was changed"
+        assert ask("SELECT COUNT(*) FROM camp_cabin")? == "1"
+        assert said("showmigrations", [], apps)? == "camp\n [X] 0001_initial\n [ ] 0002_lake_name"
+        // By itself it can, and the cabin stays.
+        assert said("migrate", [], apps)? == "Applying camp.0002_lake_name\nDone."
+        assert ask("SELECT COUNT(*) FROM camp_cabin")? == "1" && ask("SELECT lake_id FROM camp_cabin")? == "1"
+        assert ask("PRAGMA foreign_keys")? == "1"
+    }
+}
+
+test "plans, fakes and SQL" {
+    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+        let apps: Vec<App> = [camp_with([
+            step_of("camp", "0001_initial", [], [one_model("Cabin")])
+            step_of("camp", "0002_more", [("camp", "0001_initial")], [.AddField { model: "Cabin", field: Column { name: "beds", kind: .BigInt, null: true } }, .AddIndex { model: "Cabin", name: "by_beds", fields: ["beds", "name"] }, .RunSql { sql: "UPDATE camp_cabin SET beds = 1", reverse: .Some("") }])
+        ])]
+        assert said("migrate", ["--plan"], apps)? == "camp.0001_initial\n  Create the model Cabin\ncamp.0002_more\n  Add beds to Cabin\n  Add the index by_beds to Cabin\n  Run SQL"
+        assert said("sqlmigrate", ["camp", "0002"], apps)? == "BEGIN;\nALTER TABLE \"camp_cabin\" ADD COLUMN \"beds\" bigint;\nCREATE INDEX \"by_beds\" ON \"camp_cabin\" (\"beds\", \"name\");\nUPDATE camp_cabin SET beds = 1;\nCOMMIT;"
+        assert said("sqlmigrate", ["camp", "0002", "--backwards"], apps)?.contains("INSERT INTO \"new__camp_cabin\" (\"id\", \"name\") SELECT \"id\", \"name\" FROM \"camp_cabin\"")
+        assert said("migrate", ["camp", "0001", "--fake"], apps)?.ends_with("Done, without touching any tables.")
+        assert djugular.hemorm.table_names()? == ["djugular_migrations", "sqlite_sequence"]
+        assert said("migrate", ["camp", "0001"], apps)? == "Nothing to do."
+        assert said("migrate", ["camp", "3"], apps)? == "! camp has no migration that starts with 3"
+        assert said("migrate", ["lake"], apps)? == "! there's no app called lake. There's camp"
+        assert said("migrate", ["--fast"], apps)? == "! migrate has no option called --fast. It has --fake, --plan, --force-unlock"
+        assert waiting(apps)? == 1
+    }
+}
+
+test "two branches" {
+    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+        let first = step_of("camp", "0001_initial", [], [one_model("Cabin")])
+        let apps: Vec<App> = [camp_with([first, step_of("camp", "0002_a", [("camp", "0001_initial")], []), step_of("camp", "0002_b", [("camp", "0001_initial")], [])])]
+        assert said("migrate", [], apps)? == "! 0002_a and 0002_b in camp both come last. Run `makemigrations --merge`"
+        let made = merges(apps, "")?
+        assert made.len() == 1 && made[0].name == "0003_merge" && made[0].dependencies == [("camp", "0002_a"), ("camp", "0002_b")]
+        apps[0].migrations.push(made[0].clone())
+        assert said("migrate", [], apps)?.ends_with("Done.")
+        assert merges(apps, "")?.is_empty()
+        // Going back to one branch takes the merge with it, and leaves the other.
+        let _ = said("migrate", ["camp", "0002_a"], apps)?
+        assert said("showmigrations", [], apps)? == "camp\n [X] 0001_initial\n [X] 0002_a\n [X] 0002_b\n [ ] 0003_merge"
+    }
+}
+
+test "migrations that can't be put in order" {
+    let around: Vec<App> = [camp_with([step_of("camp", "0001_a", [("camp", "0002_b")], []), step_of("camp", "0002_b", [("camp", "0001_a")], [])])]
+    let missing: Vec<App> = [camp_with([step_of("camp", "0001_a", [("auth", "0001_initial")], [])])]
+    assert why_not(around).contains("each need another to go first")
+    assert why_not(missing) == "camp.0001_a needs auth.0001_initial, which isn't there. Is auth in your settings' `apps`?"
+}
+fn why_not(apps: Vec<App>) -> str { try { let _ = graph(apps)?; "" } catch { Error.Stopped { message } => message } }
+
+test "models that point at each other" {
+    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory, std.sys.Stdio.Capture } {
+        // Two apps, and a circle inside one of them.
+        let post = model("Post", [text("title", 9), points("author", "auth_user", .Cascade)])
+        post.unique_together = ["title", "author_id"]
+        let a = model("A", [points("b", "camp_b", .Cascade)])
+        let b = model("B", [points("a", "camp_a", .Cascade), points("self", "camp_b", .Cascade)])
+        let user = model("User", [maybe_empty(points("favorite", "camp_post", .SetNull))])
+        user.table = "auth_user"
+        let apps: Vec<App> = [App { name: "camp", models: [post, a, b] }, App { name: "auth", models: [user] }]
+        let made = changes(apps, [], "", .Stop)?
+        assert std.text.join([m.title() for m in made], " ") == "auth.0001_initial camp.0001_initial auth.0002_user_favorite"
+        for m in made { for i in 0..apps.len() { if apps[i].name == m.app { apps[i].migrations.push(m.clone()) } } }
+        migrate_all(apps)?
+        assert changes(apps, [], "", .Stop)?.is_empty()
+        let all: Vec<djugular.hemorm.ModelInfo> = [apps[0].models[0].clone(), apps[0].models[1].clone(), apps[0].models[2].clone(), apps[1].models[0].clone()]
+        assert shape()? == memory_shape(all)?
+        // And all of it goes away again.
+        apps[0].models = []
+        apps[1].models = []
+        let gone = changes(apps, [], "", .Stop)?
+        assert std.text.join([m.title() for m in gone], " ") == "camp.0002_remove_camp_post_title_author_id_uniq_and_more auth.0003_delete_user camp.0003_delete_post_remove_a_b_delete_b_delete_a"
+        for m in gone { for i in 0..apps.len() { if apps[i].name == m.app { apps[i].migrations.push(m.clone()) } } }
+        migrate_all(apps)?
+        assert shape()? == ""
+    }
+}
+
+test "questions it can't ask" {
+    provide { std.sys.Stdio.Capture, std.sys.Fs.Empty, std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+        let app = App { name: "camp", models: [model("Cabin", [text("name", 20), plain("beds", .I64)])], migrations: [step_of("camp", "0001_initial", [], [.CreateModel { name: "Cabin", fields: [id(), Column { name: "title", kind: .Char { max_length: 20 } }] }])] }
+        let why = try { let _ = changes([app.clone()], [], "", .Stop)?; "" } catch { Error.Stopped { message } => message }
+        assert why == "camp.Cabin.name can't be empty, so the rows you already have need a value for it. Give the field a default, or make it an Option"
+        let ci = try { command("makemigrations", ["--check"], [app.clone()])?; "" } catch { Error.Stopped { message } => message, e => std.text.show(e) }
+        assert ci == "the models have changed since the last migration"
+        // No to the rename, a value for the name, and nothing for the beds.
+        std.sys.Stdio.Capture.feed_text("n\nHeron\n\n")
+        let stopped = try { let _ = changes([app.clone()], [], "", .Ask)?; "" } catch { Error.Stopped { message } => message }
+        assert stopped == "nothing was changed. Give the field a default, or make it an Option"
+        let lost = App { name: "camp", models: [model("Cabin", [points("lake", "camp_lake", .Cascade)])] }
+        let nowhere = try { let _ = changes([lost], [], "", .Stop)?; "" } catch { Error.Stopped { message } => message }
+        assert nowhere == "camp.Cabin.lake points at the table camp_lake, but no app lists its model. Add it to the app's `models`"
+    }
+}
+
+test "the file it writes" {
+    let m = step_of("camp", "0002_x", [("camp", "0001_initial")], [
+        .CreateModel { name: "Cabin", fields: [id(), Column { name: "lake", kind: .ForeignKey { to: "camp.Lake", on_delete: .SetNull }, null: true, column: "at" }], table: "cabins" }
+        .AddField { model: "Lake", field: Column { name: "note", kind: .Char { max_length: 9 }, default: .Some("it's \"$$5\"\n") } }
+        .RunSql { sql: "SELECT 1", reverse: .None }
+    ])
+    assert source(m) == "namespace camp.migrations\n\npub fn m0002_x() -> djugular.bloodline.Migration {\n    djugular.bloodline.Migration {\n        app: \"camp\"\n        name: \"0002_x\"\n        dependencies: [(\"camp\", \"0001_initial\")]\n        operations: [\n            .CreateModel {\n                name: \"Cabin\"\n                fields: [\n                    .{ name: \"id\", kind: .BigAuto }\n                    .{ name: \"lake\", kind: .ForeignKey { to: \"camp.Lake\", on_delete: .SetNull }, null: true, column: \"at\" }\n                ]\n                table: \"cabins\"\n            }\n            .AddField { model: \"Lake\", field: .{ name: \"note\", kind: .Char { max_length: 9 }, default: .Some(\"it's \\\"$$5\\\"\\n\") } }\n            .RunSql { sql: \"SELECT 1\", reverse: .None }\n        ]\n    }\n}\n"
+}
+
+test "SQL is cut at its semicolons" {
+    assert djugular.hemorm.statements("a; b ';' \";\"; -- c;\n d; $$$$ x; y $$$$; $$1") == ["a", "b ';' \";\"", "-- c;\n d", "$$$$ x; y $$$$", "$$1"]
+}
+
+test "where the files go" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bloodline-${std.time.wall_ns()}"
+        std.sys.Fs.create_dir(dir)?
+        defer { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
+        let a = App { name: "camp", folder: "$dir/" }
+        assert save(a, step_of("camp", "0001_initial", [], []))? == "$dir/migrations/m0001_initial.blood"
+        let _ = save(a, step_of("camp", "0002_more", [], []))?
+        assert std.sys.Fs.read_text("$dir/migrations/all.blood")? == "namespace camp.migrations\n\n// `makemigrations` keeps this up to date.\npub fn all() -> Vec<djugular.bloodline.Migration> {\n    [\n        m0001_initial()\n        m0002_more()\n    ]\n}\n"
+        let again = try { let _ = save(a, step_of("camp", "0002_more", [], []))?; "" } catch { Error.Stopped { message } => message }
+        assert again.ends_with("is already there. Does camp list its `migrations`?")
+    }
+}
+
+test "an app that came with a package isn't ours to change" {
+    provide { std.sys.Stdio.Capture } {
+        let theirs = App { name: "auth", installed: true, models: [model("User", [text("name", 9)])] }
+        let why = try { let _ = changes([theirs.clone()], [], "", .Stop)?; "" } catch { Error.Stopped { message } => message }
+        assert why.starts_with("auth came with a package, and its models don't match its migrations.")
+        theirs.installed = false
+        theirs.migrations = changes([theirs.clone()], [], "", .Stop)?
+        theirs.installed = true
+        assert changes([theirs], [], "", .Stop)?.is_empty()
+    }
+}
+
+
+test "a migration can spell out a table's usual name" {
+    provide { std.sys.Stdio.Capture } {
+        let made: Operation = .CreateModel { name: "Cabin", table: "camp_cabin", fields: [id(), Column { name: "name", kind: .Char { max_length: 9 } }] }
+        let theirs = App { name: "camp", installed: true, models: [model("Cabin", [text("name", 9)])], migrations: [step_of("camp", "0001_initial", [], [made])] }
+        assert changes([theirs.clone()], [], "", .Stop)?.is_empty()
+        // Another name still counts.
+        theirs.models[0].table = "cabins"
+        let why = try { let _ = changes([theirs.clone()], [], "", .Stop)?; "" } catch { Error.Stopped { message } => message }
+        assert why == "camp came with a package, and its models don't match its migrations. The package has to fix that. It would: Call Cabin's table cabins"
+        // And going back to the usual name from another one.
+        theirs.installed = false
+        theirs.migrations.push(changes([theirs.clone()], [], "", .Stop)?[0].clone())
+        theirs.models[0].table = "camp_cabin"
+        let back = changes([theirs.clone()], [], "", .Stop)?
+        assert back.len() == 1 && back[0].operations == [.AlterTable { model: "Cabin", table: "" }]
+    }
+}
+
+test "migration lock prevents concurrent migrate and --force-unlock clears a stale lock" {
+    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+        let apps: Vec<App> = [camp_with([step_of("camp", "0001_initial", [], [one_model("Cabin")])])]
+        // Hold the lock as if another server is migrating
+        acquire_migration_lock()?
+        let blocked = said("migrate", [], apps)?
+        assert blocked.contains("Another process is currently running migrations")
+        // --plan is read-only and still succeeds while locked
+        assert said("migrate", ["--plan"], apps)?.contains("Create the model Cabin")
+        // --force-unlock clears the stale lock and completes the migration cleanly
+        assert said("migrate", ["--force-unlock"], apps)?.ends_with("Done.")
+        assert djugular.hemorm.table_names()?.contains("camp_cabin")
+        // Subsequent migrate succeeds because the lock was released in defer
+        assert said("migrate", [], apps)? == "Nothing to do."
+    }
+}
+
+/// Needs a PostgreSQL with nothing in it worth keeping, as hemorm's tests do.
+test "the migration lock on PostgreSQL ends with each migration" {
+    provide { std.sys.Host } {
+        let url = djugular.hemorm.test_postgres()?
+        if url.is_empty() { return }
+        provide { djugular.hemorm.Postgres(url) } {
+            for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = djugular.hemorm.execute(sql, [])? }
+            let apps = lake_with_a_cabin()
+            // Taking it twice works, because nothing is left holding it on some connection in the pool.
+            acquire_migration_lock()?
+            acquire_migration_lock()?
+            release_migration_lock()?
+            assert said("migrate", [], apps)? == "Applying camp.0001_initial\nApplying camp.0002_lake_name\nDone."
+            assert ask("SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory'")? == "0"
+            assert said("migrate", ["camp", "0001"], apps)? == "Undoing camp.0002_lake_name\nDone."
+            assert said("migrate", [], apps)? == "Applying camp.0002_lake_name\nDone."
+            assert ask("SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory'")? == "0" && ask("SELECT COUNT(*) FROM camp_cabin")? == "1"
+            for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = djugular.hemorm.execute(sql, [])? }
+        }
+    }
+}

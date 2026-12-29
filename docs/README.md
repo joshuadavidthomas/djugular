@@ -46,8 +46,8 @@ Most of what you know carries over. This is what looks different, and why.
 
 | Django | djugular | Why |
 |---|---|---|
-| `class Incident(models.Model)` | `@derive(hemorm.Model) struct Incident` | Blood has structs, not classes. |
-| `class Meta` | `@hemorm.Model(..)` above the struct | |
+| `class Incident(models.Model)` | `@derive(djugular.hemorm.Model) struct Incident` | Blood has structs, not classes. |
+| `class Meta` | `@djugular.hemorm.Model(..)` above the struct | |
 | `Incident.objects.filter(title__icontains="x")` | `Incident.objects().filter { i => i.title.icontains("x") }` | Field names and types are checked when you compile. |
 | An abstract model, or a mixin | A struct that you [include](hemorm.md#share-fields-between-models) | Blood has no inheritance. |
 | Overriding `save()` | [`before_save`](hemorm.md#before-a-row-is-saved) on the model | It can tidy a row or refuse it, and nothing else. |
@@ -63,13 +63,13 @@ Most of what you know carries over. This is what looks different, and why.
 | `{% url "camp:detail" incident.id %}`, `{% load %}`, `{{ block.super }}` | `{{ url("camp:detail", incident.id) }}`, nothing to load, `{{ super() }}` | [Templates are Jinja](templatelet.md#coming-from-djangos-templates), which has functions, so it needs fewer tags. |
 | [dj-inertiajs](https://github.com/joshuadavidthomas/dj-inertiajs)'s `render(request, "Incidents/Show", {..})` | `djugular.inertia.render(ShowIncident { .. })?` | The props are a struct, so TypeScript can know them too. |
 | Its `Prop(load, defer=True)` | `defer: true` on the field, and `.load(\|\| { .. })` in the view | Blood can't keep a function in a struct. Options that don't go together don't compile. |
-| `class IncidentForm(ModelForm)` | `@derive(intake.Form) struct IncidentForm` | |
+| `class IncidentForm(ModelForm)` | `@derive(djugular.intake.Form) struct IncidentForm` | |
 | `form.is_valid()` and `form.cleaned_data["title"]` | `match form.clean()` and `data.title` | You can't read the data without checking the form. |
 | `admin.site.register(Incident, IncidentAdmin)` | A `djugular.morgue.ModelAdmin` in the app's `admin` list | |
 | `settings.py` | A function that returns `djugular.Settings` | |
-| `DATABASES`, `EMAIL_BACKEND`, `CACHES` | `provide { hemorm.Postgres(..), djugular.capillary.Sender(..) }` | In a test, provide something else. |
+| `DATABASES`, `EMAIL_BACKEND`, `CACHES` | `provide { djugular.hemorm.Postgres(..), djugular.capillary.Sender(..) }` | In a test, provide something else. |
 | `python manage.py migrate` | `blood run -- migrate` | Your program is its own `manage.py`. |
-| Exceptions | `fails { hemorm.Error }`, and `?` to pass one on | A function's failures are part of its signature. |
+| Exceptions | `fails { djugular.hemorm.Error }`, and `?` to pass one on | A function's failures are part of its signature. |
 
 ## Not included
 

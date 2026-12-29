@@ -77,7 +77,7 @@ pub fn incident_admin() -> djugular.morgue.ModelAdmin {
 - `search_fields` names a non-text field (only `str` and `Choices` fields can be searched)
 - `autocomplete_fields` points at a model not registered with `search_fields`
 - `date_hierarchy` names a non-`Timestamp` field, or `added_by` doesn't point at `djugular.auth.User`
-- `Column.filter` isn't provided on `templatelet.Templates`, or `Column.name` clashes with a field
+- `Column.filter` isn't provided on `djugular.templatelet.Templates`, or `Column.name` clashes with a field
 - an `Action` belongs to a different model or writes `id` or a `secret` field
 - a writable `ModelAdmin` (`can_add` or `can_change`) registers a model with `hooks: true` without setting `skip_hooks: true`
 
@@ -98,11 +98,11 @@ The admin loads foreign keys in `list_display` in the same query, so a list of 1
 
 ### A column of your own
 
-A column that isn't a field is a [template filter](templatelet.md#add-a-filter-a-function-or-a-test) that's given the row as a `templatelet.Value`:
+A column that isn't a field is a [template filter](templatelet.md#add-a-filter-a-function-or-a-test) that's given the row as a `djugular.templatelet.Value`:
 
 ```blood
-@derive(templatelet.Filter)
-fn word_count(row: templatelet.Value, _args: templatelet.Args) -> templatelet.Value {
+@derive(djugular.templatelet.Filter)
+fn word_count(row: djugular.templatelet.Value, _args: djugular.templatelet.Args) -> djugular.templatelet.Value {
     let text = row.get("report").to_text().trim()
     .Int { value: if text.is_empty() { 0 } else { text.split(" ").len().to_i64() } }
 }
@@ -112,11 +112,11 @@ Give `Column` a `label` if you want a heading other than the name: `.{ name: "wo
 
 Provide `word_count.Filter` in `main`, after your templates. `row` has every non-secret field on the row, plus any foreign key loaded by `list_display` (with `secret` fields stripped there too). Return `.Safe { value }` if the cell is trusted HTML; anything else is escaped. A custom column can also be listed in `readonly_fields` to show it on the change page.
 
-Prefer pure filters over `row`. A filter can `needs { hemorm.Db }` if it catches its own `hemorm.Error`, though that runs a query per row and uses `main`'s database rather than a [per-mount rule](#limit-who-sees-which-rows).
+Prefer pure filters over `row`. A filter can `needs { djugular.hemorm.Db }` if it catches its own `djugular.hemorm.Error`, though that runs a query per row and uses `main`'s database rather than a [per-mount rule](#limit-who-sees-which-rows).
 
 ### Actions
 
-An action changes the rows that are ticked. You describe the change as you would for [`update`](hemorm.md#change-many-rows), and Blood checks the field names and types at compile time. Call `.only(condition)` on an action to narrow which ticked rows it touches (for example, `i.status.eq(.Unexplained)`). Running an action requires `change` permission on the model, updates matching ticked rows through `hemorm.Db`, and records each changed row in [history](#history) in the same transaction.
+An action changes the rows that are ticked. You describe the change as you would for [`update`](hemorm.md#change-many-rows), and Blood checks the field names and types at compile time. Call `.only(condition)` on an action to narrow which ticked rows it touches (for example, `i.status.eq(.Unexplained)`). Running an action requires `change` permission on the model, updates matching ticked rows through `djugular.hemorm.Db`, and records each changed row in [history](#history) in the same transaction.
 
 **Delete selected** is always available to staff with `delete` permission (unless `can_delete` is `false`). It asks for confirmation first, lists every related row that would be removed along with them (`on_delete: .Cascade`), and refuses if:
 
@@ -155,7 +155,7 @@ Every field with `editable` on (except `id` and `secret` fields) is in the form,
 | `can_add`, `can_change`, `can_delete` | Turn off adding, form/`list_editable` editing, or deleting for a model, even for superusers. All three are `true` by default. `can_change: false` still allows explicitly registered `actions` for staff with `change` permission |
 | `skip_hooks` | Set to `true` to register a writable model that has `hooks: true`, acknowledging that `before_save` doesn't run from the admin |
 
-Fields marked `secret: true` in `@hemorm.Model` are never shown in lists, forms, `readonly_fields`, search, filters or history.
+Fields marked `secret: true` in `@djugular.hemorm.Model` are never shown in lists, forms, `readonly_fields`, search, filters or history.
 
 ### Edit related rows on the same page
 
@@ -181,7 +181,7 @@ pub fn incident_with_witnesses() -> djugular.morgue.ModelAdmin {
 | `max_num` | At most this many rows (`0` for no limit) |
 | `stacked` | `false` by default (a table); `true` gives each row its own block |
 
-The parent row, its `ManyToMany` selections and all inline rows save together in one `hemorm.atomic` transaction. A `ManyToMany` checklist or `ForeignKey` menu offers the first 500 rows plus every row already chosen, and saving only unticks boxes the page showed, so links past the first 500, or added by someone else meanwhile, stay. Staff only see inlines for models they have `view`, `add`, `change` or `delete` permission on: without `add` permission there are no blank `extra` rows, without `change` permission existing rows are read-only, and without `delete` permission there are no Delete checkboxes.
+The parent row, its `ManyToMany` selections and all inline rows save together in one `djugular.hemorm.atomic` transaction. A `ManyToMany` checklist or `ForeignKey` menu offers the first 500 rows plus every row already chosen, and saving only unticks boxes the page showed, so links past the first 500, or added by someone else meanwhile, stay. Staff only see inlines for models they have `view`, `add`, `change` or `delete` permission on: without `add` permission there are no blank `extra` rows, without `change` permission existing rows are read-only, and without `delete` permission there are no Delete checkboxes.
 
 ### Read-only models
 
@@ -205,7 +205,7 @@ The admin records who added, changed or deleted what (and which field names chan
 
 ## Limit who sees which rows
 
-Permissions say who may open a model. To limit which of its rows they see or change, put [a rule](hemorm.md#show-people-only-whats-theirs) around `hemorm.Db` where you mount the admin:
+Permissions say who may open a model. To limit which of its rows they see or change, put [a rule](hemorm.md#show-people-only-whats-theirs) around `djugular.hemorm.Db` where you mount the admin:
 
 ```blood
 @derive(djugular.Views)
@@ -221,7 +221,7 @@ pub layer OfficeUrls: Office needs { djugular.Web } {
 }
 ```
 
-Every admin query — lists, counts, search, sidebar filters, autocomplete, change pages, inlines, actions and deletes — goes through `hemorm.Db`. Submitted `ForeignKey` and `ManyToMany` targets are checked against `hemorm.Db` before saving, existing `ManyToMany` links to rows a rule hides are preserved, and inline edits are scoped to the parent row. A row a rule hides is a 404, even if somebody knows its address.
+Every admin query — lists, counts, search, sidebar filters, autocomplete, change pages, inlines, actions and deletes — goes through `djugular.hemorm.Db`. Submitted `ForeignKey` and `ManyToMany` targets are checked against `djugular.hemorm.Db` before saving, existing `ManyToMany` links to rows a rule hides are preserved, and inline edits are scoped to the parent row. A row a rule hides is a 404, even if somebody knows its address.
 
 Make sure your rule lets `djugular.auth.Session` and `djugular.auth.User` through so `/admin/login/` still works, as [`OwnSightings`](hemorm.md#show-people-only-whats-theirs) does, and add a rule for any child model (such as `Witness`) that should also be scoped.
 
@@ -250,8 +250,8 @@ For one app or one model, put a template at `admin/<app>/<template>` or `admin/<
 
 ## Differences from Django
 
-- **Options are data.** There are no methods to override, such as `save_model`, `get_queryset` or `has_add_permission`, because Blood can't keep functions that use the database in a struct. A [rule around `hemorm.Db`](#limit-who-sees-which-rows), `added_by`, `can_add`/`can_change`/`can_delete`, `action`, template filters and `links` cover what people override them for.
-- **`before_save` doesn't run from the admin.** Because morgue works from `ModelInfo` rather than the struct type, [`hemorm.Hooks.before_save`](hemorm.md#before-a-row-is-saved) runs only on `Model.create`, `Model.bulk_create` and `Model.save`, not on `update` or from the admin. `morgue.check()` refuses writable registration of a `hooks: true` model unless you set `skip_hooks: true`. Field validation, `unique`, `unique_together`, database constraints and `hemorm.Db` layers all run. If a rule has to hold in the admin too, put it in a `hemorm.Db` layer.
+- **Options are data.** There are no methods to override, such as `save_model`, `get_queryset` or `has_add_permission`, because Blood can't keep functions that use the database in a struct. A [rule around `djugular.hemorm.Db`](#limit-who-sees-which-rows), `added_by`, `can_add`/`can_change`/`can_delete`, `action`, template filters and `links` cover what people override them for.
+- **`before_save` doesn't run from the admin.** Because morgue works from `ModelInfo` rather than the struct type, [`djugular.hemorm.Hooks.before_save`](hemorm.md#before-a-row-is-saved) runs only on `Model.create`, `Model.bulk_create` and `Model.save`, not on `update` or from the admin. `morgue.check()` refuses writable registration of a `hooks: true` model unless you set `skip_hooks: true`. Field validation, `unique`, `unique_together`, database constraints and `djugular.hemorm.Db` layers all run. If a rule has to hold in the admin too, put it in a `djugular.hemorm.Db` layer.
 - **No `raw_id_fields` or `filter_horizontal`.** Use `autocomplete_fields` for large relations; `ManyToMany` fields get a searchable checklist by default.
 - **No `GenericTabularInline`.** djugular has no `contenttypes`.
 - **It isn't for your visitors.** That's Django's advice too, but here you'll meet the limit sooner. When an option isn't enough, write a view.

@@ -4,17 +4,17 @@ pulse is real-time updates: Server-Sent Events (`Topic<T>`), finite NDJSON strea
 
 ## Live updates with Server-Sent Events
 
-Define an `intake.Schema` enum for your events, publish after a transaction commits, and stream from an SSE route once auth passes:
+Define an `djugular.intake.Schema` enum for your events, publish after a transaction commits, and stream from an SSE route once auth passes:
 
 ```blood
-@derive(intake.Schema)
+@derive(djugular.intake.Schema)
 pub struct IncidentSummary {
     pub id: i64
     pub title: str
 }
 
-@derive(intake.Schema)
-@intake.Schema(tag: "type")
+@derive(djugular.intake.Schema)
+@djugular.intake.Schema(tag: "type")
 pub enum IncidentEvent {
     Reported { incident: IncidentSummary }
     Explained { id: i64 }
@@ -40,15 +40,15 @@ For finite streams such as exports, write records to a `djugular.pulse.StreamWri
 WebSockets derive `djugular.pulse.Socket` on their own service, keeping long-lived connections separate from regular views:
 
 ```blood
-@derive(intake.Schema)
-@intake.Schema(tag: "type")
+@derive(djugular.intake.Schema)
+@djugular.intake.Schema(tag: "type")
 pub enum CounselorIn {
-    CheckIn { @intake.Schema(min_length: 1, max_length: 50) cabin: str, @intake.Schema(min: 0) campers: i64 }
+    CheckIn { @djugular.intake.Schema(min_length: 1, max_length: 50) cabin: str, @djugular.intake.Schema(min: 0) campers: i64 }
     Ping
 }
 
-@derive(intake.Schema)
-@intake.Schema(tag: "type")
+@derive(djugular.intake.Schema)
+@djugular.intake.Schema(tag: "type")
 pub enum CounselorOut {
     Welcome { counselor: str }
     CheckedIn { cabin: str, campers: i64, by: str }
@@ -57,8 +57,8 @@ pub enum CounselorOut {
 
 @derive(djugular.pulse.Socket)
 pub service CounselorSocket {
-    fn on_connect(conn: djugular.pulse.Conn<CounselorOut>) fails { djugular.Error, hemorm.Error }
-    fn on_message(conn: djugular.pulse.Conn<CounselorOut>, msg: CounselorIn) fails { djugular.Error, hemorm.Error }
+    fn on_connect(conn: djugular.pulse.Conn<CounselorOut>) fails { djugular.Error, djugular.hemorm.Error }
+    fn on_message(conn: djugular.pulse.Conn<CounselorOut>, msg: CounselorIn) fails { djugular.Error, djugular.hemorm.Error }
     fn on_close(conn: djugular.pulse.Conn<CounselorOut>)
 }
 ```
@@ -67,11 +67,11 @@ Implement it with a layer. Inside a handler, `conn.join("cabin-checkins")?` subs
 
 ```blood
 layer CounselorSocketImpl: CounselorSocket needs { djugular.pulse.Broker } {
-    fn on_connect(conn: djugular.pulse.Conn<CounselorOut>) fails { djugular.Error, hemorm.Error } {
+    fn on_connect(conn: djugular.pulse.Conn<CounselorOut>) fails { djugular.Error, djugular.hemorm.Error } {
         conn.join("cabin-checkins")?
         conn.send(.Welcome { counselor: "on duty" })?
     }
-    fn on_message(conn: djugular.pulse.Conn<CounselorOut>, msg: CounselorIn) fails { djugular.Error, hemorm.Error } {
+    fn on_message(conn: djugular.pulse.Conn<CounselorOut>, msg: CounselorIn) fails { djugular.Error, djugular.hemorm.Error } {
         match msg {
             .CheckIn { cabin, campers } => djugular.pulse.broadcast("cabin-checkins", CounselorOut.CheckedIn { cabin: cabin.clone(), campers, by: "counselor" })?
             .Ping => conn.send(.Pong)?
@@ -84,7 +84,7 @@ layer CounselorSocketImpl: CounselorSocket needs { djugular.pulse.Broker } {
 A `djugular.pulse.Sockets` layer tells the server which paths are WebSockets, checks each upgrade, and hands the connection to its socket:
 
 ```blood
-layer CampSockets: djugular.pulse.Sockets needs { CounselorSocket, djugular.pulse.Broker, hemorm.Db, djugular.Configuration, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+layer CampSockets: djugular.pulse.Sockets needs { CounselorSocket, djugular.pulse.Broker, djugular.hemorm.Db, djugular.Configuration, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     fn paths() -> Vec<str> { ["/ws/counselors/"] }
     fn handshake(_path: str, req: http.Request) -> djugular.pulse.WsHandshake { djugular.pulse.ws_login_required(req) }
     fn serve(path: str, conn_id: u64, move duplex: http.Duplex) -> Option<http.Duplex> {
@@ -129,8 +129,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error, std.sys
         djugular.Config(settings())
         djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)
-        hemorm.Sql
-        templatelet.Dir("templates")
+        djugular.hemorm.Sql
+        djugular.templatelet.Dir("templates")
         http.SseHub.Memory(http.SseHubConfig {})
         djugular.pulse.MemoryBroker()
         CounselorSocketImpl

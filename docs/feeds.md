@@ -9,7 +9,7 @@ Feed readers and search engines shouldn't have to scrape your HTML. `djugular.fe
 Build a `djugular.feeds.Feed` once and serve it as RSS, Atom, or JSON Feed:
 
 ```blood
-fn latest_rss() -> http.Response needs { djugular.Web } fails { hemorm.Error } {
+fn latest_rss() -> http.Response needs { djugular.Web } fails { djugular.hemorm.Error } {
     let incidents = Incident.objects().limit(20).all()?
     djugular.feeds.rss(djugular.feeds.Feed {
         title: "Camp Redwater"
@@ -49,7 +49,7 @@ XML output escapes `&`, `<`, `>`, `"`, and `'`, strips illegal XML 1.0 control c
 Return an XML sitemap (`application/xml; charset=utf-8`) from a list of `djugular.feeds.Page`:
 
 ```blood
-fn sitemap() -> http.Response needs { djugular.Web } fails { hemorm.Error, djugular.Error } {
+fn sitemap() -> http.Response needs { djugular.Web } fails { djugular.hemorm.Error, djugular.Error } {
     let incidents = Incident.objects().all()?
     let pages = [djugular.feeds.Page {
         url: "https://example.com${Incidents.Url {}.detail(incident.id)}"

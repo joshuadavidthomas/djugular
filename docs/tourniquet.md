@@ -37,8 +37,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.Config(settings())
         djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)
-        hemorm.Sql
-        templatelet.Dir("templates")
+        djugular.hemorm.Sql
+        djugular.templatelet.Dir("templates")
         djugular.tourniquet.Database
         visitors.Server
     } {
@@ -56,7 +56,7 @@ If `djugular.tourniquet.app(...)` is in `settings.apps` and `main` forgets `Data
 `is_on` and `require` read the current visitor from `djugular.Web` (logged-in user, or anonymous sticky key):
 
 ```blood
-pub fn night_swim() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+pub fn night_swim() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.tourniquet.require(Flag.NightSwimming)?
     http.Response.text(200, "Stay where the lifeguard can see you.")
 }
@@ -80,7 +80,7 @@ fn radio_enabled(cabin_id: i64) -> bool needs { djugular.tourniquet.Switches } f
 `Context.user(user)?` loads the user's groups and evaluates with the exact same `user:<id>` subject key as HTTP views, with no `djugular.Request` needed. Inactive users (`is_active == false`) never receive `authenticated`, `staff`, or `superusers` grants:
 
 ```blood
-fn headcount_uses_new_matcher(user: djugular.auth.User) -> bool needs { hemorm.Db, djugular.tourniquet.Switches } fails { djugular.Error } {
+fn headcount_uses_new_matcher(user: djugular.auth.User) -> bool needs { djugular.hemorm.Db, djugular.tourniquet.Switches } fails { djugular.Error } {
     let ctx = djugular.tourniquet.Context.user(user)?
     djugular.tourniquet.is_on_for(Flag.NewBunkMatcher, ctx)?
 }
@@ -107,10 +107,10 @@ Because percentage rollouts hash against each flag's own `salt` rather than `Set
 Templates never run queries. Call `active_exposed<Flag>()?` in the view and pass the `Vec<str>` into your template context or Inertia page props. It returns only the keys of variants marked `expose: true` that evaluated to `true`, so off or internal flag names never leave the server:
 
 ```blood
-@derive(templatelet.Context)
+@derive(djugular.templatelet.Context)
 struct LakeMenu { active_flags: Vec<str> }
 
-pub fn lake_menu() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+pub fn lake_menu() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let active_flags = djugular.tourniquet.active_exposed<Flag>()?
     djugular.render("camp/menu.html", LakeMenu { active_flags })?
 }
@@ -148,8 +148,8 @@ test "the lake can be opened and killed" {
     provide { djugular.Host } {
         provide {
             djugular.Config(settings())
-            hemorm.Memory
-            templatelet.Dir("templates")
+            djugular.hemorm.Memory
+            djugular.templatelet.Dir("templates")
             djugular.Request.Of(djugular.testing.get("/lake/"))
             djugular.tourniquet.Rules(r)
         } {

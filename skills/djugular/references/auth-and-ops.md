@@ -18,7 +18,7 @@ Open when configuring authentication, `morgue` admin, `env` secrets, `capillary`
 
 ## Email (`djugular.capillary`) and Background Jobs (`djugular.drip`)
 
-- **Mail:** add `djugular.capillary.app()`, set `site_url`, and provide `djugular.capillary.Sender(way, from: "...")` in `main`. Use `send_later(.{ ... })?` inside views and `hemorm.atomic` transactions; use `send(.{ ... })?` only in commands or jobs. Provide `djugular.capillary.ErrorReports(["admin@example.com"])` or a custom `djugular.Coroner` layer for 500 alerts.
+- **Mail:** add `djugular.capillary.app()`, set `site_url`, and provide `djugular.capillary.Sender(way, from: "...")` in `main`. Use `send_later(.{ ... })?` inside views and `djugular.hemorm.atomic` transactions; use `send(.{ ... })?` only in commands or jobs. Provide `djugular.capillary.ErrorReports(["admin@example.com"])` or a custom `djugular.Coroner` layer for 500 alerts.
 - **Jobs:** derive `std.Json` and `djugular.drip.Job` on job structs (pass IDs, not full rows), group them in `@derive(djugular.drip.Jobs)` enum, register `jobs: CampJob.specs()` and `schedules: [djugular.drip.cron(...)]` on `App`, implement `djugular.drip.Worker`, add `djugular.drip.app()`, and provide `djugular.drip.Database` (or `Immediate`). Queue with `enqueue`, `job(...).in_secs(...)`, `chain`, or `batch`. A `Worker` layer that calls `ctx.heartbeat()` needs `djugular.Configuration`; one that leaves `djugular.coroner.crumb`s needs `djugular.coroner.Scope`.
 
 ## Caching (`djugular.cache`) and Uploads (`djugular.files`)

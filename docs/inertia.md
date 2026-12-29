@@ -8,11 +8,11 @@ You can use it for some pages and [templates](templatelet.md) for the rest. The 
 
 ## Write a page
 
-The props are a struct, and `component` is the file that shows them. Prop structs derive [`intake.Schema`](api.md#formats) (or `std.Json`):
+The props are a struct, and `component` is the file that shows them. Prop structs derive [`djugular.intake.Schema`](api.md#formats) (or `std.Json`):
 
 ```blood
 /// What a page may know about an incident.
-@derive(intake.Schema)
+@derive(djugular.intake.Schema)
 pub struct IncidentOut { pub id: i64, pub title: str, pub report: str }
 
 fn shown(incident: Incident) -> IncidentOut {
@@ -26,11 +26,11 @@ pub struct ShowIncident { pub incident: IncidentOut }
 @derive(djugular.Views)
 pub service IncidentPages {
     @http.get(path: "/incidents/{id}/")
-    fn detail(id: i64) -> http.Response fails { djugular.Error, hemorm.Error }
+    fn detail(id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error }
 }
 
 pub layer IncidentPageViews: IncidentPages needs { djugular.Web, djugular.Inertia } {
-    fn detail(id: i64) -> http.Response fails { djugular.Error, hemorm.Error } {
+    fn detail(id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         let incident = djugular.get_object_or_404(Incident.objects().filter { i => i.id.eq(id) })?
         djugular.inertia.render(ShowIncident { incident: shown(incident) })?
     }
@@ -57,7 +57,7 @@ export default function Show({ incident }: ShowIncident) {
 The first visit gets HTML. After that, a `<Link>` fetches only the next page's props, and Inertia swaps the component.
 
 > [!CAUTION]
-> Everything in the struct reaches the browser, whether or not the component shows it. That's why a page can't send a `hemorm.Model`: write an `intake.Schema` struct with the fields people may see. When you add `killer` to `Incident`, nobody finds out from here.
+> Everything in the struct reaches the browser, whether or not the component shows it. That's why a page can't send a `djugular.hemorm.Model`: write an `djugular.intake.Schema` struct with the fields people may see. When you add `killer` to `Incident`, nobody finds out from here.
 
 ## Set it up
 
@@ -123,8 +123,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.Config(settings())
         djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)
-        hemorm.Sql
-        templatelet.Dir("templates")
+        djugular.hemorm.Sql
+        djugular.templatelet.Dir("templates")
         djugular.vite.Assets(djugular.vite.Options { entry: "frontend/app.tsx" })
         djugular.inertia.Config(layout: "app.html", error_component: .Some("Error"))
         visitors.Server
@@ -171,12 +171,12 @@ If you forget either, the program doesn't compile.
 ### Use another layout
 
 ```blood
-fn kiosk(incident: Incident) -> http.Response needs { djugular.Web, djugular.Inertia } fails { djugular.Error, hemorm.Error } {
+fn kiosk(incident: Incident) -> http.Response needs { djugular.Web, djugular.Inertia } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.inertia.render(ShowIncident { incident: shown(incident) }, layout: "kiosk.html")?
 }
 ```
 
-A layout is an ordinary template. It has `page`, so `<title>{{ page.props.incident.title }}</title>` works, and whatever you [give every template](middleware.md#give-every-template-a-value). To give it something the browser shouldn't get, add `layout_data: [templatelet.entry("name", value)]`. `render` also takes a `status`.
+A layout is an ordinary template. It has `page`, so `<title>{{ page.props.incident.title }}</title>` works, and whatever you [give every template](middleware.md#give-every-template-a-value). To give it something the browser shouldn't get, add `layout_data: [djugular.templatelet.entry("name", value)]`. `render` also takes a `status`.
 
 `inertia_body()` writes what Inertia v3 starts from: the page as JSON in `<script data-page="app" type="application/json">`, with `<`, `>` and `&` escaped so nothing in a prop can end the script, then the empty `<div id="app"></div>` it draws in. With SSR on, it writes what the SSR server drew instead. If your scripts look for an element that isn't called `app`, name it with `{{ inertia_body(id="camp") }}`, and pass the same `id` to `createInertiaApp`.
 
@@ -220,14 +220,14 @@ export const routes = {
 
 Rename a field or URL parameter in Blood and TypeScript flags every component that used the old name. Use `blood run -- typescript --check` in CI to fail if the generated file is stale.
 
-JavaScript can't hold a whole number above 9,007,199,254,740,991 (`2^53 - 1`) without precision loss. Annotate large 64-bit IDs with `@intake.Schema(ts_type: .String)` to emit and serialize them as strings.
+JavaScript can't hold a whole number above 9,007,199,254,740,991 (`2^53 - 1`) without precision loss. Annotate large 64-bit IDs with `@djugular.intake.Schema(ts_type: .String)` to emit and serialize them as strings.
 
 ## Send some of it later
 
 Give a slow prop the type `Prop`, and work it out in a block. The block runs only if the prop is being sent. Field options use `@djugular.inertia.Page(...)`:
 
 ```blood
-@derive(intake.Schema)
+@derive(djugular.intake.Schema)
 pub struct WitnessOut { pub id: i64, pub name: str, pub statement: str }
 
 @derive(djugular.inertia.Page)
@@ -238,7 +238,7 @@ pub struct IncidentFile {
     pub witnesses: djugular.inertia.Prop<Vec<WitnessOut>>
 }
 
-fn file(incident: Incident) -> http.Response needs { djugular.Web, djugular.Inertia } fails { djugular.Error, hemorm.Error } {
+fn file(incident: Incident) -> http.Response needs { djugular.Web, djugular.Inertia } fails { djugular.Error, djugular.hemorm.Error } {
     let props = IncidentFile.props()
     djugular.inertia.render(IncidentFile {
         incident: shown(incident)
@@ -246,7 +246,7 @@ fn file(incident: Incident) -> http.Response needs { djugular.Web, djugular.Iner
     })?
 }
 
-fn witnesses_of(incident: Incident) -> Vec<WitnessOut> needs { hemorm.Db } fails { hemorm.Error } {
+fn witnesses_of(incident: Incident) -> Vec<WitnessOut> needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
     let found = Witness.objects().filter { w => w.incident.eq(incident.key()) }.all()?
     [WitnessOut { id: w.id, name: w.name.clone(), statement: w.statement.clone() } for w in found]
 }
@@ -294,7 +294,7 @@ To send a `once` prop again because it changed, use `props.plans.load(|| { .. },
 @djugular.inertia.Page(component: "Incidents/Index")
 pub struct IncidentList { pub incidents: djugular.inertia.Scroll<IncidentOut> }
 
-fn list() -> http.Response needs { djugular.Web, djugular.Inertia } fails { djugular.Error, hemorm.Error } {
+fn list() -> http.Response needs { djugular.Web, djugular.Inertia } fails { djugular.Error, djugular.hemorm.Error } {
     let page = djugular.paginate(Incident.objects().order_by { i => [i.id.desc()] }, 20)?
     djugular.inertia.render(IncidentList { incidents: djugular.inertia.scroll(page, { i => shown(i) }) })?
 }
@@ -304,20 +304,20 @@ The rows are in `incidents.data`. To have the first ones come after the page sho
 
 ## Forms
 
-Define the input with [`@derive(intake.Schema)`](api.md#check-what-comes-in) and call `djugular.inertia.validate<T>()?` (or `djugular.inertia.validate_to<T>(fallback)?`):
+Define the input with [`@derive(djugular.intake.Schema)`](api.md#check-what-comes-in) and call `djugular.inertia.validate<T>()?` (or `djugular.inertia.validate_to<T>(fallback)?`):
 
 ```blood
-@derive(intake.Schema)
-@intake.Schema(check: true)
+@derive(djugular.intake.Schema)
+@djugular.intake.Schema(check: true)
 pub struct IncidentIn {
-    @intake.Schema(min_length: 1, max_length: 200) title: str
+    @djugular.intake.Schema(min_length: 1, max_length: 200) title: str
     report: str = ""
-    @intake.Schema(min: 0) screams: i64 = 0
+    @djugular.intake.Schema(min: 0) screams: i64 = 0
     witnesses: Vec<str> = []
 }
 
-impl intake.Check for IncidentIn {
-    fn check(data: Self, mut errors: intake.Errors) {
+impl djugular.intake.Check for IncidentIn {
+    fn check(data: Self, mut errors: djugular.intake.Errors) {
         if data.screams >= 5 && data.witnesses.is_empty() {
             errors.add("witnesses", "Five or more screams need at least one witness.")
         }
@@ -328,11 +328,11 @@ impl intake.Check for IncidentIn {
 @djugular.inertia.Page(component: "Incidents/New")
 pub struct NewIncident {}
 
-fn new() -> http.Response needs { djugular.Web, djugular.Inertia } fails { djugular.Error, hemorm.Error } {
+fn new() -> http.Response needs { djugular.Web, djugular.Inertia } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.inertia.render(NewIncident {})?
 }
 
-fn create() -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+fn create() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let user = djugular.auth.login_required()?
     let data = djugular.inertia.validate_to<IncidentIn>("/incidents/new/")?
     djugular.inertia.check_to("/incidents/new/", |mut errors| {
@@ -349,7 +349,7 @@ fn create() -> http.Response needs { djugular.Web } fails { djugular.Error, hemo
 
 When validation fails, `validate` and `check` flash the errors into the session and stop the view with a `303 See Other` redirect back to a validated same-origin `Referer` (or your fallback URL, never an external origin).
 
-Classic [`intake.Form`](intake.md) + `djugular.inertia.set_errors(form)?` + `djugular.redirect(...)` continues to work too, and `djugular.Request.post()` reads JSON bodies sent by Inertia as well as form-encoded bodies.
+Classic [`djugular.intake.Form`](intake.md) + `djugular.inertia.set_errors(form)?` + `djugular.redirect(...)` continues to work too, and `djugular.Request.post()` reads JSON bodies sent by Inertia as well as form-encoded bodies.
 
 Inertia's `<Form>` keeps what was typed, and shows each field's error:
 
@@ -384,7 +384,7 @@ To send an Inertia visit to another site or to a non-Inertia template page (such
 Write a layer for `djugular.inertia.Shared`:
 
 ```blood
-@derive(intake.Schema)
+@derive(djugular.intake.Schema)
 pub struct CounselorOut { pub name: str }
 
 @derive(djugular.inertia.Page)
@@ -392,7 +392,7 @@ pub struct CounselorOut { pub name: str }
 pub struct Everywhere { pub camp: str, pub counselor: Option<CounselorOut> }
 
 pub layer OnEveryPage: djugular.inertia.Shared needs { djugular.Web } {
-    fn props() -> Vec<djugular.inertia.Sent> fails { hemorm.Error } {
+    fn props() -> Vec<djugular.inertia.Sent> fails { djugular.hemorm.Error } {
         let counselor: Option<CounselorOut> = if djugular.auth.user()? is .Some(user) { .Some(CounselorOut { name: user.username }) } else { .None }
         djugular.inertia.props(Everywhere { camp: "Redwater", counselor })
     }
@@ -452,8 +452,8 @@ test "witnesses are looked for later" {
     provide { djugular.Host } {
         provide {
             djugular.Config(settings())
-            hemorm.Memory
-            templatelet.Dir("templates")
+            djugular.hemorm.Memory
+            djugular.templatelet.Dir("templates")
             djugular.vite.Fake
             djugular.inertia.Config(layout: "app.html")
         } {

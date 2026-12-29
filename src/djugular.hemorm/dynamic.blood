@@ -1,0 +1,352 @@
+namespace djugular.hemorm
+
+// Dynamic queries and writes driven by ModelInfo. Everything goes through `djugular.hemorm.Db.run` so layers around
+// the database apply to the admin just as they do to typed queries.
+
+/// A condition built without knowing the model's struct type.
+pub struct DynamicCond { priv of: Cond }
+
+/// A field update extracted from a typed `djugular.hemorm.Set<M>`.
+pub struct DynamicChange { pub table: str, pub column: str, pub value: Val, pub add: bool = false }
+
+pub struct DynamicSort { pub column: str, pub descending: bool = false }
+
+/// A foreign key table to LEFT JOIN alongside a dynamic select.
+pub struct DynamicJoin { pub column: str, pub table: str, pub columns: Vec<str> }
+
+pub fn dynamic_cond_of<M: Model>(q: Q<M>) -> (str, DynamicCond) { (Model.table<M>(), DynamicCond { of: q.of.clone() }) }
+pub fn dynamic_change_of<M: Model>(s: Set<M>) -> DynamicChange { DynamicChange { table: Model.table<M>(), column: s.change.column.clone(), value: s.change.value.clone(), add: s.change.add } }
+
+pub fn cond_eq(column: str, value: Val) -> DynamicCond { DynamicCond { of: .Compare { column: column.clone(), how: "=", value: value.clone() } } }
+pub fn cond_neq(column: str, value: Val) -> DynamicCond { DynamicCond { of: .Compare { column: column.clone(), how: "<>", value: value.clone() } } }
+pub fn cond_gt(column: str, value: Val) -> DynamicCond { DynamicCond { of: .Compare { column: column.clone(), how: ">", value: value.clone() } } }
+pub fn cond_gte(column: str, value: Val) -> DynamicCond { DynamicCond { of: .Compare { column: column.clone(), how: ">=", value: value.clone() } } }
+pub fn cond_lt(column: str, value: Val) -> DynamicCond { DynamicCond { of: .Compare { column: column.clone(), how: "<", value: value.clone() } } }
+pub fn cond_lte(column: str, value: Val) -> DynamicCond { DynamicCond { of: .Compare { column: column.clone(), how: "<=", value: value.clone() } } }
+pub fn cond_in(column: str, values: Vec<Val>) -> DynamicCond { DynamicCond { of: .OneOf { column: column.clone(), values: values.clone() } } }
+pub fn cond_is_null(column: str, yes: bool) -> DynamicCond { DynamicCond { of: .IsNull { column: column.clone(), yes } } }
+pub fn cond_contains(column: str, text: str) -> DynamicCond { DynamicCond { of: .Like { column: column.clone(), how: .Contains, text: text.clone() } } }
+pub fn cond_icontains(column: str, text: str) -> DynamicCond { DynamicCond { of: .Like { column: column.clone(), how: .IContains, text: text.clone() } } }
+pub fn cond_startswith(column: str, text: str) -> DynamicCond { DynamicCond { of: .Like { column: column.clone(), how: .StartsWith, text: text.clone() } } }
+pub fn cond_iexact(column: str, text: str) -> DynamicCond { DynamicCond { of: .Like { column: column.clone(), how: .IExact, text: text.clone() } } }
+pub fn cond_has(column: str, table: str, inner: DynamicCond) -> DynamicCond { DynamicCond { of: .Has { column: column.clone(), table: table.clone(), of: [inner.of.clone()] } } }
+pub fn cond_linked(link: Link, table: str, inner: DynamicCond) -> DynamicCond { DynamicCond { of: .Linked { link: link.clone(), table: table.clone(), of: [inner.of.clone()] } } }
+pub fn cond_all(of: Vec<DynamicCond>) -> DynamicCond { DynamicCond { of: .All { of: [c.of.clone() for c in of] } } }
+pub fn cond_any(of: Vec<DynamicCond>) -> DynamicCond { DynamicCond { of: .Any { of: [c.of.clone() for c in of] } } }
+pub fn cond_not(inner: DynamicCond) -> DynamicCond { DynamicCond { of: .Not { of: [inner.of.clone()] } } }
+
+/// Every stored column of `model`, in `ModelInfo.fields` order.
+pub fn dynamic_stored_columns(model: ModelInfo) -> Vec<str> {
+    [f.column.clone() for f in model.fields if f.kind != .ManyToMany]
+}
+
+/// Every stored field of `model`, in `ModelInfo.fields` order.
+pub fn dynamic_stored_fields(model: ModelInfo) -> Vec<FieldInfo> {
+    [f.clone() for f in model.fields if f.kind != .ManyToMany]
+}
+
+/// Finds a field by its Blood field name or its database column name.
+pub fn dynamic_field(model: ModelInfo, name: str) -> Option<FieldInfo> {
+    for f in model.fields {
+        if f.name == name || (!f.column.is_empty() && f.column == name) { return .Some(f.clone()) }
+    }
+    .None
+}
+
+/// Options for [[dynamic_select]].
+pub struct DynamicOptions {
+    pub wheres: Vec<DynamicCond> = []
+    pub orders: Vec<DynamicSort> = []
+    pub joins: Vec<DynamicJoin> = []
+    pub limit: Option<u64> = .None
+    pub offset: u64 = 0
+    pub distinct: bool = false
+    pub everything: bool = false
+    pub lock: bool = false
+}
+
+/// Runs a dynamic `SELECT` through `djugular.hemorm.Db`. Rows contain the model's stored columns, followed by each join's columns.
+pub fn dynamic_select(model: ModelInfo, opt: DynamicOptions = DynamicOptions {}) -> Vec<Vec<Val>> needs { Db } fails { Error } {
+    let q = Query {
+        kind: .Select
+        everything: opt.everything
+        table: model.table.clone()
+        columns: dynamic_stored_columns(model)
+        wheres: [w.of.clone() for w in opt.wheres]
+        orders: [Sort { column: o.column.clone(), descending: o.descending } for o in opt.orders]
+        joins: [Join { field: 0, column: j.column.clone(), table: j.table.clone(), columns: j.columns.clone() } for j in opt.joins]
+        limit: opt.limit
+        offset: opt.offset
+        distinct: opt.distinct
+        lock: opt.lock
+    }
+    Db.run(q)?.rows
+}
+
+/// Counts matching rows through `djugular.hemorm.Db`.
+pub fn dynamic_count(model: ModelInfo, wheres: Vec<DynamicCond> = [], distinct: bool = false, everything: bool = false) -> u64 needs { Db } fails { Error } {
+    let q = Query {
+        kind: .Select
+        everything
+        table: model.table.clone()
+        columns: dynamic_stored_columns(model)
+        what: .Count
+        wheres: [w.of.clone() for w in wheres]
+        distinct
+    }
+    Column.from_val<i64>(only_value(Db.run(q)?))?.to_u64()
+}
+
+/// Counts physical rows in `table` where `column IN ids`, bypassing row-hiding layers so delete pre-flight can detect
+/// hidden rows that database `ON DELETE CASCADE` / `RESTRICT` would still affect. Returns only a count, never row data.
+pub fn dynamic_physical_count_in(table: str, column: str, ids: [i64]) -> u64 needs { Db } fails { Error } {
+    if ids.is_empty() { return 0 }
+    let pg = dialect()? == .Postgres
+    let marks: Vec<str> = []
+    let params: Vec<Val> = []
+    for i in 0..ids.len() {
+        marks.push(if pg { "$$${i + 1}" } else { "?" })
+        params.push(.Int { value: ids[i] })
+    }
+    let sql = "SELECT COUNT(*) FROM ${quoted(table)} WHERE ${quoted(column)} IN (${std.text.join(marks, ", ")})"
+    let rows = raw_rows(sql, params)?
+    if rows.is_empty() || rows[0].is_empty() { return 0 }
+    Column.from_val<i64>(rows[0][0])?.to_u64()
+}
+
+/// Whether any matching row exists through `djugular.hemorm.Db`.
+pub fn dynamic_exists(model: ModelInfo, wheres: Vec<DynamicCond> = [], everything: bool = false) -> bool needs { Db } fails { Error } {
+    let q = Query {
+        kind: .Select
+        everything
+        table: model.table.clone()
+        what: .Exists
+        wheres: [w.of.clone() for w in wheres]
+    }
+    !Db.run(q)?.rows.is_empty()
+}
+
+/// Distinct non-null values of one column, ordered ascending.
+pub fn dynamic_distinct(model: ModelInfo, column: str, wheres: Vec<DynamicCond> = [], limit: Option<u64> = .None, everything: bool = false) -> Vec<Val> needs { Db } fails { Error } {
+    let conds = [w.of.clone() for w in wheres]
+    conds.push(.IsNull { column: column.clone(), yes: false })
+    let q = Query {
+        kind: .Select
+        everything
+        table: model.table.clone()
+        what: .Column { name: column.clone() }
+        wheres: conds
+        orders: [Sort { column: column.clone(), descending: false }]
+        limit
+        distinct: true
+    }
+    [r[0].clone() for r in Db.run(q)?.rows if !r.is_empty()]
+}
+
+/// Distinct UTC year (`YYYY`), month (`YYYY-MM`), or day (`YYYY-MM-DD`) buckets for a timestamp column.
+pub fn dynamic_date_buckets(model: ModelInfo, column: str, level: DateBucket, wheres: Vec<DynamicCond> = [], everything: bool = false) -> Vec<str> needs { Db } fails { Error } {
+    let q = Query {
+        kind: .Select
+        everything
+        table: model.table.clone()
+        what: .DateBuckets { column: column.clone(), level }
+        wheres: [w.of.clone() for w in wheres]
+    }
+    let out: Vec<str> = []
+    for r in Db.run(q)?.rows {
+        if !r.is_empty() && r[0] is .Text { value } { out.push(value.clone()) }
+    }
+    out
+}
+
+/// Inserts a row with every stored column in `ModelInfo.fields` order, setting `auto_now`/`auto_now_add` fields to `Now`.
+pub fn dynamic_insert(model: ModelInfo, values: Vec<Val>) -> Vec<Val> needs { Db } fails { Error } {
+    let fields = dynamic_stored_fields(model)
+    if values.len() != fields.len() { fail Error.DatabaseError { message: "expected ${fields.len()} values for ${model.name}, got ${values.len()}" } }
+    let row: Vec<Val> = []
+    for i in 0..fields.len() {
+        if fields[i].options.auto_now || fields[i].options.auto_now_add {
+            row.push(.Now { was: if values[i] is .Time { value } { .Some(value) } else { .None } })
+        } else {
+            row.push(values[i].clone())
+        }
+    }
+    let a = Db.run(Query { kind: .Insert, table: model.table.clone(), columns: [f.column.clone() for f in fields], rows: [row] })?
+    if a.rows.is_empty() { fail Error.DatabaseError { message: "the database didn't say what it saved" } }
+    a.rows[0].clone()
+}
+
+/// Updates one row by `id` (plus any extra `wheres`), returning the full updated row or `.None` if no row matched.
+pub fn dynamic_update_one(model: ModelInfo, id: i64, changes: Vec<(str, Val)>, wheres: Vec<DynamicCond> = []) -> Option<Vec<Val>> needs { Db } fails { Error } {
+    let fields = dynamic_stored_fields(model)
+    let sets: Vec<Change> = [Change { column: c.0.clone(), value: c.1.clone() } for c in changes]
+    for f in fields {
+        if !f.options.auto_now { continue }
+        let already = false
+        for s in sets { if s.column == f.column { already = true } }
+        if !already { sets.push(Change { column: f.column.clone(), value: .Now { was: .None } }) }
+    }
+    if sets.is_empty() { return .None }
+    let conds: Vec<Cond> = [with_id(id)]
+    for w in wheres { conds.push(w.of.clone()) }
+    let a = Db.run(Query { kind: .Update, table: model.table.clone(), columns: [f.column.clone() for f in fields], wheres: conds, changes: sets })?
+    if a.changed == 0 { return .None }
+    if a.rows.is_empty() { .None } else { .Some(a.rows[0].clone()) }
+}
+
+/// Updates matching rows in bulk (for admin actions), automatically bumping any `auto_now` fields.
+pub fn dynamic_update_many(model: ModelInfo, wheres: Vec<DynamicCond>, changes: Vec<DynamicChange>) -> u64 needs { Db } fails { Error } {
+    let sets: Vec<Change> = [Change { column: c.column.clone(), value: c.value.clone(), add: c.add } for c in changes]
+    if sets.is_empty() { return 0 }
+    for f in dynamic_stored_fields(model) {
+        if !f.options.auto_now { continue }
+        let already = false
+        for s in sets { if s.column == f.column { already = true } }
+        if !already { sets.push(Change { column: f.column.clone(), value: .Now { was: .None } }) }
+    }
+    Db.run(Query { kind: .Update, table: model.table.clone(), wheres: [w.of.clone() for w in wheres], changes: sets })?.changed
+}
+
+/// Deletes matching rows through `djugular.hemorm.Db`.
+pub fn dynamic_delete(model: ModelInfo, wheres: Vec<DynamicCond>) -> u64 needs { Db } fails { Error } {
+    if wheres.is_empty() { fail Error.DatabaseError { message: "`dynamic_delete` needs a condition" } }
+    Db.run(Query { kind: .Delete, table: model.table.clone(), wheres: [w.of.clone() for w in wheres] })?.changed
+}
+
+/// Every far id currently linked to `owner_id` in the link table (including rows hidden by layers, so hidden links can be preserved).
+pub fn dynamic_m2m_all_ids(link: Link, owner_id: i64) -> Vec<i64> needs { Db } fails { Error } {
+    let q = Query {
+        kind: .Select
+        everything: true
+        table: link.table.clone()
+        what: .Column { name: link.far.clone() }
+        wheres: [.Compare { column: link.near.clone(), how: "=", value: .Int { value: owner_id } }]
+    }
+    let out: Vec<i64> = []
+    for r in Db.run(q)?.rows { if !r.is_empty() { out.push(Column.from_val<i64>(r[0])?) } }
+    out
+}
+
+/// Far ids linked to `owner_id` whose target rows are visible through `djugular.hemorm.Db` layers.
+pub fn dynamic_m2m_visible_ids(link: Link, target_table: str, owner_id: i64) -> Vec<i64> needs { Db } fails { Error } {
+    let q = Query {
+        kind: .Select
+        table: target_table.clone()
+        columns: ["id"]
+        via: .Some(Via { link: link.clone(), owners: [.Int { value: owner_id }] })
+    }
+    let out: Vec<i64> = []
+    for r in Db.run(q)?.rows { if r.len() >= 2 { out.push(Column.from_val<i64>(r[1])?) } }
+    out
+}
+
+/// Adds links `(owner_id, far_id)` to a many-to-many table.
+pub fn dynamic_m2m_add(link: Link, owner_id: i64, far_ids: [i64]) needs { Db } fails { Error } {
+    if far_ids.is_empty() { return }
+    let rows: Vec<Vec<Val>> = [[.Int { value: owner_id }, .Int { value: fid }] for fid in far_ids]
+    let _ = Db.run(Query { kind: .Insert, table: link.table.clone(), columns: [link.near.clone(), link.far.clone()], rows, lenient: true })?
+}
+
+/// Removes specific links `(owner_id, far_id)` from a many-to-many table.
+pub fn dynamic_m2m_remove(link: Link, owner_id: i64, far_ids: [i64]) needs { Db } fails { Error } {
+    if far_ids.is_empty() { return }
+    let _ = Db.run(Query {
+        kind: .Delete
+        table: link.table.clone()
+        wheres: [
+            .Compare { column: link.near.clone(), how: "=", value: .Int { value: owner_id } }
+            .OneOf { column: link.far.clone(), values: [.Int { value: fid } for fid in far_ids] }
+        ]
+    })?
+}
+
+/// Normalizes a database `Val` to the field's canonical type (e.g. SQLite `Int` -> `Bool` / `Float`, `Text` -> `Timestamp`).
+pub fn dynamic_decode_val(f: FieldInfo, v: Val) -> Val fails { Error } {
+    if v is .Null { return .Null }
+    match f.kind {
+        .Str | .Choice => .Text { value: Column.from_val<str>(v)? }
+        .I64 | .ForeignKey => .Int { value: Column.from_val<i64>(v)? }
+        .I32 => .Int { value: Column.from_val<i32>(v)?.to_i64() }
+        .I16 => .Int { value: Column.from_val<i16>(v)?.to_i64() }
+        .F64 => .Float { value: Column.from_val<f64>(v)? }
+        .Bool => .Bool { value: Column.from_val<bool>(v)? }
+        .Timestamp => .Time { value: Column.from_val<std.time.Timestamp>(v)? }
+        .Date => .Text { value: Column.from_val<Date>(v)?.to_iso() }
+        .Decimal => .Text { value: Column.from_val<Decimal>(v)?.value }
+        .Json => .Text { value: Column.from_val<Json>(v)?.raw }
+        .Uuid => .Text { value: Column.from_val<Uuid>(v)?.value }
+        .ManyToMany => .Null
+    }
+}
+
+/// Parses validated form text into a `Val` for `f`.
+pub fn dynamic_from_text(f: FieldInfo, text: str) -> Option<Val> {
+    if f.kind == .Bool { return .Some(.Bool { value: FromText.from_text<bool>(text) ?? false }) }
+    if text.is_empty() {
+        return if f.optional { .Some(.Null) } else if f.kind == .Str { .Some(.Text { value: "" }) } else { .None }
+    }
+    match f.kind {
+        .Str | .Choice => .Some(.Text { value: text.clone() })
+        .I64 | .ForeignKey => match FromText.from_text<i64>(text) { .Some(n) => .Some(.Int { value: n }), .None => .None }
+        .I32 => match FromText.from_text<i32>(text) { .Some(n) => .Some(.Int { value: n.to_i64() }), .None => .None }
+        .I16 => match FromText.from_text<i16>(text) { .Some(n) => .Some(.Int { value: n.to_i64() }), .None => .None }
+        .F64 => match FromText.from_text<f64>(text) { .Some(n) => .Some(.Float { value: n }), .None => .None }
+        .Timestamp => match FromText.from_text<std.time.Timestamp>(text) { .Some(t) => .Some(.Time { value: t }), .None => .None }
+        .Date => match FromText.from_text<Date>(text) { .Some(d) => .Some(.Text { value: d.to_iso() }), .None => .None }
+        .Decimal => match FromText.from_text<Decimal>(text) { .Some(d) => .Some(.Text { value: d.value }), .None => .None }
+        .Json => match FromText.from_text<Json>(text) { .Some(j) => .Some(.Text { value: j.raw }), .None => .None }
+        .Uuid => match FromText.from_text<Uuid>(text) { .Some(u) => .Some(.Text { value: u.value }), .None => .None }
+        _ => .None
+    }
+}
+
+/// Default `Val` for a field when omitted on dynamic insert.
+pub fn dynamic_default_val(f: FieldInfo) -> Val {
+    if f.name == "id" { return .Int { value: 0 } }
+    if f.options.auto_now || f.options.auto_now_add { return .Now { was: .None } }
+    if f.default is .Some(d) {
+        if d == "now" { return .Now { was: .None } }
+        if dynamic_from_text(f, d) is .Some(v) { return v }
+    }
+    if f.optional { return .Null }
+    match f.kind {
+        .Str => .Text { value: "" }
+        .Choice => .Text { value: if f.choices.is_empty() { "" } else { f.choices[0].clone() } }
+        .I64 | .I32 | .I16 | .ForeignKey => .Int { value: 0 }
+        .F64 => .Float { value: 0.0 }
+        .Bool => .Bool { value: false }
+        .Timestamp => .Time { value: std.time.Timestamp { ns: 0 } }
+        .Date => .Text { value: "1970-01-01" }
+        .Decimal => .Text { value: "0" }
+        .Json => .Text { value: "{}" }
+        .Uuid => .Text { value: "00000000-0000-4000-8000-000000000000" }
+        .ManyToMany => .Null
+    }
+}
+
+/// Human-readable label for a dynamically loaded row: its `display` field (never a secret field), or `<Model> <id>`.
+pub fn dynamic_row_label(model: ModelInfo, values: [Val]) -> str {
+    let fields = dynamic_stored_fields(model)
+    let id: i64 = if !values.is_empty() && values[0] is .Int { value } { value } else { 0 }
+    if !model.display.is_empty() {
+        for i in 0..fields.len() {
+            if i < values.len() && fields[i].name == model.display && !fields[i].options.secret {
+                let s = val_text(values[i]) ?? ""
+                if !s.is_empty() { return s }
+            }
+        }
+    }
+    "${model.name} $id"
+}
+
+/// Converts a decoded `Val` into a `djugular.templatelet.Value`.
+pub fn dynamic_val_to_template(v: Val) -> djugular.templatelet.Value {
+    match v {
+        .Null | .Now { .. } => .Null
+        .Bool { value } => .Bool { value }
+        .Int { value } => .Int { value }
+        .Float { value } => .Float { value }
+        .Text { value } => .Str { value: value.clone() }
+        .Time { value } => .Time { value }
+    }
+}

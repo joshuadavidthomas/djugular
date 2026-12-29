@@ -11,8 +11,8 @@ test "index lists explained incidents" {
     provide { djugular.Host } {
         provide {
             djugular.Config(settings(true))
-            hemorm.Memory
-            templatelet.Dir("examples/camp/templates")
+            djugular.hemorm.Memory
+            djugular.templatelet.Dir("examples/camp/templates")
             djugular.capillary.Memory
             visitors.Server
         } {
@@ -37,7 +37,7 @@ test "index lists explained incidents" {
 
 - `Incident.specimen(n)` builds a deterministic unsaved row without touching the DB (`unique` and `unique_together` fields vary with `n`).
 - `let tray = djugular.specimens.tray()` keeps a local counter (`1, 2, ...`) safe for parallel tests:
-  - `tray.create_one<Incident>()?` / `tray.create(row)?` recursively fills blank non-null `ForeignKey`s inside `hemorm.atomic` (rolling back on failure).
+  - `tray.create_one<Incident>()?` / `tray.create(row)?` recursively fills blank non-null `ForeignKey`s inside `djugular.hemorm.atomic` (rolling back on failure).
   - `tray.share(robin)?` reuses an already-saved parent across rows (`tray.share_column(table, col, id)` pins one column; `tray.unshare<T>()` clears).
   - `tray.create_many_with<Incident>(10) { mut row, i => ... }?` mutates rows in place.
   - `tray.attach(mut row.weapons, 2)?` creates and attaches `ManyToMany` rows.
@@ -60,8 +60,8 @@ The toolbar and `history()` only record visitors in `internal_ips`, and a test c
 
 | Subsystem | Provide / Helper |
 |-----------|------------------|
-| Database | `hemorm.Memory` + `djugular.testing.create_tables()?` |
-| Templates | `templatelet.Memory([("path.html", "...")])` |
+| Database | `djugular.hemorm.Memory` + `djugular.testing.create_tables()?` |
+| Templates | `djugular.templatelet.Memory([("path.html", "...")])` |
 | Email | `djugular.capillary.Memory` |
 | Social login | `djugular.auth.FakeSocial(providers, exchanges)` |
 | WebAuthn / TOTP | `djugular.auth.FakeAuthenticator.new(rp_id, origin)`, `djugular.auth.totp_code_at(secret_b32, unix_secs)?` |

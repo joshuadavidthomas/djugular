@@ -15,8 +15,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.Config(settings())
         djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)
-        hemorm.Sql
-        templatelet.Dir("templates")
+        djugular.hemorm.Sql
+        djugular.templatelet.Dir("templates")
         visitors.Server
         djugular.vitals.Monitor(.{
             history: 50
@@ -29,7 +29,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-Pass `djugular.vitals.Monitor(.{})` for the defaults (`history: 50`, `slow_query_ms: 50`, `capture_params: false`). `also_redact` only adds fields; built-in redaction for passwords, tokens, cookies, authorization headers, and `@hemorm.Model(secret: true)` fields stays on. Query parameter values stay hidden unless you set `capture_params: true`, while duplicate and N+1 grouping work from hashed params either way.
+Pass `djugular.vitals.Monitor(.{})` for the defaults (`history: 50`, `slow_query_ms: 50`, `capture_params: false`). `also_redact` only adds fields; built-in redaction for passwords, tokens, cookies, authorization headers, and `@djugular.hemorm.Model(secret: true)` fields stays on. Query parameter values stay hidden unless you set `capture_params: true`, while duplicate and N+1 grouping work from hashed params either way.
 
 When `debug` is off or the visitor is outside `internal_ips`, vitals does nothing. No trace is allocated, no wrapper runs, no diagnostic header or HTML is added, and `/__vitals/` answers `404`.
 
@@ -59,7 +59,7 @@ Monitored responses carry `Server-Timing` and `X-Vitals-Id` headers. Full HTML r
 The usual cause of a slow page is a loop that follows a foreign key, one query per row:
 
 ```blood
-fn bylines_slow() -> Vec<str> needs { hemorm.Db, djugular.vitals.Trace } fails { hemorm.Error } {
+fn bylines_slow() -> Vec<str> needs { djugular.hemorm.Db, djugular.vitals.Trace } fails { djugular.hemorm.Error } {
     djugular.vitals.span("load_bylines", || {
         let names: Vec<str> = []
         for incident in Incident.objects().all()? {
@@ -75,7 +75,7 @@ Even without a span, vitals flags repeated primary-key lookups by table (`auth_u
 Load the rows together with [`select_related`](hemorm.md#follow-a-foreign-key) so one query answers the loop:
 
 ```blood
-fn bylines() -> Vec<str> needs { hemorm.Db, djugular.vitals.Trace } fails { hemorm.Error } {
+fn bylines() -> Vec<str> needs { djugular.hemorm.Db, djugular.vitals.Trace } fails { djugular.hemorm.Error } {
     djugular.vitals.span("load_bylines", || {
         let names: Vec<str> = []
         let rows = Incident.objects().select_related { i => i.reporter }.all()?
@@ -89,10 +89,10 @@ fn bylines() -> Vec<str> needs { hemorm.Db, djugular.vitals.Trace } fails { hemo
 
 ## Assert query budgets in tests
 
-Provide `djugular.vitals.Profiler` in a test alongside `hemorm.Memory` and `templatelet.Memory` to catch N+1 regressions:
+Provide `djugular.vitals.Profiler` in a test alongside `djugular.hemorm.Memory` and `djugular.templatelet.Memory` to catch N+1 regressions:
 
 ```blood
-fn check_bylines() needs { hemorm.Db, templatelet.Templates, std.sys.Clock } fails { djugular.Error, hemorm.Error } {
+fn check_bylines() needs { djugular.hemorm.Db, djugular.templatelet.Templates, std.sys.Clock } fails { djugular.Error, djugular.hemorm.Error } {
     provide { djugular.vitals.Profiler } {
         let (_, prof) = djugular.vitals.capture(|| { bylines()? })?
         prof.assert_budget(.{

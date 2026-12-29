@@ -1,6 +1,6 @@
 # Testing
 
-Tests are Blood tests, run with `blood test`. There's no test database to set up: provide `hemorm.Memory`, and each test has its own.
+Tests are Blood tests, run with `blood test`. There's no test database to set up: provide `djugular.hemorm.Memory`, and each test has its own.
 
 ## Test a view
 
@@ -11,8 +11,8 @@ test "an incident needs a title" {
     provide {
         djugular.Host
         djugular.Config(settings())
-        hemorm.Memory
-        templatelet.Memory([("camp/form.html", "{{ form.title.errors }}")])
+        djugular.hemorm.Memory
+        djugular.templatelet.Memory([("camp/form.html", "{{ form.title.errors }}")])
     } {
         djugular.testing.create_tables()?
         let robin = djugular.auth.create_user("robin", "robin@example.com", "correct horse")?
@@ -37,8 +37,8 @@ test "strangers are sent to log in" {
     provide {
         djugular.Host
         djugular.Config(settings())
-        hemorm.Memory
-        templatelet.Dir("templates")
+        djugular.hemorm.Memory
+        djugular.templatelet.Dir("templates")
         djugular.capillary.Memory
         visitors.Server
     } {
@@ -61,7 +61,7 @@ For a React, Vue or Svelte page, [`djugular.testing.inertia`](inertia.md#test-it
 When a test needs a row and doesn't care what's in it, use [a specimen](specimens.md):
 
 ```blood
-fn an_incident() -> Incident needs { hemorm.Db } fails { hemorm.Error } {
+fn an_incident() -> Incident needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
     djugular.specimens.create(Incident.specimen(1))?
 }
 ```
@@ -95,8 +95,8 @@ test "somebody forgot their password" {
     provide {
         djugular.Host
         djugular.Config(settings())
-        hemorm.Memory
-        templatelet.Dir("templates")
+        djugular.hemorm.Memory
+        djugular.templatelet.Dir("templates")
         djugular.capillary.Memory
         visitors.Server
     } {

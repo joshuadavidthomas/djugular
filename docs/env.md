@@ -87,7 +87,7 @@ struct AppEnvConfig {
     pub public_site_name: str = "Camp Redwater"
 }
 
-pub fn main() needs { djugular.Host } fails { djugular.Error, hemorm.Error } {
+pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.hemorm.Error } {
     if djugular.manage_env<AppEnvConfig>()? { return }
 
     let env: AppEnvConfig = djugular.read_env()?
@@ -102,8 +102,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, hemorm.Error } {
     provide {
         djugular.Config(settings)
         djugular.Workers
-        hemorm.Postgres(env.database_url.expose())
-        templatelet.Dir("templates")
+        djugular.hemorm.Postgres(env.database_url.expose())
+        djugular.templatelet.Dir("templates")
         visitors.Server
     } {
         djugular.manage()?

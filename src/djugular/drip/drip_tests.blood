@@ -2,7 +2,7 @@ namespace djugular.drip
 
 // Comprehensive tests for the redesigned `djugular.drip`:
 // - `@derive(std.Json, djugular.drip.Job)` + `@derive(djugular.drip.Jobs)` (lock_key interpolation, kind, aliases)
-// - Transactional `Database` queue (`hemorm.atomic` rollback/commit), uniqueness/dedup, priority, `Immediate`, `morgue.check()`, `drip.check()`
+// - Transactional `Database` queue (`djugular.hemorm.atomic` rollback/commit), uniqueness/dedup, priority, `Immediate`, `morgue.check()`, `drip.check()`
 // - Explicit `Outcome` (`.Done`, `.Snooze`, `.Discard`, `.Cancelled`), rolling-deploy-safe `.None` unrouted release, backoff retries, lock-key exclusivity, lease rescue
 // - Composable workflows: `batch(...).then(...).then(...)` with `on_failure: .Stop` / `.Continue`, empty batches, and `chain(...).then(...)`
 // - Parameterized cron schedules (`Missed.RunOnce` / `.Skip` / `.RunAll`), `ctx.scheduled_for()`, `run_now`, `prune_completed()`, and `runworker --once`
@@ -104,8 +104,8 @@ priv fn is_quiet(s: std.sync.Shared<std.sync.Mutex<TestLog>>) -> bool {
     std.sync.Shared.with_mutex<TestLog, bool>(s) { mut st => st.quiet_hours }
 }
 
-layer TestWorker(log: std.sync.Shared<std.sync.Mutex<TestLog>>): Worker needs { hemorm.Db, djugular.Configuration, djugular.coroner.Scope } {
-    fn perform(raw: RawJob, ctx: Ctx) -> Option<Outcome> fails { djugular.Error, djugular.capillary.Error, hemorm.Error } {
+layer TestWorker(log: std.sync.Shared<std.sync.Mutex<TestLog>>): Worker needs { djugular.hemorm.Db, djugular.Configuration, djugular.coroner.Scope } {
+    fn perform(raw: RawJob, ctx: Ctx) -> Option<Outcome> fails { djugular.Error, djugular.capillary.Error, djugular.hemorm.Error } {
         let decoded = TestCampJob.try_decode(raw)?
         let .Some(job) = decoded else { return .None }
         .Some(match job {
@@ -234,7 +234,7 @@ test "drip derived Job/Jobs: transactional enqueue, deduplication, priority, ali
     assert Job.aliases<TestWelcome>() == ["camp.LegacyGreet"]
 
     provide { djugular.Host } {
-        provide { hemorm.Memory, templatelet.Memory([]), djugular.Config(drip_settings()), TestWorker(log), CaptureReports(log) } {
+        provide { djugular.hemorm.Memory, djugular.templatelet.Memory([]), djugular.Config(drip_settings()), TestWorker(log), CaptureReports(log) } {
             djugular.testing.run_migrations()?
             djugular.morgue.check()?
             check()?
@@ -245,10 +245,10 @@ test "drip derived Job/Jobs: transactional enqueue, deduplication, priority, ali
             }
             assert ran_list(log) == ["welcome:7"]
 
-            // 2. Database respects hemorm.atomic rollback.
+            // 2. Database respects djugular.hemorm.atomic rollback.
             provide { Database } {
                 let rolled = try {
-                    hemorm.atomic(|| {
+                    djugular.hemorm.atomic(|| {
                         let _ = enqueue(TestAlert { incident_id: 99, urgent: true })?
                         fail djugular.Error.Broken { message: "abort" }
                     })?
@@ -258,7 +258,7 @@ test "drip derived Job/Jobs: transactional enqueue, deduplication, priority, ali
                 assert enqueued_of<TestAlert>()?.len() == 0
 
                 // Committed tx persists job; identical enqueue deduplicates within 300s!
-                let h1 = hemorm.atomic(|| { enqueue(TestAlert { incident_id: 99, urgent: true })? })?
+                let h1 = djugular.hemorm.atomic(|| { enqueue(TestAlert { incident_id: 99, urgent: true })? })?
                 assert !h1.deduplicated
                 let h2 = enqueue(TestAlert { incident_id: 99, urgent: true })?
                 assert h2.deduplicated && h2.id == h1.id
@@ -294,7 +294,7 @@ test "drip outcomes: snooze without burning attempts, discard, cooperative cance
     set_quiet(log, true)
 
     provide { djugular.Host } {
-        provide { hemorm.Memory, djugular.Config(drip_settings()), TestWorker(log), CaptureReports(log), Database } {
+        provide { djugular.hemorm.Memory, djugular.Config(drip_settings()), TestWorker(log), CaptureReports(log), Database } {
             djugular.testing.run_migrations()?
 
             // 1. Snooze 4 times on a max_attempts=3 job -> attempt stays 0, snoozes increments to 4, then succeeds!
@@ -376,7 +376,7 @@ test "drip workflows: batch -> summary -> archive, on_failure Stop/Continue, emp
     defer drop_log(move log)
 
     provide { djugular.Host } {
-        provide { hemorm.Memory, djugular.Config(drip_settings()), TestWorker(log), CaptureReports(log), Database } {
+        provide { djugular.hemorm.Memory, djugular.Config(drip_settings()), TestWorker(log), CaptureReports(log), Database } {
             djugular.testing.run_migrations()?
 
             // 1. Batch -> Summary -> Archive (composable .then().then()!)
@@ -446,7 +446,7 @@ test "drip schedules: parameterized cron, Missed RunOnce/Skip/RunAll, scheduled_
         cron("digest_all", "0 21 * * *", TestDigest { channel: "all" }, .RunAll),
     ]
     provide { djugular.Host } {
-        provide { djugular.Workers, hemorm.Memory, djugular.Config(drip_settings(scheds)), TestWorker(log), CaptureReports(log) } {
+        provide { djugular.Workers, djugular.hemorm.Memory, djugular.Config(drip_settings(scheds)), TestWorker(log), CaptureReports(log) } {
             djugular.testing.run_migrations()?
             check()?
             let now = djugular.Configuration.now()
@@ -493,7 +493,7 @@ test "queue filter runs in SQL before LIMIT (no starvation) and lease ownership 
     let log = new_log()
     defer drop_log(move log)
     provide { djugular.Host } {
-        provide { djugular.Workers, hemorm.Memory, djugular.Config(drip_settings([])), Database, TestWorker(log), CaptureReports(log) } {
+        provide { djugular.Workers, djugular.hemorm.Memory, djugular.Config(drip_settings([])), Database, TestWorker(log), CaptureReports(log) } {
             djugular.testing.run_migrations()?
             // 1. Enqueue 60 high-priority `mail` jobs and 1 due `alerts` job.
             for i in 1i64..61 {
@@ -528,7 +528,7 @@ test "jobs waiting on a held lock_key never starve a free job behind LIMIT" {
     let log = new_log()
     defer drop_log(move log)
     provide { djugular.Host } {
-        provide { hemorm.Memory, djugular.Config(drip_settings([])), Database, TestWorker(log), CaptureReports(log) } {
+        provide { djugular.hemorm.Memory, djugular.Config(drip_settings([])), Database, TestWorker(log), CaptureReports(log) } {
             djugular.testing.run_migrations()?
             let now = djugular.Configuration.now()
             let _ = JobRecord.create(JobRecord {
@@ -561,7 +561,7 @@ test "a stale claim can't heartbeat, report progress on, or settle a job claimed
     let log = new_log()
     defer drop_log(move log)
     provide { djugular.Host } {
-        provide { hemorm.Memory, djugular.Config(drip_settings([])), Database, TestWorker(log), CaptureReports(log) } {
+        provide { djugular.hemorm.Memory, djugular.Config(drip_settings([])), Database, TestWorker(log), CaptureReports(log) } {
             djugular.testing.run_migrations()?
             let id = enqueue(TestExport { cabin_id: 3, week: "stale" })?.id
             let now = djugular.Configuration.now()
@@ -570,7 +570,7 @@ test "a stale claim can't heartbeat, report progress on, or settle a job claimed
             if first is .Some(a) {
                 assert a.claims == 1
                 let stale = Ctx { id, current_attempt: a.tries, max_tries: 5, snooze_count: 0, timeout: 60, scheduled_at: now, claim: a.claims }
-                let done: Vec<hemorm.Set<JobRecord>> = [JobRecord.fields().state.set("done"), JobRecord.fields().claimed_until.set(.None)]
+                let done: Vec<djugular.hemorm.Set<JobRecord>> = [JobRecord.fields().state.set("done"), JobRecord.fields().claimed_until.set(.None)]
                 // Released without burning the attempt (as an unrouted job is), then claimed again exactly 70s later:
                 // same attempt number, and a lease that differs by whole seconds only.
                 let _ = JobRecord.objects().filter { j => j.id.eq(id) }.update { j => [
@@ -605,7 +605,7 @@ test "heartbeats renew a lease to timeout from now, never stacking it up" {
     let log = new_log()
     defer drop_log(move log)
     provide { djugular.Host } {
-        provide { hemorm.Memory, djugular.Config(drip_settings([])), Database, TestWorker(log), CaptureReports(log) } {
+        provide { djugular.hemorm.Memory, djugular.Config(drip_settings([])), Database, TestWorker(log), CaptureReports(log) } {
             djugular.testing.run_migrations()?
             let id = enqueue(TestExport { cabin_id: 9, week: "beat" })?.id
             let start = djugular.Configuration.now()
@@ -631,7 +631,7 @@ test "RunAll queues 12 missed ticks as 10 then 2, and a tick that fails to queue
     defer drop_log(move log)
     let scheds: Vec<Scheduled> = [cron("digest_all", "0 21 * * *", TestDigest { channel: "all" }, .RunAll)]
     provide { djugular.Host } {
-        provide { hemorm.Memory, djugular.Config(drip_settings(scheds)), TestWorker(log), CaptureReports(log), Database } {
+        provide { djugular.hemorm.Memory, djugular.Config(drip_settings(scheds)), TestWorker(log), CaptureReports(log), Database } {
             djugular.testing.run_migrations()?
             assert tick_schedules()? == 0
             let base = ScheduleState.objects().get()?.next_run_at ?? djugular.Configuration.now()
@@ -658,19 +658,19 @@ test "a schedule tick whose job can't be queued leaves its cursor where it was" 
     defer drop_log(move log)
     let scheds: Vec<Scheduled> = [cron("digest_once", "0 21 * * *", TestDigest { channel: "once" }, .RunOnce)]
     provide { djugular.Host } {
-        provide { hemorm.Memory, djugular.Config(drip_settings(scheds)), TestWorker(log), CaptureReports(log), Database } {
+        provide { djugular.hemorm.Memory, djugular.Config(drip_settings(scheds)), TestWorker(log), CaptureReports(log), Database } {
             djugular.testing.run_migrations()?
             assert tick_schedules()? == 0
             let base = ScheduleState.objects().get()?.next_run_at ?? djugular.Configuration.now()
             let due = std.time.Timestamp { ns: base.ns - 86400 * 1_000_000_000 }
             let _ = ScheduleState.objects().update { s => [s.next_run_at.set(.Some(due)), s.run_now.set(true)] }?
             // The jobs table is gone, so queuing fails: the tick and the "Run now" stay for the next try.
-            let _ = hemorm.execute("ALTER TABLE drip_job RENAME TO drip_job_away", [])?
+            let _ = djugular.hemorm.execute("ALTER TABLE drip_job RENAME TO drip_job_away", [])?
             let failed = try { let _ = tick_schedules()?; false } catch { _ => true }
             assert failed
             let st = ScheduleState.objects().get()?
             assert st.next_run_at == .Some(due) && st.run_now
-            let _ = hemorm.execute("ALTER TABLE drip_job_away RENAME TO drip_job", [])?
+            let _ = djugular.hemorm.execute("ALTER TABLE drip_job_away RENAME TO drip_job", [])?
             // 1 for "Run now", 1 for the missed tick.
             assert tick_schedules()? == 2
             let after = ScheduleState.objects().get()?
@@ -684,7 +684,7 @@ test "breadcrumbs, tags and extras left by a failing job go into its Coroner eve
     defer drop_log(move log)
     provide { djugular.Host } {
         provide {
-            hemorm.Memory
+            djugular.hemorm.Memory
             djugular.Config(drip_settings([]))
             Database
             TestWorker(log)
@@ -736,15 +736,15 @@ test "drip on PostgreSQL: migrations, 64-bit counters, enqueue and claim" {
     let log = new_log()
     defer drop_log(move log)
     provide { djugular.Host } {
-        let url = hemorm.test_postgres()?
+        let url = djugular.hemorm.test_postgres()?
         if url.is_empty() { return }
-        provide { hemorm.Postgres(url) } { for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? } }
-        provide { hemorm.Postgres(url), djugular.Config(drip_settings([])), Database, TestWorker(log), CaptureReports(log) } {
+        provide { djugular.hemorm.Postgres(url) } { for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = djugular.hemorm.execute(sql, [])? } }
+        provide { djugular.hemorm.Postgres(url), djugular.Config(drip_settings([])), Database, TestWorker(log), CaptureReports(log) } {
             djugular.testing.run_migrations()?
             // The models hold these as `i64`, and so does the table.
             for (table, column) in [("drip_job", "priority"), ("drip_job", "progress"), ("drip_job", "batch_id"), ("drip_batch", "total")] {
-                let kind = hemorm.raw_rows("SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?", [hemorm.value(table), hemorm.value(column)])?
-                assert kind.len() == 1 && hemorm.Column.from_val<str>(kind[0][0])? == "bigint"
+                let kind = djugular.hemorm.raw_rows("SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?", [djugular.hemorm.value(table), djugular.hemorm.value(column)])?
+                assert kind.len() == 1 && djugular.hemorm.Column.from_val<str>(kind[0][0])? == "bigint"
             }
             let big = job(TestWelcome { user_id: 5 }).queue("mail").priority(3_000_000_000).enqueue()?
             let small = job(TestWelcome { user_id: 6 }).queue("mail").priority(1).enqueue()?
@@ -754,6 +754,6 @@ test "drip on PostgreSQL: migrations, 64-bit counters, enqueue and claim" {
             assert run_next(["mail"])? == .Done
             assert ran_list(log) == ["welcome:6"]
         }
-        provide { hemorm.Postgres(url) } { for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? } }
+        provide { djugular.hemorm.Postgres(url) } { for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = djugular.hemorm.execute(sql, [])? } }
     }
 }

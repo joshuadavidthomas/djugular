@@ -1,0 +1,744 @@
+namespace djugular.intake
+
+// `@derive(djugular.intake.Schema)` — generates `impl djugular.intake.Schema for {T}` and `impl std.Json for {T}`.
+
+@budget(max_steps: 16000000)
+pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { schema_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv enum Step {
+    Stmt { expr: std.meta.Expr }
+    Bind { name: str, ty: std.meta.Ty, value: std.meta.Expr }
+}
+
+priv fn build_steps(mut b: std.meta.Builder, steps: Vec<Step>, tail: std.meta.Expr) -> std.meta.Expr {
+    let cur = tail
+    let i = steps.len()
+    while i > 0 {
+        i -= 1
+        match steps[i] {
+            .Bind { name, ty, value } => {
+                cur = std.meta.push_expr(mut b, .Let { ty, value, name: name.clone(), body: cur })
+            }
+            .Stmt { expr } => {
+                cur = std.meta.push_expr(mut b, .Block { stmts: [expr], has_tail: true, tail: cur })
+            }
+        }
+    }
+    cur
+}
+
+priv fn path_of(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    if s.types[ty.id] is .Named { def, .. } {
+        let info = std.meta.def_info(s, def)
+        return if info.generic_path != "" { info.generic_path.clone() } else { info.path.clone() }
+    }
+    ""
+}
+
+priv fn is_option_ty(s: std.meta.Schema, ty: std.meta.Ty) -> bool { path_of(s, ty) == "std.Option" }
+
+priv fn check_not_model_field(s: std.meta.Schema, f: std.meta.Field) fails { std.meta.Refused } {
+    let p = path_of(s, f.ty)
+    if p == "djugular.hemorm.ForeignKey" || p == "djugular.hemorm.ManyToMany" {
+        fail refuse(f.name, "don't derive `djugular.intake.Schema` on a `djugular.hemorm.Model`; define a separate API input/output struct instead")
+    }
+}
+
+priv fn apply_case(name: str, mode: str) -> str {
+    match mode {
+        "Camel" => to_camel(name)
+        "Snake" => to_snake(name)
+        "Kebab" => to_snake(name).replace("_", "-")
+        _ => name.clone()
+    }
+}
+
+priv fn to_camel(name: str) -> str {
+    let out = ""
+    let up = false
+    for c in name.chars() {
+        if c == '_' || c == '-' { up = true; continue }
+        let ch = std.text.from_scalar(c)
+        if up && !out.is_empty() { out.push(std.text.upper(ch)) } else { out.push(ch) }
+        up = false
+    }
+    out
+}
+
+priv fn to_snake(name: str) -> str {
+    let out = ""
+    let first = true
+    for c in name.chars() {
+        if c >= 'A' && c <= 'Z' {
+            if !first && !out.ends_with("_") { out.push("_") }
+            out.push(std.text.lower(std.text.from_scalar(c)))
+        } else if c == '-' {
+            out.push("_")
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+        first = false
+    }
+    out
+}
+
+priv fn field_wire_name(f: std.meta.Field, rename_all: str) -> str fails { std.meta.Refused } {
+    let explicit = std.meta.attr_str(f.attrs, "rename", "")?
+    if !explicit.is_empty() { explicit } else { apply_case(f.name, rename_all) }
+}
+
+priv fn variant_wire_name(v: std.meta.Variant, rename_all: str) -> str fails { std.meta.Refused } {
+    let explicit = std.meta.attr_str(v.attrs, "rename", "")?
+    if !explicit.is_empty() { explicit } else { apply_case(v.name, rename_all) }
+}
+
+priv fn rules_expr(s: std.meta.Schema, mut b: std.meta.Builder, attrs: Vec<std.meta.AttrArg>) -> std.meta.Expr fails { std.meta.Refused } {
+    let rules_def = std.meta.declared_use(s, "djugular.intake.FieldRules")?
+    let kind_def = std.meta.declared_use(s, "djugular.intake.Kind")?
+    let ts_def = std.meta.declared_use(s, "djugular.intake.TsType")?
+    let min_length = std.meta.attr_int(attrs, "min_length", 0)?.to_u64()
+    let max_length = std.meta.attr_int(attrs, "max_length", 0)?.to_u64()
+    let has_min = std.meta.has_attr(attrs, "min")?
+    let min_val = std.meta.push_expr(mut b, .Int { value: std.meta.attr_int(attrs, "min", 0)? })
+    let has_max = std.meta.has_attr(attrs, "max")?
+    let max_val = std.meta.push_expr(mut b, .Int { value: std.meta.attr_int(attrs, "max", 0)? })
+    let kind = std.meta.enum_unit(mut b, kind_def, std.meta.attr_variant(attrs, "kind")? ?? "Plain")
+    let ts_type = std.meta.enum_unit(mut b, ts_def, std.meta.attr_variant(attrs, "ts_type")? ?? "Auto")
+    let pattern = std.meta.attr_str(attrs, "pattern", "")?
+    quote {
+        $(rules_def) {
+            min_length: $min_length
+            max_length: $max_length
+            has_min: $has_min
+            min: $min_val
+            has_max: $has_max
+            max: $max_val
+            kind: $kind
+            pattern: $pattern
+            ts_type: $ts_type
+        }
+    }
+}
+
+priv fn doc_of(attrs: Vec<std.meta.AttrArg>, raw_doc: str) -> str fails { std.meta.Refused } {
+    let d = std.meta.attr_str(attrs, "description", "")?
+    if !d.is_empty() { d } else { raw_doc.trim() }
+}
+
+priv fn json_bridge_impl(s: std.meta.Schema, mut b: std.meta.Builder, me: std.meta.Ty) -> std.meta.Item fails { std.meta.Refused } {
+    let json_trait = std.meta.declared_use(s, "std.Json")?
+    let to_fn = std.meta.declared_use(s, "djugular.intake.to_json_bridge")?
+    let from_fn = std.meta.declared_use(s, "djugular.intake.from_json_bridge")?
+    let abs_fn = std.meta.declared_use(s, "djugular.intake.absent_json_bridge")?
+    let p0 = std.meta.param(mut b, 0)
+    let p1 = std.meta.param(mut b, 1)
+    let p2 = std.meta.param(mut b, 2)
+    .Impl {
+        trait_def: json_trait
+        self_type: me
+        fns: [
+            impl_fn("to_json", quote { $(to_fn)::<$(me)>($p0, mut $p1, mut $p2) })
+            impl_fn("from_json", quote { $(from_fn)::<$(me)>($p0, mut $p1, 0u64)? })
+            impl_fn("from_json_at", quote { $(from_fn)::<$(me)>($p0, mut $p1, $p2)? })
+            impl_fn("absent", quote { $(abs_fn)::<$(me)>()? })
+        ]
+    }
+}
+
+priv fn schema_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let target_attrs = std.meta.def_attrs(s, s.target)
+    let rename_all = std.meta.attr_variant(target_attrs, "rename_all")? ?? "None"
+    let tag = std.meta.attr_str(target_attrs, "tag", "")?
+    let forbid_unknown = if std.meta.has_attr(target_attrs, "forbid_unknown")? { std.meta.attr_bool(target_attrs, "forbid_unknown")? } else { true }
+    let has_check = std.meta.attr_bool(target_attrs, "check")?
+    let target_doc = doc_of(target_attrs, info.doc)?
+
+    let b = std.meta.builder(s)
+    let me = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let json_impl = json_bridge_impl(s, mut b, me)?
+    // `djugular.hemorm.Model` writes this too, so a model that derives `djugular.intake.Schema` doesn't compile. A derive can't see the
+    // others on its struct, and a schema made from a model would send every column, password hashes included.
+    let unit_ty = std.meta.push_ty(mut b, .Unit)
+    let not_a_model: std.meta.Item = .Fn { name: "${info.name}.not_both_hemorm_model_and_intake_schema", params: [], return_type: unit_ty, needs: [], overflow: .Default, body: quote { () } }
+
+    match info.shape {
+        .Struct { fields, .. } => {
+            for f in fields { check_not_model_field(s, f)? }
+            let decode_body = struct_decode(s, mut b, me, fields, rename_all, forbid_unknown, has_check)?
+            let encode_body = struct_encode(s, mut b, fields, rename_all)?
+            let spec_body = struct_spec(s, mut b, info.name, target_doc, fields, rename_all)?
+            let items: Vec<std.meta.Item> = [
+                .Impl {
+                    trait_def: s.trait_def
+                    self_type: me
+                    fns: [
+                        impl_fn("decode_wire", decode_body)
+                        impl_fn("encode_wire", encode_body)
+                        impl_fn("spec", spec_body)
+                    ]
+                }
+                json_impl
+                not_a_model
+            ]
+            .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+        }
+        .Enum { variants, .. } => {
+            for v in variants { for f in v.fields { check_not_model_field(s, f)? } }
+            let decode_body = enum_decode(s, mut b, me, variants, rename_all, tag, forbid_unknown, has_check)?
+            let encode_body = enum_encode(s, mut b, variants, rename_all, tag)?
+            let spec_body = enum_spec(s, mut b, info.name, target_doc, variants, rename_all, tag)?
+            let items: Vec<std.meta.Item> = [
+                .Impl {
+                    trait_def: s.trait_def
+                    self_type: me
+                    fns: [
+                        impl_fn("decode_wire", decode_body)
+                        impl_fn("encode_wire", encode_body)
+                        impl_fn("spec", spec_body)
+                    ]
+                }
+                json_impl
+                not_a_model
+            ]
+            .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+        }
+        _ => fail refuse("", "derive `djugular.intake.Schema` on a struct or enum")
+    }
+}
+
+// ── Struct codegen ──────────────────────────────────────────────────────────
+
+priv fn struct_decode(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    me: std.meta.Ty,
+    fields: Vec<std.meta.Field>,
+    rename_all: str,
+    forbid_unknown: bool,
+    has_check: bool,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let wire_def = std.meta.declared_use(s, "djugular.intake.Wire")?
+    let find_fn = std.meta.declared_use(s, "djugular.intake.find_entry")?
+    let join_fn = std.meta.declared_use(s, "djugular.intake.join_path")?
+    let dec_fn = std.meta.declared_use(s, "djugular.intake.decode_field_value")?
+    let unk_fn = std.meta.declared_use(s, "djugular.intake.check_unknown_keys")?
+    let err_add_fn = std.meta.declared_use(s, "djugular.intake.err_add_code")?
+    let err_cnt_fn = std.meta.declared_use(s, "djugular.intake.err_count")?
+    let ext_enum_fn = std.meta.declared_use(s, "djugular.intake.extract_external_enum")?
+    let check_trait = std.meta.declared_use(s, "djugular.intake.Check")?
+    let opt_def = std.meta.declared_use(s, "std.Option")?
+    let vec_def = std.meta.declared_use(s, "std.Vec")?
+
+    let p_w = std.meta.param(mut b, 0)
+    let p_path = std.meta.param(mut b, 1)
+    let p_strict = std.meta.param(mut b, 2)
+    let p_err = std.meta.param(mut b, 3)
+
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    let u64_ty = std.meta.push_ty(mut b, .Scalar { kind: .U64 })
+    let wire_ty = std.meta.push_ty(mut b, .Named { def: wire_def, args: [] })
+    let entry_ty = std.meta.push_ty(mut b, .Tuple { items: [str_ty, wire_ty] })
+    let entries_ty = std.meta.push_ty(mut b, .Named { def: vec_def, args: [entry_ty] })
+
+    let steps: Vec<Step> = []
+    let entries_var = std.meta.local(mut b, "__entries")
+    let before_var = std.meta.local(mut b, "__before")
+    let opt_none = std.meta.enum_unit(mut b, opt_def, "None")
+
+    steps.push(.Bind {
+        name: "__entries"
+        ty: entries_ty
+        value: quote {
+            match $p_w {
+                $(wire_def).Map { entries } => entries
+                _ => {
+                    $(err_add_fn)(mut $p_err, $p_path, "invalid_type", "Expected an object.")
+                    return $opt_none
+                }
+            }
+        }
+    })
+    steps.push(.Bind {
+        name: "__before"
+        ty: u64_ty
+        value: quote { $(err_cnt_fn)($p_err) }
+    })
+
+    let allowed: Vec<std.meta.Expr> = []
+    for f in fields {
+        let wn = field_wire_name(f, rename_all)?
+        allowed.push(quote { $wn })
+    }
+    if forbid_unknown {
+        steps.push(.Stmt { expr: quote { if $p_strict { $(unk_fn)($entries_var, [..$allowed], $p_path, mut $p_err) } } })
+    }
+
+    let slot_names: Vec<str> = []
+    let req_inits: Vec<std.meta.FieldInit> = []
+    let assigns: Vec<std.meta.Expr> = []
+    let out_var = std.meta.local(mut b, "__out")
+
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let wn = field_wire_name(f, rename_all)?
+        let rules = rules_expr(s, mut b, f.attrs)?
+        let slot = "__f_$i"
+        slot_names.push(slot.clone())
+        let slot_local = std.meta.local(mut b, slot)
+        let is_req = f.default is .Required && !is_option_ty(s, f.ty)
+        let f_opt_ty = std.meta.push_ty(mut b, .Named { def: opt_def, args: [f.ty] })
+
+        let miss_expr: std.meta.Expr = if is_req {
+            quote {
+                $(err_add_fn)(mut $p_err, $(join_fn)($p_path, $wn), "required", "This field is required.")
+                $opt_none
+            }
+        } else {
+            opt_none
+        }
+        let init_expr: std.meta.Expr = quote {
+            match $(find_fn)($entries_var, $wn) {
+                $(opt_def).Some { value } => $(dec_fn)::<$(f.ty)>(value, $(join_fn)($p_path, $wn), $p_strict, $rules, mut $p_err)
+                $(opt_def).None => $miss_expr
+            }
+        }
+        steps.push(.Bind { name: slot, ty: f_opt_ty, value: init_expr })
+
+        if is_req {
+            let unwrap_local = std.meta.local(mut b, "__r_$i")
+            req_inits.push(std.meta.FieldInit { name: f.name.clone(), value: unwrap_local })
+        } else if f.default is .Required && is_option_ty(s, f.ty) {
+            req_inits.push(std.meta.FieldInit { name: f.name.clone(), value: opt_none })
+            let field_name = f.name
+            assigns.push(quote { match $slot_local { $(opt_def).Some { value } => { $out_var.$(field_name) = value }, $(opt_def).None => () } })
+        } else {
+            let field_name = f.name
+            assigns.push(quote { match $slot_local { $(opt_def).Some { value } => { $out_var.$(field_name) = value }, $(opt_def).None => () } })
+        }
+    }
+
+    steps.push(.Stmt { expr: quote { if $(err_cnt_fn)($p_err) > $before_var { return $opt_none } } })
+
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let is_req = f.default is .Required && !is_option_ty(s, f.ty)
+        if is_req {
+            let slot_local = std.meta.local(mut b, slot_names[i])
+            let unwrap_expr: std.meta.Expr = quote {
+                match $slot_local {
+                    $(opt_def).Some { value } => value
+                    $(opt_def).None => return $opt_none
+                }
+            }
+            steps.push(.Bind { name: "__r_$i", ty: f.ty, value: unwrap_expr })
+        }
+    }
+
+    let make_out: std.meta.Expr = quote { $(s.target) { ..$req_inits } }
+    steps.push(.Bind { name: "__out", ty: me, value: make_out })
+    for a in assigns { steps.push(.Stmt { expr: a }) }
+
+    if has_check {
+        let chk_call = std.meta.trait_call_typed(mut b, check_trait, "check", [me], [std.meta.read_arg(out_var), std.meta.inout_arg(p_err)])
+        steps.push(.Stmt { expr: chk_call })
+        steps.push(.Stmt { expr: quote { if $(err_cnt_fn)($p_err) > $before_var { return $opt_none } } })
+    }
+
+    build_steps(mut b, steps, quote { $(opt_def).Some { value: $out_var } })
+}
+
+priv fn struct_encode(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    fields: Vec<std.meta.Field>,
+    rename_all: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let wire_def = std.meta.declared_use(s, "djugular.intake.Wire")?
+    let enc_fn = std.meta.declared_use(s, "djugular.intake.encode_field_value")?
+    let p_val = std.meta.param(mut b, 0)
+    let pairs: Vec<std.meta.Expr> = []
+    for f in fields {
+        let wn = field_wire_name(f, rename_all)?
+        let rules = rules_expr(s, mut b, f.attrs)?
+        let name = f.name
+        pairs.push(quote { ($wn, $(enc_fn)::<$(f.ty)>($p_val.$(name), $rules)) })
+    }
+    quote { $(wire_def).Map { entries: [..$pairs] } }
+}
+
+priv fn struct_spec(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    target_name: str,
+    target_doc: str,
+    fields: Vec<std.meta.Field>,
+    rename_all: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let spec_def = std.meta.declared_use(s, "djugular.intake.SchemaSpec")?
+    let named_def = std.meta.declared_use(s, "djugular.intake.NamedSchema")?
+    let field_spec_def = std.meta.declared_use(s, "djugular.intake.FieldSpec")?
+    let type_spec_def = std.meta.declared_use(s, "djugular.intake.TypeSpec")?
+    let merge_fn = std.meta.declared_use(s, "djugular.intake.merge_defs")?
+    let push_f_fn = std.meta.declared_use(s, "djugular.intake.push_field_spec")?
+    let clone_t_fn = std.meta.declared_use(s, "djugular.intake.clone_type_spec")?
+    let vec_def = std.meta.declared_use(s, "std.Vec")?
+
+    let steps: Vec<Step> = []
+    let defs_ty = std.meta.push_ty(mut b, .Named { def: vec_def, args: [std.meta.push_ty(mut b, .Named { def: named_def, args: [] })] })
+    let fspecs_ty = std.meta.push_ty(mut b, .Named { def: vec_def, args: [std.meta.push_ty(mut b, .Named { def: field_spec_def, args: [] })] })
+    let tspec_ty = std.meta.push_ty(mut b, .Named { def: type_spec_def, args: [] })
+    let sub_ty = std.meta.push_ty(mut b, .Named { def: spec_def, args: [] })
+    let defs_var = std.meta.local(mut b, "__defs")
+    let fspecs_var = std.meta.local(mut b, "__fields")
+    let body_var = std.meta.local(mut b, "__body")
+
+    steps.push(.Bind { name: "__defs", ty: defs_ty, value: quote { [] } })
+    steps.push(.Bind { name: "__fields", ty: fspecs_ty, value: quote { [] } })
+
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let wn = field_wire_name(f, rename_all)?
+        let rules = rules_expr(s, mut b, f.attrs)?
+        let fdoc = doc_of(f.attrs, f.doc)?
+        let is_req = f.default is .Required && !is_option_ty(s, f.ty)
+        let has_def = !(f.default is .Required)
+        let fname = f.name
+        let sub_call = std.meta.trait_call_typed(mut b, s.trait_def, "spec", [f.ty], [])
+        let sub_var = std.meta.local(mut b, "__s_$i")
+        steps.push(.Bind { name: "__s_$i", ty: sub_ty, value: sub_call })
+        steps.push(.Stmt { expr: quote { $(merge_fn)(mut $defs_var, $sub_var.defs) } })
+        steps.push(.Stmt {
+            expr: quote {
+                $(push_f_fn)(mut $fspecs_var, $(field_spec_def) {
+                    name: $fname
+                    wire_name: $wn
+                    ty: $(clone_t_fn)($sub_var.root)
+                    required: $is_req
+                    has_default: $has_def
+                    doc: $fdoc
+                    rules: $rules
+                })
+            }
+        })
+    }
+
+    steps.push(.Bind { name: "__body", ty: tspec_ty, value: quote { $(type_spec_def).Object { fields: $fspecs_var } } })
+    steps.push(.Stmt { expr: quote { $(merge_fn)(mut $defs_var, [$(named_def) { name: $target_name, doc: $target_doc, body: $(clone_t_fn)($body_var) }]) } })
+    build_steps(mut b, steps, quote { $(spec_def) { name: $target_name, doc: $target_doc, root: $(type_spec_def).Ref { name: $target_name }, defs: $defs_var } })
+}
+
+// ── Enum codegen ────────────────────────────────────────────────────────────
+
+priv fn enum_decode(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    me: std.meta.Ty,
+    variants: Vec<std.meta.Variant>,
+    rename_all: str,
+    tag: str,
+    forbid_unknown: bool,
+    has_check: bool,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let wire_def = std.meta.declared_use(s, "djugular.intake.Wire")?
+    let find_fn = std.meta.declared_use(s, "djugular.intake.find_entry")?
+    let join_fn = std.meta.declared_use(s, "djugular.intake.join_path")?
+    let dec_fn = std.meta.declared_use(s, "djugular.intake.decode_field_value")?
+    let unk_fn = std.meta.declared_use(s, "djugular.intake.check_unknown_keys")?
+    let err_add_fn = std.meta.declared_use(s, "djugular.intake.err_add_code")?
+    let err_cnt_fn = std.meta.declared_use(s, "djugular.intake.err_count")?
+    let ext_enum_fn = std.meta.declared_use(s, "djugular.intake.extract_external_enum")?
+    let check_trait = std.meta.declared_use(s, "djugular.intake.Check")?
+    let opt_def = std.meta.declared_use(s, "std.Option")?
+    let vec_def = std.meta.declared_use(s, "std.Vec")?
+
+    let p_w = std.meta.param(mut b, 0)
+    let p_path = std.meta.param(mut b, 1)
+    let p_strict = std.meta.param(mut b, 2)
+    let p_err = std.meta.param(mut b, 3)
+
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    let u64_ty = std.meta.push_ty(mut b, .Scalar { kind: .U64 })
+    let wire_ty = std.meta.push_ty(mut b, .Named { def: wire_def, args: [] })
+    let entry_ty = std.meta.push_ty(mut b, .Tuple { items: [str_ty, wire_ty] })
+    let entries_ty = std.meta.push_ty(mut b, .Named { def: vec_def, args: [entry_ty] })
+    let pair_ty = std.meta.push_ty(mut b, .Tuple { items: [str_ty, entries_ty] })
+
+    let steps: Vec<Step> = []
+    let before_var = std.meta.local(mut b, "__before")
+    let tag_var = std.meta.local(mut b, "__tag")
+    let payload_var = std.meta.local(mut b, "__payload")
+    let opt_none = std.meta.enum_unit(mut b, opt_def, "None")
+    steps.push(.Bind { name: "__before", ty: u64_ty, value: quote { $(err_cnt_fn)($p_err) } })
+
+    if !tag.is_empty() {
+        let entries_var = std.meta.local(mut b, "__entries")
+        let need_tag_msg = "Expected an object with \"$tag\"."
+        steps.push(.Bind {
+            name: "__entries"
+            ty: entries_ty
+            value: quote {
+                match $p_w {
+                    $(wire_def).Map { entries } => entries
+                    _ => {
+                        $(err_add_fn)(mut $p_err, $p_path, "invalid_type", $need_tag_msg)
+                        return $opt_none
+                    }
+                }
+            }
+        })
+        steps.push(.Bind {
+            name: "__tag"
+            ty: str_ty
+            value: quote {
+                match $(find_fn)($entries_var, $tag) {
+                    $(opt_def).Some { value: $(wire_def).Str { value } } => value
+                    $(opt_def).Some { .. } => {
+                        $(err_add_fn)(mut $p_err, $(join_fn)($p_path, $tag), "invalid_type", "Expected a string tag.")
+                        return $opt_none
+                    }
+                    $(opt_def).None => {
+                        $(err_add_fn)(mut $p_err, $(join_fn)($p_path, $tag), "required", "This field is required.")
+                        return $opt_none
+                    }
+                }
+            }
+        })
+        steps.push(.Bind { name: "__payload", ty: entries_ty, value: entries_var })
+    } else {
+        let pair_var = std.meta.local(mut b, "__pair")
+        steps.push(.Bind {
+            name: "__pair"
+            ty: pair_ty
+            value: quote {
+                match $(ext_enum_fn)($p_w, $p_path, mut $p_err) {
+                    $(opt_def).Some { value } => value
+                    $(opt_def).None => return $opt_none
+                }
+            }
+        })
+        steps.push(.Bind { name: "__tag", ty: str_ty, value: quote { $pair_var.0 } })
+        steps.push(.Bind { name: "__payload", ty: entries_ty, value: quote { $pair_var.1 } })
+    }
+
+    for vi in 0..variants.len() {
+        let v = variants[vi]
+        let vwn = variant_wire_name(v, rename_all)?
+        let v_steps: Vec<Step> = []
+
+        let allowed: Vec<std.meta.Expr> = []
+        if !tag.is_empty() { allowed.push(quote { $tag }) }
+        for f in v.fields {
+            let fwn = field_wire_name(f, rename_all)?
+            allowed.push(quote { $fwn })
+        }
+        if forbid_unknown && (!v.fields.is_empty() || !tag.is_empty()) {
+            v_steps.push(.Stmt { expr: quote { if $p_strict { $(unk_fn)($payload_var, [..$allowed], $p_path, mut $p_err) } } })
+        }
+
+        let inits: Vec<std.meta.FieldInit> = []
+        for fi in 0..v.fields.len() {
+            let f = v.fields[fi]
+            let fwn = field_wire_name(f, rename_all)?
+            let rules = rules_expr(s, mut b, f.attrs)?
+            let slot = "__v_${vi}_f_$fi"
+            let slot_local = std.meta.local(mut b, slot)
+            let is_opt = is_option_ty(s, f.ty)
+            let f_opt_ty = std.meta.push_ty(mut b, .Named { def: opt_def, args: [f.ty] })
+            let miss_expr: std.meta.Expr = if !is_opt {
+                quote {
+                    $(err_add_fn)(mut $p_err, $(join_fn)($p_path, $fwn), "required", "This field is required.")
+                    $opt_none
+                }
+            } else {
+                opt_none
+            }
+            let init_expr: std.meta.Expr = quote {
+                match $(find_fn)($payload_var, $fwn) {
+                    $(opt_def).Some { value } => $(dec_fn)::<$(f.ty)>(value, $(join_fn)($p_path, $fwn), $p_strict, $rules, mut $p_err)
+                    $(opt_def).None => $miss_expr
+                }
+            }
+            v_steps.push(.Bind { name: slot, ty: f_opt_ty, value: init_expr })
+            if is_opt {
+                inits.push(std.meta.FieldInit { name: f.name.clone(), value: quote { match $slot_local { $(opt_def).Some { value } => value, $(opt_def).None => $opt_none } } })
+            } else {
+                let r_local = std.meta.local(mut b, "__vr_${vi}_f_$fi")
+                inits.push(std.meta.FieldInit { name: f.name.clone(), value: r_local })
+            }
+        }
+        v_steps.push(.Stmt { expr: quote { if $(err_cnt_fn)($p_err) > $before_var { return $opt_none } } })
+        for fi in 0..v.fields.len() {
+            let f = v.fields[fi]
+            if !is_option_ty(s, f.ty) {
+                let slot_local = std.meta.local(mut b, "__v_${vi}_f_$fi")
+                let unwrap_expr: std.meta.Expr = quote {
+                    match $slot_local {
+                        $(opt_def).Some { value } => value
+                        $(opt_def).None => return $opt_none
+                    }
+                }
+                v_steps.push(.Bind { name: "__vr_${vi}_f_$fi", ty: f.ty, value: unwrap_expr })
+            }
+        }
+
+        let built: std.meta.Expr = if v.fields.is_empty() {
+            std.meta.enum_unit(mut b, s.target, v.name)
+        } else {
+            std.meta.push_expr(mut b, .EnumInit { ty: s.target, type_args: [], variant: v.name.clone(), fields: inits })
+        }
+        let out_var = std.meta.local(mut b, "__vout_$vi")
+        v_steps.push(.Bind { name: "__vout_$vi", ty: me, value: built })
+        if has_check {
+            let chk_call = std.meta.trait_call_typed(mut b, check_trait, "check", [me], [std.meta.read_arg(out_var), std.meta.inout_arg(p_err)])
+            v_steps.push(.Stmt { expr: chk_call })
+            v_steps.push(.Stmt { expr: quote { if $(err_cnt_fn)($p_err) > $before_var { return $opt_none } } })
+        }
+        let v_block = build_steps(mut b, v_steps, quote { return $(opt_def).Some { value: $out_var } })
+        steps.push(.Stmt { expr: quote { if $tag_var == $vwn { $v_block } } })
+    }
+
+    let tag_path: std.meta.Expr = if !tag.is_empty() { quote { $(join_fn)($p_path, $tag) } } else { p_path }
+    let miss_tail: std.meta.Expr = quote {
+        $(err_add_fn)(mut $p_err, $tag_path, "invalid_choice", "Unknown variant.")
+        $opt_none
+    }
+    build_steps(mut b, steps, miss_tail)
+}
+
+priv fn enum_encode(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    variants: Vec<std.meta.Variant>,
+    rename_all: str,
+    tag: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let wire_def = std.meta.declared_use(s, "djugular.intake.Wire")?
+    let enc_fn = std.meta.declared_use(s, "djugular.intake.encode_field_value")?
+    let p_val = std.meta.param(mut b, 0)
+    let unit_expr = std.meta.push_expr(mut b, .Unit)
+
+    let arms: Vec<std.meta.MatchArm> = []
+    for vi in 0..variants.len() {
+        let v = variants[vi]
+        let vwn = variant_wire_name(v, rename_all)?
+        let bindings: Vec<std.meta.PatField> = []
+        let entries: Vec<std.meta.Expr> = []
+        if !tag.is_empty() {
+            entries.push(quote { ($tag, $(wire_def).Str { value: $vwn }) })
+        }
+        for fi in 0..v.fields.len() {
+            let f = v.fields[fi]
+            let fwn = field_wire_name(f, rename_all)?
+            let rules = rules_expr(s, mut b, f.attrs)?
+            let bind_name = "__ev_${vi}_$fi"
+            let pat = std.meta.push_pat(mut b, .Bind { name: bind_name.clone() })
+            bindings.push(std.meta.PatField { name: f.name.clone(), pat })
+            let bind_expr = std.meta.local(mut b, bind_name)
+            entries.push(quote { ($fwn, $(enc_fn)::<$(f.ty)>($bind_expr, $rules)) })
+        }
+        let pat = std.meta.push_pat(mut b, .Variant { ty: s.target, variant: v.name.clone(), fields: bindings })
+        let body: std.meta.Expr = if !tag.is_empty() {
+            quote { $(wire_def).Map { entries: [..$entries] } }
+        } else if v.fields.is_empty() {
+            quote { $(wire_def).Str { value: $vwn } }
+        } else {
+            quote { $(wire_def).Map { entries: [($vwn, $(wire_def).Map { entries: [..$entries] })] } }
+        }
+        arms.push(std.meta.MatchArm { pat, has_guard: false, guard: unit_expr, body })
+    }
+    std.meta.push_expr(mut b, .Match { scrutinee: p_val, arms })
+}
+
+priv fn enum_spec(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    target_name: str,
+    target_doc: str,
+    variants: Vec<std.meta.Variant>,
+    rename_all: str,
+    tag: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let spec_def = std.meta.declared_use(s, "djugular.intake.SchemaSpec")?
+    let named_def = std.meta.declared_use(s, "djugular.intake.NamedSchema")?
+    let field_spec_def = std.meta.declared_use(s, "djugular.intake.FieldSpec")?
+    let var_spec_def = std.meta.declared_use(s, "djugular.intake.VariantSpec")?
+    let type_spec_def = std.meta.declared_use(s, "djugular.intake.TypeSpec")?
+    let merge_fn = std.meta.declared_use(s, "djugular.intake.merge_defs")?
+    let push_f_fn = std.meta.declared_use(s, "djugular.intake.push_field_spec")?
+    let push_v_fn = std.meta.declared_use(s, "djugular.intake.push_variant_spec")?
+    let clone_t_fn = std.meta.declared_use(s, "djugular.intake.clone_type_spec")?
+    let vec_def = std.meta.declared_use(s, "std.Vec")?
+
+    let steps: Vec<Step> = []
+    let defs_ty = std.meta.push_ty(mut b, .Named { def: vec_def, args: [std.meta.push_ty(mut b, .Named { def: named_def, args: [] })] })
+    let vspecs_ty = std.meta.push_ty(mut b, .Named { def: vec_def, args: [std.meta.push_ty(mut b, .Named { def: var_spec_def, args: [] })] })
+    let fspecs_ty = std.meta.push_ty(mut b, .Named { def: vec_def, args: [std.meta.push_ty(mut b, .Named { def: field_spec_def, args: [] })] })
+    let tspec_ty = std.meta.push_ty(mut b, .Named { def: type_spec_def, args: [] })
+    let sub_ty = std.meta.push_ty(mut b, .Named { def: spec_def, args: [] })
+    let defs_var = std.meta.local(mut b, "__defs")
+    let vspecs_var = std.meta.local(mut b, "__variants")
+    let body_var = std.meta.local(mut b, "__body")
+
+    steps.push(.Bind { name: "__defs", ty: defs_ty, value: quote { [] } })
+    steps.push(.Bind { name: "__variants", ty: vspecs_ty, value: quote { [] } })
+
+    for vi in 0..variants.len() {
+        let v = variants[vi]
+        let vwn = variant_wire_name(v, rename_all)?
+        let vdoc = doc_of(v.attrs, v.doc)?
+        let vname = v.name
+        let vpos = v.positional
+        let vf_name = "__vf_$vi"
+        let vf_var = std.meta.local(mut b, vf_name)
+        steps.push(.Bind { name: vf_name, ty: fspecs_ty, value: quote { [] } })
+
+        for fi in 0..v.fields.len() {
+            let f = v.fields[fi]
+            let fwn = field_wire_name(f, rename_all)?
+            let rules = rules_expr(s, mut b, f.attrs)?
+            let fdoc = doc_of(f.attrs, f.doc)?
+            let is_req = !is_option_ty(s, f.ty)
+            let fname = f.name
+            let sub_call = std.meta.trait_call_typed(mut b, s.trait_def, "spec", [f.ty], [])
+            let sub_name = "__vs_${vi}_$fi"
+            let sub_var = std.meta.local(mut b, sub_name)
+            steps.push(.Bind { name: sub_name, ty: sub_ty, value: sub_call })
+            steps.push(.Stmt { expr: quote { $(merge_fn)(mut $defs_var, $sub_var.defs) } })
+            steps.push(.Stmt {
+                expr: quote {
+                    $(push_f_fn)(mut $vf_var, $(field_spec_def) {
+                        name: $fname
+                        wire_name: $fwn
+                        ty: $(clone_t_fn)($sub_var.root)
+                        required: $is_req
+                        has_default: false
+                        doc: $fdoc
+                        rules: $rules
+                    })
+                }
+            })
+        }
+        steps.push(.Stmt {
+            expr: quote {
+                $(push_v_fn)(mut $vspecs_var, $(var_spec_def) {
+                    name: $vname
+                    wire_name: $vwn
+                    fields: $vf_var
+                    positional: $vpos
+                    doc: $vdoc
+                })
+            }
+        })
+    }
+
+    steps.push(.Bind { name: "__body", ty: tspec_ty, value: quote { $(type_spec_def).Enum { tag: $tag, variants: $vspecs_var } } })
+    steps.push(.Stmt { expr: quote { $(merge_fn)(mut $defs_var, [$(named_def) { name: $target_name, doc: $target_doc, body: $(clone_t_fn)($body_var) }]) } })
+    build_steps(mut b, steps, quote { $(spec_def) { name: $target_name, doc: $target_doc, root: $(type_spec_def).Ref { name: $target_name }, defs: $defs_var } })
+}

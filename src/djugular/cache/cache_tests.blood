@@ -4,7 +4,7 @@ namespace djugular.cache
 // - `@derive(djugular.cache.Key)` typed keys, compile-time checked placeholders, version prefixes,
 //   `fetch`, `get_key`, `put`, `evict`, corrupt-JSON decode recovery, and `Counters` (`add_key`, `incr_key`)
 // - `Memory` bounded LRU (max_entries + max_bytes), TTL expiry, non-evicting tag table, singleflight coalescing
-// - `Database` backend (`hemorm.Memory` + `djugular.cache.app()` migrations + tag invalidation + `prune_expired`)
+// - `Database` backend (`djugular.hemorm.Memory` + `djugular.cache.app()` migrations + tag invalidation + `prune_expired`)
 // - Live loopback TCP/HTTP tests for `RespStore` (`valkey://`), `Memcached` (`memcached://`), and `CloudflareKv`
 // - Template fragment caching (`{% cache %}` with vary, tags, and CSRF refusal)
 // - Hardened HTTP `page()` caching (ETag/304, HEAD, Authorization/session/Set-Cookie/CSRF bypass) + `vitals` cache_ops
@@ -237,7 +237,7 @@ test "a cache backend that fails reports the outage to Coroner and carries on as
     defer std.sync.Shared.release_mutex(move seen)
     provide { std.sys.Host } {
         // No cache tables: every read and write fails, like a database that's gone away.
-        provide { FakeClock(clk), hemorm.Memory, OutageLog(seen), Database(.{ key_prefix: "camp" }) } {
+        provide { FakeClock(clk), djugular.hemorm.Memory, OutageLog(seen), Database(.{ key_prefix: "camp" }) } {
             assert ok_val(try get<str>("cabin:7:roster")) == .Some(.None)
             let wrote = try set("cabin:7:roster", "secret-roster-value", 60)
             assert wrote is .Ok(_)
@@ -260,8 +260,8 @@ test "Database backend supports typed keys, tags, atomic counters, and prune_exp
     defer drop_clock_box(move clk)
 
     provide { std.sys.Host } {
-        provide { FakeClock(clk), hemorm.Memory, NoReports, Database(.{ key_prefix: "camp" }) } {
-            let _ = try hemorm.create_tables([CacheEntry.model(), CacheTag.model()])
+        provide { FakeClock(clk), djugular.hemorm.Memory, NoReports, Database(.{ key_prefix: "camp" }) } {
+            let _ = try djugular.hemorm.create_tables([CacheEntry.model(), CacheTag.model()])
 
             let k = IncidentCardKey { id: 7 }
             let _ = try put(k, CachedCard { id: 7, title: "Bear at dock" })
@@ -647,7 +647,7 @@ test "CloudflareKv speaks Workers KV REST API with Secret bearer token" {
 
 // ── 7. Template `{% cache %}` fragment caching + CSRF refusal ────────────────
 
-@derive(templatelet.Context)
+@derive(djugular.templatelet.Context)
 struct BoardCtx { pub user_id: i64, pub banner: str }
 
 test "Template {% cache %} caches fragments by vary+tags and rejects csrf_input/csrf_token" {
@@ -661,9 +661,9 @@ test "Template {% cache %} caches fragments by vary+tags and rejects csrf_input/
         provide {
             FakeClock(clk)
             Memory(.{})
-            hemorm.Memory
+            djugular.hemorm.Memory
             djugular.Config(djugular.Settings { apps: [], urls: CacheSite.urls(), secret_key: "test-secret-key-0123456789abcdef", allowed_hosts: ["localhost"] })
-            templatelet.Memory([("board.html", tpl_ok), ("bad.html", tpl_csrf)])
+            djugular.templatelet.Memory([("board.html", tpl_ok), ("bad.html", tpl_csrf)])
             djugular.Request.Empty
         } {
             // First render caches banner="v1" for user_id=1
@@ -854,8 +854,8 @@ test "HTTP page() caches anonymous GET with ETag/304, bypasses Auth/session/Set-
             Memory(.{})
             djugular.Config(settings)
             djugular.vitals.Monitor(.{})
-            hemorm.Memory
-            templatelet.Memory([])
+            djugular.hemorm.Memory
+            djugular.templatelet.Memory([])
             RenderCounterBox(renders)
             cache_visitors.Server
         } {
@@ -929,7 +929,7 @@ test "page() gives each answer from the cache the visitor's own CSP nonce, in th
         csp: [("default-src", "'self'"), ("script-src", "'self' 'nonce'"), ("style-src", "'self' 'nonce'")]
     }
     provide { djugular.Host } {
-        provide { FakeClock(clk), Memory(.{}), djugular.Config(settings), hemorm.Memory, templatelet.Memory([]), RenderCounterBox(renders), cache_visitors.Server } {
+        provide { FakeClock(clk), Memory(.{}), djugular.Config(settings), djugular.hemorm.Memory, djugular.templatelet.Memory([]), RenderCounterBox(renders), cache_visitors.Server } {
             let first = djugular.testing.visit(.Get, "/nonce/", "Host: localhost\r\n", "")
             let second = djugular.testing.visit(.Get, "/nonce/", "Host: localhost\r\n", "")
             let third = djugular.testing.visit(.Get, "/nonce/", "Host: localhost\r\n", "")
@@ -955,8 +955,8 @@ test "Database cache clear() empties it, and an expired read leaves a fresh writ
     let clk = new_clock_box()
     defer drop_clock_box(move clk)
     provide { std.sys.Host } {
-        provide { FakeClock(clk), hemorm.Memory, NoReports, Database(.{ key_prefix: "camp" }) } {
-            let _ = try hemorm.create_tables([CacheEntry.model(), CacheTag.model()])
+        provide { FakeClock(clk), djugular.hemorm.Memory, NoReports, Database(.{ key_prefix: "camp" }) } {
+            let _ = try djugular.hemorm.create_tables([CacheEntry.model(), CacheTag.model()])
             let _ = try set("cabin:1", "Pine", 60)
             let _ = try set("cabin:2", "Birch", 60)
             assert (try Cache.clear()) is .Ok(_)
@@ -1024,8 +1024,8 @@ test "page() never mixes Inertia JSON with HTML, skips private/no-store views, a
             FakeClock(clk)
             Memory(.{})
             djugular.Config(settings)
-            hemorm.Memory
-            templatelet.Memory([])
+            djugular.hemorm.Memory
+            djugular.templatelet.Memory([])
             RenderCounterBox(renders)
             cache_visitors.Server
         } {
@@ -1074,8 +1074,8 @@ test "Database cache add, incr and tags are single conditional SQL statements wi
     let clk = new_clock_box()
     defer drop_clock_box(move clk)
     provide { std.sys.Host } {
-        provide { FakeClock(clk), hemorm.Memory, NoReports, Database(.{ key_prefix: "atom" }) } {
-            let _ = try hemorm.create_tables([CacheEntry.model(), CacheTag.model()])
+        provide { FakeClock(clk), djugular.hemorm.Memory, NoReports, Database(.{ key_prefix: "atom" }) } {
+            let _ = try djugular.hemorm.create_tables([CacheEntry.model(), CacheTag.model()])
 
             // `add` takes over an expired row, but never a live one.
             assert ok_val(try add("lock", "first", 10)) == .Some(true)
@@ -1119,20 +1119,20 @@ test "Database cache add, incr and tags are single conditional SQL statements wi
 /// Needs a PostgreSQL with nothing in it worth keeping, as hemorm's tests do.
 test "Database cache on PostgreSQL: migrations, and tags with 64-bit generations" {
     provide { std.sys.Host } {
-        let url = hemorm.test_postgres()?
+        let url = djugular.hemorm.test_postgres()?
         if url.is_empty() { return }
         let a = app()
-        let migrations: Vec<bloodline.App> = [bloodline.App { name: a.name.clone(), installed: a.installed, models: a.models.clone(), migrations: a.migrations.clone() }]
-        provide { hemorm.Postgres(url) } {
-            for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? }
-            bloodline.migrate_all(migrations)?
+        let migrations: Vec<djugular.bloodline.App> = [djugular.bloodline.App { name: a.name.clone(), installed: a.installed, models: a.models.clone(), migrations: a.migrations.clone() }]
+        provide { djugular.hemorm.Postgres(url) } {
+            for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = djugular.hemorm.execute(sql, [])? }
+            djugular.bloodline.migrate_all(migrations)?
         }
-        provide { hemorm.Postgres(url), NoReports, Database(.{ key_prefix: "camp" }) } {
+        provide { djugular.hemorm.Postgres(url), NoReports, Database(.{ key_prefix: "camp" }) } {
             set_tagged("pg:card", CachedCard { id: 7, title: "Bear at dock" }, 300, ["incidents"])?
             assert get_tagged<CachedCard>("pg:card", ["incidents"])? == .Some(CachedCard { id: 7, title: "Bear at dock" })
             // A generation starts somewhere random in 62 bits, far past what 32 would hold.
-            let most = hemorm.raw_rows("SELECT MAX(generation) FROM cache_tags", [])?
-            assert hemorm.Column.from_val<i64>(most[0][0])? > 2_147_483_647
+            let most = djugular.hemorm.raw_rows("SELECT MAX(generation) FROM cache_tags", [])?
+            assert djugular.hemorm.Column.from_val<i64>(most[0][0])? > 2_147_483_647
             invalidate_tag("incidents")?
             assert get_tagged<CachedCard>("pg:card", ["incidents"])? is .None
             set_tagged("pg:card", CachedCard { id: 7, title: "Bear gone" }, 300, ["incidents"])?
@@ -1142,6 +1142,6 @@ test "Database cache on PostgreSQL: migrations, and tags with 64-bit generations
             assert get_tagged<CachedCard>("pg:card", ["incidents"])? is .None
             assert CacheEntry.objects().count()? == 0u64
         }
-        provide { hemorm.Postgres(url) } { for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? } }
+        provide { djugular.hemorm.Postgres(url) } { for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = djugular.hemorm.execute(sql, [])? } }
     }
 }

@@ -1,0 +1,409 @@
+namespace djugular.hemorm
+
+/// The database. Every query goes through `run`, so a layer around it sees them all.
+pub service Db { fn run(query: Query) -> Answer fails { Error } }
+
+@derive(Eq, Show)
+pub enum Error { DoesNotExist, MultipleObjectsReturned, IntegrityError { message: str }, DatabaseError { message: str }, Refused { message: str } }
+
+/// What went wrong, in words.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .DoesNotExist => "there's no such row"
+        .MultipleObjectsReturned => "`get` found more than one row"
+        .IntegrityError { message } | .DatabaseError { message } | .Refused { message } => message.clone()
+    }
+}
+
+/// The PostgreSQL a test may use, from `HEMORM_TEST_POSTGRES`. It has to have nothing in it worth keeping. Empty when
+/// there isn't one, and the test skips itself, unless `HEMORM_REQUIRE_POSTGRES` is set (to anything but `0`), as it is in
+/// CI. Then a missing database is an error, so that a test that didn't run can't pass for one that did.
+pub fn test_postgres() -> str needs { std.sys.Env, std.sys.Stdio } fails { Error } {
+    let url = std.sys.Env.var("HEMORM_TEST_POSTGRES") ?? ""
+    let required = std.sys.Env.var("HEMORM_REQUIRE_POSTGRES") ?? ""
+    if url.is_empty() && !required.is_empty() && required != "0" {
+        let why = "HEMORM_REQUIRE_POSTGRES is set, but HEMORM_TEST_POSTGRES isn't, so this PostgreSQL test can't run. Set HEMORM_TEST_POSTGRES to an empty database's URL"
+        // A test that fails only shows which error it was, so this says why.
+        std.sys.Stdio.eprintln(why)
+        fail Error.DatabaseError { message: why }
+    }
+    url
+}
+
+/// What a query found or changed. `table` is empty for SQL written by hand.
+pub struct Answer { priv rows: Vec<Vec<Val>> = [], priv columns: Vec<str> = [], priv changed: u64 = 0, priv kind: QueryKind = QueryKind.Other, priv table: str = "" }
+
+/// The rows of `M` that this query added, with their ids.
+pub fn Answer.created<M: Model>(a: Answer) -> Vec<M> fails { Error } { if a.kind == .Insert && a.table == Model.table<M>() { rows_of(a)? } else { [] } }
+
+/// The rows of `M` that this query added, or that `save` changed. An `update` doesn't say which rows it changed.
+pub fn Answer.saved<M: Model>(a: Answer) -> Vec<M> fails { Error } { if (a.kind == .Insert || a.kind == .Update) && a.table == Model.table<M>() { rows_of(a)? } else { [] } }
+
+/// One value, on its way to or from the database.
+@derive(Eq, Show)
+pub enum Val {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Float { value: f64 }
+    Text { value: str }
+    Time { value: std.time.Timestamp }
+    /// The time when the query runs. Only the database layer knows it. `was` is what the field has until then.
+    Now { was: Option<std.time.Timestamp> }
+}
+
+/// `Other` is transactions, creating tables, and SQL written by hand.
+@derive(Copy, Eq, Show)
+pub enum QueryKind { Select, Insert, Update, Delete, Other }
+
+/// A query, as data. Layers can read it and add to it, and the innermost one makes it SQL.
+pub struct Query {
+    pub kind: QueryKind = QueryKind.Select
+    /// Whether the query asked to see rows that a layer usually hides.
+    pub everything: bool = false
+    priv table: str = ""
+    priv columns: Vec<str> = []
+    priv what: What = What.Rows
+    priv wheres: Vec<Cond> = []
+    priv orders: Vec<Sort> = []
+    priv limit: Option<u64> = .None
+    priv offset: u64 = 0
+    priv distinct: bool = false
+    priv lock: bool = false
+    priv joins: Vec<Join> = []
+    priv via: Option<Via> = .None
+    priv changes: Vec<Change> = []
+    priv rows: Vec<Vec<Val>> = []
+    /// Skip a row that's already there.
+    priv lenient: bool = false
+    priv rules: Vec<Rule> = []
+    priv other: Other = Other.Nothing
+}
+
+/// How finely [[dynamic_date_buckets]] groups timestamps.
+@derive(Copy, Eq, Show)
+pub enum DateBucket { Year, Month, Day }
+
+/// What a select gives back.
+priv enum What { Rows, Count, Exists, Column { name: str }, Worked { how: str, name: str, whole: bool }, WithCount { table: str, column: str }, DateBuckets { column: str, level: DateBucket } }
+
+priv enum Other { Nothing, Which, Begin, Commit, Rollback, Hold, LetGo, Raw { sql: str, params: Vec<Val>, rows: bool }, Create { models: Vec<ModelInfo> } }
+
+/// A condition. A list holds the ones inside, because an enum can't hold itself.
+priv enum Cond {
+    Compare { column: str, how: str, value: Val }
+    OneOf { column: str, values: Vec<Val> }
+    IsNull { column: str, yes: bool }
+    Like { column: str, how: Matching, text: str }
+    All { of: Vec<Cond> }
+    Any { of: Vec<Cond> }
+    Not { of: Vec<Cond> }
+    /// Across a foreign key.
+    Has { column: str, table: str, of: Vec<Cond> }
+    /// Across a many-to-many table.
+    Linked { link: Link, table: str, of: Vec<Cond> }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Matching { Contains, IContains, StartsWith, IExact }
+
+priv struct Sort { column: str, descending: bool }
+/// A foreign key to load along with the rows.
+priv struct Join { field: u64, column: str, table: str, columns: Vec<str> }
+/// The rows on the far side of a many-to-many table, for some rows on the near side.
+priv struct Via { link: Link, owners: Vec<Val> }
+priv struct Change { column: str, value: Val, add: bool = false }
+/// A condition for one table, wherever the query uses it.
+priv struct Rule { table: str, of: Cond }
+
+/// The table between two models, and its column for each side.
+@derive(Eq, Show)
+pub struct Link { priv table: str = "", priv near: str = "", priv far: str = "" }
+pub fn Link.table_name(l: Link) -> str { l.table.clone() }
+pub fn Link.near_column(l: Link) -> str { l.near.clone() }
+pub fn Link.far_column(l: Link) -> str { l.far.clone() }
+
+/// Diagnostic summary of a `djugular.hemorm.Query` (used by `djugular.vitals` for SQL profiling and N+1 detection).
+@derive(Eq, Show)
+pub struct QueryInfo {
+    pub kind: QueryKind
+    pub table: str
+    pub sql: str
+    /// Normalized SQL with `?` placeholders (identical across different bound parameter values).
+    pub fingerprint: str
+    /// FNV-1a 64-bit hash of the bound parameter values (detects exact duplicates even when `capture_params` is false).
+    pub param_hash: u64
+    /// Stringified bound parameter values (captured only when opted in).
+    pub params: Vec<str>
+    /// True when this is a single-row primary-key lookup (`WHERE id = ?`), for automatic `select_related` hints.
+    pub is_pk_lookup: bool
+    /// True for transaction/DDL/bookkeeping queries (`BEGIN`, `COMMIT`, `ROLLBACK`, savepoints, `CREATE TABLE`).
+    pub is_internal: bool
+}
+
+/// Number of rows returned (for SELECT) or affected (for INSERT/UPDATE/DELETE).
+pub fn Answer.row_count(a: Answer) -> u64 {
+    if !a.rows.is_empty() { a.rows.len() } else { a.changed }
+}
+
+@overflow(wrap)
+priv fn fnv_mix(mut h: u64, text: str) -> u64 {
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u64()) * 1099511628211u64
+    }
+    (h ^ 31u64) * 1099511628211u64
+}
+
+priv fn describe_val_text(v: Val) -> str {
+    match v {
+        .Null => "NULL"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Int { value } => "$value"
+        .Float { value } => "$value"
+        .Text { value } => value.clone()
+        .Time { value } => std.time.format_rfc3339(value)
+        .Now { .. } => "NOW()"
+    }
+}
+
+/// Value-free SQL description safe for production crash trails (`djugular.coroner`).
+/// Never materializes bind parameters, never hashes values, and redacts raw SQL literals.
+pub struct SafeQueryInfo {
+    pub kind: QueryKind
+    pub table: str
+    pub sql: str
+    pub is_pk_lookup: bool
+    pub is_internal: bool
+}
+
+/// Renders a value-free parameterized SQL template for `q` without exposing bind values or raw SQL literals.
+pub fn Query.describe_safe(q: Query) -> SafeQueryInfo {
+    match q.other {
+        .Raw { .. } => SafeQueryInfo {
+            kind: .Other
+            table: q.table.clone()
+            sql: "<raw sql>"
+            is_pk_lookup: false
+            is_internal: false
+        }
+        .Begin | .Commit | .Rollback | .Hold | .LetGo | .Which | .Create { .. } => {
+            let label = match q.other {
+                .Begin => "BEGIN"
+                .Commit => "COMMIT"
+                .Rollback => "ROLLBACK"
+                .Hold => "SAVEPOINT"
+                .LetGo => "RELEASE SAVEPOINT"
+                .Which => "DIALECT CHECK"
+                .Create { .. } => "CREATE TABLES"
+                _ => "INTERNAL"
+            }
+            SafeQueryInfo {
+                kind: .Other
+                table: q.table.clone()
+                sql: label
+                is_pk_lookup: false
+                is_internal: true
+            }
+        }
+        .Nothing => {
+            let st = write(q, .Sqlite, std.time.Timestamp { ns: 0 })
+            let pk_lookup = q.kind == .Select && q.wheres.len() == 1 && (q.wheres[0] is .Compare { column: "id", how: "=", .. })
+            SafeQueryInfo {
+                kind: q.kind
+                table: q.table.clone()
+                sql: st.sql
+                is_pk_lookup: pk_lookup
+                is_internal: false
+            }
+        }
+    }
+}
+
+/// Renders a read-only diagnostic summary of `q` using `hemorm`'s own SQL builder.
+pub fn Query.describe(q: Query) -> QueryInfo {
+    match q.other {
+        .Raw { sql, params, .. } => {
+            let h: u64 = 14695981039346656037u64
+            let p_strs: Vec<str> = []
+            for p in params {
+                let t = describe_val_text(p)
+                h = fnv_mix(mut h, t)
+                p_strs.push(t)
+            }
+            QueryInfo {
+                kind: .Other
+                table: ""
+                sql: sql.clone()
+                fingerprint: sql.clone()
+                param_hash: h
+                params: p_strs
+                is_pk_lookup: false
+                is_internal: false
+            }
+        }
+        .Begin | .Commit | .Rollback | .Hold | .LetGo | .Which | .Create { .. } => {
+            let label = match q.other {
+                .Begin => "BEGIN"
+                .Commit => "COMMIT"
+                .Rollback => "ROLLBACK"
+                .Hold => "SAVEPOINT"
+                .LetGo => "RELEASE SAVEPOINT"
+                .Which => "DIALECT CHECK"
+                .Create { .. } => "CREATE TABLES"
+                _ => "INTERNAL"
+            }
+            QueryInfo {
+                kind: .Other
+                table: q.table.clone()
+                sql: label.clone()
+                fingerprint: label
+                param_hash: 0u64
+                params: []
+                is_pk_lookup: false
+                is_internal: true
+            }
+        }
+        .Nothing => {
+            let st = write(q, .Sqlite, std.time.Timestamp { ns: 0 })
+            let h: u64 = 14695981039346656037u64
+            let p_strs: Vec<str> = []
+            for p in st.params {
+                let t = describe_val_text(p)
+                h = fnv_mix(mut h, t)
+                p_strs.push(t)
+            }
+            let pk_lookup = q.kind == .Select && q.wheres.len() == 1 && (q.wheres[0] is .Compare { column: "id", how: "=", .. })
+            QueryInfo {
+                kind: q.kind
+                table: q.table.clone()
+                sql: st.sql.clone()
+                fingerprint: st.sql
+                param_hash: h
+                params: p_strs
+                is_pk_lookup: pk_lookup
+                is_internal: false
+            }
+        }
+    }
+}
+
+/// Whether this query reads or changes `model`.
+pub fn Query.is_for(q: Query, model: ModelInfo) -> bool { q.table == model.table }
+
+/// Adds a condition for one model, wherever the query uses it. It can't narrow an insert.
+pub fn Query.only<M: Model>(mut q: Query, by: Q<M>) { q.rules.push(Rule { table: Model.table<M>(), of: by.of.clone() }) }
+
+/// Changes the rows instead, such as to mark them as deleted.
+pub fn Query.update_instead<M: Model>(mut q: Query, sets: [Set<M>]) {
+    q.kind = .Update
+    q.changes = [s.change.clone() for s in sets]
+}
+
+/// The rows an insert is adding.
+pub fn Query.new_rows<M: Model>(q: Query) -> Vec<M> fails { Error } {
+    if q.kind != .Insert || q.table != Model.table<M>() { return [] }
+    let found: Vec<M> = []
+    for r in q.rows { found.push(Model.from_row<M>([until_then(v) for v in r])?) }
+    found
+}
+
+/// Each value that an insert or an update is about to put in a field. It fails for an `add`, because only the database
+/// knows what that comes to.
+pub fn Query.written<M: Model, V, S: Column>(q: Query, f: Field<M, V, S>) -> Vec<S> fails { Error } {
+    let found: Vec<S> = []
+    if q.table != Model.table<M>() { return found }
+    let name = f.name()
+    if q.kind == .Insert {
+        let columns = if q.columns.is_empty() { stored<M>() } else { q.columns.clone() }
+        for i in 0..columns.len() { if columns[i] == name { for r in q.rows { found.push(Column.from_val<S>(until_then(r[i]))?) } } }
+    }
+    if q.kind == .Update {
+        for c in q.changes {
+            if c.column != name { continue }
+            if c.add { fail Error.DatabaseError { message: "`add` changes $name, and only the database knows what that comes to" } }
+            found.push(Column.from_val<S>(until_then(c.value))?)
+        }
+    }
+    found
+}
+
+/// A value before the query runs: a time that sets itself hasn't yet.
+priv fn until_then(v: Val) -> Val { match v { .Now { was: .Some(value) } => .Time { value }, .Now { .. } => .Null, _ => v.clone() } }
+
+/// The rows a query is about to touch, as they are now.
+pub fn matching<M: Model>(q: Query) -> Vec<M> needs { Db } fails { Error } {
+    if q.kind == .Insert || q.kind == .Other || q.table != Model.table<M>() { return [] }
+    let look = q.clone()
+    look.kind = .Select
+    look.what = .Rows
+    look.joins = []
+    look.columns = stored<M>()
+    rows_of(Db.run(look)?)?
+}
+
+/// Notes which query an answer is for.
+priv fn about(q: Query, move a: Answer) -> Answer {
+    a.kind = q.kind
+    a.table = q.table.clone()
+    a
+}
+
+priv fn rows_of<M: Model>(a: Answer) -> Vec<M> fails { Error } {
+    let found: Vec<M> = []
+    for r in a.rows { found.push(Model.from_row<M>(r)?) }
+    found
+}
+
+priv fn stored<M: Model>() -> Vec<str> { Model.stored<M>().split(",") }
+
+/// Runs SQL written by hand. Each `?` takes a value from `params`.
+pub fn raw<M: Model>(sql: str, params: [Val]) -> Vec<M> needs { Db } fails { Error } {
+    let a = Db.run(Query { kind: .Other, other: .Raw { sql: sql.clone(), params: params.to_vec(), rows: true } })?
+    let places: Vec<u64> = []
+    for want in stored<M>() {
+        let at: Option<u64> = .None
+        for i in 0..a.columns.len() { if a.columns[i] == want { at = .Some(i) } }
+        places.push(at ?? fail Error.DatabaseError { message: "the query has no column named $want" })
+    }
+    let found: Vec<M> = []
+    for r in a.rows { found.push(Model.from_row<M>([r[p].clone() for p in places])?) }
+    found
+}
+
+/// The rows of a query written by hand, as plain values.
+pub fn raw_rows(sql: str, params: [Val]) -> Vec<Vec<Val>> needs { Db } fails { Error } { Db.run(Query { kind: .Other, other: .Raw { sql: sql.clone(), params: params.to_vec(), rows: true } })?.rows }
+
+/// Runs SQL that doesn't answer with rows, and says how many rows it changed.
+pub fn execute(sql: str, params: [Val]) -> u64 needs { Db } fails { Error } { Db.run(Query { kind: .Other, other: .Raw { sql: sql.clone(), params: params.to_vec(), rows: false } })?.changed }
+
+/// A value for [[raw]] and [[execute]].
+pub fn value<V: Column>(v: V) -> Val { Column.to_val(v) }
+
+/// Creates the models' tables, in the order given.
+pub fn create_tables(models: [ModelInfo]) needs { Db } fails { Error } {
+    let _ = Db.run(Query { kind: .Other, other: .Create { models: models.to_vec() } })?
+}
+
+/// Saves everything `body` does, or none of it. One inside another can fail alone.
+@inline
+pub fn atomic<T>(body: || -> T fails E) -> T needs { Db } fails { Error, E } {
+    begin()?
+    let done = false
+    defer { if !done { rollback() } }
+    let out = body()?
+    commit()?
+    done = true
+    out
+}
+pub fn begin() needs { Db } fails { Error } { let _ = Db.run(Query { kind: .Other, other: .Begin })? }
+pub fn commit() needs { Db } fails { Error } { let _ = Db.run(Query { kind: .Other, other: .Commit })? }
+pub fn rollback() needs { Db } { let _: Option<Answer> = try Db.run(Query { kind: .Other, other: .Rollback }) }
+
+/// Runs `body` while nothing else in this program can write to the database. Other writes wait for it. A backup of a
+/// SQLite file needs that for a moment, now and then.
+@inline
+pub fn hold_writes<T>(body: || -> T fails E) -> T needs { Db } fails { Error, E } {
+    let _ = Db.run(Query { kind: .Other, other: .Hold })?
+    defer { let _: Option<Answer> = try Db.run(Query { kind: .Other, other: .LetGo }) }
+    body()?
+}

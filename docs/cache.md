@@ -7,7 +7,7 @@ Keep the answer to something slow. Typed keys check their placeholders at compil
 Declare a cache entry as a struct with `@derive(djugular.cache.Key)`. Its format, TTL, version, and invalidation tags live in one place, and the compiler verifies every `{field}` placeholder against the struct:
 
 ```blood
-@derive(std.Json, templatelet.Context)
+@derive(std.Json, djugular.templatelet.Context)
 pub struct IncidentCard {
     pub id: i64
     pub title: str
@@ -24,12 +24,12 @@ pub struct IncidentCardKey {
     pub id: i64
 }
 
-fn load_incident_card(id: i64) -> IncidentCard needs { hemorm.Db } fails { hemorm.Error } {
+fn load_incident_card(id: i64) -> IncidentCard needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
     let row = Incident.objects().filter { i => i.id.eq(id) }.get()?
     IncidentCard { id: row.id, title: row.title.clone() }
 }
 
-fn cached_card(id: i64) -> IncidentCard needs { hemorm.Db, djugular.cache.Cache } fails { djugular.Error, hemorm.Error } {
+fn cached_card(id: i64) -> IncidentCard needs { djugular.hemorm.Db, djugular.cache.Cache } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.cache.fetch(IncidentCardKey { id }, || { load_incident_card(id)? })?
 }
 ```
@@ -52,11 +52,11 @@ After a write commits, call `djugular.cache.invalidate_tags(IncidentCardKey { id
 For quick lookups or dynamic keys, the string-key helpers work on anything that derives `std.Json`:
 
 ```blood
-fn count_inactive_users() -> u64 needs { hemorm.Db } fails { hemorm.Error } {
+fn count_inactive_users() -> u64 needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
     User.objects().filter { u => u.is_active.eq(false) }.count()?
 }
 
-fn body_count() -> u64 needs { hemorm.Db, djugular.cache.Cache } fails { djugular.Error, hemorm.Error } {
+fn body_count() -> u64 needs { djugular.hemorm.Db, djugular.cache.Cache } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.cache.get_or_set("body_count", 300, || { count_inactive_users()? })?
 }
 ```
@@ -129,7 +129,7 @@ Every backend is a Blood layer, named by protocol or storage rather than locked 
 | Provide | Backed by | Provides | `needs` |
 |---|---|---|---|
 | `djugular.cache.Memory(.{})` | Bounded in-process LRU (`max_entries: 10_000`, `max_bytes: 64 MB`), TTL, and non-evicting tag table | `Cache`, `Counters` | `Clock` |
-| `djugular.cache.Database(.{})` | Your `hemorm.Db` (add `djugular.cache.app()` to `Settings.apps` for migrations and `morgue` admin) | `Cache`, `Counters` | `hemorm.Db`, `Clock`, `Coroner` |
+| `djugular.cache.Database(.{})` | Your `djugular.hemorm.Db` (add `djugular.cache.app()` to `Settings.apps` for migrations and `morgue` admin) | `Cache`, `Counters` | `djugular.hemorm.Db`, `Clock`, `Coroner` |
 | `djugular.cache.RespStore("valkey://localhost:6379", .{})` | RESP2/3 over TCP/TLS (`valkey://`, `valkeys://`, `redis://`, `rediss://`; works with Valkey, Redis, Dragonfly, KeyDB, Garnet). Also `RespStore.Secret(env.cache_url, .{})` | `Cache`, `Counters` | `Net`, `Dns`, `Poll`, `Clock`, `Random`, `TlsRoots`, `Coroner` |
 | `djugular.cache.Memcached("memcached://localhost:11211", .{})` | Memcached ASCII protocol over TCP with safe key sanitization | `Cache`, `Counters` | `Net`, `Dns`, `Poll`, `Clock`, `Coroner` |
 | `djugular.cache.CloudflareKv(.{ account_id, namespace_id, api_token })` | Cloudflare Workers KV REST API (`api_token` is a `djugular.Secret`). Workers KV has no bulk delete, so `Cache.clear()` fails with `djugular.Error.Broken`; invalidate by tag or `key_prefix` instead | `Cache` only | `http.Client`, `Clock`, `Coroner` |

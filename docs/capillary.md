@@ -3,7 +3,7 @@
 capillary is email. Send a message from a view without making the visitor wait, or send it at once from a command or task.
 
 ```blood
-fn welcome(user: djugular.auth.User) needs { hemorm.Db, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
+fn welcome(user: djugular.auth.User) needs { djugular.hemorm.Db, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.capillary.send_later(.{
         to: [user.email.clone()]
         subject: "Welcome to Camp Redwater"
@@ -37,8 +37,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.Config(settings)
         djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)
-        hemorm.Sql
-        templatelet.Dir("templates")
+        djugular.hemorm.Sql
+        djugular.templatelet.Dir("templates")
         djugular.capillary.Sender(way, from: "Camp Redwater <office@example.com>")
         visitors.Server
     } {
@@ -89,7 +89,7 @@ blood run -- sendtestemail office@example.com
 An address is `robin@example.com`, or `Robin <robin@example.com>`. When the name is one somebody typed, let `address` put them together, because names have commas and quotes in them:
 
 ```blood
-fn condolences(user: djugular.auth.User, form: Vec<u8>) needs { hemorm.Db, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
+fn condolences(user: djugular.auth.User, form: Vec<u8>) needs { djugular.hemorm.Db, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.capillary.send_later(.{
         to: [djugular.capillary.address(user.full_name(), user.email)]
         reply_to: ["office@example.com"]
@@ -111,10 +111,10 @@ Everybody in `to` and `cc` sees the others. To write to all the parents, send ea
 Put the text in `templates/email/welcome.txt`. If you want HTML too, put it next to that in `welcome.html`. `template` fills in `body` and `html`:
 
 ```blood
-@derive(templatelet.Context)
+@derive(djugular.templatelet.Context)
 struct Welcome { user: djugular.auth.User, cabin: str }
 
-fn settle_in(user: djugular.auth.User) needs { hemorm.Db, templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer } fails { djugular.Error, hemorm.Error } {
+fn settle_in(user: djugular.auth.User) needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.capillary.send_later(.{
         to: [user.email.clone()]
         subject: "Your cabin"
@@ -169,8 +169,8 @@ provide {
     djugular.Config(settings)
     djugular.Workers
     sql.sqlite.Open("camp.db", readers: 4)
-    hemorm.Sql
-    templatelet.Dir("templates")
+    djugular.hemorm.Sql
+    djugular.templatelet.Dir("templates")
     djugular.capillary.Sender(way, from: "Camp Redwater <office@example.com>")
     djugular.capillary.ErrorReports(["robin@example.com"])
     visitors.Server

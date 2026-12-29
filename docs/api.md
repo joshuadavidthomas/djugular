@@ -4,11 +4,11 @@ Some of the people asking about Camp Redwater are programs. A view for them take
 
 ## Write one
 
-It's the same as [any other view](views.md), with structs that derive `intake.Schema`:
+It's the same as [any other view](views.md), with structs that derive `djugular.intake.Schema`:
 
 ```blood
 /// What the camp says about an incident.
-@derive(intake.Schema)
+@derive(djugular.intake.Schema)
 pub struct IncidentOut {
     pub id: i64
     pub title: str
@@ -16,24 +16,24 @@ pub struct IncidentOut {
 }
 
 /// Somebody who saw what happened.
-@derive(intake.Schema)
+@derive(djugular.intake.Schema)
 pub struct WitnessIn {
-    @intake.Schema(min_length: 1, max_length: 150) name: str
-    @intake.Schema(max_length: 254, kind: .Email) email: str
+    @djugular.intake.Schema(min_length: 1, max_length: 150) name: str
+    @djugular.intake.Schema(max_length: 254, kind: .Email) email: str
 }
 
 /// What somebody may report.
-@derive(intake.Schema)
-@intake.Schema(check: true)
+@derive(djugular.intake.Schema)
+@djugular.intake.Schema(check: true)
 pub struct IncidentIn {
-    @intake.Schema(min_length: 1, max_length: 200) title: str
+    @djugular.intake.Schema(min_length: 1, max_length: 200) title: str
     report: str = ""
-    @intake.Schema(min: 0) screams: i64 = 0
-    @intake.Schema(max_length: 50) witnesses: Vec<WitnessIn> = []
+    @djugular.intake.Schema(min: 0) screams: i64 = 0
+    @djugular.intake.Schema(max_length: 50) witnesses: Vec<WitnessIn> = []
 }
 
-impl intake.Check for IncidentIn {
-    fn check(data: Self, mut errors: intake.Errors) {
+impl djugular.intake.Check for IncidentIn {
+    fn check(data: Self, mut errors: djugular.intake.Errors) {
         if data.screams >= 5 && data.witnesses.is_empty() {
             errors.add_code("witnesses", "witness_required", "Five or more screams need at least one witness.")
         }
@@ -41,28 +41,28 @@ impl intake.Check for IncidentIn {
 }
 
 /// Filters and cursor for listing incidents.
-@derive(intake.Schema)
+@derive(djugular.intake.Schema)
 pub struct IncidentQuery {
-    @intake.Schema(max_length: 100) q: Option<str> = .None
+    @djugular.intake.Schema(max_length: 100) q: Option<str> = .None
     explained_only: bool = false
-    @intake.Schema(min: 0) min_screams: Option<i64> = .None
+    @djugular.intake.Schema(min: 0) min_screams: Option<i64> = .None
     sort: str = "-id"
     cursor: Option<str> = .None
-    @intake.Schema(min: 1, max: 100) limit: u64 = 25
+    @djugular.intake.Schema(min: 1, max: 100) limit: u64 = 25
 }
 
 @derive(djugular.Views)
 pub service IncidentApi {
     @http.get(path: "/incidents/")
     @http.query_struct(q)
-    fn list(q: IncidentQuery) -> djugular.api.CursorPage<IncidentOut> fails { djugular.Error, hemorm.Error }
+    fn list(q: IncidentQuery) -> djugular.api.CursorPage<IncidentOut> fails { djugular.Error, djugular.hemorm.Error }
 
     @http.get(path: "/incidents/{id}/")
-    fn detail(id: i64) -> IncidentOut fails { djugular.Error, hemorm.Error }
+    fn detail(id: i64) -> IncidentOut fails { djugular.Error, djugular.hemorm.Error }
 
     @http.post(path: "/incidents/", status: 201)
     @http.body(data)
-    fn report(data: IncidentIn) -> IncidentOut fails { djugular.Error, hemorm.Error }
+    fn report(data: IncidentIn) -> IncidentOut fails { djugular.Error, djugular.hemorm.Error }
 }
 
 fn shown(incident: Incident) -> IncidentOut {
@@ -70,7 +70,7 @@ fn shown(incident: Incident) -> IncidentOut {
 }
 
 pub layer IncidentApiViews: IncidentApi needs { djugular.Web } {
-    fn list(q: IncidentQuery) -> djugular.api.CursorPage<IncidentOut> fails { djugular.Error, hemorm.Error } {
+    fn list(q: IncidentQuery) -> djugular.api.CursorPage<IncidentOut> fails { djugular.Error, djugular.hemorm.Error } {
         let qs = Incident.objects()
         if q.q is .Some(text) { qs = qs.filter { i => i.title.icontains(text) } }
         if q.explained_only { qs = qs.filter { i => i.explained_at.is_not_null() } }
@@ -83,11 +83,11 @@ pub layer IncidentApiViews: IncidentApi needs { djugular.Web } {
         djugular.api.cursor_paginate(qs, q.cursor, q.limit, { i => shown(i) })?
     }
 
-    fn detail(id: i64) -> IncidentOut fails { djugular.Error, hemorm.Error } {
+    fn detail(id: i64) -> IncidentOut fails { djugular.Error, djugular.hemorm.Error } {
         shown(djugular.get_object_or_404(Incident.objects().filter { i => i.id.eq(id) })?)
     }
 
-    fn report(data: IncidentIn) -> IncidentOut fails { djugular.Error, hemorm.Error } {
+    fn report(data: IncidentIn) -> IncidentOut fails { djugular.Error, djugular.hemorm.Error } {
         let user = djugular.api.login_required()?
         djugular.api.check(|mut errors| {
             let taken = Incident.objects().filter { i => i.title.iexact(data.title) }.exists()?
@@ -102,11 +102,11 @@ pub layer IncidentApiViews: IncidentApi needs { djugular.Web } {
 
 [Mount it](views.md#mount-an-app) at a path of its own, such as `/api`.
 
-There's no way to return a `hemorm.Model` directly or ask for every field. `@derive(intake.Schema)` is refused on a model struct, with or without relations: both derives write `not_both_hemorm_model_and_intake_schema`, so a struct with both fails to compile with `duplicate_definition`. When you add `killer` to `Incident`, nobody can see it until you put it in `IncidentOut` and copy it in `shown`.
+There's no way to return a `djugular.hemorm.Model` directly or ask for every field. `@derive(djugular.intake.Schema)` is refused on a model struct, with or without relations: both derives write `not_both_hemorm_model_and_intake_schema`, so a struct with both fails to compile with `duplicate_definition`. When you add `killer` to `Incident`, nobody can see it until you put it in `IncidentOut` and copy it in `shown`.
 
 ## Formats
 
-`intake.Schema` isn't tied to JSON. One derive generates format-agnostic encoding, decoding, validation, OpenAPI schemas and TypeScript types.
+`djugular.intake.Schema` isn't tied to JSON. One derive generates format-agnostic encoding, decoding, validation, OpenAPI schemas and TypeScript types.
 
 | Format | Media type | Use |
 |---|---|---|
@@ -120,14 +120,14 @@ A view doesn't care which format a caller speaks:
 - **`Content-Type`** chooses the decoder for `@http.body`. An unsupported media type answers `415`.
 - **`Accept`** chooses the encoder for the return value (defaulting to JSON). If nothing matches, djugular answers `406`.
 
-Struct and enum options go in `@intake.Schema(..)`:
+Struct and enum options go in `@djugular.intake.Schema(..)`:
 
 | Option | What it does |
 |---|---|
 | `rename_all: .Camel` / `.Snake` / `.Kebab` | Renames every field on the wire |
 | `tag: "type"` | Discriminator key for an enum union |
 | `forbid_unknown: true` / `false` | Rejects unknown keys on decode. On by default for request inputs, so a typo like `scream: 9` fails instead of silently falling back to `0` |
-| `check: true` | Calls your `impl intake.Check` right after field rules |
+| `check: true` | Calls your `impl djugular.intake.Check` right after field rules |
 | `description: "..."` | Shown in OpenAPI and generated TypeScript |
 
 Field options include `rename`, `min_length`, `max_length`, `min`, `max`, `kind` (`.Email`, `.Url`, `.Slug`, `.Uuid`), `pattern`, and `ts_type: .String` (for 64-bit numbers above JavaScript's safe integer limit of `2^53 - 1`).
@@ -136,7 +136,7 @@ The same codecs work away from views too, for a webhook, a file or another servi
 
 ```blood
 fn read_report(text: str) -> Option<IncidentIn> needs { std.sys.Stdio } {
-    match intake.read_json<IncidentIn>(text) {
+    match djugular.intake.read_json<IncidentIn>(text) {
         .Right { data } => .Some(data)
         .Wrong { errors } => {
             for e in errors { std.sys.Stdio.eprintln("${e.field} (${e.code}): ${e.message}") }
@@ -146,22 +146,22 @@ fn read_report(text: str) -> Option<IncidentIn> needs { std.sys.Stdio } {
 }
 ```
 
-Use `intake.read_msgpack<T>(bytes)` and `intake.read_cbor<T>(bytes)` for binary payloads, and `intake.write_json`, `intake.write_msgpack` or `intake.write_cbor` to encode. Custom formats implement `intake.Encoder` and `intake.Decoder`.
+Use `djugular.intake.read_msgpack<T>(bytes)` and `djugular.intake.read_cbor<T>(bytes)` for binary payloads, and `djugular.intake.write_json`, `djugular.intake.write_msgpack` or `djugular.intake.write_cbor` to encode. Custom formats implement `djugular.intake.Encoder` and `djugular.intake.Decoder`.
 
 ## Check what comes in
 
-`intake.Schema` shares its field rules with [forms](intake.md#define-a-form): `min_length`, `max_length`, `min`, `max`, `kind` and `pattern`. A field can be another schema struct, a tagged enum, or a `Vec` of them.
+`djugular.intake.Schema` shares its field rules with [forms](intake.md#define-a-form): `min_length`, `max_length`, `min`, `max`, `kind` and `pattern`. A field can be another schema struct, a tagged enum, or a `Vec` of them.
 
 Validation runs in a single pass and reports **every** mistake at once, with dotted paths (`witnesses.2.email`) and machine-readable codes:
 
-1. **Field and type checks** run during decode, along with any pure cross-field rule in `impl intake.Check` (when `check: true` is set).
+1. **Field and type checks** run during decode, along with any pure cross-field rule in `impl djugular.intake.Check` (when `check: true` is set).
 2. **Database or request checks** run inside the view with `djugular.api.check(|mut errors| { ... })?`, which fails with a `422` if any error was added.
 
 By the time your view reaches its business logic, the input is valid.
 
 ## Filtering and pagination
 
-Put filters in a `@http.query_struct` that derives `intake.Schema`. Query parameters coerce strings cleanly (`true`/`false`, numbers, optional values) and validate with the same rules as request bodies. Apply them to your `hemorm` query explicitly, and whitelist sort keys in a `match` with a unique tie-breaker such as `i.id.desc()`.
+Put filters in a `@http.query_struct` that derives `djugular.intake.Schema`. Query parameters coerce strings cleanly (`true`/`false`, numbers, optional values) and validate with the same rules as request bodies. Apply them to your `hemorm` query explicitly, and whitelist sort keys in a `match` with a unique tie-breaker such as `i.id.desc()`.
 
 | Helper | Returns | When to use |
 |---|---|---|
@@ -245,7 +245,7 @@ fn token_settings() -> djugular.Settings {
 Issue a scoped, expiring PAT in code (passing a slice of enum variants) or let users create, rotate, and revoke their own PATs from `/accounts/tokens/` (fresh-auth gated, showing the raw `dj_...` secret once):
 
 ```blood
-fn new_pat(user: djugular.auth.User) -> str needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+fn new_pat(user: djugular.auth.User) -> str needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.api.create_pat(user, "the canoe tracker", [Scope.IncidentsRead, Scope.IncidentsWrite])?
 }
 ```
@@ -253,7 +253,7 @@ fn new_pat(user: djugular.auth.User) -> str needs { djugular.Web } fails { djugu
 Enforce scopes inside API views. Scoped tokens fail closed (`403` RFC 9457 Problem Details with `WWW-Authenticate: Bearer error="insufficient_scope"`) on missing scopes and on unscoped `login_required()` endpoints:
 
 ```blood
-fn write_incident_user() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+fn write_incident_user() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.api.require_scope(Scope.IncidentsWrite)?
 }
 ```
@@ -278,8 +278,8 @@ provide {
     djugular.Config(settings())
     djugular.Workers
     sql.sqlite.Open("camp.db", readers: 4)
-    hemorm.Sql
-    templatelet.Dir("templates")
+    djugular.hemorm.Sql
+    djugular.templatelet.Dir("templates")
     visitors.Server
     djugular.RateLimit(djugular.RateLimitOptions { path: "/api/", max: 60, window_secs: 60 })
     djugular.Cors(djugular.CorsOptions { origins: ["https://parents.example.com"], paths: ["/api/"], credentials: true })
@@ -304,7 +304,7 @@ Ordinary views run on djugular's 8-worker pool, which is built for short request
 
 Add `djugular.api.app()` to `apps` in your settings:
 
-- **`/openapi.json`** serves an OpenAPI 3.1 document built from your mounted services and compile-time `intake.Schema` definitions, including field constraints, discriminated unions and RFC 9457 error shapes.
+- **`/openapi.json`** serves an OpenAPI 3.1 document built from your mounted services and compile-time `djugular.intake.Schema` definitions, including field constraints, discriminated unions and RFC 9457 error shapes.
 - **`/docs/`** shows an interactive Scalar UI when `debug` is on.
 
 ### TypeScript client
@@ -315,7 +315,7 @@ blood run -- typescript
 
 Along with [Inertia page types](inertia.md#typescript), `typescript` emits TypeScript types and a typed client (covering `fetch` endpoints, typed SSE subscriptions, WebSocket message unions and structured Problem Details errors) directly from your registered services. Rename a field in Blood and TypeScript flags every caller.
 
-JavaScript can't represent integers above `9,007,199,254,740,991` (`2^53 - 1`) without precision loss. Annotate large 64-bit IDs with `@intake.Schema(ts_type: .String)` to emit and serialize them as strings.
+JavaScript can't represent integers above `9,007,199,254,740,991` (`2^53 - 1`) without precision loss. Annotate large 64-bit IDs with `@djugular.intake.Schema(ts_type: .String)` to emit and serialize them as strings.
 
 ### Blood client and testing
 

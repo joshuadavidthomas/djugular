@@ -7,21 +7,21 @@ Open when writing HTTP views, Jinja templates, HTML forms, REST/OpenAPI APIs, SS
 Declare routes on a `@derive(djugular.Views)` service (one HTTP method per method) and implement them in a `layer ... needs { djugular.Web }`:
 
 - Read request data anywhere with `djugular.Request.get("q")`, `djugular.Request.post()`, `djugular.Request.header("...")`, `djugular.Request.file("photo")`.
-- Render templates with `djugular.render("camp/index.html", IndexPage { ... })?` where the context struct derives `templatelet.Context`.
+- Render templates with `djugular.render("camp/index.html", IndexPage { ... })?` where the context struct derives `djugular.templatelet.Context`.
 - Redirect with `djugular.redirect("/camp/")`; abort with `fail djugular.Error.NotFound`, `PermissionDenied`, `Unauthorized`, `BadRequest`, or `Broken { message }`.
 - Templates use Jinja syntax (`{{ url("camp:detail", incident.id) }}`, `{{ static("camp/app.css") }}`, `{{ csrf_input }}`, `{% cache "key", 300, tags=["incidents"] %}...{% endcache %}`). Never place `csrf_input` or `csrf_token` inside `{% cache %}`.
 
-## Forms (`intake.Form`) and API Schemas (`intake.Schema`)
+## Forms (`djugular.intake.Form`) and API Schemas (`djugular.intake.Schema`)
 
-- **HTML forms:** `@derive(intake.Form)` with `@intake.Form(min_length: 1, max_length: 200, min: 0, kind: .Email)`. Parse with `let form = IncidentForm.from_post()?` and branch on `match form.clean() { .Right { data } => ..., .Wrong { .. } => ... }`.
-- **API & Inertia schemas:** `@derive(intake.Schema)` on dedicated `*In` and `*Out` structs (never on a `hemorm.Model`). Add `@intake.Schema(check: true)` + `impl intake.Check` for cross-field rules. Use `djugular.api.check(|mut errors| { ... })?` inside views for database uniqueness checks (returns `422` RFC 9457 Problem Details).
+- **HTML forms:** `@derive(djugular.intake.Form)` with `@djugular.intake.Form(min_length: 1, max_length: 200, min: 0, kind: .Email)`. Parse with `let form = IncidentForm.from_post()?` and branch on `match form.clean() { .Right { data } => ..., .Wrong { .. } => ... }`.
+- **API & Inertia schemas:** `@derive(djugular.intake.Schema)` on dedicated `*In` and `*Out` structs (never on a `djugular.hemorm.Model`). Add `@djugular.intake.Schema(check: true)` + `impl djugular.intake.Check` for cross-field rules. Use `djugular.api.check(|mut errors| { ... })?` inside views for database uniqueness checks (returns `422` RFC 9457 Problem Details).
 - **Pagination:** prefer `djugular.api.cursor_paginate(qs, q.cursor, q.limit, { i => shown(i) })?` (requires a unique tie-breaker in `order_by`).
 - **API auth & scopes:** declare scopes with `@derive(djugular.api.Scopes)`, register in `Settings.account.tokens`, and enforce with `djugular.api.require_scope(Scope.IncidentsWrite)?`. Bearer tokens are rejected (`403`) on `/admin/*` and `/accounts/*`.
-- **OpenAPI & TypeScript:** add `djugular.api.app()` to `Settings.apps` for `/openapi.json` and `/docs/` (in debug), and run `blood run -- typescript [--check]` to generate `frontend/djugular.ts`. Annotate 64-bit JS-unsafe IDs with `@intake.Schema(ts_type: .String)`.
+- **OpenAPI & TypeScript:** add `djugular.api.app()` to `Settings.apps` for `/openapi.json` and `/docs/` (in debug), and run `blood run -- typescript [--check]` to generate `frontend/djugular.ts`. Annotate 64-bit JS-unsafe IDs with `@djugular.intake.Schema(ts_type: .String)`.
 
 ## Real-Time (`pulse`)
 
-- **SSE:** define a tagged `@derive(intake.Schema)` event enum, register `SseSpec` on `App.sse`, publish after commit via `djugular.pulse.publish("topic", event)?`.
+- **SSE:** define a tagged `@derive(djugular.intake.Schema)` event enum, register `SseSpec` on `App.sse`, publish after commit via `djugular.pulse.publish("topic", event)?`.
 - **WebSockets:** derive `djugular.pulse.Socket` on a dedicated service (`on_connect`, `on_message`, `on_close`) and register `MySocket.spec("/ws/...")` on `App.sockets` (not `Settings`). Provide `http.SseHub.Memory(http.SseHubConfig {})`, `djugular.pulse.MemoryBroker()`, the socket's layer, and a `djugular.pulse.Sockets` layer in `main`. In `Sockets.handshake`, `djugular.pulse.ws_handshake(req)` checks headers and `Origin`, and `djugular.pulse.ws_login_required(req)` also answers `401` before `101` without a session or bearer token. At most 16 WebSockets are served at once (a fixed pool); NDJSON `StreamWriter` buffers the whole body before sending.
 
 ## Inertia and Vite
