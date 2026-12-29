@@ -31,7 +31,7 @@ test "index lists explained incidents" {
 ```
 
 - Use `client.login(user)?` (no 2FA) or `client.login_2fa(user)?` (with 2FA + fresh auth verified).
-- Use `djugular.testing.inertia_client()` and `djugular.testing.inertia(res)?` for Inertia pages.
+- Use `djugular.testing.inertia_client()` and `djugular.inertia.read_page(res)?` (from the `djugular.inertia` package) for Inertia pages.
 
 ## Sample Rows (`djugular.specimens`)
 
@@ -116,7 +116,7 @@ blood run -- unlock --user <name> | --ip <ip> | --all
 blood run -- clearsessions
 blood run -- sendtestemail <address>
 blood run -- collectstatic [--clear] [--dry-run]
-blood run -- build [--collectstatic]
+blood run -- build [--collectstatic]                # via djugular.vite.manage()
 blood run -- backups                                # via djugular.bloodbank.manage()
 blood run -- transfusion <file> [--at <utc>] [--if-missing]
 blood run -- tourniquet <flag> kill | unkill | on | off | default | percent <0-100> | staff <on|off>

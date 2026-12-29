@@ -5,13 +5,13 @@ pub fn command() -> Option<str> needs { std.sys.Env } { std.sys.Env.arg(0) }
 
 priv const COMMANDS: str = "Commands:\n  runserver [address:port]        Serve the site (default 8000)\n  makemigrations [app]            Write a migration for whatever changed in your models\n  migrate [app] [name]            Apply the migrations that haven't run, or go to one\n  showmigrations [app]            List them, and which have run\n  sqlmigrate app name             Print a migration's SQL\n  createsuperuser                 Make somebody who can do everything\n  changepassword username         Change somebody's password
   reset2fa username               Remove somebody's 2FA devices, passkeys, recovery codes, and sessions
-  unlock --user U | --ip IP | --all  Clear brute-force login lockouts\n  sendtestemail address           Send a message, to see whether mail works\n  collectstatic [--clear] [--dry-run]  Export hashed and compressed static files into static_root\n  build [--collectstatic]         Regenerate TypeScript, build Vite/SSR assets, and export static files\n  typescript [--check] [path]     Write TypeScript types, Inertia props, routes, and API client
+  unlock --user U | --ip IP | --all  Clear brute-force login lockouts\n  sendtestemail address           Send a message, to see whether mail works\n  collectstatic [--clear] [--dry-run]  Export hashed and compressed static files into static_root\n  typescript [--check] [path]     Write TypeScript types, routes, and the API client
   check [--deploy] [--json]       Run framework startup checks (and production security checks with --deploy)
   inspect [--json]                List apps, models, migrations, and routes
   clearsessions                   Remove sessions that have run out\n"
 
 /// Does what the command line says.
-pub fn manage() needs { Website, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, djugular.capillary.ErrorLetters, Background, http.SseHub, djugular.pulse.Broker, djugular.pulse.Sockets, djugular.vite.Runtime, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Error } {
+pub fn manage() needs { Website, Extras, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, djugular.capillary.ErrorLetters, Background, http.SseHub, Streams, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Error } {
     match command() {
         .Some("runserver") => {
             if !Configuration.has_secret() { fail Error.Broken { message: "`secret_key` is empty in your settings, so anybody could make a session of their own. Give it 50 random letters" } }
@@ -32,7 +32,6 @@ pub fn manage() needs { Website, djugular.hemorm.Db, djugular.templatelet.Templa
         .Some(name) if name == "createsuperuser" || name == "changepassword" || name == "reset2fa" || name == "unlock" || name == "clearsessions" => users_command(name)?
         .Some("sendtestemail") => provide { djugular.capillary.SiteMail } { djugular.capillary.send_test(words_after())? }
         .Some("collectstatic") => collectstatic_command(words_after())?
-        .Some("build") => djugular.vite.build_command(words_after())?
         .Some("typescript") => djugular.api.typescript_command(words_after())?
         .Some("check") => check_command(words_after())?
         .Some("inspect") => inspect_command(words_after())?
@@ -171,7 +170,7 @@ pub layer NoBackground: Background {
 }
 
 /// Serves the site. All the while, it sends mail and runs `Background`.
-priv fn serve_all(opts: RunserverOpts, mails: bool) needs { http.App, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, djugular.capillary.Mailer, djugular.capillary.ErrorLetters, Background, http.SseHub, djugular.pulse.Broker, djugular.pulse.Sockets, djugular.vite.Runtime, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Error } {
+priv fn serve_all(opts: RunserverOpts, mails: bool) needs { http.App, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, djugular.capillary.Mailer, djugular.capillary.ErrorLetters, Background, http.SseHub, Streams, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Error } {
     let beside = Background.wanted()
     let writes = mails || djugular.capillary.ErrorLetters.wanted()
     if !beside && !writes {
@@ -202,37 +201,13 @@ priv fn serve_all(opts: RunserverOpts, mails: bool) needs { http.App, djugular.h
     if served is .Err(e) { fail e.clone() }
 }
 
-priv fn run_server(to: str) needs { http.App, Configuration, http.SseHub, djugular.pulse.Broker, djugular.pulse.Sockets, djugular.vite.Runtime, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Error } {
+priv fn run_server(to: str) needs { http.App, Configuration, http.SseHub, Streams, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { Error } {
     let (addr, shown, port) = place_to_listen(to)?
     Configuration.served_at("http://${if shown == "0.0.0.0" { "localhost" } else { shown }}:$port")
 
-    let vite_proxy = djugular.vite.Runtime.dev_proxy_target()
-    let managed_child: Option<std.sys.IoChild> = if djugular.vite.Runtime.enabled() {
-        let opts = djugular.vite.Runtime.options()
-        if Configuration.debug() {
-            let ts_path = djugular.vite.join_fs(opts.root, "frontend/djugular.ts")
-            let _: Option<()> = try djugular.api.typescript_command([ts_path])
-            djugular.vite.Runtime.prepare_bridge()?
-            if vite_proxy.is_some() {
-                let child = djugular.vite.spawn_managed_vite(opts)?
-                std.sys.Stdio.eprintln("Started managed Vite dev server (proxied under ${djugular.vite.DEV_PREFIX}/).")
-                .Some(move child)
-            } else {
-                .None
-            }
-        } else {
-            djugular.vite.spawn_managed_ssr(opts)?
-        }
-    } else {
-        .None
-    }
-    defer {
-        match move managed_child { .Some(c) => c.abort(), .None => () }
-    }
-
     std.sys.Stdio.eprintln("Serving at http://$shown:$port/\nPress Control-C to stop.")
     try {
-        if Configuration.debug() { provide { Logged() } { serve_with_workers(addr, port, Configuration.workers(), vite_proxy)? } } else { serve_with_workers(addr, port, Configuration.workers(), vite_proxy)? }
+        if Configuration.debug() { provide { Logged() } { serve_with_workers(addr, port, Configuration.workers())? } } else { serve_with_workers(addr, port, Configuration.workers())? }
     } catch {
         std.sys.IoError { kind, .. } => fail Error.Broken { message: "couldn't serve at $shown:$port: $kind" }
         e => fail Error.Broken { message: "two views have the same address: ${std.text.show(e)}" }

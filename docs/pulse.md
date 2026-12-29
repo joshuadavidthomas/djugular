@@ -104,27 +104,19 @@ Messages can arrive in fragments, which djugular puts back together. A message l
 
 ## Wire it up
 
-Register SSE and WebSocket specs on the `djugular.App` that owns them, so [`blood run -- typescript`](api.md#typescript-client) emits typed `EventSource` subscriptions and `TypedSocket<In, Out>` wrappers alongside your REST client:
-
-```blood
-pub fn realtime_app() -> djugular.App {
-    let incidents = djugular.pulse.Topic<IncidentEvent> { name: "incidents" }
-    djugular.App {
-        name: "camp"
-        sse: [incidents.spec("/api/events/")]
-        sockets: [CounselorSocket.spec("/ws/counselors/")]
-    }
-}
-```
+`djugular.pulse` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.pulse", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
 
 `djugular.Host` leaves real-time off. To turn it on, provide in `main`:
 
 - `http.SseHub.Memory(http.SseHubConfig {})`, which holds open SSE streams on the network reactor.
 - `djugular.pulse.MemoryBroker()`, the pub/sub that `publish`, `broadcast`, and `conn.join` use. It needs the `SseHub`, so it comes after it.
-- Your socket layers, and the `Sockets` layer that lists them.
+- Your socket layers, and the `Sockets` layer that lists them. A site with SSE and no WebSockets provides `djugular.pulse.NoSockets` instead.
+- `djugular.pulse.Live`, which hands the server's WebSocket upgrades to `Sockets` and its SSE streams to the broker. It comes after them.
+- `djugular.pulse.Registered(..)` with your streams and sockets, so [`blood run -- typescript`](api.md#typescript-client) emits typed `EventSource` subscriptions and `TypedSocket<In, Out>` wrappers alongside your REST client, and `inspect` lists them.
 
 ```blood
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error, std.sys.IoError } {
+    let incidents = djugular.pulse.Topic<IncidentEvent> { name: "incidents" }
     provide {
         djugular.Config(settings())
         djugular.Workers
@@ -135,6 +127,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error, std.sys
         djugular.pulse.MemoryBroker()
         CounselorSocketImpl
         CampSockets
+        djugular.pulse.Live
+        djugular.pulse.Registered(streams: [incidents.spec("/api/events/")], sockets: [CounselorSocket.spec("/ws/counselors/")])
         visitors.Server
     } {
         djugular.manage()?

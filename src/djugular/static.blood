@@ -199,14 +199,14 @@ priv fn build_static_index(dirs: [str], include_admin: bool, precompress_memory:
     let rel_to_idx: std.Map<str, u64> = std.Map.with_capacity(n)
     for i in 0..n { std.Map.insert(mut rel_to_idx, files[i].rel.clone(), i) }
 
-    // Files listed in a Vite `manifest.json` are already content-hashed and URL-rewritten by Vite.
+    // Files listed in a bundler's `manifest.json`, such as Vite's, are already content-hashed and URL-rewritten.
     let prehashed: std.Map<str, bool> = std.Map.new()
     for i in 0..n {
         let f = files[i]
         if f.rel == "manifest.json" || f.rel.ends_with("/manifest.json") {
             let raw = read_discovered_bytes(f)?
             let prefix = if f.rel == "manifest.json" { "" } else { f.rel[0..f.rel.len() - 13].clone() }
-            for built in djugular.vite.manifest_built_paths(std.text.from_utf8_lossy(raw)) {
+            for built in manifest_built_paths(std.text.from_utf8_lossy(raw)) {
                 std.Map.insert(mut prehashed, "$prefix$built", true)
             }
         }
@@ -729,7 +729,7 @@ fn joined_header(headers: [(str, str)], name: str) -> str {
 
 // ── Optional export: `collectstatic [--clear] [--dry-run]` ──────────────────
 
-fn collectstatic_command(args: [str]) needs { Configuration, std.sys.Fs, std.sys.Stdio } fails { Error } {
+pub fn collectstatic_command(args: [str]) needs { Configuration, std.sys.Fs, std.sys.Stdio } fails { Error } {
     let clear = false
     let dry_run = false
     for a in args {
@@ -1522,4 +1522,28 @@ priv fn compare_str(a: str, b: str) -> std.Ordering {
         if a.byte(i) > b.byte(i) { return .Greater }
     }
     if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+/// Every file a bundler's `manifest.json` says it built, as Vite writes it: an object of chunks, each with its `file` and
+/// the `css` it imports. They're hashed already, so `collectstatic` leaves their names alone.
+priv fn manifest_built_paths(text: str) -> Vec<str> {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+    let .Some(.Object { values, .. }) = parsed else { return [] }
+    let out: Vec<str> = []
+    for i in 0..values.len() {
+        let .Object { keys, values: fields } = values[i] else { continue }
+        for j in 0..keys.len() {
+            if keys[j] == "file" && fields[j] is .Str { value } { add_built(mut out, value) }
+            if keys[j] == "css" && fields[j] is .List { items } {
+                for k in 0..items.len() { if items[k] is .Str { value } { add_built(mut out, value) } }
+            }
+        }
+    }
+    out
+}
+
+priv fn add_built(mut out: Vec<str>, path: str) {
+    let p = path.clone()
+    while p.starts_with("/") { p = p[1..p.len()].clone() }
+    if !p.is_empty() && !out.contains(p) { out.push(p) }
 }

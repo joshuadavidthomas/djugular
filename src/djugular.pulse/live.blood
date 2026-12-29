@@ -1,0 +1,150 @@
+namespace djugular.pulse
+
+// What `runserver` needs for WebSockets and Server-Sent Events, and what they add to `typescript` and `inspect`.
+
+/// How many tasks talk to WebSockets. Each open one holds a task until it closes.
+priv const SOCKET_TASKS: u64 = 16
+
+/// A site's streams and sockets, for `blood run -- typescript` and `inspect`.
+pub struct Setup {
+    /// `incidents.spec("/api/events/")` for each SSE stream.
+    pub streams: Vec<SseSpec> = []
+    /// `CounselorSocket.spec("/ws/counselors/")` for each WebSocket.
+    pub sockets: Vec<SocketSpec> = []
+}
+
+/// Adds typed `EventSource` subscriptions and `TypedSocket<In, Out>` clients to `typescript`'s file, and the streams and
+/// sockets to `inspect`.
+pub layer Registered(move setup: Setup): djugular.Extras needs { djugular.Extras } {
+    fn typescript() -> Vec<djugular.api.TypescriptPart> {
+        let parts = djugular.Extras.typescript()
+        parts.push(typescript_part(setup.streams, setup.sockets))
+        parts
+    }
+    fn listed() -> Vec<djugular.InspectExtra> {
+        let all = djugular.Extras.listed()
+        for s in setup.streams { all.push(djugular.InspectExtra { kind: "sse", name: s.name.clone(), path: s.path.clone() }) }
+        for s in setup.sockets { all.push(djugular.InspectExtra { kind: "websocket", name: s.name.clone(), path: s.path.clone() }) }
+        all
+    }
+}
+
+/// What `runserver` needs for WebSockets and Server-Sent Events. It routes each of `Sockets.paths()` to [[Sockets]],
+/// which checks the upgrade and talks to the socket on a task of its own, and joins SSE streams through [[Broker]].
+/// Provide it in `main` after your `Sockets` layer, or after `djugular.pulse.NoSockets` for SSE alone.
+pub layer Live: djugular.Streams needs { djugular.Streams, Sockets, Broker, std.sys.Net } {
+    let pending: std.sync.Shared<std.sync.Mutex<PendingState>> = new_pending()
+    defer drop_pending(move pending)
+
+    fn routes() -> Vec<(http.Method, str)> {
+        let own: Vec<(http.Method, str)> = [(http.Method.Get, p.clone()) for p in Sockets.paths()]
+        for r in djugular.Streams.routes() { own.push(r.clone()) }
+        own
+    }
+    fn handle(route: u64, flight: http.FlightId, meta: http.RequestMeta, req: http.Request) -> http.Outcome {
+        let paths = Sockets.paths()
+        if route >= paths.len() { return djugular.Streams.handle(route - paths.len(), flight, meta, req) }
+        let path = paths[route].clone()
+        match Sockets.handshake(path.clone(), req) {
+            .Accepted { head } => {
+                remember(pending, flight, path, meta.conn_id.raw())
+                .Upgrade { head, flight }
+            }
+            .Rejected { response } => .Reply(response)
+        }
+    }
+    fn tasks() -> u64 { (if Sockets.paths().is_empty() { 0 } else { SOCKET_TASKS }) + djugular.Streams.tasks() }
+    fn serve(flight: http.FlightId, move conn: http.Duplex, stopped: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<http.Duplex> {
+        match take_pending(pending, flight) {
+            .Some((path, conn_id)) => Sockets.serve(path, conn_id, move conn)
+            .None => djugular.Streams.serve(flight, move conn, stopped)
+        }
+    }
+    fn started(handle: http.ServerHandle) {
+        Broker.bind_handle(handle)
+        djugular.Streams.started(handle)
+    }
+    fn stopping() {
+        Broker.unbind_handle()
+        djugular.Streams.stopping()
+    }
+    fn subscribe(conn: http.ConnId, topic: str, last_id: str) -> bool { Broker.attach_sse(conn, topic, last_id) }
+}
+
+/// A socket whose upgrade went through, waiting for the connection to switch.
+priv struct PendingSocket { flight_id: u64, path: str, conn_id: u64 }
+priv struct PendingState { sockets: Vec<PendingSocket> = [] }
+
+priv fn new_pending() -> std.sync.Shared<std.sync.Mutex<PendingState>> { std.sync.Shared.new_mutex(PendingState {}) }
+priv fn drop_pending(move p: std.sync.Shared<std.sync.Mutex<PendingState>>) { std.sync.Shared.release_mutex(move p) }
+
+priv fn remember(p: std.sync.Shared<std.sync.Mutex<PendingState>>, flight: http.FlightId, path: str, conn_id: u64) {
+    std.sync.Shared.with_mutex(p) { mut st => st.sockets.push(PendingSocket { flight_id: flight.raw(), path: path.clone(), conn_id }) }
+}
+
+priv fn take_pending(p: std.sync.Shared<std.sync.Mutex<PendingState>>, flight: http.FlightId) -> Option<(str, u64)> {
+    let target = flight.raw()
+    std.sync.Shared.with_mutex<PendingState, Option<(str, u64)>>(p) { mut st =>
+        for item in st.sockets {
+            if item.flight_id == target {
+                let found = (item.path.clone(), item.conn_id)
+                st.sockets = [s.clone() for s in st.sockets if s.flight_id != target]
+                return .Some(found)
+            }
+        }
+        .None
+    }
+}
+
+/// What `typescript` writes for `streams` and `sockets`: a `subscribe…` method for each stream and a `connect…` method
+/// for each socket, on the object `createApiClient` returns.
+pub fn typescript_part(streams: [SseSpec], sockets: [SocketSpec]) -> djugular.api.TypescriptPart {
+    let schemas: Vec<djugular.intake.SchemaSpec> = []
+    for topic in streams { schemas.push(topic.event_schema.clone()) }
+    for sock in sockets {
+        schemas.push(sock.in_schema.clone())
+        schemas.push(sock.out_schema.clone())
+    }
+    let head = ""
+    if !sockets.is_empty() {
+        head.push("export interface TypedSocket<In, Out> {\n  readonly raw: WebSocket;\n  send(msg: In): void;\n  close(code?: number, reason?: string): void;\n}\n\n")
+        head.push("export interface SocketHandlers<Out> {\n  onOpen?: () => void;\n  onMessage: (msg: Out) => void;\n  onProblem?: (problem: ProblemDetails) => void;\n  onClose?: (ev: CloseEvent) => void;\n  onError?: (ev: Event) => void;\n}\n\n")
+    }
+    let out = ""
+    for topic in streams {
+        let fn_name = "subscribe${djugular.api.ts_pascal_name(topic.name)}"
+        let ev_ty = djugular.api.ts_type(topic.event_schema.root)
+        let path_lit = std.json.encode(topic.path)
+        out.push("    $fn_name(onEvent: (event: $ev_ty, lastEventId: string) => void, onError?: (ev: Event) => void): EventSource {\n")
+        out.push("      const es = new EventSource(base + $path_lit, { withCredentials: true });\n")
+        out.push("      es.onmessage = (ev) => { onEvent(JSON.parse(ev.data) as $ev_ty, ev.lastEventId); };\n")
+        out.push("      if (onError) es.onerror = onError;\n")
+        out.push("      return es;\n")
+        out.push("    },\n")
+    }
+
+    for sock in sockets {
+        let fn_name = "connect${djugular.api.ts_pascal_name(sock.name)}"
+        let in_ty = djugular.api.ts_type(sock.in_schema.root)
+        let out_ty = djugular.api.ts_type(sock.out_schema.root)
+        let path_lit = std.json.encode(sock.path)
+        out.push("    $fn_name(handlers: SocketHandlers<$out_ty>): TypedSocket<$in_ty, $out_ty> {\n")
+        out.push("      const wsBase = base ? base.replace(/^http/, \"ws\") : (typeof location !== \"undefined\" ? location.origin.replace(/^http/, \"ws\") : \"\");\n")
+        out.push("      const ws = new WebSocket(wsBase + $path_lit);\n")
+        out.push("      if (handlers.onOpen) ws.onopen = () => handlers.onOpen!();\n")
+        out.push("      if (handlers.onClose) ws.onclose = handlers.onClose;\n")
+        out.push("      if (handlers.onError) ws.onerror = handlers.onError;\n")
+        out.push("      ws.onmessage = (ev) => {\n")
+        out.push("        const parsed = JSON.parse(String(ev.data));\n")
+        out.push("        if (parsed && typeof parsed === \"object\" && typeof parsed.status === \"number\" && typeof parsed.title === \"string\" && handlers.onProblem) {\n")
+        out.push("          handlers.onProblem(parsed as ProblemDetails);\n")
+        out.push("        } else {\n")
+        out.push("          handlers.onMessage(parsed as $out_ty);\n")
+        out.push("        }\n")
+        out.push("      };\n")
+        out.push("      return { raw: ws, send(msg: $in_ty) { ws.send(JSON.stringify(msg)); }, close(code?: number, reason?: string) { ws.close(code, reason); } };\n")
+        out.push("    },\n")
+    }
+
+    djugular.api.TypescriptPart { schemas, head, client: out }
+}

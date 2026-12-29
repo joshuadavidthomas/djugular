@@ -1,0 +1,123 @@
+namespace djugular.inertia
+
+// Live TCP Inertia SSR (`djugular.vite.post_ssr_http` + `djugular.inertia.render`) and graceful CSR fallback.
+
+@derive(djugular.Views)
+service SsrSite {
+    @http.get(path: "/ok/")
+    fn ok() -> http.Response fails { djugular.Error }
+}
+
+@derive(djugular.intake.Schema)
+struct SsrOut { pub title: str }
+
+@derive(djugular.inertia.Page)
+@djugular.inertia.Page(component: "Ssr/Demo")
+struct SsrPage { pub item: SsrOut }
+
+fn ssr_settings() -> djugular.Settings {
+    djugular.Settings {
+        apps: [djugular.App { name: "demo" }]
+        urls: SsrSite.urls()
+        secret_key: "inertia-ssr-secret"
+        debug: true
+        allowed_hosts: ["localhost", "127.0.0.1"]
+    }
+}
+
+/// Keeps what's written to stderr, so a test can read it.
+layer KeptErrors(kept: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn eprintln(s: str) { std.sync.Shared.with_mutex(kept) { mut k => k.push(s.clone()) } }
+    ..
+}
+
+fn kept_text(kept: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> str {
+    std.sync.Shared.with_mutex<Vec<str>, str>(kept) { mut k => std.text.join(k, "\n") }
+}
+
+/// Answers one request on `listener` the way `@inertiajs/core`'s SSR server does: the page at `/render`, `NOT_FOUND`
+/// anywhere else. `reply` is the JSON it renders, and `.None` answers 500. Gives back the request line.
+fn fake_ssr(listener: std.os.Fd, reply: Option<str>) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+    let .Some(fd) = move accepted else { return "" }
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..50 {
+        let n = std.sys.Net.recv(fd, mut buf) ?? 0
+        let s = std.text.from_utf8_lossy(buf.view_of().to_vec())
+        if s.contains("Ssr/Demo") || n == 0 { break }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(5))
+    }
+    let got = std.text.from_utf8_lossy(buf.view_of().to_vec())
+    let line = got.split("\r\n")[0].clone()
+    let (status, body) = if !line.starts_with("POST /render ") { ("404 Not Found", "NOT_FOUND") } else {
+        match reply { .Some(json) => ("200 OK", json.clone()), .None => ("500 Internal Server Error", "boom") }
+    }
+    let resp = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let _: Option<()> = try std.sys.Net.send(fd, std.bytes.of_str(resp))
+    std.sys.Net.close_quiet(move fd)
+    line
+}
+
+/// Renders a page with external SSR at `url` while a fake SSR server answers on `listener` with `reply`. Gives back the
+/// request line the server saw and the page.
+fn render_with_ssr(listener: std.os.Fd, url: str, reply: Option<str>, layout: str) -> (str, str) needs { djugular.Host, djugular.Workers } fails { sql.Error } {
+    provide { djugular.hemorm.Memory, djugular.Config(ssr_settings()), djugular.templatelet.Memory([("app.html", layout.clone())]), djugular.vite.Assets(djugular.vite.Options { mode: .BuildOnly, ssr: .External { url: url.clone() } }), djugular.inertia.NoShared, djugular.inertia.Config(layout: "app.html"), djugular.Request.Of(djugular.testing.get("/")) } {
+        scope {
+            let ssr_task = fork { fake_ssr(listener, reply) }
+            let r = try { djugular.inertia.render(SsrPage { item: SsrOut { title: "Hi" } })? } catch { _ => http.Response.status(500) }
+            let html = if r.body is .Text(t) { t.clone() } else { "" }
+            (std.tasks.Task.join_ok(move ssr_task), html)
+        }
+    }
+}
+
+test "live TCP Inertia SSR posts to /render, renders head and body, and says why when it falls back to CSR" {
+    provide { djugular.Host, djugular.Workers } {
+        let layout = "<!doctype html><html><head>{{ inertia_head() }}</head><body>{{ inertia_body() }}</body></html>"
+        let rendered = "{\"head\":[\"<title>SSR Trail</title>\"],\"body\":\"<div id=\\\"app\\\"><h1>Rendered on server</h1></div>\"}"
+        let kept = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move kept)
+        let port = {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            provide { KeptErrors(kept) } {
+                // An address without a path is the SSR server, which renders at `/render`.
+                let (asked, html_ssr) = render_with_ssr(listener, "http://127.0.0.1:$port", .Some(rendered.clone()), layout)?
+                assert asked.starts_with("POST /render HTTP/1.1")
+                assert html_ssr.contains("<title>SSR Trail</title>")
+                assert html_ssr.contains("<h1>Rendered on server</h1>")
+                assert !html_ssr.contains("data-page")
+                // So does one that names `/render` itself.
+                let (asked_again, again) = render_with_ssr(listener, "http://127.0.0.1:$port/render/", .Some(rendered.clone()), layout)?
+                assert asked_again.starts_with("POST /render HTTP/1.1") && again.contains("Rendered on server")
+                assert kept_text(kept).is_empty()
+
+                // A wrong path gets NOT_FOUND, which falls back to the page's JSON, and says so.
+                let (_, not_found) = render_with_ssr(listener, "http://127.0.0.1:$port/elsewhere", .Some(rendered.clone()), layout)?
+                assert not_found.contains("<script data-page=\"app\" type=\"application/json\">")
+                assert kept_text(kept).contains("Inertia SSR warning: \"HTTP/1.1 404 Not Found\" from http://127.0.0.1:$port/elsewhere")
+                // So does an error in the SSR server, and an answer that isn't JSON.
+                let (_, failed) = render_with_ssr(listener, "http://127.0.0.1:$port", .None, layout)?
+                assert failed.contains("<div id=\"app\"></div>")
+                assert kept_text(kept).contains("500 Internal Server Error")
+                let (_, garbled) = render_with_ssr(listener, "http://127.0.0.1:$port", .Some("<html>"), layout)?
+                assert garbled.contains("data-page=\"app\"")
+                assert kept_text(kept).contains("invalid JSON from http://127.0.0.1:$port/render")
+            }
+            port
+        }
+
+        // When the SSR server is gone, it falls back to the page's JSON too, and says so.
+        provide { KeptErrors(kept) } {
+            let html_csr = provide { djugular.hemorm.Memory, djugular.Config(ssr_settings()), djugular.templatelet.Memory([("app.html", layout.clone())]), djugular.vite.Assets(djugular.vite.Options { mode: .BuildOnly, ssr: .External { url: "http://127.0.0.1:$port" } }), djugular.inertia.NoShared, djugular.inertia.Config(layout: "app.html"), djugular.Request.Of(djugular.testing.get("/")) } {
+                let r = try { djugular.inertia.render(SsrPage { item: SsrOut { title: "Fallback" } })? } catch { _ => http.Response.status(500) }
+                if r.body is .Text(t) { t.clone() } else { "" }
+            }
+            assert html_csr.contains("<script data-page=\"app\" type=\"application/json\">")
+            assert html_csr.contains("Fallback")
+            assert kept_text(kept).contains("couldn't connect to http://127.0.0.1:$port/render")
+        }
+    }
+}
+

@@ -313,7 +313,9 @@ Add `djugular.api.app()` to `apps` in your settings:
 blood run -- typescript
 ```
 
-Along with [Inertia page types](inertia.md#typescript), `typescript` emits TypeScript types and a typed client (covering `fetch` endpoints, typed SSE subscriptions, WebSocket message unions and structured Problem Details errors) directly from your registered services. Rename a field in Blood and TypeScript flags every caller.
+`typescript` emits TypeScript types and a typed client (covering `fetch` endpoints and structured Problem Details errors) directly from your registered services. Rename a field in Blood and TypeScript flags every caller.
+
+Packages beside djugular add to the same file through `djugular.Extras`: `djugular.pulse.Registered` adds [typed SSE subscriptions and WebSocket clients](pulse.md#wire-it-up), and `djugular.inertia.Registered` adds [Inertia page types](inertia.md#typescript). A layer of your own can add more, with a `djugular.api.TypescriptPart`.
 
 JavaScript can't represent integers above `9,007,199,254,740,991` (`2^53 - 1`) without precision loss. Annotate large 64-bit IDs with `@djugular.intake.Schema(ts_type: .String)` to emit and serialize them as strings.
 

@@ -21,15 +21,15 @@ Declare routes on a `@derive(djugular.Views)` service (one HTTP method per metho
 
 ## Real-Time (`pulse`)
 
-- **SSE:** define a tagged `@derive(djugular.intake.Schema)` event enum, register `SseSpec` on `App.sse`, publish after commit via `djugular.pulse.publish("topic", event)?`.
-- **WebSockets:** derive `djugular.pulse.Socket` on a dedicated service (`on_connect`, `on_message`, `on_close`) and register `MySocket.spec("/ws/...")` on `App.sockets` (not `Settings`). Provide `http.SseHub.Memory(http.SseHubConfig {})`, `djugular.pulse.MemoryBroker()`, the socket's layer, and a `djugular.pulse.Sockets` layer in `main`. In `Sockets.handshake`, `djugular.pulse.ws_handshake(req)` checks headers and `Origin`, and `djugular.pulse.ws_login_required(req)` also answers `401` before `101` without a session or bearer token. At most 16 WebSockets are served at once (a fixed pool); NDJSON `StreamWriter` buffers the whole body before sending.
+- **SSE:** define a tagged `@derive(djugular.intake.Schema)` event enum, register its `SseSpec` with `djugular.pulse.Registered(streams: [..])` in `main` (next to `http.SseHub.Memory(..)`, `djugular.pulse.MemoryBroker()`, `djugular.pulse.NoSockets`, and `djugular.pulse.Live`), publish after commit via `djugular.pulse.publish("topic", event)?`.
+- **WebSockets:** derive `djugular.pulse.Socket` on a dedicated service (`on_connect`, `on_message`, `on_close`) and register `MySocket.spec("/ws/...")` with `djugular.pulse.Registered(sockets: [..])`. Provide `http.SseHub.Memory(http.SseHubConfig {})`, `djugular.pulse.MemoryBroker()`, the socket's layer, a `djugular.pulse.Sockets` layer, then `djugular.pulse.Live` in `main` (add `djugular.pulse` to `deps`). In `Sockets.handshake`, `djugular.pulse.ws_handshake(req)` checks headers and `Origin`, and `djugular.pulse.ws_login_required(req)` also answers `401` before `101` without a session or bearer token. At most 16 WebSockets are served at once (a fixed pool); NDJSON `StreamWriter` buffers the whole body before sending.
 
 ## Inertia and Vite
 
-- Derive `djugular.inertia.Page` on prop structs (`@djugular.inertia.Page(component: "Incidents/Show")`), list `ShowIncident.page()` in `App.pages`, provide `djugular.vite.Assets(...)` and `djugular.inertia.Config(layout: "app.html")`, and add `djugular.Inertia` to `Urls` and `visitors` `needs`.
+- Derive `djugular.inertia.Page` on prop structs (`@djugular.inertia.Page(component: "Incidents/Show")`), add `djugular.vite` and `djugular.inertia` to `deps`, provide `djugular.vite.Assets(...)`, `djugular.vite.Dev`, `djugular.inertia.Config(layout: "app.html")`, `djugular.inertia.NoShared` (or your `Shared` layer), and `djugular.inertia.Registered([ShowIncident.page()])` in `main`, and call `if djugular.vite.manage()? { return }` before `djugular.manage()?`. Add `djugular.Inertia` to view and `Urls` `needs`; the `visitors` function lists `djugular.inertia.Setup, djugular.inertia.Shared, djugular.vite.Runtime` itself (the deriver can't expand another package's bundle).
 - Validate Inertia form submissions with `djugular.inertia.validate_to<IncidentIn>("/incidents/new/")?` and `djugular.inertia.check_to(...)` (flashes errors and redirects `303`).
 - Slow props use `djugular.inertia.Prop<T>` with `@djugular.inertia.Page(defer: true)` and `props.field.load(|| { ... })?`. With `rescue: true`, the block returns an `Option` instead (`props.field.load(|| { try slow_query() })`, no `?`): `.None` sends `null` and reports the failure to coroner, so the page still answers 200.
-- Run `blood run -- runserver` (managed Vite on `/__vite/*` in debug) and `blood run -- build` for production.
+- Run `blood run -- runserver` (managed Vite on `/__vite/*` in debug) and `blood run -- build` for production (both handled by `djugular.vite.manage()`).
 
 ## Translations (`ribosome`) and Feeds (`feeds`)
 

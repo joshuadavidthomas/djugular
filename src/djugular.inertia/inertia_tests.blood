@@ -136,17 +136,14 @@ fn witnesses_of(lost: bool) -> Vec<WitnessOut> fails { djugular.hemorm.Error } {
 }
 
 @derive(djugular.Serve)
-fn trail_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.Inertia } {
+fn trail_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, Setup, Shared, djugular.vite.Runtime } {
     provide { CampShared, TrailViews, TrailSite.App } { http.App.handle(mut req) }
 }
 
 const APP_LAYOUT: str = "<!doctype html><html><head>{{ vite_head(\"frontend/app.tsx\") }}{{ inertia_head() }}<title>{{ page.props.trail.name }}</title></head><body>{{ inertia_body() }}</body></html>"
 
 fn trail_settings(debug: bool = false) -> djugular.Settings {
-    let app = djugular.App {
-        name: "trails"
-        pages: [ShowTrail.page(), TrailIndex.page(), SharedCamp.page()]
-    }
+    let app = djugular.App { name: "trails" }
     djugular.Settings {
         apps: [djugular.auth.app(), app]
         urls: TrailSite.urls()
@@ -158,7 +155,7 @@ fn trail_settings(debug: bool = false) -> djugular.Settings {
 
 test "Inertia initial HTML render escapes script tags, emits Vite tags, Vary, and XSRF-TOKEN" {
     provide { djugular.Host } {
-    provide { djugular.hemorm.Memory, djugular.Config(trail_settings()), djugular.templatelet.Memory([("app.html", APP_LAYOUT)]), djugular.vite.Fake, Config(layout: "app.html"), trail_visitors.Server } {
+    provide { djugular.hemorm.Memory, djugular.Config(trail_settings()), djugular.templatelet.Memory([("app.html", APP_LAYOUT)]), djugular.vite.Fake, NoShared, Config(layout: "app.html"), trail_visitors.Server } {
         djugular.testing.create_tables()?
         let res = djugular.whole_answer(.Get, "/trails/7/", "Host: localhost\r\n", "")
         assert res.status == 200
@@ -174,7 +171,7 @@ test "Inertia initial HTML render escapes script tags, emits Vite tags, Vary, an
         assert html.contains("Pine \\u003c/script\\u003e Trail")
         assert !html.contains("data-page=\"{")
 
-        let page = djugular.testing.inertia(res)?
+        let page = read_page(res)?
         assert page.component == "Trails/Show"
         assert page.version == "test"
         assert page.text("trail.name") == "Pine </script> Trail"
@@ -190,7 +187,7 @@ test "Inertia initial HTML render escapes script tags, emits Vite tags, Vary, an
 
 test "Inertia partial reload, once-prop skipping, fresh override, and 409 version mismatch" {
     provide { djugular.Host } {
-    provide { djugular.hemorm.Memory, djugular.Config(trail_settings()), djugular.templatelet.Memory([("app.html", APP_LAYOUT)]), djugular.vite.Fake, Config(layout: "app.html", version: .Some("v2")), trail_visitors.Server } {
+    provide { djugular.hemorm.Memory, djugular.Config(trail_settings()), djugular.templatelet.Memory([("app.html", APP_LAYOUT)]), djugular.vite.Fake, NoShared, Config(layout: "app.html", version: .Some("v2")), trail_visitors.Server } {
         djugular.testing.create_tables()?
 
         // Version mismatch triggers 409 X-Inertia-Location.
@@ -202,17 +199,17 @@ test "Inertia partial reload, once-prop skipping, fresh override, and 409 versio
         let partial = djugular.whole_answer(.Get, "/trails/7/", "Host: localhost\r\nX-Inertia: true\r\nX-Inertia-Version: v2\r\nX-Inertia-Partial-Component: Trails/Show\r\nX-Inertia-Partial-Data: witnesses\r\n", "")
         assert partial.status == 200
         assert partial.header("X-Inertia") == .Some("true")
-        let pp = djugular.testing.inertia(partial)?
+        let pp = read_page(partial)?
         assert pp.prop("witnesses") is .Some(_)
         assert pp.text("badge") == "open"
         assert pp.prop("trail") is .None
 
         // X-Inertia-Except-Once-Props omits `cabins`, unless `fresh: true` (`?fresh=1`) forces it.
         let cached = djugular.whole_answer(.Get, "/trails/7/", "Host: localhost\r\nX-Inertia: true\r\nX-Inertia-Version: v2\r\nX-Inertia-Except-Once-Props: cabins\r\n", "")
-        assert djugular.testing.inertia(cached)?.prop("cabins") is .None
+        assert read_page(cached)?.prop("cabins") is .None
 
         let forced = djugular.whole_answer(.Get, "/trails/7/?fresh=1", "Host: localhost\r\nX-Inertia: true\r\nX-Inertia-Version: v2\r\nX-Inertia-Except-Once-Props: cabins\r\n", "")
-        assert djugular.testing.inertia(forced)?.prop("cabins") is .Some(_)
+        assert read_page(forced)?.prop("cabins") is .Some(_)
     }
     }
 }
@@ -230,7 +227,7 @@ test "json_in_script keeps a page's JSON from ending its script element" {
 
 test "a deferred prop with rescue: true that fails is sent as null and reported, and the page still works" {
     provide { djugular.Host } {
-    provide { djugular.hemorm.Memory, djugular.Config(trail_settings()), djugular.templatelet.Memory([("app.html", APP_LAYOUT)]), djugular.vite.Fake, Config(layout: "app.html"), djugular.Spy, djugular.Listener, trail_visitors.Server } {
+    provide { djugular.hemorm.Memory, djugular.Config(trail_settings()), djugular.templatelet.Memory([("app.html", APP_LAYOUT)]), djugular.vite.Fake, NoShared, Config(layout: "app.html"), djugular.Spy, djugular.Listener, trail_visitors.Server } {
         djugular.testing.create_tables()?
         // The first visit doesn't run the block, so nothing fails.
         let first = djugular.whole_answer(.Get, "/trails/7/?lost=1", "Host: localhost\r\n", "")
@@ -241,7 +238,7 @@ test "a deferred prop with rescue: true that fails is sent as null and reported,
         let asked = "Host: localhost\r\nX-Inertia: true\r\nX-Inertia-Version: test\r\nX-Inertia-Partial-Component: Trails/Show\r\nX-Inertia-Partial-Data: witnesses\r\n"
         let partial = djugular.whole_answer(.Get, "/trails/7/?lost=1", asked, "")
         assert partial.status == 200
-        let pp = djugular.testing.inertia(partial)?
+        let pp = read_page(partial)?
         assert pp.prop("witnesses") == .Some(std.json.Value.Null)
         assert pp.text("badge") == "open"
         let found = djugular.Heard.reports()
@@ -249,7 +246,7 @@ test "a deferred prop with rescue: true that fails is sent as null and reported,
         assert found[0].culprit == "Trails/Show.witnesses" && found[0].error.contains("witnesses") && found[0].source == "inertia"
 
         // When it works, it's the list.
-        let fine = djugular.testing.inertia(djugular.whole_answer(.Get, "/trails/7/", asked, ""))?
+        let fine = read_page(djugular.whole_answer(.Get, "/trails/7/", asked, ""))?
         assert fine.data.encode().contains("\"witnesses\":[{\"name\":\"Robin\"}]")
     }
     }
@@ -257,7 +254,7 @@ test "a deferred prop with rescue: true that fails is sent as null and reported,
 
 test "Inertia validate/check flashes errors, blocks open-redirect Referer, accepts X-XSRF-TOKEN, converts DELETE 302 to 303, 409s login_required, and clears history on logout" {
     provide { djugular.Host } {
-    provide { djugular.hemorm.Memory, djugular.Config(trail_settings()), djugular.templatelet.Memory([("app.html", APP_LAYOUT)]), djugular.vite.Fake, Config(layout: "app.html"), trail_visitors.Server } {
+    provide { djugular.hemorm.Memory, djugular.Config(trail_settings()), djugular.templatelet.Memory([("app.html", APP_LAYOUT)]), djugular.vite.Fake, NoShared, Config(layout: "app.html"), trail_visitors.Server } {
         djugular.testing.create_tables()?
         let user = djugular.auth.create_user("scout", "s@example.com", "correct horse")?
         let c = djugular.testing.inertia_client()
@@ -275,15 +272,15 @@ test "Inertia validate/check flashes errors, blocks open-redirect Referer, accep
 
         // Next Inertia page receives the flashed cross-field error once, then clears it.
         let next_res = c.get("/trails/1/")
-        let next_page = djugular.testing.inertia(next_res)?
+        let next_page = read_page(next_res)?
         assert next_page.errors.encode().contains("Five or more screams need at least one witness.")
         let after_res = c.get("/trails/1/")
-        assert djugular.testing.inertia(after_res)?.errors.encode() == "{}"
+        assert read_page(after_res)?.errors.encode() == "{}"
 
         // Valid JSON post via inertia_client flashes success message and redirects.
         let ok_post = c.post_json("/trails/new/", "{\"title\":\"Lantern\",\"screams\":2}")
         assert ok_post.status == 302 && ok_post.header("Location") == .Some("/trails/1/")
-        let flash_page = djugular.testing.inertia(c.get("/trails/1/"))?
+        let flash_page = read_page(c.get("/trails/1/"))?
         assert flash_page.flash.encode().contains("Filed Lantern!")
         assert flash_page.text("counselor") == "scout"
 
@@ -304,7 +301,7 @@ test "Inertia validate/check flashes errors, blocks open-redirect Referer, accep
         // Logout automatically sets clearHistory: true on the next Inertia page.
         let out_res = c.post_json("/trails/logout/", "{}")
         assert out_res.status == 302
-        let after_logout = djugular.testing.inertia(c.get("/trails/1/"))?
+        let after_logout = read_page(c.get("/trails/1/"))?
         assert after_logout.data.encode().contains("\"clearHistory\":true")
     }
     }
@@ -382,14 +379,10 @@ test "Vite Assets parses manifest.json, collects transitive CSS, emits /__vite/ 
 }
 
 test "Unified TypeScript emits export type pages, SharedProps, ts_type String, and Wayfinder routes with .form()" {
-    provide { djugular.Host, djugular.hemorm.Memory, djugular.Config(trail_settings()), djugular.templatelet.Memory([]) } {
-        let ts = djugular.api.typescript(
-            djugular.Configuration.api_contract(),
-            [djugular.intake.schema_of<TrailOut>()],
-            djugular.Configuration.api_sse(),
-            djugular.Configuration.api_sockets(),
-            djugular.Configuration.api_pages(),
-        )
+    provide { djugular.Host, djugular.hemorm.Memory, djugular.Config(trail_settings()), djugular.templatelet.Memory([]), Registered([ShowTrail.page(), TrailIndex.page(), SharedCamp.page()]) } {
+        let ts = djugular.api.typescript(djugular.Configuration.api_contract(), [djugular.intake.schema_of<TrailOut>()], djugular.Extras.typescript())
+        let listed = djugular.Extras.listed()
+        assert listed.len() == 3 && listed[0].kind == "page" && listed[0].name == "Trails/Show"
         assert ts.contains("export type FlashMessage =")
         assert ts.contains("export type ShowTrail = {")
         assert ts.contains("witnesses?: Array<{ name: string }> | null")

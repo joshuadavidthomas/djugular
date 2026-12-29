@@ -118,7 +118,7 @@ pub fn app() -> djugular.App {
 }
 ```
 
-If it's for other people to use, set `installed: true`, and `makemigrations` in their projects leaves it alone. It can also have `pages` for [Inertia](inertia.md). If it has [template filters](templatelet.md#add-a-filter-a-function-or-a-test), list them in `main`. Its views are [mounted](views.md#mount-an-app) in the project's URLs. Each app's name goes in front of its tables, so it has to be unique. Its [migrations](bloodline.md#set-it-up) need one file before you start.
+If it's for other people to use, set `installed: true`, and `makemigrations` in their projects leaves it alone. If it has [template filters](templatelet.md#add-a-filter-a-function-or-a-test), list them in `main`. Its views are [mounted](views.md#mount-an-app) in the project's URLs. Each app's name goes in front of its tables, so it has to be unique. Its [migrations](bloodline.md#set-it-up) need one file before you start.
 
 ## Commands
 
@@ -128,16 +128,16 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 | `makemigrations`, `migrate`, `showmigrations`, `sqlmigrate` | See [migrations](bloodline.md) |
 | `createsuperuser`, `changepassword` | See [users](auth.md) |
 | `check [--deploy] [--json]` | Looks for startup mistakes, and for production security issues with `--deploy` (`--json` writes structured findings to stdout) |
-| `inspect [--json]` | Lists every app, model, migration status, mounted route, and admin model (`--json` for scripts and agents) |
+| `inspect [--json]` | Lists every app, model, migration status, mounted route, and admin model, and the pages, streams, and sockets other packages register (`--json` for scripts and agents) |
 | `collectstatic` | Export hashed and compressed static files to `static_root` for nginx, Caddy or a bucket. See [static files](#static-files) |
-| `build` | Regenerate TypeScript types, run `vite build` (and `--ssr` if enabled), and export static files |
+| `build` | Regenerate TypeScript types, run `vite build` (and `--ssr` if enabled), and export static files. Run by `djugular.vite.manage()` |
 | `backups`, `transfusion` | See [backups](bloodbank.md) (`restore` works as an alias for `transfusion`). Run by `djugular.bloodbank.manage()` |
 | `dumpdata`, `loaddata`, `flush` | Save rows as JSON, load them, or delete them all |
 | `runworker` | Runs [background tasks](drip.md), and queues the ones on a schedule. Run by `djugular.drip.manage()` |
 | `tourniquet` | Controls [feature flags](tourniquet.md) (`status [--json]`, `sync`, `kill`, `unkill`, `on`, `off`, `percent`, `staff`). Run by `djugular.tourniquet.manage(specs)` |
 | `coroner` | Error dossiers, test scaffolds, and proof-carrying resolution (`list`, `show`, `repro`, `verify`, `resolve`, `reopen`, `prune`, `test-event`). See [error tracking](coroner.md). Run by `djugular.coroner.manage()` |
 | `clearsessions` | Removes old sessions |
-| `typescript` | Writes `frontend/djugular.ts` with [API clients](api.md#typescript-client), [Inertia page types](inertia.md#typescript), and typed route helpers (`--check` fails if stale) |
+| `typescript` | Writes `frontend/djugular.ts` with [API clients](api.md#typescript-client), typed route helpers, and what other packages add, such as [Inertia page types](inertia.md#typescript) (`--check` fails if stale) |
 | `makemessages`, `compilemessages` | Extract and compile [translations](ribosome.md). Run by `djugular.ribosome.manage()` |
 | `env` | `env schema [--check] [--ts path]`, `env check [--json]`, and `env scan`. See [environment and secrets](env.md) |
 | `deploy` | `deploy list [--json]`, `doctor [--json]`, `init`, `diff`, `env push`, `up`, `verify`, `embed`. See [deployment](deploy.md) |
@@ -198,7 +198,7 @@ If you want nginx, Caddy, or a bucket (S3, R2) to serve your static files direct
 
 ## Build scripts and styles with Vite
 
-Plain files in `static/` need no building. For TypeScript, React, Vue, Svelte or Tailwind, add `djugular.vite.Assets` in `main` and load your entry with `vite_head`:
+Plain files in `static/` need no building. For TypeScript, React, Vue, Svelte or Tailwind, use `djugular.vite`, a package of its own, next to `djugular`: add `Dep { name: "djugular.vite", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`. In `main`, provide `djugular.vite.Assets(..)` and `djugular.vite.Dev` after it, and let `djugular.vite.manage()` go before `djugular.manage()`. Then load your entry with `vite_head`:
 
 ```html
 {{ vite_head("frontend/app.tsx") }}
@@ -213,7 +213,7 @@ Plain files in `static/` need no building. For TypeScript, React, Vue, Svelte or
 
 A stylesheet entry such as `vite_head("frontend/theme.css")` (or `.scss`, `.less`, and the other preprocessors Vite builds to CSS) gets a `<link rel="stylesheet">` in both dev and prod, never a `<script>`.
 
-By default (`mode: .Managed`), `runserver` in `debug` mode writes `.djugular/vite.json`, spawns Vite (`bunx`, `pnpm`, or `npx`), and reverse-proxies everything under `/__vite/*` (HTTP modules and HMR WebSocket) on the same origin as your site (`http://localhost:8000`) so there's only one terminal and one port. To run Vite yourself in another terminal or container, pass `mode: .External { url: "http://localhost:5173" }`.
+By default (`mode: .Managed`), `runserver` in `debug` mode (with `djugular.vite.Dev`) writes `.djugular/vite.json`, spawns Vite (`bunx`, `pnpm`, or `npx`), and reverse-proxies everything under `/__vite/*` (HTTP modules and HMR WebSocket) on the same origin as your site (`http://localhost:8000`) so there's only one terminal and one port. To run Vite yourself in another terminal or container, pass `mode: .External { url: "http://localhost:5173" }`.
 
 For production, run `blood run -- build` (or `npx vite build` followed by `collectstatic`). Vite's `manifest.json` outputs are already content-hashed, so djugular serves them directly without double-hashing. A missing or half-written `manifest.json` isn't cached, so a request made mid-build fails clearly and the next one picks up the finished manifest. In tests, provide `djugular.vite.Fake` so Blood tests never require Node or a built manifest.
 

@@ -107,17 +107,17 @@ createInertiaApp()
 </html>
 ```
 
-Wire `djugular.vite.Assets` and `djugular.inertia.Config` in `main`, and list your app's pages:
+`djugular.inertia` and `djugular.vite` are packages of their own, next to `djugular`. Add `Dep { name: "djugular.inertia", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` and `Dep { name: "djugular.vite", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+
+Then provide, in `main`:
+
+- `djugular.vite.Assets` with Vite's settings (below), and `djugular.vite.Dev` after it, which starts Vite beside `runserver` and passes `/__vite/*` on to it.
+- `djugular.inertia.Config` with Inertia's settings, and `djugular.inertia.NoShared` (or [a prop for every page](#give-every-page-a-prop)).
+- `djugular.inertia.Registered` with your pages, so [`typescript`](#typescript) writes their props and `inspect` lists them.
+
+Let `djugular.vite.manage()` go before `djugular.manage()`, so it can run `build`, and get `frontend/djugular.ts` ready before `runserver`:
 
 ```blood
-pub fn app() -> djugular.App {
-    djugular.App {
-        name: "camp"
-        models: [Incident.model()]
-        pages: [ShowIncident.page(), IncidentFile.page(), NewIncident.page(), Everywhere.page()]
-    }
-}
-
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
@@ -126,15 +126,19 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.hemorm.Sql
         djugular.templatelet.Dir("templates")
         djugular.vite.Assets(djugular.vite.Options { entry: "frontend/app.tsx" })
+        djugular.vite.Dev
         djugular.inertia.Config(layout: "app.html", error_component: .Some("Error"))
+        djugular.inertia.NoShared
+        djugular.inertia.Registered([ShowIncident.page(), IncidentFile.page(), NewIncident.page(), Everywhere.page()])
         visitors.Server
     } {
+        if djugular.vite.manage()? { return }
         djugular.manage()?
     }
 }
 ```
 
-`Urls` and `visitors` need `djugular.Inertia` as well:
+`Urls` needs `djugular.Inertia` as well. `visitors` names the services in it, because `@derive(djugular.Serve)` can't see inside a bundle from another package:
 
 ```blood
 layer InertiaUrls: Site needs { djugular.Web, djugular.Inertia } {
@@ -142,7 +146,7 @@ layer InertiaUrls: Site needs { djugular.Web, djugular.Inertia } {
 }
 
 @derive(djugular.Serve)
-fn inertia_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.Inertia } {
+fn inertia_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.inertia.Setup, djugular.inertia.Shared, djugular.vite.Runtime } {
     provide { InertiaUrls, Site.App } { http.App.handle(mut req) }
 }
 ```
@@ -188,9 +192,9 @@ In development, one command runs everything:
 blood run -- runserver
 ```
 
-With `debug` on and `mode: .Managed`, `runserver` updates `frontend/djugular.ts` and `.djugular/vite.json`, spawns Vite (auto-detecting `bunx`, `pnpm`, or `npx`), proxies `/__vite/*` (including HMR WebSockets) on `http://localhost:8000`, and shuts Vite down cleanly on Control-C. If you prefer running Vite in its own terminal or container, switch to `mode: .External { url: "http://localhost:5173" }`.
+With `debug` on and `mode: .Managed`, `runserver` updates `frontend/djugular.ts` and `.djugular/vite.json` (that's `djugular.vite.manage()`), spawns Vite (auto-detecting `bunx`, `pnpm`, or `npx`), proxies `/__vite/*` (including HMR WebSockets) on `http://localhost:8000`, and shuts Vite down cleanly on Control-C. If you prefer running Vite in its own terminal or container, switch to `mode: .External { url: "http://localhost:5173" }`.
 
-For production, one command builds TypeScript types, Vite assets (and SSR bundle when enabled), and static files without double-hashing Vite's hashed outputs:
+For production, one command, which `djugular.vite.manage()` runs, builds TypeScript types, Vite assets (and the SSR bundle when enabled), and static files without double-hashing Vite's hashed outputs:
 
 ```sh
 blood run -- build
@@ -441,7 +445,7 @@ The browser keeps each page's props, so the back button works without a request.
 
 For one page, put `encrypt_history: true` or `false` next to its `component`, or give it to `render`.
 
-Logging out clears it for you automatically. To clear it at another time, such as when somebody switches to another camp, use `djugular.inertia.clear_history()?`.
+Logging out on an Inertia visit clears it for you. To clear it at another time, such as when somebody switches to another camp, use `djugular.inertia.clear_history()?`.
 
 ## Test it
 
@@ -456,20 +460,21 @@ test "witnesses are looked for later" {
             djugular.templatelet.Dir("templates")
             djugular.vite.Fake
             djugular.inertia.Config(layout: "app.html")
+            djugular.inertia.NoShared
         } {
             djugular.testing.create_tables()?
             let incident = djugular.specimens.create(Incident.specimen(1))?
 
             provide { djugular.Request.Of(djugular.testing.get("/incidents/1/")) } {
-                let page = djugular.testing.inertia(file(incident)?)?
+                let page = djugular.inertia.read_page(file(incident)?)?
                 assert page.component == "Incidents/File"
                 assert page.text("incident.title") == "title 1"
                 assert page.prop("witnesses") is .None
             }
 
             // What the browser asks for next.
-            provide { djugular.Request.Of(djugular.testing.get("/incidents/1/").only(IncidentFile.page(), ["witnesses"])) } {
-                let page = djugular.testing.inertia(file(incident)?)?
+            provide { djugular.Request.Of(djugular.inertia.only(djugular.testing.get("/incidents/1/"), IncidentFile.page(), ["witnesses"])) } {
+                let page = djugular.inertia.read_page(file(incident)?)?
                 assert page.prop("witnesses") is .Some(_)
             }
         }
@@ -477,4 +482,4 @@ test "witnesses are looked for later" {
 }
 ```
 
-`page` also has `props`, `url`, `version`, `deferred_props`, `errors`, `flash`, and `data` (everything that was sent). It reads a first load and a later visit alike. To make a request the way a page that's already up does, add `.inertia()` to it, or use `djugular.testing.inertia_client()` to [test the whole site](testing.md#test-the-whole-site).
+`djugular.inertia.read_page` reads the page object a view sent. `page` also has `props`, `url`, `version`, `deferred_props`, `errors`, `flash`, and `data` (everything that was sent). It reads a first load and a later visit alike. To make a request the way a page that's already up does, add `.inertia()` to it, or use `djugular.testing.inertia_client()` to [test the whole site](testing.md#test-the-whole-site).

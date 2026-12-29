@@ -1,0 +1,224 @@
+namespace djugular.vite
+
+// `runserver` with Vite: `manage` runs `build` and gets `runserver` ready, and `Dev` passes `/__vite/*` (and its HMR
+// WebSocket) on to managed Vite on djugular's own origin, and runs Vite or the SSR server beside the site.
+
+/// How many tasks talk to HMR WebSockets, when [[Dev]] passes requests on to Vite.
+priv const TUNNEL_TASKS: u64 = 8
+
+/// Runs `build`, and says it did, so `main` can stop there. Before `runserver` with `debug` on, it writes
+/// `frontend/djugular.ts` and `.djugular/vite.json`, and makes sure [[Dev]] is there to pass `/__vite/` on to Vite. Call
+/// it first in `main`: `if djugular.vite.manage()? { return }`.
+pub fn manage() -> bool needs { Runtime, djugular.Configuration, djugular.Extras, djugular.Streams, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { djugular.Error } {
+    let .Some(name) = std.sys.Env.arg(0) else { return false }
+    if name == "runserver" {
+        if Runtime.enabled() && djugular.Configuration.debug() {
+            let ts_path = join_fs(Runtime.options().root, "frontend/djugular.ts")
+            let _: Option<()> = try djugular.api.typescript_command([ts_path])
+            Runtime.prepare_bridge()?
+            if Runtime.dev_proxy_target().is_some() && !proxied() {
+                fail djugular.Error.Broken { message: "`main` has `djugular.vite.Assets` in `.Managed` mode, but not `djugular.vite.Dev`, so nothing would pass `/__vite/` on to Vite" }
+            }
+        }
+        return false
+    }
+    if name != "build" { return false }
+    let words: Vec<str> = []
+    let i: u64 = 1
+    while std.sys.Env.arg(i) is .Some(a) { words.push(a); i += 1 }
+    build_command(words)?
+    true
+}
+
+/// Whether something answers `/__vite/`.
+priv fn proxied() -> bool needs { djugular.Streams } {
+    for r in djugular.Streams.routes() { if r.1 == DEV_PREFIX { return true } }
+    false
+}
+
+/// What `runserver` needs for Vite. With `debug` on and `mode: .Managed`, it passes `/__vite/*`, HMR WebSocket and all,
+/// on to Vite, which it starts beside the site, and stops with it. With `debug` off and `ssr: .Managed`, it runs the
+/// built SSR server instead. Provide it in `main` after [[Assets]].
+pub layer Dev: djugular.Streams, djugular.Background needs { djugular.Streams, djugular.Background, Runtime, djugular.Configuration, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let tunnels: std.sync.Shared<std.sync.Mutex<TunnelState>> = new_tunnels()
+    defer drop_tunnels(move tunnels)
+
+    fn routes() -> Vec<(http.Method, str)> {
+        let own = own_routes()
+        for r in djugular.Streams.routes() { own.push(r.clone()) }
+        own
+    }
+    fn handle(route: u64, flight: http.FlightId, meta: http.RequestMeta, req: http.Request) -> http.Outcome {
+        let mine = own_routes().len()
+        if route >= mine { return djugular.Streams.handle(route - mine, flight, meta, req) }
+        let .Some(target) = Runtime.dev_proxy_target() else { return .Reply(http.Response.status(404)) }
+        pass_on(tunnels, target, flight, req)
+    }
+    fn tasks() -> u64 { (if Runtime.dev_proxy_target().is_some() { TUNNEL_TASKS } else { 0 }) + djugular.Streams.tasks() }
+    fn serve(flight: http.FlightId, move conn: http.Duplex, stopped: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<http.Duplex> {
+        match take_tunnel(tunnels, flight) {
+            .Some((upstream, trailing)) => {
+                pump_ws_tunnel(ProxyTunnel.new(move conn, move upstream, trailing), stopped)
+                .None
+            }
+            .None => djugular.Streams.serve(flight, move conn, stopped)
+        }
+    }
+    fn started(handle: http.ServerHandle) { djugular.Streams.started(handle) }
+    fn stopping() { djugular.Streams.stopping() }
+    fn subscribe(conn: http.ConnId, topic: str, last_id: str) -> bool { djugular.Streams.subscribe(conn, topic, last_id) }
+
+    fn wanted() -> bool { runs_beside() || djugular.Background.wanted() }
+    fn run_until(stop: std.sync.Shared<std.sync.Latch>) {
+        let beneath = djugular.Background.wanted()
+        if !runs_beside() {
+            if beneath { djugular.Background.run_until(stop) }
+            return
+        }
+        scope {
+            let other = fork { if beneath { djugular.Background.run_until(stop) } }
+            run_beside(stop)
+            std.tasks.Task.join_ok(move other)
+        }
+    }
+    fn takes(name: str) -> Option<bool> { djugular.Background.takes(name) }
+}
+
+/// `/__vite` and everything under it, for every method, while there's a Vite to pass them on to.
+priv fn own_routes() -> Vec<(http.Method, str)> needs { Runtime } {
+    let out: Vec<(http.Method, str)> = []
+    if Runtime.dev_proxy_target() is .None { return out }
+    for method in [http.Method.Get, .Head, .Post, .Put, .Delete, .Patch, .Options] {
+        out.push((method, DEV_PREFIX))
+        out.push((method, "$DEV_PREFIX/*rest"))
+    }
+    out
+}
+
+/// Whether `runserver` starts Vite, or the built SSR server, beside the site.
+priv fn runs_beside() -> bool needs { Runtime, djugular.Configuration } {
+    if !Runtime.enabled() { return false }
+    if djugular.Configuration.debug() { return Runtime.dev_proxy_target().is_some() }
+    Runtime.options().ssr is .Managed { .. }
+}
+
+/// Starts Vite (with `debug` on) or the built SSR server (with it off), waits for `stop`, and stops it, whole process
+/// group and all, so Control-C leaves nothing running.
+priv fn run_beside(stop: std.sync.Shared<std.sync.Latch>) needs { Runtime, djugular.Configuration, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let opts = Runtime.options()
+    let started: Option<std.sys.IoChild> = if djugular.Configuration.debug() {
+        let child: Option<std.sys.IoChild> = try spawn_managed_vite(opts)
+        if child.is_some() { std.sys.Stdio.eprintln("Started managed Vite dev server (proxied under $DEV_PREFIX/).") }
+        move child
+    } else {
+        let child: Option<Option<std.sys.IoChild>> = try spawn_managed_ssr(opts)
+        match move child { .Some(c) => move c, .None => .None }
+    }
+    if started is .None { std.sys.Stdio.eprintln("Couldn't start Vite beside the site; see above.") }
+    std.sync.Shared.with(stop) { l => l.wait() }
+    match move started { .Some(c) => c.abort(), .None => () }
+}
+
+// ── Passing `/__vite/*` on ──────────────────────────────────────────────────
+
+/// An HMR WebSocket whose upgrade Vite agreed to, waiting for the client's side to switch too.
+priv linear struct PendingTunnel { flight_id: u64, upstream: std.os.Fd, trailing: Vec<u8> }
+priv linear struct TunnelState { pending: Vec<PendingTunnel> }
+
+priv fn new_tunnels() -> std.sync.Shared<std.sync.Mutex<TunnelState>> {
+    std.sync.Shared.new_mutex(TunnelState { pending: Vec.new_linear() })
+}
+
+priv fn drop_tunnels(move t: std.sync.Shared<std.sync.Mutex<TunnelState>>) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with(move t, |move st: TunnelState| {
+        let TunnelState { pending } = move st
+        for item in move pending {
+            let PendingTunnel { upstream, .. } = move item
+            std.sys.Net.close_quiet(move upstream)
+        }
+    })
+}
+
+priv fn keep_tunnel(t: std.sync.Shared<std.sync.Mutex<TunnelState>>, flight: http.FlightId, move upstream: std.os.Fd, trailing: Vec<u8>) needs { std.sys.Net } {
+    let holder: Option<std.os.Fd> = .Some(move upstream)
+    std.sync.Shared.with_mutex(t) { mut st =>
+        if std.mem.replace<Option<std.os.Fd>>(mut holder, .None) is .Some(fd) {
+            st.pending.push_linear(PendingTunnel { flight_id: flight.raw(), upstream: move fd, trailing: trailing.clone() })
+        }
+    }
+    match move holder {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => ()
+    }
+}
+
+priv fn take_tunnel(t: std.sync.Shared<std.sync.Mutex<TunnelState>>, flight: http.FlightId) -> Option<(std.os.Fd, Vec<u8>)> {
+    let target = flight.raw()
+    std.sync.Shared.with_mutex<TunnelState, Option<(std.os.Fd, Vec<u8>)>>(t) { mut st =>
+        let old = std.mem.replace<Vec<PendingTunnel>>(mut st.pending, Vec.new_linear())
+        let found: Option<(std.os.Fd, Vec<u8>)> = .None
+        for item in move old {
+            let PendingTunnel { flight_id, upstream, trailing } = move item
+            if flight_id == target {
+                match move found {
+                    .None => found = .Some((move upstream, trailing))
+                    .Some(prev) => {
+                        found = .Some(move prev)
+                        st.pending.push_linear(PendingTunnel { flight_id, upstream: move upstream, trailing })
+                    }
+                }
+            } else {
+                st.pending.push_linear(PendingTunnel { flight_id, upstream: move upstream, trailing })
+            }
+        }
+        move found
+    }
+}
+
+/// Passes a request under `/__vite` on to Vite at `target`: an HMR WebSocket through a tunnel, anything else as a pipe.
+priv fn pass_on(tunnels: std.sync.Shared<std.sync.Mutex<TunnelState>>, target: str, flight: http.FlightId, req: http.Request) -> http.Outcome needs { std.sys.Net } {
+    if std.text.lower(header_of(req, "Upgrade")) == "websocket" {
+        if parse_http_url(target) is .Some((_, port, _)) {
+            if proxy_ws_handshake(port, req) is .Some((head, upstream, trailing)) {
+                keep_tunnel(tunnels, flight, move upstream, trailing)
+                return .Upgrade { head, flight }
+            }
+        }
+        return .Reply(http.Response.text(502, "Vite HMR upstream unavailable."))
+    }
+    .Pipe { upstream: pipe_request(target, req), flight }
+}
+
+priv fn header_of(req: http.Request, name: str) -> str {
+    let at = req.head.headers.off.to_u64()
+    let block = std.text.from_utf8_lossy(req.rx.view_of()[at..at + req.head.headers.len.to_u64()].to_vec())
+    let low = std.text.lower(name)
+    for line in block.split("\r\n") {
+        let colon: Option<u64> = try line.find(":")
+        let .Some(c) = colon else { continue }
+        if std.text.lower(line[0..c].trim()) == low { return line[c + 1..line.len()].trim() }
+    }
+    ""
+}
+
+/// The request to send Vite: the same method, path, query, headers, and body, without the fields about this connection.
+priv fn pipe_request(target: str, req: http.Request) -> http.ClientRequest {
+    let path = std.text.from_utf8_lossy(req.path().to_vec())
+    let query = std.text.from_utf8_lossy(req.query().to_vec())
+    let full = if query.is_empty() { "$target$path" } else { "$target$path?$query" }
+    let headers = http.ClientHeaders.new()
+    let at = req.head.headers.off.to_u64()
+    let block = std.text.from_utf8_lossy(req.rx.view_of()[at..at + req.head.headers.len.to_u64()].to_vec())
+    for line in block.split("\r\n") {
+        let colon: Option<u64> = try line.find(":")
+        let .Some(c) = colon else { continue }
+        let k = line[0..c].trim()
+        let v = line[c + 1..line.len()].trim()
+        let lk = std.text.lower(k)
+        if lk == "host" || lk == "connection" || lk == "keep-alive" || lk == "transfer-encoding" || lk == "content-length" || lk == "upgrade" { continue }
+        let _: Option<()> = try headers.append(k, v)
+    }
+    let body_bytes = req.body_bytes().to_vec()
+    let body = if body_bytes.is_empty() { http.ClientBody.Empty } else { http.ClientBody.Bytes(body_bytes) }
+    http.ClientRequest { method: req.method(), url: full, headers, body }
+}
