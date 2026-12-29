@@ -9,14 +9,14 @@
 
 ## Describe your deployment (`Manifest`)
 
-Describe how your project deploys as plain Blood data and hook `djugular.deploy.manage(manifest)` into `main` right beside `djugular.manage_env<E>()`:
+Describe how your project deploys as plain Blood data and hook `djugular.deploy.manage(manifest)` into `main` right beside `djugular.env.manage<E>()`:
 
 ```blood
-@derive(djugular.Env)
+@derive(djugular.env.Env)
 pub struct CampEnv {
-    @djugular.Env(min_length: 32)
-    pub secret_key: djugular.Secret
-    @djugular.Env(kind: .Host)
+    @djugular.env.Env(min_length: 32)
+    pub secret_key: djugular.env.Secret
+    @djugular.env.Env(kind: .Host)
     pub domain: str = "camp.example.com"
 }
 
@@ -33,12 +33,12 @@ pub fn camp_manifest() -> djugular.deploy.Manifest {
 }
 ```
 
-Run `manage_env` and `deploy.manage` before loading production secrets or opening SQLite, so `deploy list`, `doctor`, `init`, and `diff` work on a laptop with no production credentials. Once `Config` is provided, call `djugular.deploy.check_manifest(manifest)` so `Manifest` and `Settings` stay in sync. `djugular.Host` doesn't include deploy targets, so list `djugular.deploy.Platforms` in `needs`; `main` then wires the built-in targets (`djugular.deploy.Builtins`) for you:
+Run `djugular.env.manage` and `djugular.deploy.manage` before loading production secrets or opening SQLite, so `deploy list`, `doctor`, `init`, and `diff` work on a laptop with no production credentials. Once `Config` is provided, call `djugular.deploy.check_manifest(manifest)` so `Manifest` and `Settings` stay in sync. `djugular.Host` doesn't include deploy targets, so list `djugular.deploy.Platforms` in `needs`; `main` then wires the built-in targets (`djugular.deploy.Builtins`) for you:
 
 ```blood
-pub fn deploy_main() needs { djugular.Host, djugular.Workers, djugular.deploy.Platforms } fails { djugular.Error } {
+pub fn deploy_main() needs { djugular.Host, djugular.Workers, djugular.deploy.Platforms } fails { djugular.Error, djugular.env.Error } {
     let manifest = camp_manifest()
-    if djugular.manage_env<CampEnv>()? { return }
+    if djugular.env.manage<CampEnv>()? { return }
     if djugular.deploy.manage(manifest)? { return }
 }
 ```
@@ -115,7 +115,7 @@ Paths are checked against traversal (`..`, absolute paths, and backslashes are r
 
 The generated `Dockerfile` ends with the runnable `runtime` stage, so a plain `docker build .` (Docker, Compose, Fly, Kamal, Cloud Run, Cloudflare Containers) builds the container image; its `export` stage holds only the binary, for `docker build --target export` (as `vps` uses). The runtime image creates `/data` (and the SQLite directory) owned by the unprivileged `app` user, so a mounted volume is writable.
 
-The image doesn't run `collectstatic`: djugular hashes and serves `static_dirs` itself at boot. With `with_ribosome`, the builder runs the built binary's `compilemessages`, giving every required `env_schema` variable without a default a placeholder that passes its checks (never a real secret, and never in the runtime image), so a `read_env` in `main` doesn't fail during `docker build`. If `main` connects to PostgreSQL before `manage()`, that build step needs a reachable database.
+The image doesn't run `collectstatic`: djugular hashes and serves `static_dirs` itself at boot. With `with_ribosome`, the builder runs the built binary's `compilemessages`, giving every required `env_schema` variable without a default a placeholder that passes its checks (never a real secret, and never in the runtime image), so a `djugular.env.read` in `main` doesn't fail during `docker build`. If `main` connects to PostgreSQL before `manage()`, that build step needs a reachable database.
 
 Targets reject incompatible topologies during `doctor` and `init`. For example, `vps` requires `--domain`, `lambda` refuses native `.Sqlite` and in-process `with_worker: true`, `cloudflare-workers` refuses `.Sqlite`, `with_worker: true`, and `assets: .Disk`, and `cloudflare-containers` and `cloud-run` warn when SQLite is configured without `bloodbank` backups.
 

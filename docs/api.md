@@ -4,7 +4,7 @@ Some of the people asking about Camp Redwater are programs. A view for them take
 
 ## Turn it on
 
-A view that takes and gives back schema structs is part of `djugular` itself, and so are [the formats](#formats), `djugular.api.check`, and [Problem Details](#when-it-fails). The rest of this page is `djugular.api`, a package of its own, next to `djugular`: pagination, Bearer tokens and scopes, `rate_limit`, the OpenAPI document, and the `typescript` command. Add `Dep { name: "djugular.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+A view that takes and gives back schema structs is part of `djugular` itself, and so are [the formats](#formats), `djugular.check`, and [Problem Details](#when-it-fails). The rest of this page is `djugular.api`, a package of its own, next to `djugular`: pagination, Bearer tokens and scopes, `rate_limit`, the OpenAPI document, and the `typescript` command. Add `Dep { name: "djugular.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
 
 Add `djugular.api.app()` to `apps` in your [settings](project.md#settings) for the table tokens are kept in, provide `djugular.api.Tokens` and `djugular.api.Docs` before `visitors.Server` in `main`, and let `djugular.api.manage()` run the `typescript` command before `djugular.manage()`:
 
@@ -125,7 +125,7 @@ pub layer IncidentApiViews: IncidentApi needs { djugular.Web } {
 
     fn report(data: IncidentIn) -> IncidentOut fails { djugular.Error, djugular.hemorm.Error } {
         let user = djugular.api.login_required()?
-        djugular.api.check(|mut errors| {
+        djugular.check(|mut errors| {
             let taken = Incident.objects().filter { i => i.title.iexact(data.title) }.exists()?
             if taken {
                 errors.add_code("title", "duplicate", "That incident has already been filed.")
@@ -191,7 +191,7 @@ Use `djugular.intake.read_msgpack<T>(bytes)` and `djugular.intake.read_cbor<T>(b
 Validation runs in a single pass and reports **every** mistake at once, with dotted paths (`witnesses.2.email`) and machine-readable codes:
 
 1. **Field and type checks** run during decode, along with any pure cross-field rule in `impl djugular.intake.Check` (when `check: true` is set).
-2. **Database or request checks** run inside the view with `djugular.api.check(|mut errors| { ... })?`, which fails with a `422` if any error was added.
+2. **Database or request checks** run inside the view with `djugular.check(|mut errors| { ... })?`, which fails with a `422` if any error was added.
 
 By the time your view reaches its business logic, the input is valid.
 

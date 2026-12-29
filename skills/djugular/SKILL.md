@@ -29,12 +29,12 @@ Starting a brand-new app in a clone of the djugular repo:
 2. **Clone borrowed `str` parameters before moving them into structs, tuples, or vectors.** Blood rejects moving a read-borrowed parameter (`moved_read_param`); write `title: data.title.clone()`.
 3. **Never provide a second layer for a service already inside `djugular.Host` in the same `provide` block.** That triggers `ambiguous_provider`. (A layer that wraps the service, such as `djugular.auth.Middleware` around `Host`'s `NoMiddleware`, is fine beside it.) Override with a nested block: `provide { djugular.Host } { provide { djugular.Config(s), djugular.hemorm.Memory, ... } { ... } }`.
 4. **Always provide layers explicitly in `test` blocks.** `default` layers work in `main`, not in `test` blocks. Tests need `provide { djugular.Host } { provide { ... } { ... } }`.
-5. **Preserve startup order in `main`.** Run `djugular.manage_env<E>()` and `djugular.deploy.manage(manifest)` *before* `djugular.read_env()` and before opening a database. Place `djugular.bloodbank.Backups(...)` (or `restore_if_missing(...)`) *before* `sql.sqlite.Open(...)` so SQLite does not create an empty file first, and `djugular.bloodbank.Copying` after it. Inside the `provide` body, call optional packages' `manage` before `djugular.manage()?`: `if djugular.bloodbank.manage()? { return }`, `if djugular.capillary.manage()? { return }`, `if djugular.tourniquet.manage(Flag.specs())? { return }`, `if djugular.auth.manage()? { return }`.
+5. **Preserve startup order in `main`.** Run `djugular.env.manage<E>()` and `djugular.deploy.manage(manifest)` *before* `djugular.env.read()` and before opening a database. Place `djugular.bloodbank.Backups(...)` (or `restore_if_missing(...)`) *before* `sql.sqlite.Open(...)` so SQLite does not create an empty file first, and `djugular.bloodbank.Copying` after it. Inside the `provide` body, call optional packages' `manage` before `djugular.manage()?`: `if djugular.bloodbank.manage()? { return }`, `if djugular.capillary.manage()? { return }`, `if djugular.tourniquet.manage(Flag.specs())? { return }`, `if djugular.auth.manage()? { return }`.
 6. **Never derive `djugular.intake.Schema` on a `djugular.hemorm.Model`.** The compiler refuses it (`duplicate_definition … not_both_hemorm_model_and_intake_schema`) so new model columns cannot leak over APIs or Inertia. Project models into explicit `*Out` structs.
 7. **Always declare `id: i64 = 0` on `djugular.hemorm.Model` structs.** Use `Model.create(...)` (not a filtered `QuerySet`) to insert, and always `.filter { ... }` before `.delete()`.
 8. **Load relations before rendering templates.** Accessing an unloaded `ForeignKey` in `templatelet` fails instead of running a hidden query. Call `.select_related { x => x.rel }` in the view.
 9. **Name enum variants in full on generic calls.** Blood cannot infer the enum type for `.Variant` in generic functions like `is_on(Flag.NightSwimming)` or `t.say(CampMsg.Missing)`.
-10. **Keep `djugular.Secret` wrapped until the boundary.** `Show` and `std.Json` emit `"[REDACTED]"`; call `.expose()` only where a driver or header requires the raw string, and pass `env_secrets: env.secrets()` into `Settings` so Secret Guard is active.
+10. **Keep `djugular.env.Secret` wrapped until the boundary.** `Show` and `std.Json` emit `"[REDACTED]"`; call `.expose()` only where a driver or header requires the raw string, and pass `env_secrets: env.secrets()` into `Settings` so Secret Guard is active.
 
 ## Open the Right Reference
 
@@ -91,7 +91,7 @@ Before shipping or opening a PR, run the full static/drift checks that apply to 
 ```sh
 blood run -- check --deploy --json             # production security settings
 blood run -- env check --json                  # masked env validation (zero secrets printed)
-blood run -- env schema --check                # .env.schema matches @derive(djugular.Env)
+blood run -- env schema --check                # .env.schema matches @derive(djugular.env.Env)
 blood run -- typescript --check                # frontend/djugular.ts matches routes/API/Inertia (djugular.api.manage())
 blood run -- makemessages --all --check        # .po catalogs up to date
 blood run -- compilemessages --check           # .mo catalogs valid and up to date

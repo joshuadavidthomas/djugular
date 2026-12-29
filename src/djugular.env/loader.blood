@@ -1,20 +1,20 @@
-namespace djugular
+namespace djugular.env
 
 // Layered `.env` / Varlock `@env-spec` parser, lazy resolver evaluator,
-// single-pass field validators, and public `read_env*` / `env` entry points.
+// single-pass field validators, and public `read*` / `get` entry points.
 
 /// A value from the environment, or from the file `.env` if it isn't there. Stops with an error if it's in neither.
-pub fn env(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+pub fn get(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
     if std.sys.Env.var(name) is .Some(v) { return v }
     let text = std.sys.Fs.read_text(".env") catch {
-        std.sys.IoError { kind, .. } => if kind is .NotFound { "" } else { fail Error.Broken { message: "`.env` can't be read: ${kind.message()}" } }
-        std.Malformed { .. } => fail Error.Broken { message: "`.env` isn't text" }
+        std.sys.IoError { kind, .. } => if kind is .NotFound { "" } else { fail Error.Io { message: "`.env` can't be read: ${kind.message()}" } }
+        std.Malformed { .. } => fail Error.Io { message: "`.env` isn't text" }
     }
-    in_env_file(text, name) ?? fail Error.Broken { message: "$name isn't set. Put it in the environment or in `.env`" }
+    in_dotenv(text, name) ?? fail Error.Missing { name: name.clone() }
 }
 
 /// Finds `NAME=value`. If a name is there twice, the last one counts.
-pub fn in_env_file(text: str, name: str) -> Option<str> {
+pub fn in_dotenv(text: str, name: str) -> Option<str> {
     let parsed = parse_dotenv(text)
     let found: Option<str> = .None
     for p in parsed.entries {
@@ -150,7 +150,7 @@ priv fn unquote_simple(s: str) -> str {
 priv struct RawBinding {
     var_name: str
     raw: str
-    source: EnvSourceKind
+    source: SourceKind
     source_label: str
     from_os: bool
 }
@@ -202,14 +202,14 @@ priv fn is_ci_active(os_vars: [(str, str)]) -> bool {
     }
 }
 
-priv fn find_field_spec(schema: EnvSchemaSpec, var_name: str) -> Option<EnvFieldSpec> {
+priv fn find_field_spec(schema: SchemaSpec, var_name: str) -> Option<FieldSpec> {
     for f in schema.fields {
         if f.var_name == var_name { return .Some(f.clone()) }
     }
     .None
 }
 
-priv fn determine_active_env(schema: EnvSchemaSpec, sources: EnvSources) -> str {
+priv fn determine_active_env(schema: SchemaSpec, sources: Sources) -> str {
     let flag = if schema.env_flag.is_empty() { "APP_ENV" } else { schema.env_flag.clone() }
     if find_pair(sources.os_vars, flag) is .Some(v) {
         let t = std.text.lower(v.trim())
@@ -217,20 +217,20 @@ priv fn determine_active_env(schema: EnvSchemaSpec, sources: EnvSources) -> str 
     }
     if !is_ci_active(sources.os_vars) {
         if find_pair(sources.dotenvs, ".env.local") is .Some(txt) {
-            if in_env_file(txt, flag) is .Some(v) {
+            if in_dotenv(txt, flag) is .Some(v) {
                 let t = std.text.lower(v.trim())
                 if !t.is_empty() { return t }
             }
         }
     }
     if find_pair(sources.dotenvs, ".env") is .Some(txt) {
-        if in_env_file(txt, flag) is .Some(v) {
+        if in_dotenv(txt, flag) is .Some(v) {
             let t = std.text.lower(v.trim())
             if !t.is_empty() { return t }
         }
     }
     if find_pair(sources.dotenvs, ".env.schema") is .Some(txt) {
-        if in_env_file(txt, flag) is .Some(v) {
+        if in_dotenv(txt, flag) is .Some(v) {
             let t = std.text.lower(v.trim())
             if !t.is_empty() { return t }
         }
@@ -257,7 +257,7 @@ priv fn find_cache(cache: [EvalCacheItem], name: str) -> Option<EvalCacheItem> {
 }
 
 /// Resolves all variables in `schema` from `sources` (pure in-memory, never touches disk or OS env).
-pub fn resolve_env_from_sources(schema: EnvSchemaSpec, sources: EnvSources, mut errors: EnvErrors) -> EnvResolved {
+pub fn resolve(schema: SchemaSpec, sources: Sources, mut errors: Problems) -> Resolved {
     let active_env = determine_active_env(schema, sources)
     let ci = is_ci_active(sources.os_vars)
     let bindings: Vec<RawBinding> = []
@@ -307,7 +307,7 @@ pub fn resolve_env_from_sources(schema: EnvSchemaSpec, sources: EnvSources, mut 
     }
 
     let cache: Vec<EvalCacheItem> = []
-    let entries: Vec<EnvEntry> = []
+    let entries: Vec<Entry> = []
 
     for f in schema.fields {
         match find_raw(bindings, f.var_name) {
@@ -317,7 +317,7 @@ pub fn resolve_env_from_sources(schema: EnvSchemaSpec, sources: EnvSources, mut 
                 if taint && !f.is_secret {
                     errors.add_from(f.var_name, b.source_label, "cannot interpolate a sensitive variable into non-secret `${f.var_name}`")
                 }
-                entries.push(EnvEntry {
+                entries.push(Entry {
                     var_name: f.var_name.clone()
                     value: val
                     source: b.source
@@ -328,7 +328,7 @@ pub fn resolve_env_from_sources(schema: EnvSchemaSpec, sources: EnvSources, mut 
             }
             .None => {
                 if !f.dev_default.is_empty() && is_dev_like(active_env) && !list_contains_lower(f.required_in, active_env) {
-                    entries.push(EnvEntry {
+                    entries.push(Entry {
                         var_name: f.var_name.clone()
                         value: .Some(f.dev_default.clone())
                         source: .DevDefault
@@ -337,7 +337,7 @@ pub fn resolve_env_from_sources(schema: EnvSchemaSpec, sources: EnvSources, mut 
                         taint_secret: f.is_secret
                     })
                 } else {
-                    entries.push(EnvEntry {
+                    entries.push(Entry {
                         var_name: f.var_name.clone()
                         value: .None
                         source: .Missing
@@ -350,18 +350,18 @@ pub fn resolve_env_from_sources(schema: EnvSchemaSpec, sources: EnvSources, mut 
         }
     }
 
-    EnvResolved { active_env, entries }
+    Resolved { active_env, entries }
 }
 
 priv fn eval_var(
     var_name: str,
-    schema: EnvSchemaSpec,
+    schema: SchemaSpec,
     bindings: [RawBinding],
-    sources: EnvSources,
+    sources: Sources,
     active_env: str,
     mut visiting: Vec<str>,
     mut cache: Vec<EvalCacheItem>,
-    mut errors: EnvErrors,
+    mut errors: Problems,
 ) -> (Option<str>, bool, bool) {
     if find_cache(cache, var_name) is .Some(c) {
         return (c.value, c.taint_secret, c.failed)
@@ -404,13 +404,13 @@ priv fn eval_expr(
     var_name: str,
     raw: str,
     source_label: str,
-    schema: EnvSchemaSpec,
+    schema: SchemaSpec,
     bindings: [RawBinding],
-    sources: EnvSources,
+    sources: Sources,
     active_env: str,
     mut visiting: Vec<str>,
     mut cache: Vec<EvalCacheItem>,
-    mut errors: EnvErrors,
+    mut errors: Problems,
 ) -> (Option<str>, bool, bool) {
     let trimmed = raw.trim()
     // 1. if(forEnv(a, b), then_expr, else_expr)
@@ -448,7 +448,7 @@ priv fn eval_expr(
     if trimmed.starts_with("exec(") && trimmed.ends_with(")") {
         let cmd = unquote_simple(trimmed[5..trimmed.len() - 1].trim())
         if !sources.allow_exec_flag {
-            errors.add_from(var_name, source_label, "`exec(...)` resolver is disabled by default; use `read_env_opts(.{ allow_exec: true })` to allow it")
+            errors.add_from(var_name, source_label, "`exec(...)` resolver is disabled by default; use `read_options(.{ allow_exec: true })` to allow it")
             return (.None, false, true)
         }
         if cmd.is_empty() {
@@ -568,8 +568,8 @@ priv fn read_optional_file(path: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 /// Scans dotenv files in `dir` and collects any `file("...")` targets and process env vars for `schema`.
-pub fn collect_live_sources(schema: EnvSchemaSpec, opts: EnvLoadOptions) -> EnvSources needs { std.sys.Env, std.sys.Fs } {
-    let sources = EnvSources.empty()
+pub fn live_sources(schema: SchemaSpec, opts: Options) -> Sources needs { std.sys.Env, std.sys.Fs } {
+    let sources = Sources.empty()
     sources.allow_exec(opts.allow_exec)
 
     // Collect process env vars for `CI`, `env_flag`, every declared schema field, and any `${REF}` targets.
@@ -616,7 +616,7 @@ pub fn collect_live_sources(schema: EnvSchemaSpec, opts: EnvLoadOptions) -> EnvS
 }
 
 /// Populates `exec("...")` stubs by running only winning-layer commands when `opts.allow_exec == true`.
-priv fn hydrate_exec_sources(schema: EnvSchemaSpec, mut sources: EnvSources) needs { std.sys.Process } {
+priv fn hydrate_exec_sources(schema: SchemaSpec, mut sources: Sources) needs { std.sys.Process } {
     if !sources.allow_exec_flag { return }
     let active = determine_active_env(schema, sources)
     let ci = is_ci_active(sources.os_vars)
@@ -703,75 +703,75 @@ priv fn collect_refs_in_expr(raw: str, mut file_refs: Vec<str>, mut var_refs: Ve
     }
 }
 
-// ── Public `read_env*` Entry Points ──────────────────────────────────────────
+// ── Public `read*` Entry Points ──────────────────────────────────────────
 
-/// Loads and validates an `@derive(djugular.Env)` struct from `.env*` files and process env.
+/// Loads and validates an `@derive(djugular.env.Env)` struct from `.env*` files and process env.
 /// Capability-safe: does NOT request `std.sys.Process`, so `exec(...)` is statically impossible here.
-pub fn read_env<T: Env>() -> T needs { std.sys.Env, std.sys.Fs } fails { Error } {
+pub fn read<T: Env>() -> T needs { std.sys.Env, std.sys.Fs } fails { Error } {
     let schema = Env.schema<T>()
-    let sources = collect_live_sources(schema, EnvLoadOptions {})
-    read_env_from<T>(sources)?
+    let sources = live_sources(schema, Options {})
+    read_from<T>(sources)?
 }
 
-/// Like `read_env<T>()`, plus a cross-field validation hook whose errors merge into the same report.
-pub fn read_env_with<T: Env>(check: |T, mut EnvErrors|) -> T needs { std.sys.Env, std.sys.Fs } fails { Error } {
+/// Like `read<T>()`, plus a cross-field validation hook whose errors merge into the same report.
+pub fn read_with<T: Env>(check: |T, mut Problems|) -> T needs { std.sys.Env, std.sys.Fs } fails { Error } {
     let schema = Env.schema<T>()
-    let sources = collect_live_sources(schema, EnvLoadOptions {})
-    read_env_from_with<T>(sources, check)?
+    let sources = live_sources(schema, Options {})
+    read_from_with<T>(sources, check)?
 }
 
-/// Loads an `@derive(djugular.Env)` struct with explicit options (e.g. `allow_exec: true` or custom `dir`).
-pub fn read_env_opts<T: Env>(opts: EnvLoadOptions) -> T needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+/// Loads an `@derive(djugular.env.Env)` struct with explicit options (e.g. `allow_exec: true` or custom `dir`).
+pub fn read_options<T: Env>(opts: Options) -> T needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
     let schema = Env.schema<T>()
-    let sources = collect_live_sources(schema.clone(), opts)
+    let sources = live_sources(schema.clone(), opts)
     hydrate_exec_sources(schema, mut sources)
-    read_env_from<T>(sources)?
+    read_from<T>(sources)?
 }
 
-/// Like `read_env_opts<T>(opts)`, plus a cross-field validation hook.
-pub fn read_env_opts_with<T: Env>(opts: EnvLoadOptions, check: |T, mut EnvErrors|) -> T needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+/// Like `read_options<T>(opts)`, plus a cross-field validation hook.
+pub fn read_options_with<T: Env>(opts: Options, check: |T, mut Problems|) -> T needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
     let schema = Env.schema<T>()
-    let sources = collect_live_sources(schema.clone(), opts)
+    let sources = live_sources(schema.clone(), opts)
     hydrate_exec_sources(schema, mut sources)
-    read_env_from_with<T>(sources, check)?
+    read_from_with<T>(sources, check)?
 }
 
 /// Pure in-memory environment loader for unit tests (never touches disk or OS env).
-pub fn read_env_from<T: Env>(sources: EnvSources) -> T fails { Error } {
+pub fn read_from<T: Env>(sources: Sources) -> T fails { Error } {
     let schema = Env.schema<T>()
-    let errors = EnvErrors {}
-    let resolved = resolve_env_from_sources(schema, sources, mut errors)
+    let errors = Problems {}
+    let resolved = resolve(schema, sources, mut errors)
     let decoded = Env.decode_env<T>(resolved.clone(), mut errors)
     if !errors.is_empty() {
-        fail Error.Broken { message: errors.format(resolved.active_env) }
+        fail Error.Invalid { message: errors.format(resolved.active_env) }
     }
     match decoded {
         .Some(v) => v
-        .None => fail Error.Broken { message: "Environment validation failed" }
+        .None => fail Error.Invalid { message: "Environment validation failed" }
     }
 }
 
 /// Pure in-memory loader plus a cross-field validation hook for unit tests.
-pub fn read_env_from_with<T: Env>(sources: EnvSources, check: |T, mut EnvErrors|) -> T fails { Error } {
+pub fn read_from_with<T: Env>(sources: Sources, check: |T, mut Problems|) -> T fails { Error } {
     let schema = Env.schema<T>()
-    let errors = EnvErrors {}
-    let resolved = resolve_env_from_sources(schema, sources, mut errors)
+    let errors = Problems {}
+    let resolved = resolve(schema, sources, mut errors)
     let decoded = Env.decode_env<T>(resolved.clone(), mut errors)
     if decoded is .Some(val) {
         if errors.is_empty() {
             check(val, mut errors)
         }
         if !errors.is_empty() {
-            fail Error.Broken { message: errors.format(resolved.active_env) }
+            fail Error.Invalid { message: errors.format(resolved.active_env) }
         }
         return val
     }
-    fail Error.Broken { message: errors.format(resolved.active_env) }
+    fail Error.Invalid { message: errors.format(resolved.active_env) }
 }
 
 // ── Field Parsing & Validation Helpers (called by derived code) ──────────────
 
-pub fn env_split_csv(raw: str) -> Vec<str> {
+pub fn split_csv(raw: str) -> Vec<str> {
     let out: Vec<str> = []
     if raw.trim().is_empty() { return out }
     for part in raw.split(",") {
@@ -781,7 +781,7 @@ pub fn env_split_csv(raw: str) -> Vec<str> {
     out
 }
 
-pub fn env_is_required_now(required_in: [str], active_env: str) -> bool {
+pub fn is_required_now(required_in: [str], active_env: str) -> bool {
     list_contains_lower(required_in, active_env)
 }
 
@@ -789,10 +789,10 @@ pub fn validate_text_rules(
     var_name: str,
     source: str,
     val: str,
-    kind: EnvKind,
+    kind: Kind,
     min_length: u64,
     max_length: u64,
-    mut errors: EnvErrors,
+    mut errors: Problems,
 ) -> bool {
     let ok = true
     let char_len = val.len()
@@ -884,13 +884,13 @@ priv fn is_valid_env_host(s: str) -> bool {
 }
 
 priv fn lookup_present(
-    resolved: EnvResolved,
+    resolved: Resolved,
     var_name: str,
     required: bool,
     required_in_csv: str,
-    mut errors: EnvErrors,
+    mut errors: Problems,
 ) -> Option<(str, str)> {
-    let req_now = required || list_contains_lower(env_split_csv(required_in_csv), resolved.active_env)
+    let req_now = required || list_contains_lower(split_csv(required_in_csv), resolved.active_env)
     match resolved.find(var_name) {
         .Some(e) => {
             match e.value {
@@ -912,19 +912,19 @@ priv fn lookup_present(
     }
 }
 
-pub fn env_parse_str(resolved: EnvResolved, var_name: str, required: bool, req_in: str, kind: EnvKind, min_len: u64, max_len: u64, mut errors: EnvErrors) -> Option<str> {
+pub fn parse_str(resolved: Resolved, var_name: str, required: bool, req_in: str, kind: Kind, min_len: u64, max_len: u64, mut errors: Problems) -> Option<str> {
     let .Some((val, src)) = lookup_present(resolved, var_name, required, req_in, mut errors) else { return .None }
     if !validate_text_rules(var_name, src, val, kind, min_len, max_len, mut errors) { return .None }
     .Some(val)
 }
 
-pub fn env_parse_secret(resolved: EnvResolved, var_name: str, required: bool, req_in: str, kind: EnvKind, min_len: u64, max_len: u64, mut errors: EnvErrors) -> Option<Secret> {
+pub fn parse_secret(resolved: Resolved, var_name: str, required: bool, req_in: str, kind: Kind, min_len: u64, max_len: u64, mut errors: Problems) -> Option<Secret> {
     let .Some((val, src)) = lookup_present(resolved, var_name, required, req_in, mut errors) else { return .None }
     if !validate_text_rules(var_name, src, val, kind, min_len, max_len, mut errors) { return .None }
     .Some(Secret.new(val))
 }
 
-pub fn env_parse_bool(resolved: EnvResolved, var_name: str, required: bool, req_in: str, mut errors: EnvErrors) -> Option<bool> {
+pub fn parse_bool(resolved: Resolved, var_name: str, required: bool, req_in: str, mut errors: Problems) -> Option<bool> {
     let .Some((val, src)) = lookup_present(resolved, var_name, required, req_in, mut errors) else { return .None }
     let low = std.text.lower(val.trim())
     if low == "true" || low == "1" || low == "yes" || low == "on" { return .Some(true) }
@@ -933,7 +933,7 @@ pub fn env_parse_bool(resolved: EnvResolved, var_name: str, required: bool, req_
     .None
 }
 
-pub fn env_parse_i64(resolved: EnvResolved, var_name: str, required: bool, req_in: str, kind: EnvKind, has_min: bool, min_v: i64, has_max: bool, max_v: i64, mut errors: EnvErrors) -> Option<i64> {
+pub fn parse_i64(resolved: Resolved, var_name: str, required: bool, req_in: str, kind: Kind, has_min: bool, min_v: i64, has_max: bool, max_v: i64, mut errors: Problems) -> Option<i64> {
     let .Some((val, src)) = lookup_present(resolved, var_name, required, req_in, mut errors) else { return .None }
     let parsed: Option<i64> = try std.num.parse_i64(val.trim())
     let .Some(n) = parsed else {
@@ -956,7 +956,7 @@ pub fn env_parse_i64(resolved: EnvResolved, var_name: str, required: bool, req_i
     if ok { .Some(n) } else { .None }
 }
 
-pub fn env_parse_u64(resolved: EnvResolved, var_name: str, required: bool, req_in: str, kind: EnvKind, has_min: bool, min_v: i64, has_max: bool, max_v: i64, mut errors: EnvErrors) -> Option<u64> {
+pub fn parse_u64(resolved: Resolved, var_name: str, required: bool, req_in: str, kind: Kind, has_min: bool, min_v: i64, has_max: bool, max_v: i64, mut errors: Problems) -> Option<u64> {
     let .Some((val, src)) = lookup_present(resolved, var_name, required, req_in, mut errors) else { return .None }
     let parsed: Option<u64> = try std.num.parse_u64(val.trim())
     let .Some(n) = parsed else {
@@ -979,7 +979,7 @@ pub fn env_parse_u64(resolved: EnvResolved, var_name: str, required: bool, req_i
     if ok { .Some(n) } else { .None }
 }
 
-pub fn env_parse_f64(resolved: EnvResolved, var_name: str, required: bool, req_in: str, has_min: bool, min_v: i64, has_max: bool, max_v: i64, mut errors: EnvErrors) -> Option<f64> {
+pub fn parse_f64(resolved: Resolved, var_name: str, required: bool, req_in: str, has_min: bool, min_v: i64, has_max: bool, max_v: i64, mut errors: Problems) -> Option<f64> {
     let .Some((val, src)) = lookup_present(resolved, var_name, required, req_in, mut errors) else { return .None }
     let parsed: Option<f64> = try std.num.parse_f64(val.trim())
     let .Some(n) = parsed else {
@@ -998,9 +998,9 @@ pub fn env_parse_f64(resolved: EnvResolved, var_name: str, required: bool, req_i
     if ok { .Some(n) } else { .None }
 }
 
-pub fn env_parse_vec_str(resolved: EnvResolved, var_name: str, required: bool, req_in: str, kind: EnvKind, mut errors: EnvErrors) -> Option<Vec<str>> {
+pub fn parse_vec_str(resolved: Resolved, var_name: str, required: bool, req_in: str, kind: Kind, mut errors: Problems) -> Option<Vec<str>> {
     let .Some((val, src)) = lookup_present(resolved, var_name, required, req_in, mut errors) else { return .None }
-    let items = env_split_csv(val)
+    let items = split_csv(val)
     if kind != .Any {
         let ok = true
         for item in items {
@@ -1015,33 +1015,33 @@ pub fn env_parse_vec_str(resolved: EnvResolved, var_name: str, required: bool, r
 }
 
 /// Looks up the raw string for a unit-enum field so derived code can match variants case-insensitively.
-pub fn env_raw_enum(resolved: EnvResolved, var_name: str, required: bool, req_in: str, mut errors: EnvErrors) -> Option<(str, str)> {
+pub fn raw_enum(resolved: Resolved, var_name: str, required: bool, req_in: str, mut errors: Problems) -> Option<(str, str)> {
     let .Some((val, src)) = lookup_present(resolved, var_name, required, req_in, mut errors) else { return .None }
     .Some((std.text.lower(val.trim()), src))
 }
 
-pub fn env_bad_enum(mut errors: EnvErrors, var_name: str, source: str, allowed: str) {
+pub fn bad_enum(mut errors: Problems, var_name: str, source: str, allowed: str) {
     errors.add_from(var_name, source, "expected one of: $allowed")
 }
 
-pub fn env_err_count(e: EnvErrors) -> u64 { e.items.len() }
+pub fn problem_count(e: Problems) -> u64 { e.items.len() }
 
-pub fn env_push_secret(mut out: Vec<EnvSecret>, name: str, value: Secret, is_url: bool) {
-    out.push(EnvSecret { name: name.clone(), value: value.clone(), is_url })
+pub fn push_secret(mut out: Vec<SecretVar>, name: str, value: Secret, is_url: bool) {
+    out.push(SecretVar { name: name.clone(), value: value.clone(), is_url })
 }
 
-pub fn env_push_opt_secret(mut out: Vec<EnvSecret>, name: str, value: Option<Secret>, is_url: bool) {
+pub fn push_opt_secret(mut out: Vec<SecretVar>, name: str, value: Option<Secret>, is_url: bool) {
     if value is .Some(s) {
-        out.push(EnvSecret { name: name.clone(), value: s.clone(), is_url })
+        out.push(SecretVar { name: name.clone(), value: s.clone(), is_url })
     }
 }
 
-pub fn env_empty_secret() -> Secret { Secret.new("") }
+pub fn empty_secret() -> Secret { Secret.new("") }
 
-pub fn env_format_str_vec(items: Vec<str>) -> str { std.text.join(items, ",") }
-pub fn env_format_i64(v: i64) -> str { "$v" }
-pub fn env_format_u64(v: u64) -> str { "$v" }
-pub fn env_format_f64(v: f64) -> str { "$v" }
-pub fn env_format_bool(v: bool) -> str { if v { "true" } else { "false" } }
-pub fn env_format_str(v: str) -> str { v.clone() }
-pub fn env_format_enum_lower<E: std.Show>(v: E) -> str { std.text.lower(std.text.show(v)) }
+pub fn format_str_vec(items: Vec<str>) -> str { std.text.join(items, ",") }
+pub fn format_i64(v: i64) -> str { "$v" }
+pub fn format_u64(v: u64) -> str { "$v" }
+pub fn format_f64(v: f64) -> str { "$v" }
+pub fn format_bool(v: bool) -> str { if v { "true" } else { "false" } }
+pub fn format_str(v: str) -> str { v.clone() }
+pub fn format_enum_lower<E: std.Show>(v: E) -> str { std.text.lower(std.text.show(v)) }

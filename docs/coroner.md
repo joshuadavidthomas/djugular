@@ -123,7 +123,7 @@ To close the loop, run `coroner verify <id> --test "<test name>" --json` or `cor
 Provide `djugular.coroner.Sentry` to forward scrubbed `Coroner` reports as standard Sentry Envelope payloads over `http.Client`:
 
 ```blood
-fn sentry_dsn(raw: djugular.Secret) -> djugular.coroner.SentryOptions {
+fn sentry_dsn(raw: djugular.env.Secret) -> djugular.coroner.SentryOptions {
     djugular.coroner.SentryOptions {
         dsn: raw.clone()
         release: "v1.0"
@@ -135,7 +135,7 @@ fn sentry_dsn(raw: djugular.Secret) -> djugular.coroner.SentryOptions {
 Provide `Sentry` inside the `provide` that holds `Sqlite`, `IdentityScrubber`, and `Capture` (or over just `djugular.coroner.Disabled` and `IdentityScrubber`, to keep nothing locally), so it can wrap them:
 
 ```blood
-fn serve_with_sentry(dsn: djugular.Secret) needs { djugular.Host, std.tasks.Tasks, http.Client } fails { djugular.Error, sql.Error } {
+fn serve_with_sentry(dsn: djugular.env.Secret) needs { djugular.Host, std.tasks.Tasks, http.Client } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
         sql.sqlite.Open("camp.db", readers: 4)

@@ -326,8 +326,8 @@ pub fn settings(secret_key: str) -> djugular.Settings {
     }
 }
 
-pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
-    let secret_key = djugular.env("SECRET_KEY")?
+pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.env.Error, sql.Error } {
+    let secret_key = djugular.env.get("SECRET_KEY")?
     provide {
         djugular.Config(settings(secret_key))
         djugular.Workers

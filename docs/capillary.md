@@ -31,9 +31,9 @@ A message that was taken can still bounce, or land in spam.
 4. Provide `djugular.capillary.Sender` in `main`, and tell it which way your mail goes and who it's from. `djugular.capillary.Draining` sends what `send_later` saved while `runserver` serves the site, and the letters from [`ErrorReports`](#hear-about-errors). Without those, provide `djugular.capillary.NoErrorReports`. Some letters are written only when they're sent, such as [the account pages'](auth.md#forgotten-passwords), so `Draining` asks a `djugular.capillary.LetterBuilder` for them: provide `djugular.auth.Letters` with [`djugular.auth`](auth.md#set-it-up), or `djugular.capillary.NoLetters` without it. Call `djugular.capillary.manage()` before `djugular.manage()`: it runs `sendtestemail`, and checks `site_url` before `runserver` and `check`:
 
 ```blood
-pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
+pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.env.Error, sql.Error } {
     let settings = settings()
-    let way: djugular.capillary.Way = if settings.debug { .Console } else { .Smtp(djugular.env("EMAIL_URL")?) }
+    let way: djugular.capillary.Way = if settings.debug { .Console } else { .Smtp(djugular.env.get("EMAIL_URL")?) }
     provide {
         djugular.Config(settings)
         djugular.Workers
@@ -169,7 +169,7 @@ When a page fails with a 500, `runserver` prints why. `ErrorReports` also writes
 
 ```blood
 let settings = settings()
-let way: djugular.capillary.Way = if settings.debug { .Console } else { .Smtp(djugular.env("EMAIL_URL")?) }
+let way: djugular.capillary.Way = if settings.debug { .Console } else { .Smtp(djugular.env.get("EMAIL_URL")?) }
 provide {
     djugular.Config(settings)
     djugular.Workers

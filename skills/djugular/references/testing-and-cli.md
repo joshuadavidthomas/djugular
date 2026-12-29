@@ -71,7 +71,7 @@ The toolbar and `history()` only record visitors in `internal_ips`, and a test c
 | Bearer tokens / PATs | `djugular.api.Tokens` and `djugular.auth.Middleware` before `visitors.Server`, in place of `Defaults`' `NoBearerTokens` (which lets no token in), then `djugular.api.create_token(user, name)?` or `create_pat(..)?` |
 | Social login | `djugular.auth.FakeSocial(providers, exchanges)` |
 | WebAuthn / TOTP | `djugular.auth.FakeAuthenticator.new(rp_id, origin)`, `djugular.auth.totp_code_at(secret_b32, unix_secs)?` |
-| Env & secrets | `djugular.EnvSources.empty()` + `djugular.read_env_from<T>(sources)?` |
+| Env & secrets | `djugular.env.Sources.empty()` + `djugular.env.read_from<T>(sources)?` |
 | Feature flags | `djugular.tourniquet.Rules(rules)`, `AllOn` / `AllOff`, or `Disabled` (`Switches` isn't in `djugular.Host`) |
 | Background jobs | `djugular.drip.Database` + `djugular.drip.Registered(...)` + `enqueued_of<J>()`, `inspect`, `run_next`, `drain`, `advance_secs`, `Ctx.fake()` |
 | Cache & files | `djugular.cache.Memory(.{})`, `djugular.files.Memory` (+ `djugular.files.Serve` to fetch `/media/`) |

@@ -11,17 +11,17 @@ This is for [SQLite](sqlite.md). Whoever runs your PostgreSQL server should have
 Say where the copies go, with a [bucket](files.md#configure-stores) that has nothing else in it. Then provide `djugular.bloodbank.Backups` before the database, and `djugular.bloodbank.Copying` anywhere after it. Let `djugular.bloodbank.manage()` go first, so it can run its own commands:
 
 ```blood
-fn boathouse() -> djugular.storage.Bucket needs { djugular.Host } fails { djugular.Error } {
+fn boathouse() -> djugular.storage.Bucket needs { djugular.Host } fails { djugular.env.Error } {
     djugular.storage.Bucket {
         name: "redwater-backups"
         location: "us-east-1"
-        key: djugular.env("S3_KEY")?
-        secret: djugular.env("S3_SECRET")?
+        key: djugular.env.get("S3_KEY")?
+        secret: djugular.env.get("S3_SECRET")?
         private: true
     }
 }
 
-pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
+pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.env.Error, sql.Error } {
     let settings = settings()
     let place: djugular.bloodbank.Place = if settings.debug { .Nowhere } else { .S3(boathouse()?) }
     provide {

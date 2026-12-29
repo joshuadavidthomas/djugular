@@ -31,7 +31,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-Reading what was sent doesn't need the package. `djugular.Request.file("photo")` and `djugular.Request.files("photo")` give `djugular.files.Upload`s, which come with `djugular` itself, so a multipart form's text fields and CSRF token work either way.
+Reading what was sent doesn't need the package. `djugular.Request.file("photo")` and `djugular.Request.files("photo")` give `djugular.Upload`s, which come with `djugular` itself, so a multipart form's text fields and CSRF token work either way.
 
 ## Upload policies (`@derive(djugular.files.Policy)`)
 
@@ -182,7 +182,7 @@ For a single store, provide one of:
 To separate public media from private documents, provide named stores with `djugular.files.Stores`:
 
 ```blood
-fn public_bucket(env_key: str, env_secret: djugular.Secret) -> djugular.storage.Bucket {
+fn public_bucket(env_key: str, env_secret: djugular.env.Secret) -> djugular.storage.Bucket {
     djugular.storage.Bucket {
         name: "redwater-public"
         location: "auto"
@@ -194,7 +194,7 @@ fn public_bucket(env_key: str, env_secret: djugular.Secret) -> djugular.storage.
     }
 }
 
-fn private_bucket(env_key: str, env_secret: djugular.Secret) -> djugular.storage.Bucket {
+fn private_bucket(env_key: str, env_secret: djugular.env.Secret) -> djugular.storage.Bucket {
     djugular.storage.Bucket {
         name: "redwater-private"
         location: "auto"
@@ -205,7 +205,7 @@ fn private_bucket(env_key: str, env_secret: djugular.Secret) -> djugular.storage
     }
 }
 
-fn wire_prod(k: str, s: djugular.Secret) -> Vec<(str, djugular.files.StoreConfig)> {
+fn wire_prod(k: str, s: djugular.env.Secret) -> Vec<(str, djugular.files.StoreConfig)> {
     [
         ("public", .S3(public_bucket(k.clone(), s.clone())))
         ("private", .S3(private_bucket(k, s)))

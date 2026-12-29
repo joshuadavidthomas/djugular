@@ -4,15 +4,15 @@ Open when wiring `main`, `Settings`, `App`, `Urls`, `@derive(djugular.Serve)`, p
 
 ## Canonical `main` Order
 
-Run pre-boot commands (`manage_env`, `deploy.manage`) *before* `read_env()` and before opening a database. Place `bloodbank.Backups` *before* `sql.sqlite.Open` so cold-boot restores run before SQLite creates an empty file. Optional packages (`djugular.auth`, `djugular.deploy`, `djugular.bloodbank`, `djugular.tourniquet`, `djugular.morgue`, `djugular.files`, `djugular.storage`, `djugular.capillary`, ...) are separate `Dep`s; the ones with commands get a `manage` call before `djugular.manage()?`. `djugular.Host` doesn't include deploy targets: list `djugular.deploy.Platforms` in `main`'s `needs` and `main` wires `djugular.deploy.Builtins`:
+Run pre-boot commands (`djugular.env.manage`, `djugular.deploy.manage`) *before* `djugular.env.read()` and before opening a database. Place `bloodbank.Backups` *before* `sql.sqlite.Open` so cold-boot restores run before SQLite creates an empty file. Optional packages (`djugular.auth`, `djugular.deploy`, `djugular.bloodbank`, `djugular.tourniquet`, `djugular.morgue`, `djugular.files`, `djugular.storage`, `djugular.capillary`, ...) are separate `Dep`s; the ones with commands get a `manage` call before `djugular.manage()?`. `djugular.Host` doesn't include deploy targets: list `djugular.deploy.Platforms` in `main`'s `needs` and `main` wires `djugular.deploy.Builtins`:
 
 ```blood
-pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugular.Error, sql.Error } {
+pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugular.Error, djugular.env.Error, sql.Error } {
     let manifest = camp_manifest()
-    if djugular.manage_env<CampEnv>()? { return }
+    if djugular.env.manage<CampEnv>()? { return }
     if djugular.deploy.manage(manifest)? { return }
 
-    let env: CampEnv = djugular.read_env()?
+    let env: CampEnv = djugular.env.read()?
     let settings = build_settings(env)
     provide {
         djugular.Config(settings)

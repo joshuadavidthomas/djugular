@@ -156,7 +156,7 @@ Django keeps these in `registration/`, next to the pages. Here all mail is in `e
 Provide `djugular.auth.SocialProviders([...])` in `main` (alongside `http.Client`), and the login page on `djugular.auth.Accounts` or `Logins` gets a button for each provider:
 
 ```blood
-fn camp_providers(github_id: str, github_secret: djugular.Secret, sso_id: str, sso_secret: djugular.Secret) -> Vec<djugular.auth.Provider> {
+fn camp_providers(github_id: str, github_secret: djugular.env.Secret, sso_id: str, sso_secret: djugular.env.Secret) -> Vec<djugular.auth.Provider> {
     [
         djugular.auth.Provider.github(github_id, github_secret)
             .with_label("Continue with GitHub")
@@ -167,7 +167,7 @@ fn camp_providers(github_id: str, github_secret: djugular.Secret, sso_id: str, s
 }
 ```
 
-Built-in presets all take a [`djugular.Secret`](env.md#djugularsecret) so Secret Guard keeps client secrets out of responses and logs:
+Built-in presets all take a [`djugular.env.Secret`](env.md#djugularsecret) so Secret Guard keeps client secrets out of responses and logs:
 
 | Preset | Protocol and notes |
 |---|---|
