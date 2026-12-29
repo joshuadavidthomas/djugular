@@ -1,11 +1,11 @@
 namespace djugular.api
 
-// The `typescript` command, and the check that `/accounts/tokens/` has `Tokens` to keep them.
+// The `typescript` command, and the check that the token settings add up.
 
 /// Runs `typescript [--check] [path]`, and says it did, so `main` can stop there. Before `runserver` and `check`, it
-/// makes sure `Settings.account.tokens.enabled` has [[Tokens]] to keep the tokens. Call it in `main`, before
+/// checks [[TokenOptions]] with [[check_tokens]]. Call it in `main`, before
 /// `djugular.manage()`: `if djugular.api.manage()? { return }`.
-pub fn manage() -> bool needs { djugular.Configuration, djugular.Extras, djugular.auth.BearerTokens, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { djugular.Error } {
+pub fn manage() -> bool needs { djugular.Configuration, djugular.Extras, djugular.auth.BearerTokens, Config, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { djugular.Error } {
     let .Some(name) = std.sys.Env.arg(0) else { return false }
     if name == "runserver" || name == "check" {
         check_tokens()?
@@ -19,10 +19,28 @@ pub fn manage() -> bool needs { djugular.Configuration, djugular.Extras, djugula
     true
 }
 
-/// Fails when `Settings.account.tokens.enabled` is on and nothing keeps tokens. [[manage]] calls it before
-/// `runserver` and `check`.
-pub fn check_tokens() needs { djugular.Configuration, djugular.auth.BearerTokens } fails { djugular.Error } {
-    if djugular.Configuration.account().tokens.enabled && !djugular.auth.BearerTokens.installed() {
-        fail djugular.Error.Broken { message: "`Settings.account.tokens.enabled` is true, but `main` doesn't provide `djugular.api.Tokens`, so `/accounts/tokens/` has nowhere to keep tokens." }
+/// Fails when [[TokenOptions]] don't add up: `/accounts/tokens/` on without [[app]] or [[Tokens]], a scope key that's
+/// invalid or listed twice, or a default lifetime longer than the longest. [[manage]] calls it before `runserver` and
+/// `check`.
+pub fn check_tokens() needs { djugular.Configuration, djugular.auth.BearerTokens, Config } fails { djugular.Error } {
+    let tok = Config.options()
+    if tok.enabled && !djugular.Configuration.has_app("api") {
+        fail djugular.Error.Broken { message: "`djugular.api.TokenOptions.enabled` is true, but `djugular.api.app()` is not in `Settings.apps`." }
+    }
+    if tok.enabled && !djugular.auth.BearerTokens.installed() {
+        fail djugular.Error.Broken { message: "`djugular.api.TokenOptions.enabled` is true, but `main` doesn't provide `djugular.api.Tokens`, so `/accounts/tokens/` has nowhere to keep tokens." }
+    }
+    let seen: Vec<str> = []
+    for sp in tok.scopes {
+        if !valid_scope_key(sp.key) {
+            fail djugular.Error.Broken { message: "Invalid token scope key `${sp.key}` in `djugular.api.TokenOptions.scopes`." }
+        }
+        if seen.contains(sp.key) {
+            fail djugular.Error.Broken { message: "Duplicate token scope key `${sp.key}` in `djugular.api.TokenOptions.scopes`." }
+        }
+        seen.push(sp.key.clone())
+    }
+    if tok.max_lifetime_days > 0 && tok.default_lifetime_days > tok.max_lifetime_days {
+        fail djugular.Error.Broken { message: "`djugular.api.TokenOptions.default_lifetime_days` (${tok.default_lifetime_days}) exceeds `max_lifetime_days` (${tok.max_lifetime_days})." }
     }
 }

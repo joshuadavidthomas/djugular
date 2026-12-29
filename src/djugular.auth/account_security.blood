@@ -184,35 +184,18 @@ struct SecurityAlertMailCtx {
 
 // ── Startup validation ──────────────────────────────────────────────────────
 
-/// Checks `Settings.account` consistency at startup (called from `manage()` on `runserver`).
-pub fn check() needs { djugular.Configuration } fails { djugular.Error } {
-    let acc = djugular.Configuration.account()
+/// Checks [[Options]] for consistency at startup (called from `manage()` on `runserver`).
+pub fn check() needs { djugular.Configuration, Config } fails { djugular.Error } {
+    let acc = Config.options().account
     let has_magic_route = has_url_named("magic_login")
     if acc.email_login != .Disabled && !has_magic_route {
-        fail djugular.Error.Broken { message: "`Settings.account.email_login` is enabled, but `djugular.auth.Accounts` is not mounted (magic links require `Accounts` + `Mailer`, not `Logins`)." }
+        fail djugular.Error.Broken { message: "`djugular.auth.Options.account.email_login` is enabled, but `djugular.auth.Accounts` is not mounted (magic links require `Accounts` + `Mailer`, not `Logins`)." }
     }
-    if acc.signup == .Passkey && !djugular.Configuration.two_factor().allow_passkey_login {
-        fail djugular.Error.Broken { message: "`Settings.account.signup` is `.Passkey`, but `Settings.two_factor.allow_passkey_login` is `false`, so new passkey users could not sign in. Set `two_factor.allow_passkey_login: true`." }
-    }
-    let tok = acc.tokens
-    if tok.enabled && !djugular.Configuration.has_app("api") {
-        fail djugular.Error.Broken { message: "`Settings.account.tokens.enabled` is true, but `djugular.api.app()` is not in `Settings.apps`." }
-    }
-    let seen_scopes: Vec<str> = []
-    for sp in tok.scopes {
-        if !djugular.valid_scope_key(sp.key) {
-            fail djugular.Error.Broken { message: "Invalid token scope key `${sp.key}` in `Settings.account.tokens.scopes`." }
-        }
-        if seen_scopes.contains(sp.key) {
-            fail djugular.Error.Broken { message: "Duplicate token scope key `${sp.key}` in `Settings.account.tokens.scopes`." }
-        }
-        seen_scopes.push(sp.key.clone())
-    }
-    if tok.max_lifetime_days > 0 && tok.default_lifetime_days > tok.max_lifetime_days {
-        fail djugular.Error.Broken { message: "`Settings.account.tokens.default_lifetime_days` (${tok.default_lifetime_days}) exceeds `max_lifetime_days` (${tok.max_lifetime_days})." }
+    if acc.signup == .Passkey && !Config.options().two_factor.allow_passkey_login {
+        fail djugular.Error.Broken { message: "`djugular.auth.Options.account.signup` is `.Passkey`, but `two_factor.allow_passkey_login` is `false`, so new passkey users could not sign in. Set `two_factor.allow_passkey_login: true`." }
     }
     if acc.impersonation.enabled && acc.impersonation.max_duration_secs == 0 {
-        fail djugular.Error.Broken { message: "`Settings.account.impersonation.max_duration_secs` must be greater than 0 when impersonation is enabled." }
+        fail djugular.Error.Broken { message: "`djugular.auth.Options.account.impersonation.max_duration_secs` must be greater than 0 when impersonation is enabled." }
     }
 }
 
@@ -242,8 +225,8 @@ priv fn lockout_retry_secs(scope: str, key: str) -> Option<u64> needs { djugular
 
 /// Checks whether a login/signup/reset attempt is currently locked out (account + optional IP flood cap).
 /// Returns `.Some(retry_after_secs)` when locked, `.None` when allowed.
-pub fn check_lockout(scope: str, account_key: str) -> Option<u64> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
-    let opts = djugular.Configuration.account().lockout
+pub fn check_lockout(scope: str, account_key: str) -> Option<u64> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration, Config } fails { djugular.hemorm.Error } {
+    let opts = Config.options().account.lockout
     if !opts.enabled { return .None }
     let ip = djugular.auth_client_ip()
     if !ip.is_empty() {
@@ -324,8 +307,8 @@ priv fn bump_lockout_row(scope: str, key: str, max_attempts: u64, window_secs: u
 
 /// Records a failed attempt for `(scope, account_key)` (and IP flood cap if known).
 /// Returns `.Some(retry_after_secs)` if this failure triggered a lockout.
-pub fn record_auth_failure(scope: str, account_key: str) -> Option<u64> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration, AccountHook } fails { djugular.hemorm.Error } {
-    let opts = djugular.Configuration.account().lockout
+pub fn record_auth_failure(scope: str, account_key: str) -> Option<u64> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration, AccountHook, Config } fails { djugular.hemorm.Error } {
+    let opts = Config.options().account.lockout
     if !opts.enabled { return .None }
     let ak = norm_key(account_key)
     let ip = djugular.auth_client_ip()
@@ -349,16 +332,16 @@ pub fn record_auth_failure(scope: str, account_key: str) -> Option<u64> needs { 
 }
 
 /// Clears accumulated failures for `(scope, account_key)` after a successful authentication.
-pub fn clear_auth_failures(scope: str, account_key: str) needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
-    if !djugular.Configuration.account().lockout.enabled { return }
+pub fn clear_auth_failures(scope: str, account_key: str) needs { djugular.hemorm.Db, djugular.Configuration, Config } fails { djugular.hemorm.Error } {
+    if !Config.options().account.lockout.enabled { return }
     let ak = norm_key(account_key)
     if ak.is_empty() || !djugular.hemorm.table_names()?.contains("auth_authlockout") { return }
     let _ = AuthLockout.objects().filter { l => l.scope.eq(scope).and(l.key.eq(ak)) }.delete()?
 }
 
 /// Checks hourly email request cap for magic links / email resets. Returns `true` if allowed.
-priv fn consume_email_budget(email: str) -> bool needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
-    let opts = djugular.Configuration.account().lockout
+priv fn consume_email_budget(email: str) -> bool needs { djugular.hemorm.Db, djugular.Configuration, Config } fails { djugular.hemorm.Error } {
+    let opts = Config.options().account.lockout
     if !opts.enabled || opts.max_email_requests_per_hour == 0 { return true }
     let key = norm_key(email)
     if lockout_retry_secs("email", key)?.is_some() { return false }
@@ -367,8 +350,8 @@ priv fn consume_email_budget(email: str) -> bool needs { djugular.hemorm.Db, dju
 }
 
 /// Whether `username` (or optional `ip`) is currently locked out of password login.
-pub fn is_locked_out(username: str, ip: str = "") -> bool needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
-    if !djugular.Configuration.account().lockout.enabled { return false }
+pub fn is_locked_out(username: str, ip: str = "") -> bool needs { djugular.hemorm.Db, djugular.Configuration, Config } fails { djugular.hemorm.Error } {
+    if !Config.options().account.lockout.enabled { return false }
     if !ip.trim().is_empty() && lockout_retry_secs("ip", norm_key(ip))?.is_some() { return true }
     if !username.trim().is_empty() && lockout_retry_secs("login", norm_key(username))?.is_some() { return true }
     false
@@ -403,9 +386,9 @@ fn emit_auth_event(event: AuthEvent) needs { AccountHook } {
 
 /// Sends a post-commit, non-fatal `capillary` security alert email (when `security_alerts: true`)
 /// and notifies `AccountHook.on_event`. Never fails or rolls back the caller.
-fn notify_security_alert(user: User, action: str, detail: str, event: AuthEvent) needs { djugular.templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer, AccountHook } {
+fn notify_security_alert(user: User, action: str, detail: str, event: AuthEvent) needs { djugular.templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer, AccountHook, Config } {
     AccountHook.on_event(event)
-    if !djugular.Configuration.account().security_alerts { return }
+    if !Config.options().account.security_alerts { return }
     let to = user.email.trim()
     if to.is_empty() { return }
     let ctx = djugular.templatelet.Context.to_value(SecurityAlertMailCtx {
@@ -421,9 +404,9 @@ fn notify_security_alert(user: User, action: str, detail: str, event: AuthEvent)
 }
 
 /// Sends a security alert directly to an explicit email address (e.g. post-deletion or old email address).
-fn notify_security_alert_to(username: str, to_email: str, action: str, detail: str, event: AuthEvent) needs { djugular.templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer, AccountHook } {
+fn notify_security_alert_to(username: str, to_email: str, action: str, detail: str, event: AuthEvent) needs { djugular.templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer, AccountHook, Config } {
     AccountHook.on_event(event)
-    if !djugular.Configuration.account().security_alerts { return }
+    if !Config.options().account.security_alerts { return }
     let to = to_email.trim()
     if to.is_empty() { return }
     let dummy = User { username: username.clone(), email: "$to" }
@@ -538,13 +521,13 @@ priv fn sessions_revoke_others_view() -> http.Response needs { djugular.auth.Web
 
 // ── Self-Service & Passkey-First Signup ─────────────────────────────────────
 
-priv fn signup_allows_password() -> bool needs { djugular.Configuration } {
-    let m = djugular.Configuration.account().signup
+priv fn signup_allows_password() -> bool needs { djugular.Configuration, Config } {
+    let m = Config.options().account.signup
     m == .Password || m == .PasswordAndPasskey
 }
 
-priv fn signup_allows_passkey() -> bool needs { djugular.Configuration } {
-    let m = djugular.Configuration.account().signup
+priv fn signup_allows_passkey() -> bool needs { djugular.Configuration, Config } {
+    let m = Config.options().account.signup
     m == .Passkey || m == .PasswordAndPasskey
 }
 
@@ -565,7 +548,7 @@ priv fn signup_get_view() -> http.Response needs { djugular.auth.Web } fails { d
     let allow_pw = signup_allows_password()
     let allow_pk = signup_allows_passkey()
     if !allow_pw && !allow_pk { fail djugular.Error.NotFound }
-    if user()?.is_some() { return private(djugular.redirect(djugular.Configuration.login_redirect_url())) }
+    if user()?.is_some() { return private(djugular.redirect(Config.options().login_redirect_url)) }
     let base = mount_root_from_path("/signup/")
     let next = own_address(djugular.Request.get("next"))
     private(djugular.render("registration/signup.html", SignupPage {
@@ -583,7 +566,7 @@ priv fn signup_post_view(with_mail: bool) -> http.Response needs { djugular.auth
     let allow_pw = signup_allows_password()
     let allow_pk = signup_allows_passkey()
     if !allow_pw { fail djugular.Error.NotFound }
-    if user()?.is_some() { return private(djugular.redirect(djugular.Configuration.login_redirect_url())) }
+    if user()?.is_some() { return private(djugular.redirect(Config.options().login_redirect_url)) }
     let base = mount_root_from_path("/signup/")
     let post = djugular.Request.post()
     let next = next_page()
@@ -607,7 +590,7 @@ priv fn signup_post_view(with_mail: bool) -> http.Response needs { djugular.auth
             form.add_error("username", "Usernames may only contain letters, digits, and @/./+/-/_ (up to 150 characters).")
             ok = false
         }
-        if djugular.Configuration.confirm_email() && email.is_empty() {
+        if Config.options().confirm_email && email.is_empty() {
             form.add_error("email", "An email address is required.")
             ok = false
         }
@@ -661,13 +644,13 @@ priv fn signup_post_view(with_mail: bool) -> http.Response needs { djugular.auth
                 .Some(u) => {
                     clear_auth_failures("signup", "$uname")?
                     emit_auth_event(.SignedUp { user_id: u.id, method: "password" })
-                    if with_mail && djugular.Configuration.confirm_email() && !u.email.is_empty() {
+                    if with_mail && Config.options().confirm_email && !u.email.is_empty() {
                         send_confirmation(u)?
                         djugular.messages.info("Check your email to confirm your address before signing in.")?
-                        return private(djugular.redirect(djugular.Configuration.login_url()))
+                        return private(djugular.redirect(Config.options().login_url))
                     }
                     login(u)?
-                    let dest = if next.is_empty() { djugular.Configuration.login_redirect_url() } else { next }
+                    let dest = if next.is_empty() { Config.options().login_redirect_url } else { next }
                     return private(djugular.redirect(dest))
                 }
                 .None => {
@@ -688,7 +671,7 @@ priv fn signup_post_view(with_mail: bool) -> http.Response needs { djugular.auth
 
 /// No-mail signup handler for `Logins` (only works when `confirm_email: false`).
 priv fn signup_post_nomail_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
-    if djugular.Configuration.confirm_email() {
+    if Config.options().confirm_email {
         fail djugular.Error.Broken { message: "Signup with `confirm_email: true` requires `djugular.auth.Accounts` (with `Mailer`)." }
     }
     provide { djugular.capillary.Memory } {
@@ -730,7 +713,7 @@ priv fn passkey_signup_begin_view() -> http.Response needs { djugular.auth.Web }
     if !email.is_empty() && (!djugular.intake.is_email(email) || email.len() > 254) {
         return json_err(400, "Enter a valid email address.")
     }
-    if djugular.Configuration.confirm_email() && email.is_empty() {
+    if Config.options().confirm_email && email.is_empty() {
         return json_err(400, "An email address is required.")
     }
     let extra = json_extra_pairs(doc)
@@ -764,7 +747,7 @@ priv fn passkey_signup_begin_view() -> http.Response needs { djugular.auth.Web }
     }))?
 
     let rp_id = two_factor_rp_id()
-    let opts = djugular.Configuration.two_factor()
+    let opts = Config.options().two_factor
     let rp_name = if !opts.rp_name.trim().is_empty() { opts.rp_name.trim() } else { two_factor_issuer() }
 
     json_ok_body(std.json.encode(RegOptionsResp {
@@ -866,24 +849,24 @@ priv fn passkey_signup_finish_view(with_mail: bool) -> http.Response needs { dju
         .Some((u, pk, codes)) => {
             clear_auth_failures("signup", pending.username)?
             emit_auth_event(.SignedUp { user_id: u.id, method: "passkey" })
-            if with_mail && djugular.Configuration.confirm_email() && !u.email.is_empty() {
+            if with_mail && Config.options().confirm_email && !u.email.is_empty() {
                 send_confirmation(u)?
                 return json_ok_body(std.json.encode(PasskeyRegResult {
                     ok: true
                     id: pk.id
                     recovery_codes: codes
-                    redirect: djugular.Configuration.login_url()
+                    redirect: Config.options().login_url
                 }))
             }
             complete_2fa_login(u, "passkey")?
-            let dest = if pending.next.is_empty() { djugular.Configuration.login_redirect_url() } else { pending.next }
+            let dest = if pending.next.is_empty() { Config.options().login_redirect_url } else { pending.next }
             json_ok_body(std.json.encode(PasskeyRegResult { ok: true, id: pk.id, recovery_codes: codes, redirect: dest }))
         }
     }
 }
 
 priv fn passkey_signup_finish_nomail_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
-    if djugular.Configuration.confirm_email() {
+    if Config.options().confirm_email {
         return json_err(400, "Signup with `confirm_email: true` requires `djugular.auth.Accounts`.")
     }
     provide { djugular.capillary.Memory } {
@@ -930,12 +913,12 @@ priv fn resolve_unique_confirmed_user(email: str) -> Option<User> needs { djugul
 
 /// Sends a passwordless email sign-in link / 6-digit code if `email` maps unambiguously to one active confirmed account.
 /// Returns `.Some(browser_cookie_secret)` when a challenge was issued (used by HTTP views to bind 6-digit codes to the browser).
-pub fn send_magic_link(email: str, next: str = "") needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
+pub fn send_magic_link(email: str, next: str = "") needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer, Config } fails { djugular.Error, djugular.hemorm.Error } {
     let _ = issue_email_challenge(email, next, "login", "")?
 }
 
-priv fn issue_email_challenge(email: str, next: str, purpose: str, browser_secret: str) -> Option<EmailChallenge> needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
-    let acc = djugular.Configuration.account()
+priv fn issue_email_challenge(email: str, next: str, purpose: str, browser_secret: str) -> Option<EmailChallenge> needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer, Config } fails { djugular.Error, djugular.hemorm.Error } {
+    let acc = Config.options().account
     let norm = tidy_email(email)
     if norm.is_empty() || !consume_email_budget(norm)? { return .None }
     let .Some(u) = resolve_unique_confirmed_user(norm)? else { return .None }
@@ -989,7 +972,7 @@ priv fn issue_email_challenge(email: str, next: str, purpose: str, browser_secre
     .Some(ch)
 }
 
-priv fn email_login_mode_label(m: djugular.EmailLoginMode) -> str {
+priv fn email_login_mode_label(m: EmailLoginMode) -> str {
     match m {
         .Disabled => "disabled"
         .LinkOnly => "link"
@@ -999,7 +982,7 @@ priv fn email_login_mode_label(m: djugular.EmailLoginMode) -> str {
 }
 
 priv fn magic_login_get_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
-    let mode = djugular.Configuration.account().email_login
+    let mode = Config.options().account.email_login
     if mode == .Disabled { fail djugular.Error.NotFound }
     let base = mount_root_from_path("/magic/")
     let next = own_address(djugular.Request.get("next"))
@@ -1013,7 +996,7 @@ priv fn magic_login_get_view() -> http.Response needs { djugular.auth.Web } fail
 }
 
 priv fn magic_login_post_view() -> http.Response needs { djugular.auth.Web, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
-    let mode = djugular.Configuration.account().email_login
+    let mode = Config.options().account.email_login
     if mode == .Disabled { fail djugular.Error.NotFound }
     let base = mount_root_from_path("/magic/")
     let post = djugular.Request.post()
@@ -1032,7 +1015,7 @@ priv fn magic_login_post_view() -> http.Response needs { djugular.auth.Web, djug
             verify_url: "$base/magic/verify/"
         })?
         let secure = if djugular.Configuration.https() { "; Secure" } else { "" }
-        let ttl = djugular.Configuration.account().email_login_ttl_secs
+        let ttl = Config.options().account.email_login_ttl_secs
         return private(r.with_added_header("Set-Cookie", "$MAGIC_COOKIE=$browser_secret; Max-Age=$ttl; Path=/; HttpOnly; SameSite=Lax$secure"))
     }
 
@@ -1046,7 +1029,7 @@ priv fn magic_login_post_view() -> http.Response needs { djugular.auth.Web, djug
 }
 
 priv fn magic_verify_get_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
-    let mode = djugular.Configuration.account().email_login
+    let mode = Config.options().account.email_login
     if mode == .Disabled { fail djugular.Error.NotFound }
     let base = mount_root_from_path("/magic/verify/")
     // Move raw token out of the URL into session and redirect to clean URL (prevents Referer/log leaks and survives GET link scanners!).
@@ -1087,7 +1070,7 @@ priv fn magic_verify_get_view() -> http.Response needs { djugular.auth.Web } fai
 }
 
 priv fn magic_verify_post_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
-    let mode = djugular.Configuration.account().email_login
+    let mode = Config.options().account.email_login
     if mode == .Disabled { fail djugular.Error.NotFound }
     let post = djugular.Request.post()
     let form = MagicVerifyForm.bind(post.clone())
@@ -1222,7 +1205,7 @@ fn invalidate_email_challenges(u: User) needs { djugular.hemorm.Db } fails { dju
 // ── Verified Email Change (reusing `change_email` + `/confirm_email/{token}/`) ──
 
 priv fn email_change_get_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
-    if !djugular.Configuration.account().allow_email_change { fail djugular.Error.NotFound }
+    if !Config.options().account.allow_email_change { fail djugular.Error.NotFound }
     let u = fresh_auth_required(300)?
     private(djugular.render("registration/email_change.html", EmailChangePage {
         form: EmailChangeForm.blank()
@@ -1231,7 +1214,7 @@ priv fn email_change_get_view() -> http.Response needs { djugular.auth.Web } fai
 }
 
 priv fn email_change_post_view() -> http.Response needs { djugular.auth.Web, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
-    if !djugular.Configuration.account().allow_email_change { fail djugular.Error.NotFound }
+    if !Config.options().account.allow_email_change { fail djugular.Error.NotFound }
     let u = fresh_auth_required(300)?
     let base = mount_root_from_path("/email/change/")
     let form = EmailChangeForm.bind(djugular.Request.post())
@@ -1257,7 +1240,7 @@ priv fn email_change_post_view() -> http.Response needs { djugular.auth.Web, dju
 // ── Fresh-Auth Account Deletion ─────────────────────────────────────────────
 
 priv fn delete_account_get_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
-    if !djugular.Configuration.account().allow_account_delete { fail djugular.Error.NotFound }
+    if !Config.options().account.allow_account_delete { fail djugular.Error.NotFound }
     let u = fresh_auth_required(300)?
     private(djugular.render("registration/delete_account.html", DeleteAccountPage {
         form: DeleteAccountForm.blank()
@@ -1266,7 +1249,7 @@ priv fn delete_account_get_view() -> http.Response needs { djugular.auth.Web } f
 }
 
 priv fn delete_account_post_view(with_mail: bool) -> http.Response needs { djugular.auth.Web, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
-    if !djugular.Configuration.account().allow_account_delete { fail djugular.Error.NotFound }
+    if !Config.options().account.allow_account_delete { fail djugular.Error.NotFound }
     let u = fresh_auth_required(300)?
     let form = DeleteAccountForm.bind(djugular.Request.post())
     if form.clean() is .Some(data) {

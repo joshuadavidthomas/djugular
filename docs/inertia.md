@@ -29,7 +29,7 @@ pub service IncidentPages {
     fn detail(id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error }
 }
 
-pub layer IncidentPageViews: IncidentPages needs { djugular.Web, djugular.Inertia } {
+pub layer IncidentPageViews: IncidentPages needs { djugular.Web, djugular.inertia.Web } {
     fn detail(id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         let incident = djugular.get_object_or_404(Incident.objects().filter { i => i.id.eq(id) })?
         djugular.inertia.render(ShowIncident { incident: shown(incident) })?
@@ -138,10 +138,10 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-`Urls` needs `djugular.Inertia` as well. `visitors` names the services in it, because `@derive(djugular.Serve)` can't see inside a bundle from another package:
+`Urls` needs `djugular.inertia.Web` as well. `visitors` names the services in it, because `@derive(djugular.Serve)` can't see inside a bundle from another package:
 
 ```blood
-layer InertiaUrls: Site needs { djugular.Web, djugular.Inertia } {
+layer InertiaUrls: Site needs { djugular.Web, djugular.inertia.Web } {
     fn camp(mut r: http.At<Incidents.Routes>) -> http.Response { provide { IncidentViews } { Incidents.handle(mut r) } }
 }
 
@@ -175,7 +175,7 @@ If you forget either, the program doesn't compile.
 ### Use another layout
 
 ```blood
-fn kiosk(incident: Incident) -> http.Response needs { djugular.Web, djugular.Inertia } fails { djugular.Error, djugular.hemorm.Error } {
+fn kiosk(incident: Incident) -> http.Response needs { djugular.Web, djugular.inertia.Web } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.inertia.render(ShowIncident { incident: shown(incident) }, layout: "kiosk.html")?
 }
 ```
@@ -244,7 +244,7 @@ pub struct IncidentFile {
     pub witnesses: djugular.inertia.Prop<Vec<WitnessOut>>
 }
 
-fn file(incident: Incident) -> http.Response needs { djugular.Web, djugular.Inertia } fails { djugular.Error, djugular.hemorm.Error } {
+fn file(incident: Incident) -> http.Response needs { djugular.Web, djugular.inertia.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let props = IncidentFile.props()
     djugular.inertia.render(IncidentFile {
         incident: shown(incident)
@@ -300,7 +300,7 @@ To send a `once` prop again because it changed, use `props.plans.load(|| { .. },
 @djugular.inertia.Page(component: "Incidents/Index")
 pub struct IncidentList { pub incidents: djugular.inertia.Scroll<IncidentOut> }
 
-fn list() -> http.Response needs { djugular.Web, djugular.Inertia } fails { djugular.Error, djugular.hemorm.Error } {
+fn list() -> http.Response needs { djugular.Web, djugular.inertia.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let page = djugular.paginate(Incident.objects().order_by { i => [i.id.desc()] }, 20)?
     djugular.inertia.render(IncidentList { incidents: djugular.inertia.scroll(page, { i => shown(i) }) })?
 }
@@ -334,11 +334,11 @@ impl djugular.intake.Check for IncidentIn {
 @djugular.inertia.Page(component: "Incidents/New")
 pub struct NewIncident {}
 
-fn new() -> http.Response needs { djugular.Web, djugular.Inertia } fails { djugular.Error, djugular.hemorm.Error } {
+fn new() -> http.Response needs { djugular.Web, djugular.inertia.Web } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.inertia.render(NewIncident {})?
 }
 
-fn create() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+fn create() -> http.Response needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let user = djugular.auth.login_required()?
     let data = djugular.inertia.validate_to<IncidentIn>("/incidents/new/")?
     djugular.inertia.check_to("/incidents/new/", |mut errors| {
@@ -397,7 +397,7 @@ pub struct CounselorOut { pub name: str }
 @djugular.inertia.Page(shared: true)
 pub struct Everywhere { pub camp: str, pub counselor: Option<CounselorOut> }
 
-pub layer OnEveryPage: djugular.inertia.Shared needs { djugular.Web } {
+pub layer OnEveryPage: djugular.inertia.Shared needs { djugular.Web, djugular.auth.Config } {
     fn props() -> Vec<djugular.inertia.Sent> fails { djugular.hemorm.Error } {
         let counselor: Option<CounselorOut> = if djugular.auth.user()? is .Some(user) { .Some(CounselorOut { name: user.username }) } else { .None }
         djugular.inertia.props(Everywhere { camp: "Redwater", counselor })

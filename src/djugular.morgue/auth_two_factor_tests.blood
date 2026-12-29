@@ -1,4 +1,4 @@
-namespace djugular.auth
+namespace djugular.morgue
 
 @derive(djugular.Views)
 pub service Vault {
@@ -8,13 +8,13 @@ pub service Vault {
     fn shred() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
 }
 
-layer VaultViews: Vault needs { djugular.Web } {
+layer VaultViews: Vault needs { djugular.Web, djugular.auth.Config } {
     fn personnel() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
-        let u = second_step_required()?
+        let u = djugular.auth.second_step_required()?
         http.Response.ok("personnel for ${u.username}")
     }
     fn shred() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
-        let u = auth_required(AuthPolicy { second_step: true, max_age_secs: .Some(300) })?
+        let u = djugular.auth.auth_required(djugular.auth.AuthPolicy { second_step: true, max_age_secs: .Some(300) })?
         http.Response.ok("shredded by ${u.username}")
     }
 }
@@ -22,36 +22,41 @@ layer VaultViews: Vault needs { djugular.Web } {
 @derive(djugular.Views)
 pub service TwoFactorSite {
     @http.mount(path: "/accounts")
-    fn accounts(mut r: http.At<Accounts.Routes>) -> http.Response
+    fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response
     @http.mount(path: "/admin")
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
     @http.mount(path: "/vault")
     fn vault(mut r: http.At<Vault.Routes>) -> http.Response
 }
 
-layer TwoFactorUrls: TwoFactorSite needs { djugular.morgue.Registry, djugular.Web, djugular.capillary.Mailer, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens } {
-    fn accounts(mut r: http.At<Accounts.Routes>) -> http.Response { provide { AccountsViews } { Accounts.handle(mut r) } }
+layer TwoFactorUrls: TwoFactorSite needs { djugular.morgue.Registry, djugular.Web, djugular.capillary.Mailer, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config } {
+    fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response { provide { djugular.auth.AccountsViews } { djugular.auth.Accounts.handle(mut r) } }
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response { provide { djugular.files.Disabled, djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) } }
     fn vault(mut r: http.At<Vault.Routes>) -> http.Response { provide { VaultViews } { Vault.handle(mut r) } }
 }
 
 @derive(djugular.Serve)
-fn tf_visitors(mut req: http.Request) -> http.Response needs { djugular.morgue.Registry, djugular.Web, djugular.capillary.Mailer, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens } {
+fn tf_visitors(mut req: http.Request) -> http.Response needs { djugular.morgue.Registry, djugular.Web, djugular.capillary.Mailer, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config } {
     provide { TwoFactorUrls, TwoFactorSite.App } { http.App.handle(mut req) }
 }
 
-fn tf_settings(admin_2fa: bool = true, secret: str = "tf-secret-key-at-least-fifty-characters-long-1234567890", fallbacks: Vec<str> = []) -> djugular.Settings {
+fn tf_settings(secret: str = "tf-secret-key-at-least-fifty-characters-long-1234567890", fallbacks: Vec<str> = []) -> djugular.Settings {
     djugular.Settings {
-        apps: [app(), djugular.morgue.app(), djugular.api.app()]
+        apps: [djugular.auth.app(), djugular.morgue.app(), djugular.api.app()]
         urls: TwoFactorSite.urls()
         secret_key: secret.clone()
         secret_key_fallbacks: fallbacks.clone()
         debug: true
         allowed_hosts: ["localhost"]
         site_url: "http://localhost:8000"
+    }
+}
+
+fn tf_options(admin_2fa: bool = true) -> djugular.auth.Options {
+    djugular.auth.Options {
         login_redirect_url: "/vault/personnel/"
         admin_second_step: admin_2fa
-        two_factor: djugular.TwoFactorOptions {
+        two_factor: djugular.auth.TwoFactorOptions {
             issuer: "Camp Redwater"
             rp_id: "localhost"
             origins: ["http://localhost:8000"]
@@ -61,6 +66,21 @@ fn tf_settings(admin_2fa: bool = true, secret: str = "tf-secret-key-at-least-fif
             verify_window_secs: 300
         }
     }
+}
+
+/// The value of `key` in `url`'s query, decoded, or `""`.
+fn query_param(url: str, key: str) -> str {
+    let q = url.find("?") ?? return ""
+    let rest = url[q + 1..url.len()].clone()
+    for part in rest.split("&") {
+        let eq = part.find("=") ?? continue
+        if part[0..eq] == key {
+            let out = ""
+            std.enc.push_percent_decode_form_lossy(mut out, part[eq + 1..part.len()])
+            return out
+        }
+    }
+    ""
 }
 
 fn extract_secret_from_uri(html: str) -> str {
@@ -86,25 +106,25 @@ fn extract_recovery_codes(html: str) -> Vec<str> {
 test "RFC 6238 TOTP vectors, pure-Blood SVG QR, Crockford normalization, and secret_key_fallbacks rotation" {
     // RFC 6238 Appendix B SHA-1 test secret ("12345678901234567890") in Base32:
     let b32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
-    assert totp_code_at(b32, 59)? == "287082"
-    assert totp_code_at(b32, 1111111109)? == "081804"
-    assert totp_code_at(b32, 1234567890)? == "005924"
+    assert djugular.auth.totp_code_at(b32, 59)? == "287082"
+    assert djugular.auth.totp_code_at(b32, 1111111109)? == "081804"
+    assert djugular.auth.totp_code_at(b32, 1234567890)? == "005924"
 
     // Malformed Base32 fails cleanly
-    let bad: Option<str> = try totp_code_at("!!!not-base32!!!", 59)
+    let bad: Option<str> = try djugular.auth.totp_code_at("!!!not-base32!!!", 59)
     assert bad is .None
 
     // Pure-Blood inline SVG QR code has zero external image URLs
-    let uri = totp_otpauth_uri("Camp Redwater", "robin@campredwater.org", b32)
+    let uri = djugular.auth.totp_otpauth_uri("Camp Redwater", "robin@campredwater.org", b32)
     assert uri.starts_with("otpauth://totp/") && uri.contains("secret=$b32")
-    let svg = qr_svg(uri)
+    let svg = djugular.auth.qr_svg(uri)
     assert svg.starts_with("<svg ") && svg.contains("<path d=\"M") && svg.ends_with("</svg>")
 
     // Crockford recovery code normalization
-    assert normalize_recovery_code(" abcd-o1il-efgh-jkmn ") == "ABCD0111EFGHJKMN"
+    assert djugular.auth.normalize_recovery_code(" abcd-o1il-efgh-jkmn ") == "ABCD0111EFGHJKMN"
     // Letters outside ASCII pass through whole (a one-byte slice used to trap inside `é`).
-    assert normalize_recovery_code("é-abcd-€ol") == "éABCD€01"
-    assert format_secret_groups("ABCDéFGH") == "ABCD éFGH"
+    assert djugular.auth.normalize_recovery_code("é-abcd-€ol") == "éABCD€01"
+    assert djugular.auth.format_secret_groups("ABCDéFGH") == "ABCD éFGH"
 
     // Key rotation via `secret_key_fallbacks`
     let old_key = "old-secret-key-at-least-fifty-characters-long-111111111"
@@ -113,15 +133,15 @@ test "RFC 6238 TOTP vectors, pure-Blood SVG QR, Crockford normalization, and sec
     let old_hash = ""
     let sample_code = "ABCD-EFGH-JKLM-NPQR"
     provide { djugular.Host, djugular.auth.Defaults } {
-        provide { djugular.Config(tf_settings(false, old_key, [])) } {
-            enc = encrypt_totp_secret(7, "Phone", b32)?
-            old_hash = recovery_code_hash_primary(7, sample_code)
+        provide { djugular.Config(tf_settings(old_key, [])), djugular.auth.Configured(tf_options(false)) } {
+            enc = djugular.auth.encrypt_totp_secret(7, "Phone", b32)?
+            old_hash = djugular.auth.recovery_code_hash_primary(7, sample_code)
             assert enc.starts_with("v1:") && !enc.contains(b32)
         }
-        provide { djugular.Config(tf_settings(false, new_key, [old_key])) } {
-            let (plain, needs_reenc) = decrypt_totp_secret(7, "Phone", enc)?
+        provide { djugular.Config(tf_settings(new_key, [old_key])), djugular.auth.Configured(tf_options(false)) } {
+            let (plain, needs_reenc) = djugular.auth.decrypt_totp_secret(7, "Phone", enc)?
             assert plain == b32 && needs_reenc
-            let cands = recovery_code_candidate_hashes(7, sample_code)
+            let cands = djugular.auth.recovery_code_candidate_hashes(7, sample_code)
             assert cands.contains(old_hash)
         }
     }
@@ -130,10 +150,12 @@ test "RFC 6238 TOTP vectors, pure-Blood SVG QR, Crockford normalization, and sec
 test "TOTP enrollment, inline SVG QR, replay prevention, brute-force 429, and unconfirmed device safety" {
     provide { djugular.Host, djugular.auth.Defaults } {
         provide {
-            djugular.Config(tf_settings(false))
+            djugular.Config(tf_settings())
+            djugular.auth.Configured(tf_options(false))
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.capillary.Memory
+            djugular.api.DefaultConfig
             djugular.api.Tokens
             djugular.NoMiddleware
             djugular.auth.Middleware
@@ -142,7 +164,7 @@ test "TOTP enrollment, inline SVG QR, replay prevention, brute-force 429, and un
             tf_visitors.Server
         } {
             djugular.testing.create_tables()?
-            let ripley = create_user("ripley", "ripley@camp.example", "correct horse")?
+            let ripley = djugular.auth.create_user("ripley", "ripley@camp.example", "correct horse")?
 
             let c = djugular.testing.client()
             djugular.auth.login_client(mut c, ripley.clone())?
@@ -162,7 +184,7 @@ test "TOTP enrollment, inline SVG QR, replay prevention, brute-force 429, and un
             let other_sess = djugular.testing.client()
             djugular.auth.login_client(mut other_sess, ripley.clone())?
             let now_secs = djugular.Configuration.now().ns / 1_000_000_000
-            let code_now = totp_code_at(secret1, now_secs)?
+            let code_now = djugular.auth.totp_code_at(secret1, now_secs)?
             let done_html = said(c.post("/accounts/two_factor/setup/", [("name", "Phone"), ("code", code_now.clone())]))
             let codes = extract_recovery_codes(done_html)
             assert codes.len() == 10
@@ -190,10 +212,12 @@ test "TOTP enrollment, inline SVG QR, replay prevention, brute-force 429, and un
 test "right 2FA codes don't use up the limit on wrong ones" {
     provide { djugular.Host, djugular.auth.Defaults } {
         provide {
-            djugular.Config(tf_settings(false))
+            djugular.Config(tf_settings())
+            djugular.auth.Configured(tf_options(false))
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.capillary.Memory
+            djugular.api.DefaultConfig
             djugular.api.Tokens
             djugular.NoMiddleware
             djugular.auth.Middleware
@@ -202,12 +226,12 @@ test "right 2FA codes don't use up the limit on wrong ones" {
             tf_visitors.Server
         } {
             djugular.testing.create_tables()?
-            let ripley = create_user("ripley", "ripley@camp.example", "correct horse")?
+            let ripley = djugular.auth.create_user("ripley", "ripley@camp.example", "correct horse")?
             let enroll = djugular.testing.client()
             djugular.auth.login_client(mut enroll, ripley.clone())?
             let secret = extract_secret_from_uri(said(enroll.get("/accounts/two_factor/setup/")))
             let now_secs = djugular.Configuration.now().ns / 1_000_000_000
-            let codes = extract_recovery_codes(said(enroll.post("/accounts/two_factor/setup/", [("name", "Phone"), ("code", totp_code_at(secret, now_secs)?)])))
+            let codes = extract_recovery_codes(said(enroll.post("/accounts/two_factor/setup/", [("name", "Phone"), ("code", djugular.auth.totp_code_at(secret, now_secs)?)])))
             assert codes.len() == 10
             // Seven sign-ins with a right code each, past `max_verify_attempts: 5`: every one gets through.
             for i in 0..7 {
@@ -229,22 +253,24 @@ test "right 2FA codes don't use up the limit on wrong ones" {
 }
 
 test "two-phase login for password and social login, single-use recovery codes, and Bearer 403 fail-closed" {
-    let gh = Provider.github("gh-id", djugular.env.Secret.new("gh-secret"))
-    let exchanges: Vec<FakeExchange> = [
-        FakeExchange {
+    let gh = djugular.auth.Provider.github("gh-id", djugular.env.Secret.new("gh-secret"))
+    let exchanges: Vec<djugular.auth.FakeExchange> = [
+        djugular.auth.FakeExchange {
             provider: "github"
             code: "gh-ripley"
-            identity: SocialIdentity { provider: "github", issuer: "https://github.com", uid: "r-79", email: "ripley@camp.example", email_verified: true, username: "ripley" }
+            identity: djugular.auth.SocialIdentity { provider: "github", issuer: "https://github.com", uid: "r-79", email: "ripley@camp.example", email_verified: true, username: "ripley" }
         }
     ]
 
     provide { djugular.Host, djugular.auth.Defaults } {
         provide {
-            djugular.Config(tf_settings(false))
+            djugular.Config(tf_settings())
+            djugular.auth.Configured(tf_options(false))
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.capillary.Memory
-            FakeSocial([gh], exchanges)
+            djugular.auth.FakeSocial([gh], exchanges)
+            djugular.api.DefaultConfig
             djugular.api.Tokens
             djugular.NoMiddleware
             djugular.auth.Middleware
@@ -253,8 +279,8 @@ test "two-phase login for password and social login, single-use recovery codes, 
             tf_visitors.Server
         } {
             djugular.testing.create_tables()?
-            let ripley = create_user("ripley", "ripley@camp.example", "correct horse")?
-            let _ = SocialAccount.create(SocialAccount {
+            let ripley = djugular.auth.create_user("ripley", "ripley@camp.example", "correct horse")?
+            let _ = djugular.auth.SocialAccount.create(djugular.auth.SocialAccount {
                 user: ripley.key(), provider: "github", issuer: "https://github.com",
                 provider_uid: "r-79", email: "ripley@camp.example", email_verified: true,
                 connected_at: djugular.Configuration.now()
@@ -265,7 +291,7 @@ test "two-phase login for password and social login, single-use recovery codes, 
             djugular.auth.login_client(mut enroll_c, ripley.clone())?
             let secret = extract_secret_from_uri(said(enroll_c.get("/accounts/two_factor/setup/")))
             let now_secs = djugular.Configuration.now().ns / 1_000_000_000
-            let codes = extract_recovery_codes(said(enroll_c.post("/accounts/two_factor/setup/", [("name", "Phone"), ("code", totp_code_at(secret, now_secs)?)])))
+            let codes = extract_recovery_codes(said(enroll_c.post("/accounts/two_factor/setup/", [("name", "Phone"), ("code", djugular.auth.totp_code_at(secret, now_secs)?)])))
             assert codes.len() == 10
 
             // 1. Password login enters pending 2FA state (`user()` is None; cannot hit `/vault/personnel/`)
@@ -307,10 +333,12 @@ test "two-phase login for password and social login, single-use recovery codes, 
 test "WebAuthn passkey registration, 2FA & passwordless login, clone sign_count, wrong origin, synced 0/0, and guarded enrollment" {
     provide { djugular.Host, djugular.auth.Defaults } {
         provide {
-            djugular.Config(tf_settings(false))
+            djugular.Config(tf_settings())
+            djugular.auth.Configured(tf_options(false))
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.capillary.Memory
+            djugular.api.DefaultConfig
             djugular.api.Tokens
             djugular.NoMiddleware
             djugular.auth.Middleware
@@ -319,20 +347,20 @@ test "WebAuthn passkey registration, 2FA & passwordless login, clone sign_count,
             tf_visitors.Server
         } {
             djugular.testing.create_tables()?
-            let ripley = create_user("ripley", "ripley@camp.example", "correct horse")?
-            let hicks = create_user("hicks", "hicks@camp.example", "battery staple")?
+            let ripley = djugular.auth.create_user("ripley", "ripley@camp.example", "correct horse")?
+            let hicks = djugular.auth.create_user("hicks", "hicks@camp.example", "battery staple")?
 
             let c = djugular.testing.client()
             djugular.auth.login_client(mut c, ripley.clone())?
 
             // 1. Register P-256 passkey with FakeAuthenticator -> returns 10 initial recovery codes
-            let key = FakeAuthenticator.new("localhost", "http://localhost:8000")
+            let key = djugular.auth.FakeAuthenticator.new("localhost", "http://localhost:8000")
             let reg_opts = said(c.post_json("/accounts/two_factor/passkey/register/begin/", "{}"))
             let reg_payload = key.create(reg_opts, "YubiKey")
             let reg_res = c.post_json("/accounts/two_factor/passkey/register/finish/", reg_payload.clone())
             assert reg_res.status == 200 && said(reg_res).contains("\"ok\":true")
-            assert Passkey.objects().count()? == 1
-            assert RecoveryCode.objects().count()? == 10
+            assert djugular.auth.Passkey.objects().count()? == 1
+            assert djugular.auth.RecoveryCode.objects().count()? == 10
             assert ripley.has_second_step()?
 
             // Single-use registration challenge: replaying fails (400)
@@ -381,7 +409,7 @@ test "WebAuthn passkey registration, 2FA & passwordless login, clone sign_count,
             // 6. Synced passkeys (`counts = false`, sign_count 0 -> 0) work repeatedly
             let hc = djugular.testing.client()
             djugular.auth.login_client(mut hc, hicks.clone())?
-            let synced = FakeAuthenticator.from_seed("localhost", "http://localhost:8000", 99)
+            let synced = djugular.auth.FakeAuthenticator.from_seed("localhost", "http://localhost:8000", 99)
             synced.counts = false
             let s_reg = said(hc.post_json("/accounts/two_factor/passkey/register/begin/", "{}"))
             assert hc.post_json("/accounts/two_factor/passkey/register/finish/", synced.create(s_reg, "iCloud")).status == 200
@@ -398,10 +426,12 @@ test "WebAuthn passkey registration, 2FA & passwordless login, clone sign_count,
 test "admin_second_step on morgue, last-device recovery cleanup, reset2fa recovery, and CSP-safe passkeys.js" {
     provide { djugular.Host, djugular.auth.Defaults } {
         provide {
-            djugular.Config(tf_settings(true))
+            djugular.Config(tf_settings())
+            djugular.auth.Configured(tf_options(true))
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.capillary.Memory
+            djugular.api.DefaultConfig
             djugular.api.Tokens
             djugular.NoMiddleware
             djugular.auth.Middleware
@@ -410,7 +440,7 @@ test "admin_second_step on morgue, last-device recovery cleanup, reset2fa recove
             tf_visitors.Server
         } {
             djugular.testing.create_tables()?
-            let boss = create_user("boss", "boss@camp.example", "correct horse")?
+            let boss = djugular.auth.create_user("boss", "boss@camp.example", "correct horse")?
             boss.is_staff = true
             boss.is_superuser = true
             boss.save()?
@@ -424,7 +454,7 @@ test "admin_second_step on morgue, last-device recovery cleanup, reset2fa recove
             // Enroll TOTP -> now opens /admin/ (200) and /vault/personnel/shred/ (200)
             let secret = extract_secret_from_uri(said(c.get("/accounts/two_factor/setup/")))
             let now_secs = djugular.Configuration.now().ns / 1_000_000_000
-            let _ = c.post("/accounts/two_factor/setup/", [("name", "Key"), ("code", totp_code_at(secret, now_secs)?)])
+            let _ = c.post("/accounts/two_factor/setup/", [("name", "Key"), ("code", djugular.auth.totp_code_at(secret, now_secs)?)])
             assert c.get("/admin/").status == 200
             assert c.post("/vault/personnel/shred/", []).status == 200
 
@@ -434,21 +464,21 @@ test "admin_second_step on morgue, last-device recovery cleanup, reset2fa recove
             assert c_fast.get("/admin/").status == 200
 
             // 2. Deleting last confirmed TOTP device automatically wipes orphan RecoveryCodes!
-            let dev = TotpDevice.objects().filter { d => d.user.eq(boss.key()) }.get()?
-            assert RecoveryCode.objects().filter { rc => rc.user.eq(boss.key()) }.count()? == 10
+            let dev = djugular.auth.TotpDevice.objects().filter { d => d.user.eq(boss.key()) }.get()?
+            assert djugular.auth.RecoveryCode.objects().filter { rc => rc.user.eq(boss.key()) }.count()? == 10
             let _ = c_fast.post("/accounts/two_factor/totp/delete/${dev.id}/", [])
             assert !boss.has_second_step()?
-            assert RecoveryCode.objects().filter { rc => rc.user.eq(boss.key()) }.count()? == 0
+            assert djugular.auth.RecoveryCode.objects().filter { rc => rc.user.eq(boss.key()) }.count()? == 0
 
             // 3. `reset_two_factor` wipes all devices, passkeys, recovery codes, and sessions
             let c_re = djugular.testing.client()
             djugular.auth.login_client(mut c_re, boss.clone())?
             let secret2 = extract_secret_from_uri(said(c_re.get("/accounts/two_factor/setup/")))
-            let _ = c_re.post("/accounts/two_factor/setup/", [("name", "Backup"), ("code", totp_code_at(secret2, now_secs)?)])
+            let _ = c_re.post("/accounts/two_factor/setup/", [("name", "Backup"), ("code", djugular.auth.totp_code_at(secret2, now_secs)?)])
             assert boss.has_second_step()?
-            reset_two_factor(boss.clone())?
+            djugular.auth.reset_two_factor(boss.clone())?
             assert !boss.has_second_step()?
-            assert RecoveryCode.objects().count()? == 0
+            assert djugular.auth.RecoveryCode.objects().count()? == 0
             assert c_re.get("/accounts/two_factor/").status == 302
 
             // 4. Built-in CSP-safe `/static/auth/passkeys.js` is served
@@ -461,10 +491,12 @@ test "admin_second_step on morgue, last-device recovery cleanup, reset2fa recove
 test "a passwordless user can't remove their only passkey, and recovery codes survive the refusal" {
     provide { djugular.Host, djugular.auth.Defaults } {
         provide {
-            djugular.Config(tf_settings(false))
+            djugular.Config(tf_settings())
+            djugular.auth.Configured(tf_options(false))
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.capillary.Memory
+            djugular.api.DefaultConfig
             djugular.api.Tokens
             djugular.NoMiddleware
             djugular.auth.Middleware
@@ -473,42 +505,42 @@ test "a passwordless user can't remove their only passkey, and recovery codes su
             tf_visitors.Server
         } {
             djugular.testing.create_tables()?
-            let solo = User.create(User { username: "solo", email: "solo@camp.example", password: "", is_active: true })?
+            let solo = djugular.auth.User.create(djugular.auth.User { username: "solo", email: "solo@camp.example", password: "", is_active: true })?
             let c = djugular.testing.client()
             djugular.auth.login_client(mut c, solo.clone())?
-            let key = FakeAuthenticator.new("localhost", "http://localhost:8000")
+            let key = djugular.auth.FakeAuthenticator.new("localhost", "http://localhost:8000")
             let reg_opts = said(c.post_json("/accounts/two_factor/passkey/register/begin/", "{}"))
             assert c.post_json("/accounts/two_factor/passkey/register/finish/", key.create(reg_opts, "Only key")).status == 200
-            let only = Passkey.objects().filter { p => p.user.eq(solo.key()) }.get()?
-            assert RecoveryCode.objects().filter { rc => rc.user.eq(solo.key()) }.count()? == 10
+            let only = djugular.auth.Passkey.objects().filter { p => p.user.eq(solo.key()) }.get()?
+            assert djugular.auth.RecoveryCode.objects().filter { rc => rc.user.eq(solo.key()) }.count()? == 10
 
             // No password, no linked provider, no email login: removing the last passkey is refused.
             let c2 = djugular.testing.client()
             djugular.auth.login_2fa_client(mut c2, solo.clone())?
             let refused = c2.post("/accounts/two_factor/passkey/delete/${only.id}/", [])
             assert refused.status == 302
-            assert Passkey.objects().filter { p => p.user.eq(solo.key()) }.count()? == 1
-            assert RecoveryCode.objects().filter { rc => rc.user.eq(solo.key()) }.count()? == 10
+            assert djugular.auth.Passkey.objects().filter { p => p.user.eq(solo.key()) }.count()? == 1
+            assert djugular.auth.RecoveryCode.objects().filter { rc => rc.user.eq(solo.key()) }.count()? == 10
             assert said(c2.get("/accounts/two_factor/")).contains("You cannot remove your only passkey")
 
             // With a second passkey, one of them can go.
-            let spare = FakeAuthenticator.from_seed("localhost", "http://localhost:8000", 7)
+            let spare = djugular.auth.FakeAuthenticator.from_seed("localhost", "http://localhost:8000", 7)
             let reg2 = said(c2.post_json("/accounts/two_factor/passkey/register/begin/", "{}"))
             assert c2.post_json("/accounts/two_factor/passkey/register/finish/", spare.create(reg2, "Spare")).status == 200
             let _ = c2.post("/accounts/two_factor/passkey/delete/${only.id}/", [])
-            assert Passkey.objects().filter { p => p.user.eq(solo.key()) }.count()? == 1
-            let last = Passkey.objects().filter { p => p.user.eq(solo.key()) }.get()?
+            assert djugular.auth.Passkey.objects().filter { p => p.user.eq(solo.key()) }.count()? == 1
+            let last = djugular.auth.Passkey.objects().filter { p => p.user.eq(solo.key()) }.get()?
             assert last.id != only.id
 
             // Once they have a password, the last passkey can go too.
-            let fresh = User.objects().filter { u => u.id.eq(solo.id) }.get()?
+            let fresh = djugular.auth.User.objects().filter { u => u.id.eq(solo.id) }.get()?
             fresh.set_password("a long camp password 42")?
             fresh.save()?
             // A new password ends the old sessions, so sign in again.
             let c3 = djugular.testing.client()
             djugular.auth.login_2fa_client(mut c3, fresh.clone())?
             let _ = c3.post("/accounts/two_factor/passkey/delete/${last.id}/", [])
-            assert Passkey.objects().filter { p => p.user.eq(solo.key()) }.count()? == 0
+            assert djugular.auth.Passkey.objects().filter { p => p.user.eq(solo.key()) }.count()? == 0
         }
     }
 }

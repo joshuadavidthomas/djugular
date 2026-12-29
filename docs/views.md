@@ -151,7 +151,7 @@ layer Urls: Site needs { djugular.Web } {
 The name of the function, `camp`, is the name `url` uses. What you `provide` there is only for that app, such as [a rule about its rows](hemorm.md#show-people-only-whats-theirs). Code you write there runs around that app's views, and no others:
 
 ```blood
-layer CounselorsOnly: Site needs { djugular.Web } {
+layer CounselorsOnly: Site needs { djugular.Web, djugular.auth.Config } {
     fn camp(mut r: http.At<Incidents.Routes>) -> http.Response {
         if djugular.auth.turned_away() is .Some(answer) { return answer }
         provide { IncidentViews } { Incidents.handle(mut r) }

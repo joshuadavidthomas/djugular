@@ -38,7 +38,7 @@ When `debug` is off or the visitor is outside `internal_ips`, vitals does nothin
 The visitor's address is worked out the same way as for [login lockouts](auth.md), and when it isn't known, the visitor isn't internal. Blood's server doesn't tell djugular a socket's address, so:
 
 - `runserver`, or any server with `debug` on listening on `127.0.0.1`, hears only this machine, so a visitor whose request has no `X-Forwarded-For`, `X-Real-IP`, or `Forwarded` header is `127.0.0.1`.
-- A visitor sent by a proxy is known only with `trust_proxy_headers: true` in `Settings.account.lockout`. Then the first address in `X-Forwarded-For` is used, or else `X-Real-IP`. Without it, those headers are ignored, so nobody gets in by sending `X-Forwarded-For: 127.0.0.1`, and a proxy on the same machine doesn't make every visitor look local.
+- A visitor sent by a proxy is known only with `trust_proxy_headers: true` in your [settings](project.md#settings). Then the first address in `X-Forwarded-For` is used, or else `X-Real-IP`. Without it, those headers are ignored, so nobody gets in by sending `X-Forwarded-For: 127.0.0.1`, and a proxy on the same machine doesn't make every visitor look local.
 - With `debug` off, the address is known only from a trusted proxy.
 
 In tests, say where a visit comes from with `djugular.testing.client().from_ip("127.0.0.1")`. A test client without an address isn't internal.

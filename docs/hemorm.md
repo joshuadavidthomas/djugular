@@ -399,7 +399,7 @@ The last one is the outermost, and you always write the parentheses.
 A layer can ask who's logged in, if you provide it for each visitor instead of in `main`. This one shows them their own rows, and refuses to put somebody else's name on one, new or old:
 
 ```blood
-pub layer OwnSightings(): djugular.hemorm.Db needs { djugular.hemorm.Db, djugular.Request, djugular.Configuration } {
+pub layer OwnSightings(): djugular.hemorm.Db needs { djugular.hemorm.Db, djugular.Request, djugular.Configuration, djugular.auth.Config } {
     fn run(query: djugular.hemorm.Query) -> djugular.hemorm.Answer fails { djugular.hemorm.Error } {
         if djugular.auth.is_auth_query(query) { return djugular.hemorm.Db.run(query)? }
         let user = djugular.auth.user()? ?? fail djugular.hemorm.Error.Refused { message: "Log in first." }

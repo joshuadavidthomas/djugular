@@ -22,7 +22,7 @@ Should trigger:
 1. "Add a new hemorm model and migration in this djugular app"
 2. "Why am I getting `ambiguous_provider` when wiring `djugular.Host` in a test?"
 3. "Add a REST endpoint with `djugular.intake.Schema` and regenerate the TypeScript client"
-4. "Set up passkey login and 2FA in `Settings.account`"
+4. "Set up passkey login and 2FA with `djugular.auth.Configured`"
 5. "Configure `bloodbank` backups and `deploy init fly`"
 6. "Add a background job with `drip` and a feature flag with `tourniquet`"
 7. "Fix `moved_read_param` in my `djugular.Views` layer"

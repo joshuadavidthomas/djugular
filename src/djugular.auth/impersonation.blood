@@ -28,8 +28,8 @@ priv enum ImpResolution {
 
 // ── Impersonation authorization & state machine ─────────────────────────────
 
-priv fn actor_may_impersonate_target(actor: User, target: User) -> Option<str> needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
-    let opts = djugular.Configuration.account().impersonation
+priv fn actor_may_impersonate_target(actor: User, target: User) -> Option<str> needs { djugular.hemorm.Db, djugular.Configuration, Config } fails { djugular.hemorm.Error } {
+    let opts = Config.options().account.impersonation
     if !opts.enabled { return .Some("Staff impersonation is disabled.") }
     if !actor.is_active { return .Some("Your account is inactive.") }
     if actor.id == target.id { return .Some("You cannot impersonate yourself.") }
@@ -79,7 +79,7 @@ priv fn clear_impersonation_keys() needs { djugular.Request, djugular.hemorm.Db,
 
 /// Resolves and re-validates active impersonation on the current request.
 /// Automatically terminates and stamps `ended_at` if expired, disabled, or actor/target became ineligible.
-priv fn resolve_impersonation() -> ImpResolution needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+priv fn resolve_impersonation() -> ImpResolution needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration, Config } fails { djugular.hemorm.Error } {
     if is_bearer_request() { return .None }
     if djugular.Request.cookie("sessionid").is_none() { return .None }
     let raw_target = djugular.session.get(SESS_IMP_TARGET_ID)? ?? return .None
@@ -135,7 +135,7 @@ priv fn resolve_impersonation() -> ImpResolution needs { djugular.Request, djugu
 }
 
 /// Used by `user()` to return the impersonated target user while `Session.user_id` remains the actor.
-fn impersonated_target_user() -> Option<User> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+fn impersonated_target_user() -> Option<User> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration, Config } fails { djugular.hemorm.Error } {
     match resolve_impersonation()? {
         .Active { state } => .Some(state.target)
         _ => .None
@@ -143,7 +143,7 @@ fn impersonated_target_user() -> Option<User> needs { djugular.Request, djugular
 }
 
 /// Returns the actual signed-in staff actor while impersonating, or the normal `user()` otherwise.
-pub fn real_user() -> Option<User> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+pub fn real_user() -> Option<User> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration, Config } fails { djugular.hemorm.Error } {
     if is_bearer_request() { return user()? }
     match resolve_impersonation()? {
         .Active { state } => .Some(state.actor)
@@ -152,7 +152,7 @@ pub fn real_user() -> Option<User> needs { djugular.Request, djugular.hemorm.Db,
 }
 
 /// Whether the current browser session is actively impersonating another user (always `false` for Bearer tokens).
-pub fn is_impersonating() -> bool needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+pub fn is_impersonating() -> bool needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration, Config } fails { djugular.hemorm.Error } {
     if is_bearer_request() { return false }
     resolve_impersonation()? is .Active { .. }
 }
@@ -160,11 +160,11 @@ pub fn is_impersonating() -> bool needs { djugular.Request, djugular.hemorm.Db, 
 /// Starts an audited impersonation session viewing the site as `target`.
 /// Checks authorization, fresh 2FA (when configured), `AccountHook.before_impersonate`, rotates the session key,
 /// isolates target state from the actor's session, and records an immutable `ImpersonationLog`.
-pub fn start_impersonation(target: User, reason: str, allow_writes: bool = false, return_to: str = "/admin/") -> ImpersonationLog needs { djugular.Web, AccountHook } fails { djugular.Error, djugular.hemorm.Error } {
+pub fn start_impersonation(target: User, reason: str, allow_writes: bool = false, return_to: str = "/admin/") -> ImpersonationLog needs { djugular.Web, AccountHook, Config } fails { djugular.Error, djugular.hemorm.Error } {
     if is_bearer_request() { fail djugular.Error.PermissionDenied }
     if is_impersonating()? { fail djugular.Error.PermissionDenied }
 
-    let opts = djugular.Configuration.account().impersonation
+    let opts = Config.options().account.impersonation
     if !opts.enabled { fail djugular.Error.NotFound }
 
     let actor = if opts.require_second_step {
@@ -242,7 +242,7 @@ pub fn start_impersonation(target: User, reason: str, allow_writes: bool = false
 
 /// Ends the active impersonation session, stamps `ImpersonationLog.ended_at`, clears target session data,
 /// and restores the actor's authenticated session with a rotated key (preserving original freshness timestamps).
-pub fn stop_impersonation() -> Option<User> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration, AccountHook } fails { djugular.hemorm.Error } {
+pub fn stop_impersonation() -> Option<User> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration, AccountHook, Config } fails { djugular.hemorm.Error } {
     if is_bearer_request() { return .None }
     let log_id = session_i64(SESS_IMP_LOG_ID)? ?? 0
     let saved_2fa_at = djugular.session.get(SESS_IMP_ACTOR_2FA_AT)? ?? ""
@@ -281,8 +281,8 @@ pub fn stop_impersonation() -> Option<User> needs { djugular.Request, djugular.h
 /// Called by [[Middleware]] BEFORE views run:
 /// - Auto-terminates expired/revoked impersonations cleanly without running the view
 /// - Enforces `read_only` blocking on mutating HTTP requests (except `/impersonate/stop/` and `/logout/`)
-pub fn impersonation_intercept() -> Option<http.Response> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration, AccountHook } {
-    if !djugular.Configuration.account().impersonation.enabled { return .None }
+pub fn impersonation_intercept() -> Option<http.Response> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration, AccountHook, Config } {
+    if !Config.options().account.impersonation.enabled { return .None }
     if is_bearer_request() { return .None }
     let res = try { resolve_impersonation()? } catch { _ => return .Some(http.Response.text(503, "Unable to verify impersonation session.")) }
     match res {
@@ -313,9 +313,9 @@ struct ImpersonationTplCtx {
     pub stop_url: str
 }
 
-pub fn impersonation_value() -> djugular.templatelet.Value needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+pub fn impersonation_value() -> djugular.templatelet.Value needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration, Config } fails { djugular.hemorm.Error } {
     let base = accounts_base()
-    if !djugular.Configuration.account().impersonation.enabled {
+    if !Config.options().account.impersonation.enabled {
         return djugular.templatelet.Context.to_value(ImpersonationTplCtx {
             active: false
             actor_username: ""
@@ -348,8 +348,8 @@ priv fn html_esc(s: str) -> str {
 
 /// Injects a CSP-safe top exit banner into full `text/html` 200 responses while impersonating
 /// (skips Inertia XHR, htmx partials, JSON, redirects, and non-HTML responses).
-pub fn inject_impersonation_banner(move res: http.Response) -> http.Response needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration } {
-    let opts = djugular.Configuration.account().impersonation
+pub fn inject_impersonation_banner(move res: http.Response) -> http.Response needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration, Config } {
+    let opts = Config.options().account.impersonation
     if !opts.enabled || !opts.auto_banner { return res }
     if res.status != 200u16 { return res }
     if djugular.Request.header("X-Inertia") == .Some("true") || djugular.Request.header("HX-Request") == .Some("true") { return res }
@@ -412,7 +412,7 @@ priv fn impersonate_stop_view() -> http.Response needs { djugular.auth.Web } fai
 @derive(djugular.templatelet.Context)
 struct TokensPage {
     tokens: Vec<TokenInfo>
-    scopes: Vec<djugular.ScopeSpec>
+    scopes: Vec<TokenScope>
     created_token: str
     error_message: str
     default_lifetime_days: i64
@@ -422,13 +422,11 @@ struct TokensPage {
 
 priv fn ensure_tokens_page_available() needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     if is_bearer_request() || is_impersonating()? { fail djugular.Error.PermissionDenied }
-    if !djugular.Configuration.account().tokens.enabled || !djugular.Configuration.has_app("api") || !BearerTokens.installed() {
-        fail djugular.Error.NotFound
-    }
+    if BearerTokens.settings() is .None { fail djugular.Error.NotFound }
 }
 
 priv fn render_tokens_page(u: User, base: str, created_token: str, err: str) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
-    let opts = djugular.Configuration.account().tokens
+    let opts = BearerTokens.settings() ?? fail djugular.Error.NotFound
     let list = BearerTokens.list(u, base)?
     private(djugular.render("registration/tokens.html", TokensPage {
         tokens: list

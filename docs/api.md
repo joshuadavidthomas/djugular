@@ -6,7 +6,7 @@ Some of the people asking about Camp Redwater are programs. A view for them take
 
 A view that takes and gives back schema structs is part of `djugular` itself, and so are [the formats](#formats), `djugular.check`, and [Problem Details](#when-it-fails). The rest of this page is `djugular.api`, a package of its own, next to `djugular`: pagination, Bearer tokens and scopes, `rate_limit`, the OpenAPI document, and the `typescript` command. Add `Dep { name: "djugular.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
 
-Add `djugular.api.app()` to `apps` in your [settings](project.md#settings) for the table tokens are kept in, provide `djugular.api.Tokens` and `djugular.api.Docs` before `visitors.Server` in `main`, and let `djugular.api.manage()` run the `typescript` command before `djugular.manage()`:
+Add `djugular.api.app()` to `apps` in your [settings](project.md#settings) for the table tokens are kept in, provide `djugular.api.Tokens`, its [token settings](#scoped-expiring-personal-access-tokens-pats) and `djugular.api.Docs` before `visitors.Server` in `main`, and let `djugular.api.manage()` run the `typescript` command before `djugular.manage()`:
 
 ```blood
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
@@ -19,6 +19,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.auth.NoSocial
         djugular.auth.DefaultSocialHook
         djugular.auth.DefaultAccountHook
+        djugular.auth.DefaultConfig
+        djugular.api.Configured(token_options())
         djugular.api.Tokens
         djugular.auth.Middleware
         djugular.api.Docs
@@ -34,9 +36,10 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 | Provide | What happens |
 |---|---|
 | `djugular.api.Tokens` | Lets in requests that carry an `Authorization: Bearer` token, and keeps the tokens [`/accounts/tokens/`](#scoped-expiring-personal-access-tokens-pats) makes. It's a `djugular.auth.BearerTokens`. Without it, the default `djugular.auth.NoBearerTokens` lets no token in |
+| `djugular.api.Configured(options)` or `djugular.api.DefaultConfig` | The [token settings](#scoped-expiring-personal-access-tokens-pats) `Tokens` reads. `DefaultConfig` leaves `/accounts/tokens/` off |
 | `djugular.api.Docs` | Serves [`/openapi.json`](#describe-it-and-generate-clients), and `/docs/` while `debug` is on. It's a `djugular.Observer`, so it answers before CSRF and your views |
 
-`djugular.api.manage()` runs `typescript` and says it did, so `main` stops there. Before `runserver` and `check`, it stops if `Settings.account.tokens.enabled` is on and `Tokens` isn't provided. [`djugular.auth.Middleware`](auth.md#set-it-up) is what reads the token on each request. `Tokens` takes the place of `NoBearerTokens`, so list [`djugular.auth.Defaults`](auth.md#set-it-up)' other three (`NoSocial`, `DefaultSocialHook` and `DefaultAccountHook`) instead of the bundle. In a test, provide `djugular.api.Tokens` before `visitors.Server` too, for requests with a token to get in.
+`djugular.api.manage()` runs `typescript` and says it did, so `main` stops there. Before `runserver` and `check`, `djugular.api.check_tokens()` stops it if the token settings don't add up: `enabled` on without `djugular.api.app()` or `Tokens`, a scope key that's invalid or listed twice, or a `default_lifetime_days` longer than `max_lifetime_days`. [`djugular.auth.Middleware`](auth.md#set-it-up) is what reads the token on each request. `Tokens` takes the place of `NoBearerTokens`, so list [`djugular.auth.Defaults`](auth.md#set-it-up)' other four (`NoSocial`, `DefaultSocialHook`, `DefaultAccountHook` and `DefaultConfig`) instead of the bundle. In a test, provide `djugular.api.Tokens` and its settings before `visitors.Server` too, for requests with a token to get in.
 
 ## Write one
 
@@ -105,7 +108,7 @@ fn shown(incident: Incident) -> IncidentOut {
     IncidentOut { id: incident.id, title: incident.title.clone(), screams: incident.screams }
 }
 
-pub layer IncidentApiViews: IncidentApi needs { djugular.Web } {
+pub layer IncidentApiViews: IncidentApi needs { djugular.Web, djugular.auth.Config } {
     fn list(q: IncidentQuery) -> djugular.api.CursorPage<IncidentOut> fails { djugular.Error, djugular.hemorm.Error } {
         let qs = Incident.objects()
         if q.q is .Some(text) { qs = qs.filter { i => i.title.icontains(text) } }
@@ -240,7 +243,7 @@ With `debug` on, `detail` says what happened. An address that no view matches is
 
 ## Say who is asking
 
-`djugular.api.login_required()?` gives you the user, or answers `401`. It accepts either, with [`Tokens`](#turn-it-on) provided:
+`djugular.api.login_required()?` gives you the user, or answers `401`. It accepts either, with [`Tokens`](#turn-it-on) provided. Like everything that asks who's logged in, it reads [auth's settings](auth.md#settings), so a view that calls it names `djugular.auth.Config` next to `djugular.Web`:
 
 | From | How |
 |---|---|
@@ -251,7 +254,7 @@ Bearer tokens are only for API routes; `/admin/*` and browser `/accounts/*` page
 
 ### Scoped, expiring Personal Access Tokens (PATs)
 
-Declare your API's scopes as a unit enum with `@derive(djugular.api.Scopes)` (checked for duplicate and valid keys at compile time) and register them in `Settings.account.tokens`:
+Declare your API's scopes as a unit enum with `@derive(djugular.api.Scopes)` (checked for duplicate and valid keys at compile time) and register them in the token settings, a `djugular.api.TokenOptions` that `main` provides with `djugular.api.Configured(token_options())`:
 
 ```blood
 @derive(Copy, Eq, Show, djugular.api.Scopes)
@@ -262,18 +265,13 @@ pub enum Scope {
     IncidentsWrite
 }
 
-fn token_settings() -> djugular.Settings {
-    djugular.Settings {
-        account: djugular.AccountOptions {
-            tokens: djugular.TokenOptions {
-                enabled: true
-                scopes: Scope.specs()
-                max_per_user: 10
-                max_lifetime_days: 90
-                default_lifetime_days: 30
-            }
-        }
-        ..settings()
+fn token_options() -> djugular.api.TokenOptions {
+    djugular.api.TokenOptions {
+        enabled: true
+        scopes: Scope.specs()
+        max_per_user: 10
+        max_lifetime_days: 90
+        default_lifetime_days: 30
     }
 }
 ```
@@ -281,7 +279,7 @@ fn token_settings() -> djugular.Settings {
 Issue a scoped, expiring PAT in code (passing a slice of enum variants) or let users create, rotate, and revoke their own PATs from `/accounts/tokens/` (fresh-auth gated, showing the raw `dj_...` secret once):
 
 ```blood
-fn new_pat(user: djugular.auth.User) -> str needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+fn new_pat(user: djugular.auth.User) -> str needs { djugular.Web, djugular.auth.Config, djugular.api.Config } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.api.create_pat(user, "the canoe tracker", [Scope.IncidentsRead, Scope.IncidentsWrite])?
 }
 ```
@@ -289,10 +287,18 @@ fn new_pat(user: djugular.auth.User) -> str needs { djugular.Web } fails { djugu
 Enforce scopes inside API views. Scoped tokens fail closed (`403` RFC 9457 Problem Details with `WWW-Authenticate: Bearer error="insufficient_scope"`) on missing scopes and on unscoped `login_required()` endpoints:
 
 ```blood
-fn write_incident_user() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+fn write_incident_user() -> djugular.auth.User needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.api.require_scope(Scope.IncidentsWrite)?
 }
 ```
+
+| `TokenOptions` field | Default | What it does |
+|---|---|---|
+| `enabled` | `false` | Turns on `/accounts/tokens/` |
+| `scopes` | `[]` | The `djugular.api.ScopeSpec`s a token can be given, `Scope.specs()` |
+| `max_per_user` | `25` | Live tokens one person can have |
+| `max_lifetime_days`, `default_lifetime_days` | `365`, `90` | How long a token can last, and lasts unless they say. `0` allows tokens that never expire |
+| `allow_unscoped_legacy` | `false` | Lets `create_token`'s unscoped tokens through `require_scope` |
 
 | Helper | What it does |
 |---|---|
@@ -301,7 +307,7 @@ fn write_incident_user() -> djugular.auth.User needs { djugular.Web } fails { dj
 | `rotate_token(user, token_id)?` | Atomically revokes an existing token and mints a replacement with the same name, scopes, and expiry |
 | `user_tokens(user)?` | Lists `djugular.auth.TokenInfo` summaries without hashes (`revoke_user_token`, `revoke_all_tokens`, and `prune_expired_tokens` manage lifecycle; password reset and `reset2fa` revoke all PATs) |
 
-The older unscoped `djugular.api.create_token(user, name)?` stays available for internal scripts and is rejected on `require_scope(...)` endpoints unless `Settings.account.tokens.allow_unscoped_legacy: true`. In [morgue](morgue.md#whats-already-in-the-admin), `djugular.morgue.api_admins()` shows `ApiToken` read-only with a bulk **Revoke selected** action.
+The older unscoped `djugular.api.create_token(user, name)?` stays available for internal scripts and is rejected on `require_scope(...)` endpoints unless `allow_unscoped_legacy: true` in the token settings. In [morgue](morgue.md#whats-already-in-the-admin), `djugular.morgue.api_admins()` shows `ApiToken` read-only with a bulk **Revoke selected** action.
 
 [Permissions](auth.md#permissions) work the same way for both session and Bearer users. To require authentication for an entire mounted API before any request body is parsed, check `djugular.api.login_required()` or `djugular.api.require_scope(...)` inside the mount handler in `Urls` or in `visitors`.
 
@@ -324,7 +330,7 @@ provide {
 }
 ```
 
-`RateLimit` counts each visitor's requests separately, by the address worked out as for [vitals](vitals.md#turn-it-on): the address a debug server on `127.0.0.1` knows, or the one a proxy gives with `trust_proxy_headers: true` in `Settings.account.lockout`. Without that, `X-Forwarded-For` and `X-Real-IP` are ignored, so a visitor can't get a fresh allowance by making them up. Visitors whose address isn't known share one allowance, so behind a proxy, turn on `trust_proxy_headers` and have the proxy set `X-Forwarded-For`.
+`RateLimit` counts each visitor's requests separately, by the address worked out as for [vitals](vitals.md#turn-it-on): the address a debug server on `127.0.0.1` knows, or the one a proxy gives with `trust_proxy_headers: true` in your [settings](project.md#settings). Without that, `X-Forwarded-For` and `X-Real-IP` are ignored, so a visitor can't get a fresh allowance by making them up. Visitors whose address isn't known share one allowance, so behind a proxy, turn on `trust_proxy_headers` and have the proxy set `X-Forwarded-For`.
 
 For stricter per-action limits inside a view (such as filing an incident or requesting a token), call `djugular.api.rate_limit("report:${user.id}", max: 10, window_secs: 60)?`.
 

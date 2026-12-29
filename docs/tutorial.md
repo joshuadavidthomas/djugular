@@ -150,7 +150,7 @@ struct FormPage { form: djugular.intake.Bound<IncidentForm> }
 And the views:
 
 ```blood
-pub layer IncidentViews: Incidents needs { djugular.Web } {
+pub layer IncidentViews: Incidents needs { djugular.Web, djugular.auth.Config } {
     fn index() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         let incidents = djugular.paginate(Incident.explained().select_related { i => i.reporter }, 10)?
         djugular.render("camp/index.html", IndexPage { incidents })?
@@ -210,7 +210,7 @@ pub layer IncidentViews: Incidents needs { djugular.Web } {
 }
 
 /// The incident, if the logged-in counselor reported it. Anyone else gets a 404.
-fn own_incident(id: i64) -> Incident needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+fn own_incident(id: i64) -> Incident needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let user = djugular.auth.login_required()?
     djugular.get_object_or_404(Incident.objects().filter { i => i.id.eq(id).and(i.reporter.eq(user.key())) })?
 }
@@ -284,7 +284,7 @@ pub service Site {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-layer Urls: Site needs { djugular.Web, djugular.morgue.Registry, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.capillary.Mailer } {
+layer Urls: Site needs { djugular.Web, djugular.morgue.Registry, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
     fn camp(mut r: http.At<Incidents.Routes>) -> http.Response {
         provide { IncidentViews } { Incidents.handle(mut r) }
     }
@@ -314,7 +314,7 @@ Every request goes through one function, which passes it on to those URLs:
 
 ```blood
 @derive(djugular.Serve)
-fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.morgue.Registry, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.capillary.Mailer } {
+fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.morgue.Registry, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
     provide { Urls, Site.App } { http.App.handle(mut req) }
 }
 ```

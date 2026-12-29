@@ -6,7 +6,7 @@ This one is Django's `LoginRequiredMiddleware`:
 
 ```blood
 @derive(djugular.Serve)
-fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.auth.Config } {
     if !djugular.Request.path().starts_with("/accounts/") {
         if djugular.auth.turned_away() is .Some(answer) { return answer }
     }
@@ -43,6 +43,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         sql.sqlite.Open("camp.db", readers: 4)
         djugular.hemorm.Sql
         djugular.templatelet.Dir("templates")
+        djugular.auth.Defaults
         visitors.Server
     } {
         djugular.manage()?
@@ -50,7 +51,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-What's the same for everybody goes in `main`, such as the database. Nobody is visiting yet when `main` runs, so a layer that uses `djugular.Request` or the user goes in `visitors`, next to `Urls`. If you put it in `main`, the program doesn't compile.
+What's the same for everybody goes in `main`, such as the database, and [auth's layers](auth.md#set-it-up), which `turned_away` reads. Nobody is visiting yet when `main` runs, so a layer that uses `djugular.Request` or the user goes in `visitors`, next to `Urls`. If you put it in `main`, the program doesn't compile.
 
 ## What djugular does for you
 
@@ -135,6 +136,7 @@ provide {
     sql.sqlite.Open("camp.db", readers: 4)
     djugular.hemorm.Sql
     djugular.templatelet.Dir("templates")
+    djugular.auth.Defaults
     visitors.Server
     Lockdown()
     ServedBy("web-1")
@@ -205,6 +207,7 @@ provide {
     sql.sqlite.Open("camp.db", readers: 4)
     djugular.hemorm.Sql
     djugular.templatelet.Dir("templates")
+    djugular.auth.Defaults
     visitors.Server
     djugular.Cors(djugular.CorsOptions { origins: ["https://parents.example.com"], paths: ["/api/"] })
 } {

@@ -91,7 +91,7 @@ test "new counselors get a welcome" {
 }
 ```
 
-A function that sends mail says so in its `needs`. A test that forgets to provide a mailer doesn't compile, so no test sends real mail by accident. `djugular.capillary.Memory`, `outbox()` and `djugular.testing.deliver_mail()` come with the `djugular.capillary` package, so a test that looks at mail needs it in `test_deps` or `deps`.
+A function that sends mail says so in its `needs`. A test that forgets to provide a mailer doesn't compile, so no test sends real mail by accident. `djugular.capillary.Memory`, `outbox()` and `djugular.capillary.deliver_mail()` come with the `djugular.capillary` package, so a test that looks at mail needs it in `test_deps` or `deps`.
 
 What a view sends with `send_later` waits in the database, and in a test there's no `runserver` to send it. Do its rounds yourself. `deliver_mail` asks the `LetterBuilder` to write the account pages' letters, so provide `djugular.auth.Letters` (or `djugular.capillary.NoLetters`):
 
@@ -114,7 +114,7 @@ test "somebody forgot their password" {
         let _ = client.post("/accounts/password_reset/", [("email", "robin@example.com")])
         assert djugular.capillary.outbox().is_empty()
 
-        djugular.testing.deliver_mail()?
+        djugular.capillary.deliver_mail()?
         assert djugular.capillary.outbox()[0].to == ["robin@example.com"]
     }
 }

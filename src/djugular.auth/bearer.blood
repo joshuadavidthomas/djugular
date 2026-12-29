@@ -11,6 +11,23 @@ pub struct BearerUser {
     pub is_scoped: bool = false
     /// The scope keys it was given.
     pub scopes: Vec<str> = []
+    /// An unscoped token that passes every scope check, as `djugular.api.TokenOptions.allow_unscoped_legacy` lets one.
+    pub any_scope: bool = false
+}
+
+/// A scope somebody can give a token on `/accounts/tokens/`.
+@derive(djugular.templatelet.Context)
+pub struct TokenScope {
+    pub key: str
+    pub description: str = ""
+}
+
+/// What `/accounts/tokens/` offers: the scopes to choose from, and how long a token can last, in days.
+pub struct TokenSettings {
+    pub scopes: Vec<TokenScope> = []
+    pub default_lifetime_days: u64 = 90
+    /// `0` allows tokens that never expire.
+    pub max_lifetime_days: u64 = 365
 }
 
 /// One of somebody's tokens, as `/accounts/tokens/` lists it. It never holds the secret, or its hash.
@@ -34,8 +51,10 @@ pub struct TokenInfo {
 /// [[user]], [[login_required]], and `djugular.api.require_scope` use what it found. Provide `djugular.api.Tokens`
 /// in `main`, before `visitors.Server`, to let tokens in.
 pub service BearerTokens default NoBearerTokens {
-    /// Whether anything keeps tokens, so `/accounts/tokens/` has something to show.
+    /// Whether anything keeps tokens.
     fn installed() -> bool
+    /// What `/accounts/tokens/` offers, or `None` when the page is off.
+    fn settings() -> Option<TokenSettings>
     /// Who `token` belongs to, if it's live. `ip` is the visitor's address, kept as where it was last used.
     fn authenticate(token: str, ip: str) -> Option<BearerUser> fails { djugular.hemorm.Error }
     /// Revokes every token `user` has, when their password is reset or their second factors are. Gives back how many.
@@ -53,6 +72,7 @@ pub service BearerTokens default NoBearerTokens {
 /// No tokens: a request with one is turned away, as a stranger's would be.
 pub layer NoBearerTokens: BearerTokens {
     fn installed() -> bool { false }
+    fn settings() -> Option<TokenSettings> { .None }
     fn authenticate(_token: str, _ip: str) -> Option<BearerUser> fails { djugular.hemorm.Error } { .None }
     fn revoke_all(_user: User) -> u64 fails { djugular.hemorm.Error } { 0 }
     fn list(_user: User, _base: str) -> Vec<TokenInfo> fails { djugular.hemorm.Error } { [] }
@@ -83,4 +103,9 @@ pub fn read_bearer() -> Option<http.Response> needs { djugular.Request, djugular
         .Ok(_) => .None
         .Err(e) => .Some(djugular.error_answer(e))
     }
+}
+
+/// 403 for a Personal Access Token on a view that doesn't ask for a scope, which no token's scopes reach.
+fn scope_refused() -> http.Response {
+    djugular.problem_response(403, "This API token lacks the required scope.", "").with_header("WWW-Authenticate", "Bearer error=\"insufficient_scope\"")
 }

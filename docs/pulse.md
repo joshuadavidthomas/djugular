@@ -84,7 +84,7 @@ layer CounselorSocketImpl: CounselorSocket needs { djugular.pulse.Broker } {
 A `djugular.pulse.Sockets` layer tells the server which paths are WebSockets, checks each upgrade, and hands the connection to its socket:
 
 ```blood
-layer CampSockets: djugular.pulse.Sockets needs { CounselorSocket, djugular.pulse.Broker, djugular.hemorm.Db, djugular.Configuration, djugular.auth.BearerTokens, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+layer CampSockets: djugular.pulse.Sockets needs { CounselorSocket, djugular.pulse.Broker, djugular.hemorm.Db, djugular.Configuration, djugular.auth.BearerTokens, djugular.auth.Config, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     fn paths() -> Vec<str> { ["/ws/counselors/"] }
     fn handshake(_path: str, req: http.Request) -> djugular.pulse.WsHandshake { djugular.pulse.ws_login_required(req) }
     fn serve(path: str, conn_id: u64, move duplex: http.Duplex) -> Option<http.Duplex> {

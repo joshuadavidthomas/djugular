@@ -23,6 +23,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.capillary.Draining
         djugular.capillary.NoErrorReports
         djugular.auth.Defaults
+        djugular.auth.Configured(.{ login_redirect_url: "/camp/" })
         djugular.auth.Middleware
         djugular.auth.Letters
         visitors.Server
@@ -34,11 +35,11 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-`djugular.auth.Defaults` is no [social login](#log-in-with-another-site), the default [hooks](#provision-profiles-and-enforce-custom-rules), and no [Bearer tokens](api.md#turn-it-on). Swap any of them for your own: list `djugular.auth.NoSocial`, `DefaultSocialHook`, `DefaultAccountHook` and `NoBearerTokens` one by one, and replace the one you want. Views that mount `Accounts` (and [the admin](morgue.md), which needs `djugular.morgue.Registry` as well) need those services too, so write them next to `djugular.Web`:
+`djugular.auth.Defaults` is no [social login](#log-in-with-another-site), the default [hooks](#provision-profiles-and-enforce-custom-rules), no [Bearer tokens](api.md#turn-it-on), and the default [settings](#settings). Swap any of the first four for your own: list `djugular.auth.NoSocial`, `DefaultSocialHook`, `DefaultAccountHook`, `NoBearerTokens` and `DefaultConfig` one by one, and replace the one you want. Views that mount `Accounts` (and [the admin](morgue.md), which needs `djugular.morgue.Registry` as well) need those services too, so write them next to `djugular.Web`:
 
 ```blood
 @derive(djugular.Serve)
-fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.capillary.Mailer } {
+fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
     provide { Urls, Site.App } { http.App.handle(mut req) }
 }
 ```
@@ -47,10 +48,25 @@ fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugul
 
 `djugular.auth.manage()` answers `migrate` (and then makes [permissions](#permissions) for new models), `createsuperuser`, `changepassword`, `reset2fa` and `unlock`, and checks the account settings before `runserver` and `check`.
 
+## Settings
+
+Auth's settings are its own, not `djugular.Settings`. `djugular.auth.Defaults` has the defaults, and `djugular.auth.Configured(...)` in the same `provide` says otherwise, as `main` above does. It takes a `djugular.auth.Options`:
+
+| Field | Default | What it does |
+|---|---|---|
+| `login_url`, `login_redirect_url` | `/accounts/login/`, `/` | Where people are sent to log in, and where they go afterwards. See [login pages](#login-pages) |
+| `password_reset_timeout` | `3600` | How long a link to [reset a password](#forgotten-passwords) works. An hour, in seconds |
+| `confirm_email` | `false` | Nobody can log in before they've [confirmed their address](#confirm-an-email-address) |
+| `admin_second_step` | `false` | Staff need a [second step](#ask-for-a-second-step) for the admin |
+| `two_factor` | `TwoFactorOptions {}` | Authenticator apps, passkeys, and how many wrong codes count. See [a second step](#ask-for-a-second-step) |
+| `account` | `AccountOptions {}` | Signup, email login, lockout, impersonation and security alerts. See [account lifecycle](#sign-up-passwordless-email-lockout-and-account-lifecycle) |
+
+Anything that asks who's logged in reads them, so its `needs` names `djugular.auth.Config` next to `djugular.Web`, as `visitors` above does. A test provides `djugular.auth.Defaults`, and `Configured` beside it to change them.
+
 ## Who is asking
 
 ```blood
-fn greeting() -> str needs { djugular.Web } fails { djugular.hemorm.Error } {
+fn greeting() -> str needs { djugular.Web, djugular.auth.Config } fails { djugular.hemorm.Error } {
     match djugular.auth.user()? {
         .Some(user) => "Hello, ${user.username}"
         .None => "Hello, stranger"
@@ -61,7 +77,7 @@ fn greeting() -> str needs { djugular.Web } fails { djugular.hemorm.Error } {
 To insist on somebody, use `login_required`. A stranger is sent to log in, and brought back afterwards:
 
 ```blood
-fn my_reports() -> Vec<Incident> needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+fn my_reports() -> Vec<Incident> needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let user = djugular.auth.login_required()?
     Incident.objects().filter { i => i.reporter.eq(user.key()) }.all()?
 }
@@ -89,7 +105,7 @@ Mount `djugular.auth.Accounts` at `/accounts`, as [the tutorial](tutorial.md#put
 | `registration/two_factor_verify.html` | `form`, `next`, `has_totp`, `has_passkey`, and `passkey_begin_url` |
 | `registration/two_factor_reauth.html` | `form`, `next`, `has_second_step`, `has_password`, `has_passkey`, `can_email_reauth`, and `passkey_begin_url` |
 | `registration/sessions.html` | `sessions` (`SessionInfo`: `id`, `is_current`, `device`, `ip_address`, `created_at`, `last_seen_at`, `revoke_url`) |
-| `registration/tokens.html` | `tokens` (`TokenInfo`), `scopes`, `created_token` (shown once), `default_lifetime_days`, and `max_lifetime_days`. The page is there with [`djugular.api.Tokens`](api.md#turn-it-on) provided and `Settings.account.tokens.enabled` on |
+| `registration/tokens.html` | `tokens` (`TokenInfo`), `scopes`, `created_token` (shown once), `default_lifetime_days`, and `max_lifetime_days`. The page is there with [`djugular.api.Tokens`](api.md#turn-it-on) provided and `enabled` on in [`djugular.api.TokenOptions`](api.md#scoped-personal-access-tokens) |
 | `registration/email_change.html` | `form` and `current_email` |
 | `registration/delete_account.html` | `form` and `username` |
 | `registration/logged_out.html` | |
@@ -110,12 +126,12 @@ To log out, send a form:
 <form method="post" action="{{ url("accounts:logout") }}">{{ csrf_input }}<button>Log out</button></form>
 ```
 
-After logging in, people go back to the page that sent them, or to `login_redirect_url`. If you mount the pages somewhere else, set `login_url` too.
+After logging in, people go back to the page that sent them, or to `login_redirect_url` in auth's [settings](#settings). If you mount the pages somewhere else, set `login_url` too.
 
 To write your own, there are three functions:
 
 ```blood
-fn log_in(data: LoginForm) -> bool needs { djugular.Web } fails { djugular.hemorm.Error } {
+fn log_in(data: LoginForm) -> bool needs { djugular.Web, djugular.auth.Config } fails { djugular.hemorm.Error } {
     match djugular.auth.authenticate(data.username, data.password)? {
         .Some(user) => { djugular.auth.login(user)?; true }
         .None => false
@@ -133,13 +149,13 @@ fn log_out() needs { djugular.Web } fails { djugular.hemorm.Error } {
 
 The login page links to `/accounts/password_reset/`, which asks for an address and sends a link to it. The page comes with `djugular.auth.Accounts`, which needs [a way to send mail](capillary.md#set-it-up), or it doesn't compile. [The tutorial](tutorial.md#put-it-together) shows where that goes.
 
-- **A link works once,** for an hour, or `password_reset_timeout`. Opening it doesn't use it up, but choosing a password does. It also stops working if the person logs in, or changes their password or address.
+- **A link works once,** for an hour, or `password_reset_timeout` in auth's [settings](#settings). Opening it doesn't use it up, but choosing a password does. It also stops working if the person logs in, or changes their password or address.
 - **A new password logs them out everywhere,** and they log in with it.
 - **A stranger can't use the page to find out who has an account.** It only makes a note of the address and says the same thing to everybody. `runserver` looks for the account afterwards.
 - **The link goes to the address on the account,** not the one that was typed. Capitals don't matter.
 - **If several people share an address,** each gets a link of their own, with their username in it.
 - **Some people don't get one:** those with `is_active` off, and those who log in with another site and have no password.
-- **An address gets one letter a minute, and five an hour** (`Settings.account.lockout.max_email_requests_per_hour`; `0` lifts the hourly cap), so nobody can use the page to fill somebody's inbox.
+- **An address gets one letter a minute, and five an hour** (`account.lockout.max_email_requests_per_hour` in auth's [settings](#settings); `0` lifts the hourly cap), so nobody can use the page to fill somebody's inbox.
 
 To write the mail yourself, add these templates. They get `user` and `link`:
 
@@ -238,7 +254,7 @@ fn fake_github() -> djugular.auth.FakeExchange {
 Anybody can type anybody's address. To find out whether it's theirs, send them a link when they sign up:
 
 ```blood
-fn sign_up(data: SignUpForm) -> http.Response needs { djugular.Web, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
+fn sign_up(data: SignUpForm) -> http.Response needs { djugular.Web, djugular.auth.Config, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
     let user = djugular.auth.create_user(data.email, data.email, data.password)?
     djugular.auth.send_confirmation(user)?
     djugular.messages.info("Check your mail. Do it before dark.")?
@@ -251,7 +267,7 @@ The link opens a page of `djugular.auth.Accounts` with a button to press, becaus
 When somebody moves, call `change_email`:
 
 ```blood
-fn new_address(address: str) needs { djugular.Web, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
+fn new_address(address: str) needs { djugular.Web, djugular.auth.Config, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
     let user = djugular.auth.login_required()?
     djugular.auth.change_email(user, address)?
 }
@@ -259,7 +275,7 @@ fn new_address(address: str) needs { djugular.Web, djugular.capillary.Mailer } f
 
 It sends a link to the new address, and keeps the old one until they press the button. A typo doesn't lock them out. The old address is told about it, in case it wasn't them. If you change `user.email` yourself, the new one isn't confirmed.
 
-To insist on it, set `confirm_email: true` in your settings. Then:
+To insist on it, set `confirm_email: true` in auth's [settings](#settings): `djugular.auth.Configured(.{ confirm_email: true })`. Then:
 
 - **`authenticate` gives nothing for somebody who hasn't confirmed,** as if they were inactive. If they had the right password, the login page sends them a new link and says so.
 - **It counts for people who have an account already.** They're logged out, and get a link when they log in again. Somebody without an address can't get one, so give them one first.
@@ -274,7 +290,7 @@ The mails are `email/confirm_email` and `email/email_changed`, each with a `.txt
 People can add an authenticator app (TOTP) or a passkey (WebAuthn) from `/accounts/two_factor/`, and get ten single-use recovery codes to print once their first device is confirmed. To insist on a second step for one view:
 
 ```blood
-fn personnel_files() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+fn personnel_files() -> djugular.auth.User needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.auth.second_step_required()?
 }
 ```
@@ -284,7 +300,7 @@ Somebody who hasn't set up a second step is sent to `/accounts/two_factor/setup/
 For sensitive actions that need recent confirmation, use `fresh_auth_required(max_age_secs)` or combine both checks in one `AuthPolicy`:
 
 ```blood
-fn shred_personnel_files() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+fn shred_personnel_files() -> djugular.auth.User needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.auth.auth_required(djugular.auth.AuthPolicy {
         second_step: true
         max_age_secs: .Some(300)
@@ -292,18 +308,17 @@ fn shred_personnel_files() -> djugular.auth.User needs { djugular.Web } fails { 
 }
 ```
 
-Set `admin_second_step: true` in your settings to require `second_step_required()` across [morgue](morgue.md), and configure WebAuthn / rate limits in `two_factor`:
+Set `admin_second_step: true` in auth's [settings](#settings) to require `second_step_required()` across [morgue](morgue.md), and configure WebAuthn / rate limits in `two_factor`. Provide them with `djugular.auth.Configured(two_factor_options())`:
 
 ```blood
-fn two_factor_settings() -> djugular.Settings {
-    djugular.Settings {
+fn two_factor_options() -> djugular.auth.Options {
+    djugular.auth.Options {
         admin_second_step: true
-        two_factor: djugular.TwoFactorOptions {
+        two_factor: djugular.auth.TwoFactorOptions {
             issuer: "Camp Redwater"
             rp_id: "localhost"
             origins: ["http://localhost:8000"]
         }
-        ..settings()
     }
 }
 ```
@@ -326,25 +341,24 @@ Recovery codes (`RecoveryCode`) are ten 80-bit Crockford Base32 codes (`XXXX-XXX
 
 ## Sign up, passwordless email, lockout, and account lifecycle
 
-Configure self-service signup, passkey-first signup, passwordless magic links and 6-digit email codes, brute-force lockout, active session tracking, and account lifecycle through `Settings.account`:
+Configure self-service signup, passkey-first signup, passwordless magic links and 6-digit email codes, brute-force lockout, and account lifecycle through `account` in auth's [settings](#settings):
 
 ```blood
-fn account_settings() -> djugular.Settings {
-    djugular.Settings {
-        account: djugular.AccountOptions {
+fn account_options() -> djugular.auth.Options {
+    djugular.auth.Options {
+        account: djugular.auth.AccountOptions {
             signup: .PasswordAndPasskey
             email_login: .LinkAndCode
             allow_email_change: true
             allow_account_delete: true
             security_alerts: true
-            lockout: djugular.LockoutOptions {
+            lockout: djugular.auth.LockoutOptions {
                 max_attempts: 5
                 window_secs: 900
                 cooloff_secs: 900
                 backoff_factor: 2
             }
         }
-        ..settings()
     }
 }
 ```
@@ -353,9 +367,9 @@ Self-service signup lives at `/accounts/signup/`. `SignupMode` is `.Closed` (def
 
 Magic links and 6-digit email codes live at `/accounts/magic/`. `EmailLoginMode` is `.Disabled` (default), `.LinkOnly`, `.CodeOnly`, or `.LinkAndCode`. Only a single active account whose `confirmed_email` matches gets mail; unknown, unconfirmed, or shared addresses see the same "Check your email" page. Opening the link (`GET /accounts/magic/verify/?token=...`) redirects to a clean URL and shows the account name on a CSRF-protected `POST` confirmation button so email scanners never consume it and login CSRF is blocked. The 6-digit code is stored as a keyed HMAC-SHA256 bound to the requesting browser (up to 5 attempts). Completing email login always goes through `begin_login`, so users with 2FA still pass their second step. Passwordless users without 2FA can also reauthenticate via email code on `/accounts/two_factor/reauth/`.
 
-Database brute-force lockout (`Settings.account.lockout`) is on by default for password login, `/admin/login/`, password reset, signup, and magic-link requests, with progressive per-account cooldowns (counting unknown usernames the same way and never blocking passkeys). Set `trust_proxy_headers: true` behind a reverse proxy (or use `client.from_ip(...)` in tests) to add per-IP flood caps. Inspect or clear lockouts with `djugular.auth.is_locked_out(username, ip)?`, `djugular.auth.unlock_user(username)?`, `djugular.auth.unlock_ip(ip)?`, `morgue`'s superuser-only `AuthLockout` view, or `blood run -- unlock --user <name> | --ip <ip> | --all`.
+Database brute-force lockout (`account.lockout`) is on by default for password login, `/admin/login/`, password reset, signup, and magic-link requests, with progressive per-account cooldowns (counting unknown usernames the same way and never blocking passkeys). Set `trust_proxy_headers: true` in `djugular.Settings` behind a reverse proxy (or use `client.from_ip(...)` in tests) to add per-IP flood caps. Inspect or clear lockouts with `djugular.auth.is_locked_out(username, ip)?`, `djugular.auth.unlock_user(username)?`, `djugular.auth.unlock_ip(ip)?`, `morgue`'s superuser-only `AuthLockout` view, or `blood run -- unlock --user <name> | --ip <ip> | --all`.
 
-Active sessions live at `/accounts/sessions/`. `Session` keeps indexed `user_id`, `ip_address`, `user_agent`, `created_at`, and throttled `last_seen_at` (updated at most once per `session_touch_secs`, without extending expiry). Users can inspect active devices, revoke one session (`POST /accounts/sessions/revoke/{id}/`), or sign out all other devices (`POST /accounts/sessions/revoke_others/`). In code, `djugular.auth.active_sessions(user)? -> Vec<djugular.auth.SessionInfo>` returns summaries without session keys or payloads, and `djugular.auth.revoke_session(user, id)? -> bool` revokes one.
+Active sessions live at `/accounts/sessions/`. `Session` keeps indexed `user_id`, `ip_address`, `user_agent`, `created_at`, and throttled `last_seen_at` (updated at most once per `djugular.Settings.session_touch_secs`, without extending expiry). Users can inspect active devices, revoke one session (`POST /accounts/sessions/revoke/{id}/`), or sign out all other devices (`POST /accounts/sessions/revoke_others/`). In code, `djugular.auth.active_sessions(user)? -> Vec<djugular.auth.SessionInfo>` returns summaries without session keys or payloads, and `djugular.auth.revoke_session(user, id)? -> bool` revokes one.
 
 Email change (`/accounts/email/change/`) and account deletion (`/accounts/delete/`) both require `fresh_auth_required(300)`. Email change reuses `change_email` and `/accounts/confirm_email/{token}/`, rejecting addresses already confirmed on another account, alerting the old address, and invalidating open magic-link tokens once confirmed. Account deletion requires typing the username, refuses deleting the last active superuser, removes all sessions and credentials, and logs out.
 
@@ -380,13 +394,13 @@ pub layer CampAccountHook: djugular.auth.AccountHook needs { djugular.hemorm.Db 
 
 ## View the site as another user (staff impersonation)
 
-Support staff can inspect the site as a user from [morgue](morgue.md) (`POST /admin/auth/user/{id}/impersonate/`) or via `djugular.auth.start_impersonation(target, reason)?` when opted in through `Settings.account.impersonation`:
+Support staff can inspect the site as a user from [morgue](morgue.md) (`POST /admin/auth/user/{id}/impersonate/`) or via `djugular.auth.start_impersonation(target, reason)?` when opted in through `account.impersonation` in auth's [settings](#settings):
 
 ```blood
-fn impersonation_settings() -> djugular.Settings {
-    djugular.Settings {
-        account: djugular.AccountOptions {
-            impersonation: djugular.ImpersonationOptions {
+fn impersonation_options() -> djugular.auth.Options {
+    djugular.auth.Options {
+        account: djugular.auth.AccountOptions {
+            impersonation: djugular.auth.ImpersonationOptions {
                 enabled: true
                 require_superuser: true
                 require_second_step: true
@@ -395,7 +409,6 @@ fn impersonation_settings() -> djugular.Settings {
                 max_duration_secs: 900
             }
         }
-        ..settings()
     }
 }
 ```
@@ -450,7 +463,7 @@ pub struct Counselor {
 Every model has four, which `migrate` makes: `camp.view_incident`, `camp.add_incident`, `camp.change_incident` and `camp.delete_incident`. Give them to a user or a group in the admin. A superuser has them all.
 
 ```blood
-fn explain(incident: Incident) needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+fn explain(incident: Incident) needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let _ = djugular.auth.permission_required("camp.change_incident")?
     let _ = Incident.objects().filter { i => i.id.eq(incident.id) }.update { i => [i.status.set(.Explained)] }?
 }

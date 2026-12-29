@@ -61,10 +61,10 @@ fn lake_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, d
 
 ### In a view
 
-`is_on` and `require` read the current visitor from `djugular.Web` (logged-in user, or anonymous sticky key):
+`is_on` and `require` read the current visitor from `djugular.Web` (logged-in user, or anonymous sticky key), so a view that calls them names [`djugular.auth.Config`](auth.md#settings) too:
 
 ```blood
-pub fn night_swim() -> http.Response needs { djugular.Web, djugular.tourniquet.Switches } fails { djugular.Error, djugular.hemorm.Error } {
+pub fn night_swim() -> http.Response needs { djugular.Web, djugular.auth.Config, djugular.tourniquet.Switches } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.tourniquet.require(Flag.NightSwimming)?
     http.Response.text(200, "Stay where the lifeguard can see you.")
 }
@@ -120,7 +120,7 @@ Templates never run queries. Call `active_exposed<Flag>()?` in the view and pass
 @derive(djugular.templatelet.Context)
 struct LakeMenu { active_flags: Vec<str> }
 
-pub fn lake_menu() -> http.Response needs { djugular.Web, djugular.tourniquet.Switches } fails { djugular.Error, djugular.hemorm.Error } {
+pub fn lake_menu() -> http.Response needs { djugular.Web, djugular.auth.Config, djugular.tourniquet.Switches } fails { djugular.Error, djugular.hemorm.Error } {
     let active_flags = djugular.tourniquet.active_exposed<Flag>()?
     djugular.render("camp/menu.html", LakeMenu { active_flags })?
 }
@@ -161,6 +161,7 @@ test "the lake can be opened and killed" {
             djugular.hemorm.Memory
             djugular.templatelet.Dir("templates")
             djugular.Request.Of(djugular.testing.get("/lake/"))
+            djugular.auth.DefaultConfig
             djugular.tourniquet.Rules(r)
         } {
             assert djugular.tourniquet.is_on(Flag.NightSwimming)?

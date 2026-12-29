@@ -83,16 +83,15 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `https` | `false` | Set this once people reach your site over HTTPS. Cookies are then never sent without it, and [forms](middleware.md#csrf) have to come from the `https://` version |
 | `static_url`, `static_dirs`, `static_root` | `/static/`, `["static"]`, `staticfiles` | See [static files](#static-files) |
 | `media_url` | `/media/` | Where public [uploads](files.md#configure-stores) from local and in-memory stores are linked (and served in `debug` mode) |
-| `login_url`, `login_redirect_url` | `/accounts/login/`, `/` | Where people are sent to log in, and where they go afterwards. See [login pages](auth.md#login-pages) |
 | `session_cookie_age` | `1209600` | Two weeks, in seconds |
+| `session_touch_secs` | `300` | How often a logged-in session's `last_seen_at` is updated, in seconds. `0` never updates it |
 | `x_frame_options`, `ssl_redirect`, `hsts_seconds` | `DENY`, `false`, `0` | See [security headers](middleware.md#security-headers) |
 | `csp`, `csp_report_only` | `[]` | See [Content Security Policy](middleware.md#content-security-policy) |
 | `csrf_exempt`, `csrf_trusted_origins` | `[]` | Paths that don't need a [CSRF token](middleware.md#csrf), and other sites that may post to yours |
 | `time_zone` | `UTC` | Time zone for [schedules](drip.md#run-jobs-on-a-schedule) |
 | `internal_ips` | `["127.0.0.1", "::1"]` | Who counts as this machine with `debug` on, such as for [the debug toolbar](vitals.md) |
+| `trust_proxy_headers` | `false` | Believe a reverse proxy's `X-Forwarded-For` and `X-Real-IP` about who the visitor is, for [vitals](vitals.md#turn-it-on), [`RateLimit`](api.md#cors-and-rate-limiting) and [login lockouts](auth.md#sign-up-passwordless-email-lockout-and-account-lifecycle). Without it they're ignored, since anybody can send them |
 | `site_url` | | Your site's address, such as `https://camp.example.com`. Links in [mail](capillary.md#set-it-up) start with it. If your site sends mail, `runserver` stops when it's empty, unless `debug` is on |
-| `password_reset_timeout` | `3600` | How long a link to [reset a password](auth.md#forgotten-passwords) works. An hour, in seconds |
-| `confirm_email` | `false` | Nobody can log in before they've [confirmed their address](auth.md#confirm-an-email-address) |
 
 What Django puts in settings as a class name, you provide:
 
@@ -100,6 +99,7 @@ What Django puts in settings as a class name, you provide:
 |---|---|
 | `DATABASES` | [`djugular.hemorm.Postgres(..)`, `djugular.hemorm.Sql` on a SQLite file, `djugular.hemorm.Memory`](hemorm.md#connect-to-a-database) |
 | `TEMPLATES` | `djugular.templatelet.Dir(..)`, `djugular.templatelet.Engine(..)`, `djugular.templatelet.Memory(..)` |
+| `LOGIN_URL`, `LOGIN_REDIRECT_URL`, `PASSWORD_RESET_TIMEOUT` | [`djugular.auth.Configured(..)`](auth.md#settings), beside `djugular.auth.Defaults` |
 | `EMAIL_BACKEND`, `DEFAULT_FROM_EMAIL` | [`djugular.capillary.Sender(..)`, `djugular.capillary.Memory`](capillary.md#set-it-up) |
 | `ADMINS` | [`djugular.capillary.ErrorReports(..)`](capillary.md#hear-about-errors) |
 | `CACHES` | [`djugular.cache.Memory(..)`, `.Database(..)`, `.RespStore(..)`, `.Memcached(..)`, `.CloudflareKv(..)`, `.Disabled`](cache.md#backends) |

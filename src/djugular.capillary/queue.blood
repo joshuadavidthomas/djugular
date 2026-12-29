@@ -57,15 +57,14 @@ pub fn leave(kind: str, address: str, data: str) needs { djugular.hemorm.Db } fa
     }
 }
 
-/// The same, but no more than one a minute, and `max_email_requests_per_hour` (5 unless set) an hour, for an address. The ones that are too many are dropped.
-pub fn leave_a_few(kind: str, address: str, data: str) needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+/// The same, but no more than one a minute, and `per_hour` an hour, for an address. `0` lifts the hourly cap. The ones
+/// that are too many are dropped. `djugular.auth` passes its `account.lockout.max_email_requests_per_hour`.
+pub fn leave_a_few(kind: str, address: str, data: str, per_hour: u64 = 5) needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
     let now = djugular.Configuration.now().ns
     let low = std.text.lower(address)
     let (minute, hour) = (std.time.Timestamp { ns: now - MINUTE }, std.time.Timestamp { ns: now - 60 * MINUTE })
     let of_late = Waiting.objects().filter { w => w.kind.eq(kind).and(w.address.eq(low)) }
     let just_now = of_late.clone().filter { w => w.created_at.gt(minute) }.exists()?
-    // `Settings.account.lockout.max_email_requests_per_hour`, where 0 means no hourly cap.
-    let per_hour = djugular.Configuration.account().lockout.max_email_requests_per_hour
     if just_now || (per_hour > 0 && of_late.filter({ w => w.created_at.gt(hour) }).count()? >= per_hour) { return }
     leave(kind, low, data)?
 }
@@ -209,8 +208,9 @@ pub fn clear_sent() needs { djugular.hemorm.Db, djugular.Configuration } fails {
     let _ = Waiting.objects().filter { w => w.state.eq("sent").and(w.created_at.lt(before)) }.delete()?
 }
 
-/// Sends everything that waits, for a test, as `runserver` would. It doesn't try again.
-pub fn deliver_all() needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, Mailer, LetterBuilder } fails { Error, djugular.hemorm.Error } {
+/// Sends everything that waits, as `runserver` would, for a test: what `send_later` and the account pages have left.
+/// It doesn't try again.
+pub fn deliver_mail() needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, Mailer, LetterBuilder } fails { Error, djugular.hemorm.Error } {
     while Waiting.objects().filter({ w => w.state.eq("waiting") }).first()? is .Some(w) {
         try { carry_out(w)? } catch {
             Trouble.Database { e } => fail e
@@ -220,8 +220,3 @@ pub fn deliver_all() needs { djugular.hemorm.Db, djugular.templatelet.Templates,
     }
     Mailer.done()
 }
-
-namespace djugular.testing
-
-/// Sends what `send_later` and the account pages have left, as `runserver` would.
-pub fn deliver_mail() needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer, djugular.capillary.LetterBuilder } fails { djugular.capillary.Error, djugular.hemorm.Error } { djugular.capillary.deliver_all()? }

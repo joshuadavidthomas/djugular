@@ -23,7 +23,7 @@ pub service Backroom {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-pub layer BackroomUrls: Backroom needs { djugular.Web, djugular.morgue.Registry, djugular.auth.AccountHook } {
+pub layer BackroomUrls: Backroom needs { djugular.Web, djugular.morgue.Registry, djugular.auth.AccountHook, djugular.auth.Config } {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
         provide { djugular.files.Disabled, djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
     }
@@ -48,7 +48,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-The admin has its own login, logout and password-change pages at `/admin/login/`, `/admin/logout/` and `/admin/password_change/`. `AdminViews` needs only `djugular.Web`, `djugular.morgue.Registry`, `djugular.files.Storage` and `djugular.auth.AccountHook` (which [`djugular.auth.Defaults`](auth.md#set-it-up) provides), so a site without mail or public login pages can still have an admin.
+The admin has its own login, logout and password-change pages at `/admin/login/`, `/admin/logout/` and `/admin/password_change/`. `AdminViews` needs only `djugular.Web`, `djugular.morgue.Registry`, `djugular.files.Storage`, `djugular.auth.AccountHook` and `djugular.auth.Config` (which [`djugular.auth.Defaults`](auth.md#set-it-up) provides; `admin_second_step` and `login_redirect_url` in [auth's settings](auth.md#settings) apply here too), so a site without mail or public login pages can still have an admin.
 
 Only active users with `is_staff` can log in. Each sees only the apps and models their [permissions](auth.md#permissions) allow: someone with only `view` can open a model and its rows read-only, with no Save, Add or Delete buttons.
 
@@ -249,7 +249,7 @@ pub service Office {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-pub layer OfficeUrls: Office needs { djugular.Web, djugular.morgue.Registry, djugular.files.Storage, djugular.auth.AccountHook } {
+pub layer OfficeUrls: Office needs { djugular.Web, djugular.morgue.Registry, djugular.files.Storage, djugular.auth.AccountHook, djugular.auth.Config } {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
         provide { OwnSightings(), djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
     }

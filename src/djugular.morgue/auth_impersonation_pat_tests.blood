@@ -1,4 +1,4 @@
-namespace djugular.auth
+namespace djugular.morgue
 
 // End-to-end tests for Auth Pack #2:
 // - `@derive(djugular.api.Scopes)` compile-time checked unit enum scopes
@@ -42,7 +42,7 @@ service Pack2Api {
     fn unscoped() -> PingOut fails { djugular.Error, djugular.hemorm.Error }
 }
 
-layer Pack2ApiViews: Pack2Api needs { djugular.Web } {
+layer Pack2ApiViews: Pack2Api needs { djugular.Web, djugular.auth.Config } {
     fn read() -> PingOut fails { djugular.Error, djugular.hemorm.Error } {
         let u = djugular.api.require_scope(Pack2Scope.IncidentsRead)?
         PingOut { who: u.username, has_write: djugular.api.has_scope(Pack2Scope.IncidentsWrite)? }
@@ -88,24 +88,24 @@ service Pack2App {
     fn json_page() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
 }
 
-layer Pack2AppViews: Pack2App needs { djugular.Web } {
+layer Pack2AppViews: Pack2App needs { djugular.Web, djugular.auth.Config } {
     fn home() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
-        let u = login_required()?
-        let real = match real_user()? {
+        let u = djugular.auth.login_required()?
+        let real = match djugular.auth.real_user()? {
             .Some(r) => r.username
             .None => ""
         }
-        let imp = is_impersonating()?
+        let imp = djugular.auth.is_impersonating()?
         djugular.render("camp/home.html", CampHomeCtx { viewing: u.username, real, active: imp })?
     }
 
     fn mutate() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
-        let u = login_required()?
+        let u = djugular.auth.login_required()?
         http.Response.ok("mutated by ${u.username}")
     }
 
     fn json_page() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
-        let u = login_required()?
+        let u = djugular.auth.login_required()?
         http.Response.json(200, "{\"user\":\"${u.username}\"}")
     }
 }
@@ -113,7 +113,7 @@ layer Pack2AppViews: Pack2App needs { djugular.Web } {
 @derive(djugular.Views)
 service Pack2Site {
     @http.mount(path: "/accounts")
-    fn accounts(mut r: http.At<Accounts.Routes>) -> http.Response
+    fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response
     @http.mount(path: "/admin")
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
     @http.mount(path: "/api")
@@ -122,8 +122,8 @@ service Pack2Site {
     fn camp(mut r: http.At<Pack2App.Routes>) -> http.Response
 }
 
-layer Pack2Urls: Pack2Site needs { djugular.morgue.Registry, djugular.Web, djugular.capillary.Mailer, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens } {
-    fn accounts(mut r: http.At<Accounts.Routes>) -> http.Response { provide { AccountsViews } { Accounts.handle(mut r) } }
+layer Pack2Urls: Pack2Site needs { djugular.morgue.Registry, djugular.Web, djugular.capillary.Mailer, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config } {
+    fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response { provide { djugular.auth.AccountsViews } { djugular.auth.Accounts.handle(mut r) } }
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response { provide { djugular.files.Disabled, djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) } }
     fn api(mut r: http.At<Pack2Api.Routes>) -> http.Response { provide { Pack2ApiViews } { Pack2Api.handle(mut r) } }
     fn camp(mut r: http.At<Pack2App.Routes>) -> http.Response { provide { Pack2AppViews } { Pack2App.handle(mut r) } }
@@ -137,29 +137,37 @@ fn pack2_admins() -> Vec<djugular.morgue.ModelAdmin> {
 }
 
 @derive(djugular.Serve)
-fn pack2_visitors(mut req: http.Request) -> http.Response needs { djugular.morgue.Registry, djugular.Web, djugular.capillary.Mailer, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens } {
+fn pack2_visitors(mut req: http.Request) -> http.Response needs { djugular.morgue.Registry, djugular.Web, djugular.capillary.Mailer, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config } {
     provide { Pack2Urls, Pack2Site.App } { http.App.handle(mut req) }
 }
 
-fn pack2_settings(allow_writes: bool = false, require_superuser: bool = false, require_reason: bool = true) -> djugular.Settings {
+fn pack2_settings() -> djugular.Settings {
     djugular.Settings {
-        apps: [app(), djugular.api.app(), djugular.morgue.app(), djugular.capillary.app()]
+        apps: [djugular.auth.app(), djugular.api.app(), djugular.morgue.app(), djugular.capillary.app()]
         urls: Pack2Site.urls()
         secret_key: "pack2-test-secret-key-at-least-fifty-characters-long-1234567890"
         debug: true
         allowed_hosts: ["localhost"]
         site_url: "http://localhost:8000"
+    }
+}
+
+fn pack2_tokens() -> djugular.api.TokenOptions {
+    djugular.api.TokenOptions {
+        enabled: true
+        scopes: Pack2Scope.specs()
+        max_per_user: 5
+        max_lifetime_days: 90
+        default_lifetime_days: 30
+    }
+}
+
+fn pack2_options(allow_writes: bool = false, require_superuser: bool = false, require_reason: bool = true) -> djugular.auth.Options {
+    djugular.auth.Options {
         login_redirect_url: "/camp/"
-        account: djugular.AccountOptions {
+        account: djugular.auth.AccountOptions {
             security_alerts: true
-            tokens: djugular.TokenOptions {
-                enabled: true
-                scopes: Pack2Scope.specs()
-                max_per_user: 5
-                max_lifetime_days: 90
-                default_lifetime_days: 30
-            }
-            impersonation: djugular.ImpersonationOptions {
+            impersonation: djugular.auth.ImpersonationOptions {
                 enabled: true
                 require_superuser
                 allow_writes
@@ -171,17 +179,17 @@ fn pack2_settings(allow_writes: bool = false, require_superuser: bool = false, r
     }
 }
 
-layer TicketHook: AccountHook {
-    fn before_signup(_req: SignupRequest) -> Option<(str, str)> fails { djugular.hemorm.Error } { .None }
-    fn after_signup(_user: User, _req: SignupRequest) fails { djugular.Error, djugular.hemorm.Error } {}
-    fn before_delete(_user: User) -> Option<str> fails { djugular.hemorm.Error } { .None }
-    fn before_impersonate(_actor: User, _target: User, reason: str) -> Option<str> fails { djugular.hemorm.Error } {
+layer TicketHook: djugular.auth.AccountHook {
+    fn before_signup(_req: djugular.auth.SignupRequest) -> Option<(str, str)> fails { djugular.hemorm.Error } { .None }
+    fn after_signup(_user: djugular.auth.User, _req: djugular.auth.SignupRequest) fails { djugular.Error, djugular.hemorm.Error } {}
+    fn before_delete(_user: djugular.auth.User) -> Option<str> fails { djugular.hemorm.Error } { .None }
+    fn before_impersonate(_actor: djugular.auth.User, _target: djugular.auth.User, reason: str) -> Option<str> fails { djugular.hemorm.Error } {
         if !reason.starts_with("TICKET-") {
             return .Some("Include a TICKET- number in the impersonation reason.")
         }
         .None
     }
-    fn on_event(_event: AuthEvent) {}
+    fn on_event(_event: djugular.auth.AuthEvent) {}
 }
 
 fn pack2_templates() -> Vec<(str, str)> {
@@ -210,8 +218,8 @@ fn resp_header(r: http.Response, want: str) -> str {
     ""
 }
 
-fn enroll_totp(u: User) needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
-    let _ = TotpDevice.create(TotpDevice {
+fn enroll_totp(u: djugular.auth.User) needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+    let _ = djugular.auth.TotpDevice.create(djugular.auth.TotpDevice {
         user: u.key()
         name: "Test Authenticator"
         encrypted_secret: "dummy-encrypted"
@@ -239,6 +247,8 @@ test "scoped PATs: self-service UI, fail-closed scopes, rotation, expiry, alerts
     provide { djugular.Host, djugular.auth.Defaults } {
         provide {
             djugular.Config(pack2_settings())
+            djugular.auth.Configured(pack2_options())
+            djugular.api.Configured(pack2_tokens())
             djugular.hemorm.Memory
             djugular.templatelet.Memory(pack2_templates())
             djugular.capillary.Memory
@@ -250,7 +260,7 @@ test "scoped PATs: self-service UI, fail-closed scopes, rotation, expiry, alerts
             pack2_visitors.Server
         } {
             djugular.testing.create_tables()?
-            let alice = create_user("alice", "alice@camp.example", "lake house 9")?
+            let alice = djugular.auth.create_user("alice", "alice@camp.example", "lake house 9")?
             alice.is_staff = true
             alice.is_superuser = true
             alice.save()?
@@ -355,6 +365,8 @@ test "staff impersonation: TicketHook, read-only default, auto-banner, sensitive
     provide { djugular.Host, djugular.auth.Defaults } {
         provide {
             djugular.Config(pack2_settings())
+            djugular.auth.Configured(pack2_options())
+            djugular.api.Configured(pack2_tokens())
             djugular.hemorm.Memory
             djugular.templatelet.Memory(pack2_templates())
             djugular.capillary.Memory
@@ -367,11 +379,11 @@ test "staff impersonation: TicketHook, read-only default, auto-banner, sensitive
             pack2_visitors.Server
         } {
             djugular.testing.create_tables()?
-            let boss = create_user("boss", "boss@camp.example", "lake house 9")?
+            let boss = djugular.auth.create_user("boss", "boss@camp.example", "lake house 9")?
             boss.is_staff = true
             boss.is_superuser = true
             boss.save()?
-            let camper = create_user("camper", "camper@camp.example", "paddle boat 3")?
+            let camper = djugular.auth.create_user("camper", "camper@camp.example", "paddle boat 3")?
 
             let c = djugular.testing.client()
             djugular.auth.login_2fa_client(mut c, boss)?
@@ -392,14 +404,14 @@ test "staff impersonation: TicketHook, read-only default, auto-banner, sensitive
             // TicketHook rejects reason without TICKET- prefix (flashes error and redirects back to change form)
             let bad_reason = c.post("/admin/auth/user/${camper.id}/impersonate/", [("reason", "just peeking")])
             assert bad_reason.status == 302 && to(bad_reason) == "/admin/auth/user/${camper.id}/change/"
-            assert ImpersonationLog.objects().count()? == 0
+            assert djugular.auth.ImpersonationLog.objects().count()? == 0
             assert said(c.get("/admin/auth/user/${camper.id}/change/")).contains("TICKET-")
 
             // Valid TICKET- reason starts read-only impersonation & logs immutable ImpersonationLog
             let started = c.post("/admin/auth/user/${camper.id}/impersonate/", [("reason", "TICKET-404 broken cabin view")])
             assert started.status == 302 && to(started) == "/camp/"
-            assert ImpersonationLog.objects().count()? == 1
-            let log = ImpersonationLog.objects().first()?
+            assert djugular.auth.ImpersonationLog.objects().count()? == 1
+            let log = djugular.auth.ImpersonationLog.objects().first()?
             assert log is .Some(l) && l.reason == "TICKET-404 broken cabin view" && l.read_only && l.ended_at.is_none()
 
             // HTML view sees camper as user(), boss as real_user(), template context populated, AND auto-banner injected!
@@ -434,7 +446,7 @@ test "staff impersonation: TicketHook, read-only default, auto-banner, sensitive
             // Stop impersonation restores boss session cleanly & stamps ImpersonationLog.ended_at!
             let stopped = c.post("/accounts/impersonate/stop/", [])
             assert stopped.status == 302 && to(stopped) == "/admin/auth/user/${camper.id}/change/"
-            let after_log = ImpersonationLog.objects().first()?
+            let after_log = djugular.auth.ImpersonationLog.objects().first()?
             assert after_log is .Some(l) && l.ended_at.is_some()
 
             // Boss is back in /admin/ and /camp/ sees boss with no banner
@@ -449,7 +461,9 @@ test "impersonation security invariants: non-superuser guards, allow_writes, mid
     // Part A: Non-superuser permission-superset guard & mid-session actor revocation
     provide { djugular.Host, djugular.auth.Defaults } {
         provide {
-            djugular.Config(pack2_settings(true, false, false))
+            djugular.Config(pack2_settings())
+            djugular.auth.Configured(pack2_options(true, false, false))
+            djugular.api.Configured(pack2_tokens())
             djugular.hemorm.Memory
             djugular.templatelet.Memory(pack2_templates())
             djugular.capillary.Memory
@@ -461,26 +475,26 @@ test "impersonation security invariants: non-superuser guards, allow_writes, mid
             pack2_visitors.Server
         } {
             djugular.testing.create_tables()?
-            sync_permissions()?
+            djugular.auth.sync_permissions()?
 
-            let support = create_user("support", "support@camp.example", "lake house 9")?
+            let support = djugular.auth.create_user("support", "support@camp.example", "lake house 9")?
             support.is_staff = true
             support.save()?
             enroll_totp(support)?
-            let imp_perm = Permission.objects().filter { p => p.app.eq("auth").and(p.codename.eq("impersonate_user")) }.get()?
-            let view_user = Permission.objects().filter { p => p.app.eq("auth").and(p.codename.eq("view_user")) }.get()?
+            let imp_perm = djugular.auth.Permission.objects().filter { p => p.app.eq("auth").and(p.codename.eq("impersonate_user")) }.get()?
+            let view_user = djugular.auth.Permission.objects().filter { p => p.app.eq("auth").and(p.codename.eq("view_user")) }.get()?
             support.permissions.add(imp_perm)?
             support.permissions.add(view_user)?
 
-            let other_staff = create_user("staff2", "staff2@camp.example", "lake house 9")?
+            let other_staff = djugular.auth.create_user("staff2", "staff2@camp.example", "lake house 9")?
             other_staff.is_staff = true
             other_staff.save()?
 
-            let privileged = create_user("privuser", "priv@camp.example", "lake house 9")?
-            let del_user = Permission.objects().filter { p => p.app.eq("auth").and(p.codename.eq("delete_user")) }.get()?
+            let privileged = djugular.auth.create_user("privuser", "priv@camp.example", "lake house 9")?
+            let del_user = djugular.auth.Permission.objects().filter { p => p.app.eq("auth").and(p.codename.eq("delete_user")) }.get()?
             privileged.permissions.add(del_user)?
 
-            let ordinary = create_user("ordinary", "ord@camp.example", "lake house 9")?
+            let ordinary = djugular.auth.create_user("ordinary", "ord@camp.example", "lake house 9")?
 
             let c = djugular.testing.client()
             djugular.auth.login_2fa_client(mut c, support)?
@@ -505,66 +519,45 @@ test "impersonation security invariants: non-superuser guards, allow_writes, mid
             let kicked = c.get("/camp/")
             assert kicked.status == 403 && said(kicked).contains("ended or expired")
             assert c.get("/camp/").status == 302
-            let ended_log = ImpersonationLog.objects().first()?
+            let ended_log = djugular.auth.ImpersonationLog.objects().first()?
             assert ended_log is .Some(l) && l.ended_at.is_some()
 
             // reset_two_factor revokes all PATs for that user
             let pat = djugular.api.create_pat(ordinary, "Watch", [Pack2Scope.IncidentsRead])?
             assert bearer_get("/api/read/", pat).status == 200
-            let _ = reset_two_factor(ordinary)?
+            let _ = djugular.auth.reset_two_factor(ordinary)?
             assert bearer_get("/api/read/", pat).status == 401
         }
     }
 
-    // Part B: Startup check() catches misconfigured tokens & impersonation settings
+    // Part B: the startup checks catch misconfigured tokens & impersonation settings
     let missing_api = djugular.Settings {
-        apps: [app()]
+        apps: [djugular.auth.app()]
         urls: Pack2Site.urls()
         secret_key: "pack2-test-secret-key-at-least-fifty-characters-long-1234567890"
         debug: true
         allowed_hosts: ["localhost"]
-        account: djugular.AccountOptions {
-            tokens: djugular.TokenOptions { enabled: true }
-        }
     }
     provide { djugular.Host, djugular.auth.Defaults } {
-        provide { djugular.Config(missing_api) } {
-            let msg = try { check()?; "" } catch { djugular.Error.Broken { message } => message, _ => "" }
+        provide { djugular.Config(missing_api), djugular.api.Configured(djugular.api.TokenOptions { enabled: true }) } {
+            let msg = try { djugular.api.check_tokens()?; "" } catch { djugular.Error.Broken { message } => message, _ => "" }
             assert msg.contains("djugular.api.app()")
         }
     }
-    let bad_scope = djugular.Settings {
-        apps: [app(), djugular.api.app()]
-        urls: Pack2Site.urls()
-        secret_key: "pack2-test-secret-key-at-least-fifty-characters-long-1234567890"
-        debug: true
-        allowed_hosts: ["localhost"]
-        account: djugular.AccountOptions {
-            tokens: djugular.TokenOptions {
-                enabled: true
-                scopes: [djugular.ScopeSpec { key: "bad scope!", description: "" }]
-            }
-        }
-    }
     provide { djugular.Host, djugular.auth.Defaults } {
-        provide { djugular.Config(bad_scope) } {
-            let msg = try { check()?; "" } catch { djugular.Error.Broken { message } => message, _ => "" }
+        provide { djugular.Config(pack2_settings()), djugular.api.Configured(djugular.api.TokenOptions { scopes: [djugular.api.ScopeSpec { key: "bad scope!", description: "" }] }) } {
+            let msg = try { djugular.api.check_tokens()?; "" } catch { djugular.Error.Broken { message } => message, _ => "" }
             assert msg.contains("Invalid token scope key")
         }
     }
-    let zero_dur = djugular.Settings {
-        apps: [app(), djugular.api.app()]
-        urls: Pack2Site.urls()
-        secret_key: "pack2-test-secret-key-at-least-fifty-characters-long-1234567890"
-        debug: true
-        allowed_hosts: ["localhost"]
-        account: djugular.AccountOptions {
-            impersonation: djugular.ImpersonationOptions { enabled: true, max_duration_secs: 0 }
+    let zero_dur = djugular.auth.Options {
+        account: djugular.auth.AccountOptions {
+            impersonation: djugular.auth.ImpersonationOptions { enabled: true, max_duration_secs: 0 }
         }
     }
     provide { djugular.Host, djugular.auth.Defaults } {
-        provide { djugular.Config(zero_dur) } {
-            let msg = try { check()?; "" } catch { djugular.Error.Broken { message } => message, _ => "" }
+        provide { djugular.Config(pack2_settings()), djugular.auth.Configured(zero_dur) } {
+            let msg = try { djugular.auth.check()?; "" } catch { djugular.Error.Broken { message } => message, _ => "" }
             assert msg.contains("max_duration_secs")
         }
     }

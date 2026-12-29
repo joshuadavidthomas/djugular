@@ -113,7 +113,7 @@ struct TwoFactorReauthPage {
 
 /// Whether the current browser session has completed two-factor verification.
 /// Returns `false` for anonymous visitors and `Authorization: Bearer` API requests.
-pub fn is_second_step_verified() -> bool needs { djugular.Web } fails { djugular.hemorm.Error } {
+pub fn is_second_step_verified() -> bool needs { djugular.Web, Config } fails { djugular.hemorm.Error } {
     if is_bearer_request() { return false }
     let .Some(u) = user()? else { return false }
     if !u.has_second_step()? { return false }
@@ -125,17 +125,17 @@ pub fn is_second_step_verified() -> bool needs { djugular.Web } fails { djugular
 /// - `Authorization: Bearer` API token -> fails closed with `403 PermissionDenied`
 /// - Logged in with 2FA enabled, not verified in session -> redirects to `/accounts/two_factor/verify/?next=...`
 /// - Logged in with NO 2FA device -> redirects to `/accounts/two_factor/setup/?next=...`
-pub fn second_step_required() -> User needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+pub fn second_step_required() -> User needs { djugular.Web, Config } fails { djugular.Error, djugular.hemorm.Error } {
     auth_required(AuthPolicy { second_step: true })?
 }
 
 /// Requires recent authentication (and recent 2FA verification if the user has 2FA enabled) within `max_age_secs`.
-pub fn fresh_auth_required(max_age_secs: u64) -> User needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+pub fn fresh_auth_required(max_age_secs: u64) -> User needs { djugular.Web, Config } fails { djugular.Error, djugular.hemorm.Error } {
     auth_required(AuthPolicy { max_age_secs: .Some(max_age_secs) })?
 }
 
 /// Unified authentication assurance guard combining `second_step` and `max_age_secs`.
-pub fn auth_required(policy: AuthPolicy) -> User needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+pub fn auth_required(policy: AuthPolicy) -> User needs { djugular.Web, Config } fails { djugular.Error, djugular.hemorm.Error } {
     if is_bearer_request() {
         let _ = user()? ?? fail djugular.Error.Unauthorized
         if policy.second_step || policy.max_age_secs.is_some() {
@@ -181,11 +181,11 @@ pub fn is_auth_query(q: djugular.hemorm.Query) -> bool {
 /// Single shared login completion entry point used by password login, social login, and `morgue` admin login.
 /// When `u.has_second_step()` is true, rotates the session into a short-lived pending pre-auth state
 /// (`user()` remains `.None`) and redirects to `/accounts/two_factor/verify/`.
-pub fn begin_login(u: User, next: str, status: u16 = 302) -> http.Response needs { djugular.Web } fails { djugular.hemorm.Error } {
+pub fn begin_login(u: User, next: str, status: u16 = 302) -> http.Response needs { djugular.Web, Config } fails { djugular.hemorm.Error } {
     let dest = own_address(.Some(next.clone()))
-    let target = if dest.is_empty() { djugular.Configuration.login_redirect_url() } else { dest }
+    let target = if dest.is_empty() { Config.options().login_redirect_url } else { dest }
     if u.has_second_step()? {
-        let ttl = djugular.Configuration.two_factor().pending_ttl_secs.to_i64()
+        let ttl = Config.options().two_factor.pending_ttl_secs.to_i64()
         let now_secs = djugular.Configuration.now().ns / 1_000_000_000
         // Flush any existing session so `user()` is strictly `.None` during pending 2FA (session rotation).
         djugular.session.flush()?
@@ -297,8 +297,8 @@ priv fn session_i64(key: str) -> Option<i64> needs { djugular.Request, djugular.
     try std.num.parse_i64(raw)
 }
 
-fn accounts_base() -> str needs { djugular.Configuration } {
-    let lu = djugular.Configuration.login_url()
+fn accounts_base() -> str needs { djugular.Configuration, Config } {
+    let lu = Config.options().login_url
     if lu.ends_with("/login/") && lu.len() > 7 { return lu[0..lu.len() - 7].clone() }
     "/accounts"
 }
@@ -340,8 +340,8 @@ priv fn factor_change_allowed_json() -> Option<User> needs { djugular.auth.Web }
     }
 }
 
-fn two_factor_rp_id() -> str needs { djugular.Configuration } {
-    let opts = djugular.Configuration.two_factor()
+fn two_factor_rp_id() -> str needs { djugular.Configuration, Config } {
+    let opts = Config.options().two_factor
     if !opts.rp_id.trim().is_empty() { return opts.rp_id.trim() }
     let site = djugular.Configuration.site_url()
     if !site.is_empty() {
@@ -351,14 +351,14 @@ fn two_factor_rp_id() -> str needs { djugular.Configuration } {
     djugular.Configuration.a_host()
 }
 
-fn two_factor_issuer() -> str needs { djugular.Configuration } {
-    let opts = djugular.Configuration.two_factor()
+fn two_factor_issuer() -> str needs { djugular.Configuration, Config } {
+    let opts = Config.options().two_factor
     if !opts.issuer.trim().is_empty() { return opts.issuer.trim() }
     two_factor_rp_id()
 }
 
-fn two_factor_origins() -> Vec<str> needs { djugular.Configuration } {
-    let opts = djugular.Configuration.two_factor()
+fn two_factor_origins() -> Vec<str> needs { djugular.Configuration, Config } {
+    let opts = Config.options().two_factor
     if !opts.origins.is_empty() { return opts.origins.clone() }
     let site = djugular.Configuration.site_url()
     if !site.is_empty() { return [trim_trailing_slash(site)] }
@@ -391,8 +391,8 @@ priv fn load_pending_2fa() -> Option<PendingTwoFactor> needs { djugular.auth.Web
 }
 
 /// The per-user limits (short window + 24-hour cap) on wrong TOTP and recovery codes, as `(key, max, window_secs)`.
-priv fn verify_limits(user_id: i64) -> Vec<(str, u64, u64)> needs { djugular.Configuration } {
-    let opts = djugular.Configuration.two_factor()
+priv fn verify_limits(user_id: i64) -> Vec<(str, u64, u64)> needs { djugular.Configuration, Config } {
+    let opts = Config.options().two_factor
     let max_short = if opts.max_verify_attempts == 0 { 5 } else { opts.max_verify_attempts }
     let win_short = if opts.verify_window_secs == 0 { 300 } else { opts.verify_window_secs }
     let max_day = if opts.max_daily_attempts == 0 { 25 } else { opts.max_daily_attempts }
@@ -401,7 +401,7 @@ priv fn verify_limits(user_id: i64) -> Vec<(str, u64, u64)> needs { djugular.Con
 
 /// Takes a try from both limits before a code is checked, so a burst of guesses at once can't slip past them.
 /// `false` when either is used up (and then neither is taken).
-priv fn check_verify_rate_limit(user_id: i64) -> bool needs { djugular.Configuration } {
+priv fn check_verify_rate_limit(user_id: i64) -> bool needs { djugular.Configuration, Config } {
     let limits = verify_limits(user_id)
     let (ok_short, _) = djugular.Configuration.rate_limit_take(limits[0].0, limits[0].1, limits[0].2)
     if !ok_short { return false }
@@ -414,7 +414,7 @@ priv fn check_verify_rate_limit(user_id: i64) -> bool needs { djugular.Configura
 }
 
 /// Gives back the try a right code took: only wrong codes count, so signing in often never locks anybody out.
-priv fn refund_verify_try(user_id: i64) needs { djugular.Configuration } {
+priv fn refund_verify_try(user_id: i64) needs { djugular.Configuration, Config } {
     for (key, _, win) in verify_limits(user_id) { djugular.Configuration.rate_limit_refund(key, win) }
 }
 
@@ -484,9 +484,9 @@ fn replace_recovery_codes(u: User) -> Vec<str> needs { djugular.hemorm.Db, djugu
 
 /// Whether `u` could still sign in with every passkey gone: a usable password, a linked
 /// provider that's still configured, or an email login to a confirmed address.
-priv fn can_sign_in_without_passkey(u: User, configured: Vec<ProviderPolicy>) -> bool needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+priv fn can_sign_in_without_passkey(u: User, configured: Vec<ProviderPolicy>) -> bool needs { djugular.hemorm.Db, djugular.Configuration, Config } fails { djugular.hemorm.Error } {
     if u.has_usable_password() { return true }
-    if djugular.Configuration.account().email_login != .Disabled && u.has_confirmed_email() { return true }
+    if Config.options().account.email_login != .Disabled && u.has_confirmed_email() { return true }
     if !djugular.hemorm.table_names()?.contains("auth_socialaccount") { return false }
     let rows = SocialAccount.objects().filter { a => a.user.eq(u.key()) }.all()?
     count_usable_social_accounts(rows, configured) > 0
@@ -644,7 +644,7 @@ priv fn verify_target_user() -> Option<(User, bool, str)> needs { djugular.auth.
 
 priv fn two_factor_verify_get_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let .Some((u, _, next)) = verify_target_user()? else {
-        return private(djugular.redirect(djugular.Configuration.login_url()))
+        return private(djugular.redirect(Config.options().login_url))
     }
     let base = mount_root_from_path("/two_factor/verify/")
     let has_totp = TotpDevice.objects().filter { d => d.user.eq(u.key()).and(d.confirmed.eq(true)) }.exists()?
@@ -661,7 +661,7 @@ priv fn two_factor_verify_get_view() -> http.Response needs { djugular.auth.Web 
 
 priv fn two_factor_verify_post_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let .Some((u, is_pending, pending_next)) = verify_target_user()? else {
-        return private(djugular.redirect(djugular.Configuration.login_url()))
+        return private(djugular.redirect(Config.options().login_url))
     }
     let base = mount_root_from_path("/two_factor/verify/")
     let next = if !pending_next.is_empty() { pending_next } else { next_page() }
@@ -690,7 +690,7 @@ priv fn two_factor_verify_post_view() -> http.Response needs { djugular.auth.Web
                 djugular.session.set(SESS_2FA_METHOD, method)?
                 djugular.session.set(SESS_FRESH_AT, "$now_secs")?
             }
-            let dest = if !next.is_empty() { next } else { djugular.Configuration.login_redirect_url() }
+            let dest = if !next.is_empty() { next } else { Config.options().login_redirect_url }
             return private(http.Response.status(303).with_header("Location", dest))
         }
         form.add_error("code", "That code isn't valid (or was already used). Wait for the next code and try again.")
@@ -1028,7 +1028,7 @@ priv fn passkey_register_begin_view() -> http.Response needs { djugular.auth.Web
     let existing = Passkey.objects().filter { p => p.user.eq(u.key()) }.all()?
     let excl = [RegCredDesc { r#type: "public-key", id: p.credential_id.clone() } for p in existing]
     let rp_id = two_factor_rp_id()
-    let opts = djugular.Configuration.two_factor()
+    let opts = Config.options().two_factor
     let rp_name = if !opts.rp_name.trim().is_empty() { opts.rp_name.trim() } else { two_factor_issuer() }
     let user_handle = b64url_encode(std.bytes.of_str("user:${u.id}"))
     let display = if !u.full_name().is_empty() { u.full_name() } else { u.username.clone() }
@@ -1160,7 +1160,7 @@ priv fn passkey_verify_begin_view() -> http.Response needs { djugular.auth.Web }
     }
 
     // Anonymous discoverable passwordless passkey login
-    if !djugular.Configuration.two_factor().allow_passkey_login {
+    if !Config.options().two_factor.allow_passkey_login {
         return json_err(403, "Passwordless passkey sign-in is disabled.")
     }
     let exp = now_secs + WEBAUTHN_CHAL_TTL_SECS
@@ -1217,7 +1217,7 @@ priv fn passkey_verify_finish_view() -> http.Response needs { djugular.auth.Web 
             }
         }
     } else if ch.purpose == "passwordless_login" {
-        if !djugular.Configuration.two_factor().allow_passkey_login {
+        if !Config.options().two_factor.allow_passkey_login {
             return json_err(403, "Passwordless passkey sign-in is disabled.")
         }
         if !may_log_in(owner) {
@@ -1271,7 +1271,7 @@ priv fn passkey_verify_finish_view() -> http.Response needs { djugular.auth.Web 
         djugular.session.set(SESS_FRESH_AT, "$now_secs")?
     }
 
-    let dest = if !ch.next.is_empty() { ch.next } else { djugular.Configuration.login_redirect_url() }
+    let dest = if !ch.next.is_empty() { ch.next } else { Config.options().login_redirect_url }
     json_ok_body(std.json.encode(PasskeyAuthResult { ok: true, redirect: dest }))
 }
 

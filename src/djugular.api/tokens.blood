@@ -75,13 +75,13 @@ pub fn create_token(user: djugular.auth.User, name: str) -> str needs { djugular
 
 /// Creates a scoped, expiring Personal Access Token using `@derive(djugular.api.Scopes)` enum variants.
 /// Returns the raw `dj_...` secret once. Validates scopes, lifetime cap, and per-user token limit.
-pub fn create_pat<S: Scopes>(user: djugular.auth.User, name: str, scopes: [S], expires_in_days: Option<u64> = .None) -> str needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.Error, djugular.hemorm.Error } {
+pub fn create_pat<S: Scopes>(user: djugular.auth.User, name: str, scopes: [S], expires_in_days: Option<u64> = .None) -> str needs { djugular.hemorm.Db, djugular.Configuration, Config } fails { djugular.Error, djugular.hemorm.Error } {
     let keys: Vec<str> = [Scopes.scope_key(s) for s in scopes]
     create_pat_keys(user, name, keys, expires_in_days, "")?
 }
 
 /// Creates a scoped PAT from validated string scope keys (used by `create_pat` and `/accounts/tokens/`).
-pub fn create_pat_keys(user: djugular.auth.User, name: str, scope_keys: Vec<str>, expires_in_days: Option<u64> = .None, created_ip: str = "") -> str needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.Error, djugular.hemorm.Error } {
+pub fn create_pat_keys(user: djugular.auth.User, name: str, scope_keys: Vec<str>, expires_in_days: Option<u64> = .None, created_ip: str = "") -> str needs { djugular.hemorm.Db, djugular.Configuration, Config } fails { djugular.Error, djugular.hemorm.Error } {
     let label = name.trim()
     if label.is_empty() || label.len() > 120 {
         fail djugular.Error.Broken { message: "Token name must be 1 to 120 characters." }
@@ -90,10 +90,10 @@ pub fn create_pat_keys(user: djugular.auth.User, name: str, scope_keys: Vec<str>
     if clean_keys.is_empty() {
         fail djugular.Error.Broken { message: "Select at least one scope for a Personal Access Token." }
     }
-    let opts = djugular.Configuration.account().tokens
+    let opts = Config.options()
     let declared = [s.key.clone() for s in opts.scopes]
     for k in clean_keys {
-        if !djugular.valid_scope_key(k) {
+        if !valid_scope_key(k) {
             fail djugular.Error.Broken { message: "Invalid token scope `$k`." }
         }
         if !declared.is_empty() && !declared.contains(k) {
@@ -233,7 +233,7 @@ pub fn revoke_token(token_id: i64) needs { djugular.hemorm.Db } fails { djugular
 
 /// Resolves who a raw Bearer token belongs to, checking table existence, revocation, expiry,
 /// user status, email confirmation, and throttling `last_used_at` / `last_used_ip` writes to once per 60s.
-pub fn bearer_auth_for(raw_token: str, ip: str = "") -> Option<djugular.auth.BearerUser> needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+pub fn bearer_auth_for(raw_token: str, ip: str = "") -> Option<djugular.auth.BearerUser> needs { djugular.hemorm.Db, djugular.Configuration, djugular.auth.Config } fails { djugular.hemorm.Error } {
     if !djugular.hemorm.table_names()?.contains("api_apitoken") { return .None }
     let hash = djugular.hashed_key(raw_token)
     let .Some(tok) = ApiToken.objects().filter { t => t.token_hash.eq(hash).and(t.revoked.eq(false)) }.first()? else { return .None }
@@ -241,7 +241,7 @@ pub fn bearer_auth_for(raw_token: str, ip: str = "") -> Option<djugular.auth.Bea
     if tok.expires_at is .Some(exp) && exp.ns <= now.ns { return .None }
     let user = try { tok.user.get()? } catch { _ => return .None }
     if !user.is_active { return .None }
-    if djugular.Configuration.confirm_email() && !user.is_superuser && !user.has_confirmed_email() { return .None }
+    if djugular.auth.Config.options().confirm_email && !user.is_superuser && !user.has_confirmed_email() { return .None }
     let should_touch = match tok.last_used_at {
         .None => true
         .Some(prev) => now.ns - prev.ns >= TOKEN_TOUCH_SECS * 1_000_000_000
@@ -260,15 +260,22 @@ pub fn bearer_auth_for(raw_token: str, ip: str = "") -> Option<djugular.auth.Bea
 }
 
 /// Looks up the active user for a raw Bearer token, if valid, unrevoked, and unexpired.
-pub fn user_for_bearer(raw_token: str) -> Option<djugular.auth.User> needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+pub fn user_for_bearer(raw_token: str) -> Option<djugular.auth.User> needs { djugular.hemorm.Db, djugular.Configuration, djugular.auth.Config } fails { djugular.hemorm.Error } {
     match bearer_auth_for(raw_token)? {
         .Some(ba) => .Some(ba.user)
         .None => .None
     }
 }
 
+/// 403 Problem Details with `WWW-Authenticate: Bearer error="insufficient_scope"`, for a token without `scope_hint`.
+pub fn insufficient_scope_response(scope_hint: str) -> http.Response {
+    let detail = if scope_hint.is_empty() { "This API token lacks the required scope." } else { "This API token requires scope `$scope_hint`." }
+    let www = if scope_hint.is_empty() { "Bearer error=\"insufficient_scope\"" } else { "Bearer error=\"insufficient_scope\", scope=\"$scope_hint\"" }
+    djugular.problem_response(403, detail, "").with_header("WWW-Authenticate", www)
+}
+
 priv fn insufficient_scope_fail(scope_hint: str) fails { djugular.Error } {
-    fail djugular.Error.Answered { response: djugular.insufficient_scope_response(scope_hint) }
+    fail djugular.Error.Answered { response: insufficient_scope_response(scope_hint) }
 }
 
 priv fn invalid_token_fail() fails { djugular.Error } {
@@ -278,11 +285,11 @@ priv fn invalid_token_fail() fails { djugular.Error } {
 }
 
 /// Whether the current request holds typed scope `scope` (browser sessions return `true`; Bearer tokens check granted scopes).
-pub fn has_scope<S: Scopes>(scope: S) -> bool needs { djugular.Web } fails { djugular.hemorm.Error } {
+pub fn has_scope<S: Scopes>(scope: S) -> bool needs { djugular.Web, djugular.auth.Config } fails { djugular.hemorm.Error } {
     let key = Scopes.scope_key(scope)
     if djugular.bearer_from_header(djugular.Request.header("Authorization")).is_some() {
         let .Some(ba) = djugular.auth.bearer() else { return false }
-        if !ba.is_scoped { return djugular.Configuration.account().tokens.allow_unscoped_legacy }
+        if !ba.is_scoped { return ba.any_scope }
         return ba.scopes.contains(key)
     }
     djugular.auth.user()?.is_some()
@@ -290,12 +297,12 @@ pub fn has_scope<S: Scopes>(scope: S) -> bool needs { djugular.Web } fails { dju
 
 /// Requires an authenticated user; when authenticated via Bearer token, ALSO requires `scope` (fail-closed 403 + `WWW-Authenticate`).
 /// Browser sessions pass automatically.
-pub fn require_scope<S: Scopes>(scope: S) -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+pub fn require_scope<S: Scopes>(scope: S) -> djugular.auth.User needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let key = Scopes.scope_key(scope)
     if djugular.bearer_from_header(djugular.Request.header("Authorization")).is_some() {
         let .Some(ba) = djugular.auth.bearer() else { fail djugular.Error.Unauthorized }
         if !ba.is_scoped {
-            if djugular.Configuration.account().tokens.allow_unscoped_legacy { return ba.user }
+            if ba.any_scope { return ba.user }
             insufficient_scope_fail(key)?
         }
         if !ba.scopes.contains(key) { insufficient_scope_fail(key)? }
@@ -305,12 +312,12 @@ pub fn require_scope<S: Scopes>(scope: S) -> djugular.auth.User needs { djugular
 }
 
 /// Requires an authenticated user holding ALL of `scopes` (accepts `[Scope.A, Scope.B]` slices).
-pub fn require_all_scopes<S: Scopes>(scopes: [S]) -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+pub fn require_all_scopes<S: Scopes>(scopes: [S]) -> djugular.auth.User needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let keys: Vec<str> = [Scopes.scope_key(s) for s in scopes]
     if djugular.bearer_from_header(djugular.Request.header("Authorization")).is_some() {
         let .Some(ba) = djugular.auth.bearer() else { fail djugular.Error.Unauthorized }
         if !ba.is_scoped {
-            if djugular.Configuration.account().tokens.allow_unscoped_legacy { return ba.user }
+            if ba.any_scope { return ba.user }
             insufficient_scope_fail(std.text.join(keys, " "))?
         }
         for k in keys {
@@ -322,7 +329,7 @@ pub fn require_all_scopes<S: Scopes>(scopes: [S]) -> djugular.auth.User needs { 
 }
 
 /// Requires a Bearer API token holding `scope` (rejects browser sessions with 401).
-pub fn require_token_scope<S: Scopes>(scope: S) -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+pub fn require_token_scope<S: Scopes>(scope: S) -> djugular.auth.User needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     if djugular.bearer_from_header(djugular.Request.header("Authorization")).is_none() {
         fail djugular.Error.Unauthorized
     }
@@ -331,7 +338,7 @@ pub fn require_token_scope<S: Scopes>(scope: S) -> djugular.auth.User needs { dj
 
 /// Returns the authenticated user (from browser session or unscoped legacy Bearer token), or fails with 401.
 /// Scoped PATs fail closed with 403 `insufficient_scope` here—use `require_scope(Scope.X)` on scoped endpoints!
-pub fn login_required() -> djugular.auth.User needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+pub fn login_required() -> djugular.auth.User needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     if djugular.bearer_from_header(djugular.Request.header("Authorization")).is_some() {
         let .Some(ba) = djugular.auth.bearer() else { fail djugular.Error.Unauthorized }
         if ba.is_scoped {
@@ -345,9 +352,10 @@ pub fn login_required() -> djugular.auth.User needs { djugular.Web } fails { dju
 /// Keeps Bearer tokens and Personal Access Tokens in `ApiToken` rows, for `djugular.auth`: requests that carry one
 /// get in, `/accounts/tokens/` manages them, and a password reset or 2FA reset revokes them. Provide it in `main`,
 /// before `visitors.Server`, with `app()` in `Settings.apps`.
-pub layer Tokens: djugular.auth.BearerTokens needs { djugular.hemorm.Db, djugular.Configuration } {
+pub layer Tokens: djugular.auth.BearerTokens needs { djugular.hemorm.Db, djugular.Configuration, djugular.auth.Config, Config } {
     fn installed() -> bool { true }
-    fn authenticate(token: str, ip: str) -> Option<djugular.auth.BearerUser> fails { djugular.hemorm.Error } { bearer_auth_for(token, ip)? }
+    fn settings() -> Option<djugular.auth.TokenSettings> { token_page() }
+    fn authenticate(token: str, ip: str) -> Option<djugular.auth.BearerUser> fails { djugular.hemorm.Error } { allowing_legacy(bearer_auth_for(token, ip)?) }
     fn revoke_all(user: djugular.auth.User) -> u64 fails { djugular.hemorm.Error } { revoke_all_tokens(user)? }
     fn list(user: djugular.auth.User, base: str) -> Vec<djugular.auth.TokenInfo> fails { djugular.hemorm.Error } { user_tokens(user, base)? }
     fn create(user: djugular.auth.User, name: str, scopes: Vec<str>, expires_in_days: Option<u64>, ip: str) -> str fails { djugular.Error, djugular.hemorm.Error } {
@@ -355,4 +363,22 @@ pub layer Tokens: djugular.auth.BearerTokens needs { djugular.hemorm.Db, djugula
     }
     fn rotate(user: djugular.auth.User, token_id: i64) -> str fails { djugular.Error, djugular.hemorm.Error } { rotate_token(user, token_id)? }
     fn revoke(user: djugular.auth.User, token_id: i64) -> bool fails { djugular.hemorm.Error } { revoke_user_token(user, token_id)? }
+}
+
+/// `found`, with `any_scope` set for an unscoped token when `TokenOptions.allow_unscoped_legacy` lets one through.
+priv fn allowing_legacy(move found: Option<djugular.auth.BearerUser>) -> Option<djugular.auth.BearerUser> needs { Config } {
+    let .Some(b) = found else { return .None }
+    b.any_scope = !b.is_scoped && Config.options().allow_unscoped_legacy
+    .Some(b)
+}
+
+/// What `/accounts/tokens/` offers, or `None` while `TokenOptions.enabled` is off or [[app]] isn't installed.
+priv fn token_page() -> Option<djugular.auth.TokenSettings> needs { djugular.Configuration, Config } {
+    let opts = Config.options()
+    if !opts.enabled || !djugular.Configuration.has_app("api") { return .None }
+    .Some(djugular.auth.TokenSettings {
+        scopes: [djugular.auth.TokenScope { key: s.key.clone(), description: s.description.clone() } for s in opts.scopes]
+        default_lifetime_days: opts.default_lifetime_days
+        max_lifetime_days: opts.max_lifetime_days
+    })
 }

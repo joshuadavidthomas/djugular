@@ -10,7 +10,7 @@ priv fn session_hash(u: User) -> str needs { djugular.Configuration } { djugular
 /// while staff impersonation is active) and unscoped legacy `Authorization: Bearer` tokens.
 /// Scoped PATs are never accepted here; API views must call `djugular.api.require_scope(...)`. The token is the one
 /// [[BearerTokens]] found before the views ran.
-pub fn user() -> Option<User> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+pub fn user() -> Option<User> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration, Config } fails { djugular.hemorm.Error } {
     let v = djugular.Request.visit()
     if known_user(v) is .Some(known) { return known }
     let found: Option<User> = match djugular.bearer_from_header(djugular.Request.header("Authorization")) {
@@ -37,19 +37,19 @@ pub fn user() -> Option<User> needs { djugular.Request, djugular.hemorm.Db, djug
     found
 }
 
-priv fn from_session(id: Option<str>, hash: Option<str>) -> Option<User> needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+priv fn from_session(id: Option<str>, hash: Option<str>) -> Option<User> needs { djugular.hemorm.Db, djugular.Configuration, Config } fails { djugular.hemorm.Error } {
     let n: Option<i64> = try std.num.parse_i64(id ?? "")
     let .Some(key) = n else { return .None }
     let .Some(u) = User.objects().filter { u => u.id.eq(key).and(u.is_active.eq(true)) }.first()? else { return .None }
     if may_log_in(u) && std.crypto.ct_eq(hash ?? "", session_hash(u)) { .Some(u) } else { .None }
 }
 
-/// Whether `confirm_email` in the settings lets them in. A superuser can always get in, or nobody could turn it off.
-fn may_log_in(u: User) -> bool needs { djugular.Configuration } { !djugular.Configuration.confirm_email() || u.is_superuser || u.has_confirmed_email() }
+/// Whether `confirm_email` in auth's [[Options]] lets them in. A superuser can always get in, or nobody could turn it off.
+fn may_log_in(u: User) -> bool needs { Config } { !Config.options().confirm_email || u.is_superuser || u.has_confirmed_email() }
 
 /// The user with this name and password, if they may log in. It takes as long for a name that isn't there, or somebody
 /// without a password, so nobody can tell which is wrong.
-pub fn authenticate(username: str, password: str) -> Option<User> needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } { recognize(username, password)?.filter { u => may_log_in(u) } }
+pub fn authenticate(username: str, password: str) -> Option<User> needs { djugular.hemorm.Db, djugular.Configuration, Config } fails { djugular.hemorm.Error } { recognize(username, password)?.filter { u => may_log_in(u) } }
 
 /// The same, whether or not they've confirmed their address.
 fn recognize(username: str, password: str) -> Option<User> needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
@@ -98,11 +98,11 @@ pub fn logout() needs { djugular.Request, djugular.hemorm.Db, djugular.Configura
 
 /// Whoever is logged in. A stranger is sent to log in, and comes back afterwards.
 /// Scoped PATs fail closed with 403 `insufficient_scope` — use `djugular.api.require_scope(...)` on scoped endpoints.
-pub fn login_required() -> User needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+pub fn login_required() -> User needs { djugular.Web, Config } fails { djugular.Error, djugular.hemorm.Error } {
     if djugular.bearer_from_header(djugular.Request.header("Authorization")).is_some() {
         if bearer() is .Some(b) {
             if b.is_scoped {
-                fail djugular.Error.Answered { response: djugular.insufficient_scope_response("") }
+                fail djugular.Error.Answered { response: scope_refused() }
             }
             return b.user
         }
@@ -112,10 +112,10 @@ pub fn login_required() -> User needs { djugular.Web } fails { djugular.Error, d
 }
 
 /// For middleware, which can't fail: the way to the login page, or nothing for somebody who's logged in.
-pub fn turned_away() -> Option<http.Response> needs { djugular.Web } {
+pub fn turned_away() -> Option<http.Response> needs { djugular.Web, Config } {
     if djugular.bearer_from_header(djugular.Request.header("Authorization")).is_some() {
         return match bearer() {
-            .Some(b) if b.is_scoped => .Some(djugular.insufficient_scope_response(""))
+            .Some(b) if b.is_scoped => .Some(scope_refused())
             .Some(_) => .None
             .None => .Some(djugular.error_answer(djugular.Error.Unauthorized))
         }
@@ -124,11 +124,11 @@ pub fn turned_away() -> Option<http.Response> needs { djugular.Web } {
     if who.is_some() { .None } else { .Some(to_login()) }
 }
 
-priv fn to_login() -> http.Response needs { djugular.Request, djugular.Configuration } {
+priv fn to_login() -> http.Response needs { djugular.Request, djugular.Configuration, Config } {
     let r = djugular.Request.incoming()
     let here = djugular.escaped_path(r.path)
     if !r.query.is_empty() { here = "$here?${djugular.encoded(r.query)}" }
-    let url = djugular.Configuration.login_url()
+    let url = Config.options().login_url
     let target = "$url${if url.contains("?") { "&" } else { "?" }}next=${djugular.escaped_path(here)}"
     if djugular.Request.header("X-Inertia") == .Some("true") {
         return http.Response.status(409).with_header("X-Inertia-Location", target).with_header("Vary", "X-Inertia")
@@ -137,7 +137,7 @@ priv fn to_login() -> http.Response needs { djugular.Request, djugular.Configura
 }
 
 /// Whoever is logged in, if they may do this. A 403 if not.
-pub fn permission_required(permission: str) -> User needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+pub fn permission_required(permission: str) -> User needs { djugular.Web, Config } fails { djugular.Error, djugular.hemorm.Error } {
     let u = login_required()?
     if !u.has_perm(permission)? { fail djugular.Error.PermissionDenied }
     u

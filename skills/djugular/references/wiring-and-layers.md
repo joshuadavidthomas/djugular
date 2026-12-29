@@ -25,7 +25,8 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
         // Optional: djugular.capillary.Sender(way, from: "Camp <office@example.com>"), djugular.capillary.Draining  // mail; Draining sends send_later's queue in runserver
         // ...with djugular.capillary.ErrorReports(["admin@example.com"]) (500 letters) or djugular.capillary.NoErrorReports, which Draining needs
         // ...and djugular.auth.Letters (with auth) or djugular.capillary.NoLetters: Draining asks its LetterBuilder for account mail
-        // Optional: djugular.auth.Defaults, djugular.auth.Middleware  // users and sessions; Defaults = NoSocial, DefaultSocialHook, DefaultAccountHook, NoBearerTokens
+        // Optional: djugular.auth.Defaults, djugular.auth.Middleware  // users and sessions; Defaults = NoSocial, DefaultSocialHook, DefaultAccountHook, NoBearerTokens, DefaultConfig
+        // ...and djugular.auth.Configured(.{ login_redirect_url: "/camp/" })  // auth's settings (djugular.auth.Options), on top of Defaults
         // Optional: djugular.tourniquet.Database
         // Optional: djugular.cache.Memory(.{}), djugular.cache.Fragments  // Fragments: {% cache %} in templates
         // Optional: djugular.files.Dir("media"), djugular.files.Serve, djugular.files.Links  // store; /media/ + signed URLs; {{ file_url() }} (after templates)
@@ -38,7 +39,8 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
         // Observers go BEFORE visitors.Server, which asks them about each request:
         // Optional: djugular.coroner.Sqlite("coroner.db", .{ release: "v1" }), djugular.coroner.IdentityScrubber, djugular.coroner.Capture
         // Optional: djugular.vitals.Monitor(.{})
-        // Optional: djugular.api.Tokens  // Bearer tokens + /accounts/tokens/ (a djugular.auth.BearerTokens; replaces Defaults' NoBearerTokens, so list Defaults' other three)
+        // Optional: djugular.api.Tokens  // Bearer tokens + /accounts/tokens/ (a djugular.auth.BearerTokens; replaces Defaults' NoBearerTokens, so list Defaults' other four)
+        // ...with djugular.api.Configured(.{ enabled: true, scopes: Scope.specs() }) or djugular.api.DefaultConfig  // djugular.api.TokenOptions
         // Optional: djugular.api.Docs    // /openapi.json + /docs/ in debug (an Observer)
         visitors.Server
         // Wrappers around Website go AFTER visitors.Server:
@@ -52,7 +54,7 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
         // Optional: if djugular.coroner.manage()? { return }              // coroner CLI + crash-slot recovery
         // Optional: if djugular.drip.manage()? { return }                 // runworker + runserver job checks
         // Optional: if djugular.ribosome.manage()? { return }             // makemessages, compilemessages + runserver/check i18n checks
-        // Optional: if djugular.api.manage()? { return }                  // typescript + runserver/check tokens.enabled needs Tokens
+        // Optional: if djugular.api.manage()? { return }                  // typescript + runserver/check: djugular.api.check_tokens() (TokenOptions add up, enabled needs Tokens)
         // Optional: if djugular.auth.manage()? { return }                 // createsuperuser, changepassword, reset2fa, unlock; migrate + permissions; runserver/check needs auth.Middleware
         djugular.manage()?
     }
@@ -78,7 +80,7 @@ pub service Site {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-layer Urls: Site needs { djugular.Web, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.capillary.Mailer } {
+layer Urls: Site needs { djugular.Web, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
     fn camp(mut r: http.At<Incidents.Routes>) -> http.Response {
         provide { IncidentViews } { Incidents.handle(mut r) }
     }
@@ -91,7 +93,7 @@ layer Urls: Site needs { djugular.Web, djugular.auth.Social, djugular.auth.Socia
 }
 
 @derive(djugular.Serve)
-fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.capillary.Mailer } {
+fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
     provide { Urls, Site.App } { http.App.handle(mut req) }
 }
 ```
