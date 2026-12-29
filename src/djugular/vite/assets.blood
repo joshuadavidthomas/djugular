@@ -105,12 +105,10 @@ pub layer Fake: Runtime {
     fn dev_proxy_target() -> Option<str> { .None }
     fn version() -> str { "test" }
     fn head_html(entry: str, nonce: str) -> str fails { djugular.Error } {
-        let n = nonce_attr(nonce)
-        "<script type=\"module\"$n src=\"/static/build/${escape_attr(entry)}\"></script>"
+        entry_tag(nonce_attr(nonce), "/static/build/$entry")
     }
     fn asset_html(entry: str, nonce: str) -> str fails { djugular.Error } {
-        let n = nonce_attr(nonce)
-        "<script type=\"module\"$n src=\"/static/build/${escape_attr(entry)}\"></script>"
+        entry_tag(nonce_attr(nonce), "/static/build/$entry")
     }
     fn asset_url(entry: str) -> str fails { djugular.Error } { "/static/build/$entry" }
     fn react_refresh_html(_nonce: str) -> str { "" }
@@ -149,7 +147,7 @@ pub layer Assets(move opts: Options): Runtime needs { djugular.Configuration, st
     }
     fn version() -> str {
         if use_dev_server(opts) { return "dev" }
-        ensure_manifest(cache, opts)
+        let _ = ensure_manifest(cache, opts)
         std.sync.Shared.with_mutex<ManifestCache, str>(cache) { mut c => c.version.clone() }
     }
     fn head_html(entry: str, nonce: str) -> str fails { djugular.Error } {
@@ -163,7 +161,7 @@ pub layer Assets(move opts: Options): Runtime needs { djugular.Configuration, st
             }
             let n = nonce_attr(nonce)
             out.push("<script type=\"module\"$n src=\"$base/@vite/client\"></script>\n")
-            out.push("<script type=\"module\"$n src=\"$base/${strip_leading_slash(target)}\"></script>")
+            out.push(entry_tag(n, "$base/${strip_leading_slash(target)}"))
             return out
         }
         prod_asset_tags(cache, opts, target, nonce)?
@@ -173,7 +171,7 @@ pub layer Assets(move opts: Options): Runtime needs { djugular.Configuration, st
         if use_dev_server(opts) {
             let base = dev_base(opts)
             let n = nonce_attr(nonce)
-            return "<script type=\"module\"$n src=\"$base/@vite/client\"></script>\n<script type=\"module\"$n src=\"$base/${strip_leading_slash(target)}\"></script>"
+            return "<script type=\"module\"$n src=\"$base/@vite/client\"></script>\n${entry_tag(n, "$base/${strip_leading_slash(target)}")}"
         }
         prod_asset_tags(cache, opts, target, nonce)?
     }
@@ -280,19 +278,26 @@ priv fn react_preamble(base: str, nonce: str) -> str {
     "<script type=\"module\"$n>\nimport RefreshRuntime from '$base/@react-refresh'\nRefreshRuntime.injectIntoGlobalHook(window)\nwindow.$$RefreshReg$$ = () => {}\nwindow.$$RefreshSig$$ = () => (type) => type\nwindow.__vite_plugin_react_preamble_installed__ = true\n</script>"
 }
 
-priv fn ensure_manifest(cache: std.sync.Shared<std.sync.Mutex<ManifestCache>>, opts: Options) needs { std.sys.Fs } {
+/// Loads and caches `manifest.json` once it parses. Returns why it couldn't, if it couldn't.
+/// A missing, half-written, or corrupt manifest (e.g. mid `vite build`) is never cached, so the next request retries.
+priv fn ensure_manifest(cache: std.sync.Shared<std.sync.Mutex<ManifestCache>>, opts: Options) -> Option<str> needs { std.sys.Fs } {
     let already = std.sync.Shared.with_mutex<ManifestCache, bool>(cache) { mut c => c.loaded }
-    if already { return }
+    if already { return .None }
     let raw = read_manifest_text(opts)
-    let .Some(text) = raw else { return }
+    let .Some(text) = raw else { return .Some("manifest.json is missing") }
     let ver = short_hash_str(text)
-    let parsed: Option<Vec<ManifestChunk>> = try parse_manifest(text)
-    let chunks = parsed ?? []
+    let parsed: Result<Vec<ManifestChunk>, djugular.Error> = try parse_manifest(text)
+    let chunks = match parsed {
+        .Ok(c) => c
+        .Err(djugular.Error.Broken { message }) => return .Some(message.clone())
+        .Err(_) => return .Some("Vite manifest.json could not be parsed")
+    }
     std.sync.Shared.with_mutex(cache) { mut c =>
         c.loaded = true
         c.version = ver
         c.chunks = chunks
     }
+    .None
 }
 
 priv fn read_manifest_text(opts: Options) -> Option<str> needs { std.sys.Fs } {
@@ -305,7 +310,7 @@ priv fn read_manifest_text(opts: Options) -> Option<str> needs { std.sys.Fs } {
 }
 
 priv fn find_manifest_chunk(cache: std.sync.Shared<std.sync.Mutex<ManifestCache>>, opts: Options, entry: str) -> ManifestChunk needs { std.sys.Fs } fails { djugular.Error } {
-    ensure_manifest(cache, opts)
+    let problem = ensure_manifest(cache, opts)
     let want = strip_leading_slash(entry)
     let found = std.sync.Shared.with_mutex<ManifestCache, Option<ManifestChunk>>(cache) { mut c =>
         for ch in c.chunks {
@@ -315,7 +320,13 @@ priv fn find_manifest_chunk(cache: std.sync.Shared<std.sync.Mutex<ManifestCache>
     }
     match found {
         .Some(ch) => ch
-        .None => fail djugular.Error.Broken { message: "Vite manifest entry \"$want\" not found in ${join_fs(opts.root, opts.out_dir)}/manifest.json. Run `blood run -- build` (or `npx vite build`), or provide `djugular.vite.Fake` in tests." }
+        .None => {
+            let parse_problem = match problem { .Some(why) if why != "manifest.json is missing" => why.clone(), _ => "" }
+            if !parse_problem.is_empty() {
+                fail djugular.Error.Broken { message: "$parse_problem (in ${join_fs(opts.root, opts.out_dir)}). Re-run `blood run -- build` (or `npx vite build`); djugular retries on the next request." }
+            }
+            fail djugular.Error.Broken { message: "Vite manifest entry \"$want\" not found in ${join_fs(opts.root, opts.out_dir)}/manifest.json. Run `blood run -- build` (or `npx vite build`), or provide `djugular.vite.Fake` in tests." }
+        }
     }
 }
 
@@ -331,8 +342,37 @@ priv fn prod_asset_tags(cache: std.sync.Shared<std.sync.Mutex<ManifestCache>>, o
     for c in css_files {
         lines.push("<link rel=\"stylesheet\"$n href=\"${escape_attr("$base${strip_leading_slash(c)}")}\">")
     }
-    lines.push("<script type=\"module\"$n src=\"${escape_attr("$base${strip_leading_slash(root_chunk.file)}")}\"></script>")
+    let root_url = "$base${strip_leading_slash(root_chunk.file)}"
+    // A stylesheet entry (`vite_head("frontend/app.css")`) builds to a `.css` file, which is already
+    // in `css_files` when Vite lists it there; never load it as a module script.
+    if is_stylesheet_path(root_chunk.file) {
+        if !css_files.contains(root_chunk.file) {
+            lines.push("<link rel=\"stylesheet\"$n href=\"${escape_attr(root_url)}\">")
+        }
+    } else {
+        lines.push("<script type=\"module\"$n src=\"${escape_attr(root_url)}\"></script>")
+    }
     std.text.join(lines, "\n")
+}
+
+/// True for stylesheet entry paths (`.css` and the preprocessors Vite compiles to CSS).
+priv fn is_stylesheet_path(path: str) -> bool {
+    let q: Option<u64> = try path.find("?")
+    let bare = match q { .Some(i) => path[0..i].clone(), .None => path.clone() }
+    let low = std.text.lower(bare)
+    for ext in [".css", ".scss", ".sass", ".less", ".styl", ".stylus", ".pcss", ".postcss"] {
+        if low.ends_with(ext) { return true }
+    }
+    false
+}
+
+/// `<link rel="stylesheet">` for stylesheet entries, `<script type="module">` for everything else.
+priv fn entry_tag(nonce_attr_text: str, url: str) -> str {
+    if is_stylesheet_path(url) {
+        "<link rel=\"stylesheet\"$nonce_attr_text href=\"${escape_attr(url)}\">"
+    } else {
+        "<script type=\"module\"$nonce_attr_text src=\"${escape_attr(url)}\"></script>"
+    }
 }
 
 priv fn collect_css(key: str, all: [ManifestChunk], mut visited: Vec<str>, mut css_out: Vec<str>) {

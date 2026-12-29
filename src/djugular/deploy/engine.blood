@@ -372,9 +372,9 @@ priv fn run_up(target: str, m: Manifest, opts: CliOpts) needs { Platforms, std.s
                 run_subprocess(label, program, args, workdir, .None, secrets, allow_failure)?
                 append_log(["run:$label ok"])
             }
-            .Verify { label, url, expected_status, .. } => {
+            .Verify { label, url, expected_status, timeout_secs } => {
                 let target_url = opts.verify_url ?? url
-                verify_http_endpoint(label, target_url, expected_status)?
+                verify_http_endpoint(label, target_url, expected_status, timeout_secs)?
                 append_log(["verify:$target_url $expected_status"])
             }
         }
@@ -384,37 +384,90 @@ priv fn run_up(target: str, m: Manifest, opts: CliOpts) needs { Platforms, std.s
 
 priv fn run_verify_cmd(target: str, m: Manifest, opts: CliOpts) needs { Platforms, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { DeployError } {
     if opts.verify_url is .Some(u) {
-        verify_http_endpoint("Verify readiness", u, 200u16)?
+        verify_http_endpoint("Verify readiness", u, 200u16, 30)?
         return
     }
     let probes = Platforms.probes(target, m) ?? fail DeployError.UnknownPlatform { name: target.clone() }
     let snap = execute_probes(probes)
     let plan = dry_run(target, m, snap)?
     for st in plan.steps {
-        if st is .Verify { label, url, expected_status, .. } {
-            verify_http_endpoint(label, url, expected_status)?
+        if st is .Verify { label, url, expected_status, timeout_secs } {
+            verify_http_endpoint(label, url, expected_status, timeout_secs)?
             return
         }
     }
     fail DeployError.ValidationFailed { problems: ["platform `$target` has no default verify URL; pass `--url https://.../readyz`."] }
 }
 
-priv fn verify_http_endpoint(label: str, url: str, expected_status: u16) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { DeployError } {
-    let status = provide { std.tasks.Tasks.Deterministic, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
-        let req = http.ClientRequest {
-            method: .Get
-            url: url.clone()
-            body: .Empty
-            timeout: http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 }
-            max_response_bytes: 65536
+/// True only for plain `http://` URLs whose host is loopback (`127.0.0.1`, `localhost`, `[::1]`),
+/// e.g. verifying a local Docker Compose container. Remote hosts must use `https://`.
+priv fn is_loopback_http_url(url: str) -> bool {
+    let t = url.trim()
+    if !std.text.lower(t).starts_with("http://") { return false }
+    let rest = t[7..t.len()]
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    let authority = std.text.lower(rest[0..end])
+    // Userinfo (`http://localhost@evil.example`) could disguise a remote host.
+    if authority.contains("@") || authority.is_empty() { return false }
+    let host = if authority.starts_with("[") {
+        let close: Option<u64> = try authority.find("]")
+        match close {
+            .Some(c) => {
+                let tail = authority[c + 1..authority.len()]
+                if !tail.is_empty() && !tail.starts_with(":") { return false }
+                authority[0..c + 1].clone()
+            }
+            .None => return false
         }
-        let res = http.Client.execute(req) catch { e => fail DeployError.StepFailed { label: label.clone(), message: "GET $url failed: ${std.text.show(e)}" } }
-        res.status
+    } else {
+        let colon: Option<u64> = try authority.find(":")
+        match colon { .Some(c) => authority[0..c].clone(), .None => authority.clone() }
     }
-    if status != expected_status {
-        fail DeployError.StepFailed { label: label.clone(), message: "GET $url returned HTTP $status (expected $expected_status)" }
+    host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+}
+
+/// GETs `url` until it answers `expected_status` or `timeout_secs` pass (retrying once a second, so a freshly
+/// restarted service or container has time to come up). Plain `http://` is allowed only for loopback hosts.
+priv fn verify_http_endpoint(label: str, url: str, expected_status: u16, timeout_secs: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { DeployError } {
+    let cfg = if is_loopback_http_url(url) {
+        http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    } else {
+        http.ClientReactorConfig.default()
     }
-    std.sys.Stdio.eprintln("  [PASS] $label: GET $url -> $status")
+    let budget_ns: i64 = (if timeout_secs == 0 { 1 } else { timeout_secs }).to_i64() * 1_000_000_000
+    let started = std.sys.Clock.now().to_i64()
+    let last_problem = ""
+    while true {
+        let outcome: Result<u16, str> = provide { std.tasks.Tasks.Deterministic, http.DnsLookup, http.Client.Reactor(cfg.clone()) } {
+            let req = http.ClientRequest {
+                method: .Get
+                url: url.clone()
+                body: .Empty
+                timeout: http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 }
+                max_response_bytes: 65536
+            }
+            let attempt: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(req)
+            match attempt {
+                .Ok(res) => Result<u16, str>.Ok(res.status)
+                .Err(e) => Result<u16, str>.Err("GET $url failed: ${std.text.show(e)}")
+            }
+        }
+        match outcome {
+            .Ok(status) if status == expected_status => {
+                std.sys.Stdio.eprintln("  [PASS] $label: GET $url -> $status")
+                return
+            }
+            .Ok(status) => { last_problem = "GET $url returned HTTP $status (expected $expected_status)" }
+            .Err(msg) => { last_problem = msg.clone() }
+        }
+        if std.sys.Clock.now().to_i64() - started >= budget_ns { break }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(1000))
+    }
+    fail DeployError.StepFailed { label: label.clone(), message: "$last_problem (gave up after ${timeout_secs}s)" }
 }
 
 priv fn execute_probes(probes: Vec<Probe>) -> ProbeSnapshot needs { std.sys.Fs, std.sys.Process } {
@@ -527,23 +580,61 @@ priv fn load_state_file() -> StateFile needs { std.sys.Fs } {
     match raw { .Some(t) => decode_state(t), .None => StateFile {} }
 }
 
-priv fn find_mode(entries: Vec<ManagedEntry>, path: str) -> u32 {
-    for e in entries { if e.path == path { return e.mode } }
-    420u32
+/// Formats permission bits as a 4-digit octal `chmod` argument (`493` -> `"0755"`, `420` -> `"0644"`).
+priv fn format_octal_mode(mode: u32) -> str {
+    let bits = mode.to_u64() & 4095
+    let digits = ""
+    let n = bits
+    for _ in 0..4 {
+        digits = "${n & 7}$digits"
+        n = n >> 3
+    }
+    digits
+}
+
+/// Whether a managed file's permission bits need a `chmod`.
+/// Non-default modes are enforced on every run (so drift is repaired even when content is unchanged);
+/// the default `0644` is applied only to files djugular just created (new files are written `0600`).
+/// `have` is `.None` when the filesystem doesn't report POSIX bits.
+priv fn mode_needs_chmod(kind: FileActionKind, want: u32, have: Option<u32>) -> bool {
+    let want_bits = want.to_u64() & 4095
+    let have_bits: Option<u64> = match have { .Some(h) => .Some(h.to_u64() & 4095), .None => .None }
+    if want_bits == 420 && kind != .Create { return false }
+    match have_bits {
+        .Some(h) => h != want_bits
+        .None => want_bits != 420
+    }
+}
+
+priv fn current_mode(path: str) -> Option<u32> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    match st {
+        .Some(info) if info.mode != 0u16 => .Some(info.mode.to_u32())
+        _ => .None
+    }
+}
+
+priv fn apply_mode(path: str, mode: u32) needs { std.sys.Process } fails { DeployError } {
+    let octal = format_octal_mode(mode)
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, octal)
+    std.sys.arg(mut cmd, path)
+    let res = std.sys.Process.run_status(cmd) catch { e => fail DeployError.Io { message: "failed to run `chmod $octal ${path}`: ${e.kind.message()}" } }
+    if !(res.status is .Code { code: 0 }) {
+        let detail = if res.stderr.trim().is_empty() { "exited non-zero" } else { res.stderr.trim() }
+        fail DeployError.Io { message: "`chmod $octal ${path}` failed: $detail" }
+    }
 }
 
 priv fn write_reconciled(target: str, rec: ReconcileResult) needs { std.sys.Fs, std.sys.Process } fails { DeployError } {
     for a in rec.actions {
-        if a.kind == .Unchanged { continue }
-        let content = find_written(rec.files, a.path) ?? continue
-        ensure_parent_dir(a.path)?
-        std.sys.write_text(a.path, content) catch { e => fail DeployError.Io { message: "failed to write `${a.path}`: ${e.kind.message()}" } }
-        let mode = find_mode(rec.state, a.path)
-        if mode == 493u32 {
-            let cmd = std.sys.command("chmod")
-            std.sys.arg(mut cmd, "0755")
-            std.sys.arg(mut cmd, a.path)
-            let _ = try std.sys.Process.run_status(cmd)
+        if a.kind != .Unchanged {
+            let content = find_written(rec.files, a.path) ?? continue
+            ensure_parent_dir(a.path)?
+            std.sys.write_text(a.path, content) catch { e => fail DeployError.Io { message: "failed to write `${a.path}`: ${e.kind.message()}" } }
+        }
+        if mode_needs_chmod(a.kind, a.mode, current_mode(a.path)) {
+            apply_mode(a.path, a.mode)?
         }
     }
     std.sys.Fs.make_dir_all(".djugular") catch { e => fail DeployError.Io { message: "failed to create .djugular/: ${e.kind.message()}" } }

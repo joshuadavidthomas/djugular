@@ -38,6 +38,8 @@ Optional fields on `Feed` and `Item`:
 | `enclosure` | `djugular.feeds.Enclosure { url, length, media_type }` for audio or other attachments |
 | `updated_at`, `ttl_minutes`, `copyright`, `categories` | Extra feed and item metadata |
 
+Every feed comes out valid even when you leave fields out. A JSON Feed item without `content_html` gets its `description` as `content_text`, since JSON Feed 1.1 needs one or the other on every item. Atom 1.0 needs an `<author>` on the feed or on every entry, so if `Feed.author` isn't set and some entry has no author, the feed's `title` is used as the feed-level author name.
+
 XML output escapes `&`, `<`, `>`, `"`, and `'`, strips illegal XML 1.0 control characters, and refuses non-`http(s)` URL schemes such as `javascript:` or `data:` in links and enclosures.
 
 ## Sitemaps
@@ -45,7 +47,7 @@ XML output escapes `&`, `<`, `>`, `"`, and `'`, strips illegal XML 1.0 control c
 Return an XML sitemap (`application/xml; charset=utf-8`) from a list of `djugular.feeds.Page`:
 
 ```blood
-fn sitemap() -> http.Response needs { djugular.Web } fails { hemorm.Error } {
+fn sitemap() -> http.Response needs { djugular.Web } fails { hemorm.Error, djugular.Error } {
     let incidents = Incident.objects().all()?
     let pages = [djugular.feeds.Page {
         url: "https://example.com${Incidents.Url {}.detail(incident.id)}"
@@ -53,20 +55,20 @@ fn sitemap() -> http.Response needs { djugular.Web } fails { hemorm.Error } {
         changefreq: .Some(.Weekly)
         priority: .Some(0.8)
     } for incident in incidents]
-    djugular.feeds.sitemap(pages)
+    djugular.feeds.sitemap(pages)?
 }
 ```
 
 For translated pages, pass `alternates: [djugular.feeds.Alternate { lang: "es", url: "https://example.com/es/..." }]` on a `Page`. djugular emits `<xhtml:link rel="alternate" hreflang="..." href="..."/>` and adds the `xmlns:xhtml` namespace when needed.
 
-A single sitemap stops at the sitemaps.org limit of `50,000` URLs (`djugular.feeds.MAX_SITEMAP_URLS`). For larger sites, split the URLs across multiple sitemap views and list them with `djugular.feeds.sitemap_index`:
+A single sitemap holds at most the sitemaps.org limit of `50,000` URLs (`djugular.feeds.MAX_SITEMAP_URLS`). Past that, `sitemap` and `sitemap_xml` fail with `djugular.Error.Broken` rather than silently dropping URLs (as do `sitemap_index` and `sitemap_index_xml` for more than `50,000` refs). For larger sites, split the URLs across multiple sitemap views and list them with `djugular.feeds.sitemap_index`:
 
 ```blood
-fn sitemap_root() -> http.Response {
+fn sitemap_root() -> http.Response fails { djugular.Error } {
     djugular.feeds.sitemap_index([
         djugular.feeds.SitemapRef { url: "https://example.com/sitemaps/incidents.xml" }
         djugular.feeds.SitemapRef { url: "https://example.com/sitemaps/cabins.xml" }
-    ])
+    ])?
 }
 ```
 

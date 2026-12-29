@@ -144,22 +144,27 @@ priv fn dockerfile_content(m: Manifest) -> str {
         extra_builds.push("RUN blood run $build_target -- compilemessages")
     }
     let worker_flag = if m.with_worker { "\", \"--with-worker" } else { "" }
-    let lines: Vec<str> = [
-        "FROM debian:bookworm-slim AS builder"
-        "WORKDIR /app"
-        "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl clang lld && rm -rf /var/lib/apt/lists/*"
-        "ARG BLOOD_VERSION=0.0.21"
-        "ARG BLOOD_INSTALL_URL=https://blood-lang.org/install.sh"
-        "RUN curl -fsSL \"$$BLOOD_INSTALL_URL\" | sh"
-        "ENV PATH=\"/root/.blood:$$PATH\""
-        "COPY . ."
-        "RUN blood build $build_target --release -o /out/$app"
-    ]
+    let data_dir = match m.db {
+        .Sqlite { path, .. } => parent_dir(path)
+        _ => "/data"
+    }
+    let data_dirs = if data_dir == "/data" { "/data" } else { "/data $data_dir" }
+    let lines: Vec<str> = []
+    for l in blood_builder_lines("FROM debian:bookworm-slim AS builder", "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl clang lld && rm -rf /var/lib/apt/lists/*") {
+        lines.push(l.clone())
+    }
+    lines.push("RUN blood build $build_target --release -o /out/$app")
     for eb in extra_builds { lines.push(eb.clone()) }
+    // `export` comes before `runtime` so an untargeted `docker build .` (Docker, Compose, Fly, Kamal,
+    // Cloud Run, Cloudflare Containers) builds the runnable image, while VPS uses `--target export`.
+    lines.push("")
+    lines.push("FROM scratch AS export")
+    lines.push("COPY --from=builder /out/$app /$app")
     lines.push("")
     lines.push("FROM debian:bookworm-slim AS runtime")
     lines.push("RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*")
     lines.push("RUN useradd --system --create-home app")
+    lines.push("RUN mkdir -p $data_dirs && chown app:app $data_dirs")
     lines.push("WORKDIR /srv/$app")
     lines.push("COPY --from=builder /out/$app /usr/local/bin/$app")
     lines.push("COPY --from=builder /app /srv/$app")
@@ -169,10 +174,22 @@ priv fn dockerfile_content(m: Manifest) -> str {
     lines.push("  CMD [\"curl\", \"-fsS\", \"http://127.0.0.1:$port${m.health_ready_path}\"]")
     lines.push("CMD [\"/usr/local/bin/$app\", \"runserver\", \"0.0.0.0:$port$worker_flag\"]")
     lines.push("")
-    lines.push("FROM scratch AS export")
-    lines.push("COPY --from=builder /out/$app /$app")
-    lines.push("")
     std.text.join(lines, "\n")
+}
+
+/// Shared builder-stage preamble: base image, toolchain packages, and the Blood installer.
+/// `install.sh` puts `blood` under `$HOME/.blood/bin` (older releases: `$HOME/.blood`) and honors `BLOOD_VERSION`.
+priv fn blood_builder_lines(from_line: str, packages_line: str) -> Vec<str> {
+    [
+        from_line.clone()
+        "WORKDIR /app"
+        packages_line.clone()
+        "ARG BLOOD_VERSION=0.0.21"
+        "ARG BLOOD_INSTALL_URL=https://blood-lang.org/install.sh"
+        "ENV PATH=\"/root/.blood/bin:/root/.blood:$$PATH\""
+        "RUN curl -fsSL \"$$BLOOD_INSTALL_URL\" | BLOOD_VERSION=\"$$BLOOD_VERSION\" sh && blood --version"
+        "COPY . ."
+    ]
 }
 
 // ---- Tier 1: VPS (systemd + Caddy) ----
@@ -242,6 +259,7 @@ priv fn plan_vps(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str
     ], "\n")
 
     let secrets = secret_names_from_manifest(m)
+    // Order matters: secrets land in /etc/$app.env before migrate, restart, and verify read them.
     let steps: Vec<DeployStep> = [
         .Build {
             label: "Build Linux release binary via Docker"
@@ -253,30 +271,31 @@ priv fn plan_vps(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str
             program: "rsync"
             args: ["-az", ".djugular/out/$app", "deploy/$app.service", "deploy/Caddyfile", "$remote:/srv/$app/"]
         }
-        .Migrate {
-            label: "Run database migrations on VPS"
-            program: "ssh"
-            args: [remote.clone(), "/srv/$app/$app migrate"]
-        }
-        .Run {
-            label: "Install systemd unit, reload Caddy, and restart service"
-            program: "ssh"
-            args: [remote.clone(), "sudo install -m 0644 /srv/$app/$app.service /etc/systemd/system/$app.service && sudo install -m 0644 /srv/$app/Caddyfile /etc/caddy/Caddyfile && sudo systemctl daemon-reload && sudo systemctl enable --now $app && sudo systemctl restart $app && sudo systemctl reload caddy"]
-        }
-        .Verify {
-            label: "Verify live readiness endpoint"
-            url: "https://$domain${m.health_ready_path}"
-        }
     ]
     for s in secrets {
         steps.push(.PushSecret {
             label: "Push secret $s to /etc/$app.env"
             var_name: s.clone()
             program: "ssh"
-            args: [remote.clone(), "sudo sh -c 'umask 077 && grep -v \"^$s=\" /etc/$app.env 2>/dev/null > /etc/$app.env.tmp || true; cat >> /etc/$app.env.tmp; mv /etc/$app.env.tmp /etc/$app.env'"]
+            args: [remote.clone(), "sudo sh -c 'umask 077 && grep -v \"^$s=\" /etc/$app.env 2>/dev/null > /etc/$app.env.tmp || true; cat >> /etc/$app.env.tmp; chown $ssh_user /etc/$app.env.tmp; mv /etc/$app.env.tmp /etc/$app.env'"]
             stdin_format: .KeyValue
         })
     }
+    // Same environment and working directory as the systemd unit (`EnvironmentFile`, `WorkingDirectory`).
+    steps.push(.Migrate {
+        label: "Run database migrations on VPS"
+        program: "ssh"
+        args: [remote.clone(), "cd /srv/$app && set -a && { [ ! -f /etc/$app.env ] || . /etc/$app.env; } && set +a && /srv/$app/$app migrate"]
+    })
+    steps.push(.Run {
+        label: "Install systemd unit, reload Caddy, and restart service"
+        program: "ssh"
+        args: [remote.clone(), "sudo install -m 0644 /srv/$app/$app.service /etc/systemd/system/$app.service && sudo install -m 0644 /srv/$app/Caddyfile /etc/caddy/Caddyfile && sudo systemctl daemon-reload && sudo systemctl enable --now $app && sudo systemctl restart $app && sudo systemctl reload caddy"]
+    })
+    steps.push(.Verify {
+        label: "Verify live readiness endpoint"
+        url: "https://$domain${m.health_ready_path}"
+    })
 
     let checks: Vec<DoctorCheck> = [
         .{ name: "git working tree", status: if snap.git_clean { .Pass } else { .Warn }, detail: if snap.git_clean { "clean" } else { "uncommitted changes (pass --allow-dirty to override)" } }
@@ -368,16 +387,20 @@ priv fn plan_docker(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<
             FileSpec { path: ".dockerignore", content: dockerignore_content() }
             FileSpec { path: "docker-compose.yml", content: std.text.join(compose_lines, "\n") }
         ]
+        // Build, migrate, and start the Compose stack before verifying, so `Verify` never probes a container that isn't running.
         steps: [
-            .Build { label: "Build Docker image", program: "docker", args: ["build", "-t", "$app:latest", "."] }
+            .Build { label: "Build Docker Compose images", program: "docker", args: ["compose", "build"] }
+            .Migrate { label: "Run database migrations in a one-off container", program: "docker", args: ["compose", "run", "--rm", "web", "/usr/local/bin/$app", "migrate"] }
+            .Run { label: "Start containers in the background", program: "docker", args: ["compose", "up", "-d"] }
             .Verify { label: "Verify local container readiness", url: "http://127.0.0.1:$port${m.health_ready_path}" }
         ]
         required_secrets: secret_names_from_manifest(m)
         checks
         warnings: []
         next_steps: [
-            "Build locally with `docker build -t $app:latest .` or `docker compose up --build`."
-            "Run migrations with `docker compose run --rm web /usr/local/bin/$app migrate`."
+            "Put runtime secrets in `.env` (read by docker-compose.yml)."
+            "Build, migrate, start, and verify with `blood run -- deploy up docker` (or `docker compose up --build -d`)."
+            "Stop with `docker compose down`."
         ]
     })
 }
@@ -720,6 +743,14 @@ priv fn plan_lambda(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<
     let memory_mb = option_value(m, "memory_mb") ?? "512"
     let timeout_secs = option_value(m, "timeout_secs") ?? "30"
     let arch = option_value(m, "arch") ?? "arm64"
+    let platform = match arch {
+        "arm64" => "linux/arm64"
+        "x86_64" => "linux/amd64"
+        _ => ""
+    }
+    if platform.is_empty() {
+        return .Err(["`lambda` option `arch` must be `arm64` or `x86_64` (got `$arch`)."])
+    }
     let warnings: Vec<str> = [
         "Run database migrations in CI or a dedicated release step before `sam deploy` — never run migrations on Lambda cold start."
         "Lambda does not support persistent SSE/WebSockets (`djugular.pulse`) or local disk uploads (`djugular.files.Dir`); use S3/R2 for uploads."
@@ -728,21 +759,13 @@ priv fn plan_lambda(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<
         warnings.push("Consider `assets: .Embedded` with `blood run -- deploy embed` so templates and static assets ship inside the `bootstrap` binary.")
     }
 
-    let lambda_dockerfile = std.text.join([
-        "FROM public.ecr.aws/amazonlinux/amazonlinux:2023 AS builder"
-        "WORKDIR /app"
-        "RUN dnf install -y clang lld ca-certificates curl tar gzip && dnf clean all"
-        "ARG BLOOD_VERSION=0.0.21"
-        "ARG BLOOD_INSTALL_URL=https://blood-lang.org/install.sh"
-        "RUN curl -fsSL \"$$BLOOD_INSTALL_URL\" | sh"
-        "ENV PATH=\"/root/.blood:$$PATH\""
-        "COPY . ."
-        "RUN blood build $pkg --release -o /out/bootstrap"
-        ""
-        "FROM scratch AS export"
-        "COPY --from=builder /out/bootstrap /bootstrap"
-        ""
-    ], "\n")
+    let lambda_lines = blood_builder_lines("FROM public.ecr.aws/amazonlinux/amazonlinux:2023 AS builder", "RUN dnf install -y clang lld ca-certificates curl tar gzip && dnf clean all")
+    lambda_lines.push("RUN blood build $pkg --release -o /out/bootstrap")
+    lambda_lines.push("")
+    lambda_lines.push("FROM scratch AS export")
+    lambda_lines.push("COPY --from=builder /out/bootstrap /bootstrap")
+    lambda_lines.push("")
+    let lambda_dockerfile = std.text.join(lambda_lines, "\n")
 
     let secrets = secret_names_from_manifest(m)
     let sam_lines: Vec<str> = [
@@ -797,7 +820,7 @@ priv fn plan_lambda(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<
         .Build {
             label: "Compile Amazon Linux 2023 bootstrap binary"
             program: "docker"
-            args: ["build", "-f", "deploy/Dockerfile.lambda", "--output", "type=local,dest=.djugular/lambda", "."]
+            args: ["build", "--platform", platform.clone(), "-f", "deploy/Dockerfile.lambda", "--output", "type=local,dest=.djugular/lambda", "."]
         }
     ]
     for s in secrets {

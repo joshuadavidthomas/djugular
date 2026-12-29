@@ -35,4 +35,4 @@ Declare routes on a `@derive(djugular.Views)` service (one HTTP method per metho
 
 - Define messages with `@derive(djugular.ribosome.Messages)` (`text`, `one`/`many`, `ctx`, `count`), register `CampMsg.entries()` in `Settings.i18n.messages`, provide `djugular.ribosome.Compiled` in `main`, and mount `djugular.ribosome.I18n` at `/i18n`.
 - Use `djugular.ribosome.locale().say(CampMsg.X)` in views and `djugular.ribosome.for_lang(code).say(...)` in jobs/emails (always pass full enum variant names). Extract/compile with `makemessages` and `compilemessages`.
-- Pure feeds & sitemaps: `djugular.feeds.rss(feed)`, `atom(feed)`, `json_feed(feed)`, `sitemap(pages)`, `sitemap_index(refs)`, `robots(rules, sitemaps)`.
+- Pure feeds & sitemaps: `djugular.feeds.rss(feed)`, `atom(feed)`, `json_feed(feed)`, `sitemap(pages)?`, `sitemap_index(refs)?` (both fail with `djugular.Error.Broken` past 50,000 entries instead of truncating), `robots(rules, sitemaps)`.

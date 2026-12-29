@@ -121,7 +121,7 @@ test "feeds: XML sitemaps, hreflang alternates, sitemap index, and robots.txt" {
             url: "javascript:evil()" // stripped completely
         }
     ]
-    let sm_resp = sitemap(pages)
+    let sm_resp = sitemap(pages)?
     assert sm_resp.status == 200
     assert sm_resp.content_type == "application/xml; charset=utf-8"
     assert sm_resp.header("ETag").is_some()
@@ -137,14 +137,14 @@ test "feeds: XML sitemaps, hreflang alternates, sitemap index, and robots.txt" {
     assert !sxml.contains("javascript:")
 
     // Plain sitemap without alternates omits xmlns:xhtml
-    let plain_xml = sitemap_xml([Page { url: "https://camp.example/" }])
+    let plain_xml = sitemap_xml([Page { url: "https://camp.example/" }])?
     assert !plain_xml.contains("xmlns:xhtml")
 
     // Sitemap index
     let idx_resp = sitemap_index([
         SitemapRef { url: "https://camp.example/sitemaps/incidents.xml", changed_at: .Some(sample_ts()) }
         SitemapRef { url: "https://camp.example/sitemaps/cabins.xml" }
-    ])
+    ])?
     assert idx_resp.status == 200 && idx_resp.content_type == "application/xml; charset=utf-8"
     let ixml = body_text(idx_resp)
     assert ixml.contains("<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">")
@@ -160,4 +160,74 @@ test "feeds: XML sitemaps, hreflang alternates, sitemap index, and robots.txt" {
     let rtxt = body_text(rob_resp)
     assert rtxt.contains("User-agent: *\nAllow: /\nDisallow: /admin/Injected: bad\nDisallow: /accounts/\nCrawl-delay: 5\n\nSitemap: https://camp.example/sitemap.xml\n")
     assert !rtxt.contains("javascript:")
+}
+
+test "feeds: JSON Feed items without content_html carry content_text from description" {
+    let f = Feed {
+        title: "Camp Redwater"
+        link: "https://camp.example/"
+        items: [
+            Item { title: "Summary only", link: "https://camp.example/incidents/7/", description: "Raccoons again." }
+            Item { title: "Bare", link: "https://camp.example/incidents/8/" }
+            Item { title: "Rich", link: "https://camp.example/incidents/9/", description: "Short", content_html: "<p>Long</p>" }
+        ]
+    }
+    let jtxt = json_feed_str(f)
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(jtxt)
+    assert parsed.is_some()
+    assert jtxt.contains("\"content_text\":\"Raccoons again.\"")
+    // Title-only item still has a (blank) content_text key, as JSON Feed 1.1 requires.
+    assert jtxt.contains("\"title\":\"Bare\",\"content_text\":\"\"")
+    // Items with content_html keep summary + content_html and no content_text.
+    assert jtxt.contains("\"summary\":\"Short\",\"content_html\":\"<p>Long</p>\"")
+    let content_text_count = jtxt.split("content_text").len() - 1
+    assert content_text_count == 2
+}
+
+test "feeds: Atom emits a feed-level author fallback when an entry lacks one" {
+    let base = Feed {
+        title: "Camp Redwater & Lake"
+        link: "https://camp.example/"
+        items: [
+            Item { title: "Signed", link: "https://camp.example/1/", author: .Some(Author { name: "Robin" }) }
+            Item { title: "Anonymous", link: "https://camp.example/2/" }
+        ]
+    }
+    let axml = atom_xml(base.clone())
+    assert axml.contains("  <author>\n    <name>Camp Redwater &amp; Lake</name>\n  </author>\n")
+
+    // Explicit feed author wins over the fallback.
+    let authored = base.clone()
+    authored.author = .Some(Author { name: "Director" })
+    let ax2 = atom_xml(authored)
+    assert ax2.contains("<name>Director</name>")
+    assert !ax2.contains("<name>Camp Redwater &amp; Lake</name>")
+
+    // When every entry has an author, no feed-level author is needed.
+    let all_signed = base.clone()
+    all_signed.items = [Item { title: "Signed", link: "https://camp.example/1/", author: .Some(Author { name: "Robin" }) }]
+    let ax3 = atom_xml(all_signed)
+    assert !ax3.contains("<name>Camp Redwater &amp; Lake</name>")
+    assert ax3.contains("<name>Robin</name>")
+}
+
+test "feeds: sitemaps past 50,000 entries fail instead of silently truncating" {
+    let exact: Vec<Page> = [Page { url: "https://camp.example/p/$i/" } for i in 0..MAX_SITEMAP_URLS]
+    let ok_xml = sitemap_xml(exact)?
+    assert ok_xml.contains("<loc>https://camp.example/p/49999/</loc>")
+
+    let over = exact.clone()
+    over.push(Page { url: "https://camp.example/p/overflow/" })
+    let too_many: Result<http.Response, djugular.Error> = try sitemap(over)
+    match too_many {
+        .Err(djugular.Error.Broken { message }) => {
+            assert message.contains("50000")
+            assert message.contains("sitemap_index")
+        }
+        _ => assert false
+    }
+
+    let refs: Vec<SitemapRef> = [SitemapRef { url: "https://camp.example/sitemaps/$i.xml" } for i in 0..(MAX_SITEMAP_URLS + 1)]
+    let idx: Result<str, djugular.Error> = try sitemap_index_xml(refs)
+    assert idx is .Err(djugular.Error.Broken { .. })
 }

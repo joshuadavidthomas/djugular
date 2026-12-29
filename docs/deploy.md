@@ -80,8 +80,8 @@ blood run -- deploy embed --templates src/camp/templates --out src/camp/embedded
 | `deploy init <target>` | Writes or updates the target's config files (`Dockerfile`, `fly.toml`, systemd unit, `Caddyfile`, `wrangler.jsonc`) and prints `next_steps`. Makes no provider calls. |
 | `deploy diff <target>` | Shows unified diffs between what `init` would write and what is on disk. |
 | `deploy env push <target> [--env-file .env.prod]` | Pushes `required_secrets` straight to the target's secret store over stdin (never in CLI arguments and never logged). |
-| `deploy up <target>` | Runs `init`, executes build, migrate, and deploy steps in order, writes redacted output to `.djugular/deploy.log`, and verifies `/readyz`. |
-| `deploy verify <target> [--url https://...]` | Checks the live readiness endpoint. |
+| `deploy up <target>` | Runs `init`, executes build, secret push, migrate, and deploy steps in order, writes redacted output to `.djugular/deploy.log`, and verifies `/readyz`. |
+| `deploy verify <target> [--url https://...]` | Checks the live readiness endpoint, retrying for up to 30 seconds while the service comes up. Plain `http://` is accepted only for loopback hosts (`127.0.0.1`, `localhost`, `[::1]`); anything else must be `https://`. |
 | `deploy embed [--templates dir] [--static dir] [--locale dir] [--out path] [--namespace ns]` | Packs templates, static bytes, and `.po` catalogs into one Blood module for diskless images and serverless bundles. |
 
 ### Safe file ownership (3-way SHA-256 reconciliation)
@@ -93,20 +93,22 @@ Every generated file is recorded in `.djugular/deploy.state.json` by its SHA-256
 3. Disk matches the last generated hash: update in place.
 4. Disk differs from both: refuse with a conflict error so manual edits are never overwritten unless you pass `--overwrite-modified`.
 
-Paths are checked against traversal (`..`, absolute paths, and backslashes are rejected). Keep `.djugular/` in `.gitignore` so deploy logs and local state stay out of git.
+Paths are checked against traversal (`..`, absolute paths, and backslashes are rejected). File modes are reconciled too: an executable such as `deploy/build-wasm.sh` is set back to `0755` on every run if its mode drifted, even when its content didn't change, and a failing `chmod` stops the deploy. Keep `.djugular/` in `.gitignore` so deploy logs and local state stay out of git.
 
 ## Built-in platforms
 
 | Target | Tier | What `init` generates |
 |---|---|---|
-| `vps` | `Vps` | `deploy/<app>.service` (systemd unit with `runserver 127.0.0.1:<port> [--with-worker]`), `deploy/Caddyfile` (auto-HTTPS reverse proxy), `deploy/Dockerfile.build` |
-| `docker` | `Container` | Multi-stage Linux `Dockerfile`, `.dockerignore`, `docker-compose.yml` (with `/readyz` healthcheck and persistent volume for SQLite) |
+| `vps` | `Vps` | `deploy/<app>.service` (systemd unit with `runserver 127.0.0.1:<port> [--with-worker]`), `deploy/Caddyfile` (auto-HTTPS reverse proxy), `deploy/Dockerfile.build`. `up` pushes secrets to `/etc/<app>.env` first, then runs `migrate` with that environment from `/srv/<app>`, restarts the service, and verifies |
+| `docker` | `Container` | Multi-stage Linux `Dockerfile`, `.dockerignore`, `docker-compose.yml` (with `/readyz` healthcheck and persistent volume for SQLite). `up` runs `docker compose build`, migrates in a one-off container, starts the stack with `docker compose up -d`, and verifies `http://127.0.0.1:<port>/readyz` |
 | `fly` | `Container` | `Dockerfile`, `.dockerignore`, `fly.toml` (`release_command` migrations, persistent SQLite volume, `/readyz` HTTP check, `fly secrets import` stdin secret push) |
 | `kamal` | `Container` | `Dockerfile`, `.dockerignore`, `config/deploy.yml` (proxy `/readyz` healthcheck, persistent volume), `.kamal/secrets` template |
 | `cloudflare-containers` | `Container` | `Dockerfile`, `.dockerignore`, `wrangler.jsonc`, `worker/index.ts` Container router (native Linux binary on Cloudflare's network with no Wasm limits) |
-| `lambda` | `Serverless` | `deploy/Dockerfile.lambda` (compiles `bootstrap` for `provided.al2023`), `template.yaml` (AWS SAM Function URL / HTTP API v2), `aws ssm put-parameter` stdin secret push |
+| `lambda` | `Serverless` | `deploy/Dockerfile.lambda` (compiles `bootstrap` for `provided.al2023`, built with `--platform linux/arm64` or `linux/amd64` to match `--set arch=arm64\|x86_64`), `template.yaml` (AWS SAM Function URL / HTTP API v2), `aws ssm put-parameter` stdin secret push |
 | `cloud-run` | `Serverless` | `Dockerfile`, `.dockerignore`, `service.yaml` (Knative/Cloud Run service with `/healthz` startup probe and `/readyz` readiness probe), `gcloud secrets versions add --data-file=-` stdin secret push |
 | `cloudflare-workers` | `EdgeWasm` | `wrangler.jsonc` (D1/KV/R2 bindings), `worker/index.ts` (JSPI-capable Worker shim), `deploy/build-wasm.sh` (`--target wasm32-unknown-unknown --emit cdylib`), `wrangler secret put` stdin secret push |
+
+The generated `Dockerfile` ends with the runnable `runtime` stage, so a plain `docker build .` (Docker, Compose, Fly, Kamal, Cloud Run, Cloudflare Containers) builds the container image; its `export` stage holds only the binary, for `docker build --target export` (as `vps` uses). The runtime image creates `/data` (and the SQLite directory) owned by the unprivileged `app` user, so a mounted volume is writable.
 
 Targets reject incompatible topologies during `doctor` and `init`. For example, `vps` requires `--domain`, `lambda` refuses native `.Sqlite` and in-process `with_worker: true`, `cloudflare-workers` refuses `.Sqlite`, `with_worker: true`, and `assets: .Disk`, and `cloudflare-containers` and `cloud-run` warn when SQLite is configured without `bloodbank` backups.
 

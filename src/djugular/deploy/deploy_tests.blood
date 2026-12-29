@@ -527,3 +527,154 @@ test "render_embedded_module handles non-ASCII templates without trapping" {
     let code = render_embedded_module("camp.embedded", [("cafe.html", "<h1>Café Redwater — é</h1>")], [], [])
     assert code.contains("Café Redwater — é")
 }
+
+priv fn step_index(steps: Vec<DeployStep>, pred: DeployStep -> bool) -> u64 {
+    for i in 0..steps.len() { if pred(steps[i]) { return i } }
+    999999
+}
+
+test "Dockerfile ends on the runnable runtime stage, installs blood on PATH, and owns /data" {
+    provide { Builtins } {
+        let m = camp_test_manifest()
+        let snap = ProbeSnapshot { git_clean: true, tools: [("docker", true)] }
+        let res = dry_run("docker", m, snap)
+        assert res is .Ok(_)
+        if res is .Ok(plan) {
+            let df = plan.files[0].content
+            let export_at = df.find("FROM scratch AS export") ?? 999999
+            let runtime_at = df.find("FROM debian:bookworm-slim AS runtime") ?? 0
+            assert export_at < runtime_at
+            // `runtime` is the final stage, so untargeted `docker build .` builds the runnable image.
+            let last_from = df.rfind("\nFROM ") ?? 0
+            assert df[last_from..df.len()].starts_with("\nFROM debian:bookworm-slim AS runtime")
+            assert df.contains("COPY --from=builder /out/camp-redwater /camp-redwater")
+            assert df.contains("ENV PATH=\"/root/.blood/bin:/root/.blood:$$PATH\"")
+            assert df.contains("RUN curl -fsSL \"$$BLOOD_INSTALL_URL\" | BLOOD_VERSION=\"$$BLOOD_VERSION\" sh && blood --version")
+            // ENV PATH is set before the installer runs `blood --version`.
+            assert (df.find("ENV PATH=") ?? 999999) < (df.find("blood --version") ?? 0)
+            assert df.contains("RUN mkdir -p /data && chown app:app /data")
+            assert (df.find("chown app:app /data") ?? 999999) < (df.find("USER app") ?? 0)
+
+            // Docker up builds, migrates, and starts the stack before verifying on loopback.
+            let st = plan.steps
+            let up_at = step_index(st) { s => s is .Run { args, .. } && args == ["compose", "up", "-d"] }
+            let mig_at = step_index(st) { s => s is .Migrate { .. } }
+            let ver_at = step_index(st) { s => s is .Verify { url, .. } && url == "http://127.0.0.1:8080/readyz" }
+            assert mig_at < up_at && up_at < ver_at && ver_at < st.len()
+        }
+
+        // A SQLite directory other than /data is created and owned too.
+        let other = camp_test_manifest()
+        other.db = .Sqlite { path: "/var/lib/camp/camp.db", backups: true }
+        let res2 = dry_run("docker", other, snap)
+        if res2 is .Ok(plan) {
+            assert plan.files[0].content.contains("RUN mkdir -p /data /var/lib/camp && chown app:app /data /var/lib/camp")
+            assert plan.files[2].content.contains("camp-redwater_data:/var/lib/camp")
+        }
+    }
+}
+
+test "lambda builds for the configured arch and the builder installs blood on PATH" {
+    provide { Builtins } {
+        let snap = ProbeSnapshot { git_clean: true, tools: [("sam", true), ("aws", true), ("docker", true)] }
+        let m = camp_test_manifest()
+        m.db = .Postgres
+        m.with_worker = false
+        let res = dry_run("lambda", m, snap)
+        assert res is .Ok(_)
+        if res is .Ok(plan) {
+            let df = plan.files[0].content
+            assert df.contains("ENV PATH=\"/root/.blood/bin:/root/.blood:$$PATH\"")
+            assert df.contains("| BLOOD_VERSION=\"$$BLOOD_VERSION\" sh && blood --version")
+            assert plan.steps[0] is .Build { args, .. } && args[0..3].to_vec() == ["build", "--platform", "linux/arm64"]
+        }
+        let x86 = m.clone()
+        x86.options = [("arch", "x86_64")]
+        let res_x86 = dry_run("lambda", x86, snap)
+        if res_x86 is .Ok(plan) {
+            assert plan.steps[0] is .Build { args, .. } && args.contains("linux/amd64")
+            assert plan.files[1].content.contains("- x86_64")
+        } else { assert false }
+        let bad = m.clone()
+        bad.options = [("arch", "riscv64")]
+        assert dry_run("lambda", bad, snap) is .Err(.ValidationFailed { .. })
+    }
+}
+
+test "vps pushes secrets before migrating with the service env, then restarts and verifies" {
+    provide { Builtins } {
+        let snap = ProbeSnapshot { git_clean: true, tools: [("ssh", true), ("rsync", true), ("docker", true)] }
+        let res = dry_run("vps", camp_test_manifest(), snap)
+        assert res is .Ok(_)
+        if res is .Ok(plan) {
+            let st = plan.steps
+            let last_secret: u64 = 0
+            let secret_count: u64 = 0
+            for i in 0..st.len() { if st[i] is .PushSecret { .. } { last_secret = i; secret_count += 1 } }
+            assert secret_count == 2
+            let mig_at = step_index(st) { s => s is .Migrate { .. } }
+            let restart_at = step_index(st) { s => s is .Run { label, .. } && label.contains("restart") }
+            let ver_at = step_index(st) { s => s is .Verify { .. } }
+            assert last_secret < mig_at && mig_at < restart_at && restart_at < ver_at
+            assert ver_at == st.len() - 1
+            if st[mig_at] is .Migrate { args, .. } {
+                assert args[1] == "cd /srv/camp-redwater && set -a && { [ ! -f /etc/camp-redwater.env ] || . /etc/camp-redwater.env; } && set +a && /srv/camp-redwater/camp-redwater migrate"
+            }
+            // The env file stays private (umask 077) but readable by the service/deploy user.
+            if st[last_secret] is .PushSecret { args, .. } {
+                assert args[1].contains("umask 077")
+                assert args[1].contains("chown deploy /etc/camp-redwater.env.tmp")
+            }
+        }
+    }
+}
+
+test "verify allows plain http only for loopback hosts" {
+    assert is_loopback_http_url("http://127.0.0.1:8080/readyz")
+    assert is_loopback_http_url("http://localhost:8080/readyz")
+    assert is_loopback_http_url("HTTP://LOCALHOST/readyz")
+    assert is_loopback_http_url("http://[::1]:8080/readyz")
+    assert is_loopback_http_url("http://127.0.0.1")
+    assert !is_loopback_http_url("https://127.0.0.1/readyz")
+    assert !is_loopback_http_url("http://camp.example.com/readyz")
+    assert !is_loopback_http_url("http://localhost.evil.example/readyz")
+    assert !is_loopback_http_url("http://localhost@evil.example/readyz")
+    assert !is_loopback_http_url("http://127.0.0.1.evil.example/")
+    assert !is_loopback_http_url("http://[::1]evil/")
+    assert !is_loopback_http_url("http:///readyz")
+}
+
+test "file modes format as octal, reconcile on drift, and chmod failures surface as Io errors" {
+    assert format_octal_mode(493u32) == "0755"
+    assert format_octal_mode(420u32) == "0644"
+    assert format_octal_mode(448u32) == "0700"
+    assert format_octal_mode(33261u32) == "0755" // S_IFREG | 0755 from stat
+
+    // Non-default modes are enforced even for unchanged content when they drift.
+    assert mode_needs_chmod(.Unchanged, 493u32, .Some(33188u32))   // 0644 on disk, want 0755
+    assert !mode_needs_chmod(.Unchanged, 493u32, .Some(33261u32))  // already 0755
+    assert mode_needs_chmod(.Update, 448u32, .Some(33261u32))      // want 0700
+    assert mode_needs_chmod(.Create, 493u32, .None)                // unknown bits: still apply
+    // The default 0644 is applied to newly created files only.
+    assert mode_needs_chmod(.Create, 420u32, .Some(33152u32))      // created 0600
+    assert !mode_needs_chmod(.Unchanged, 420u32, .Some(33152u32))
+    assert !mode_needs_chmod(.Create, 420u32, .None)
+
+    let tmp = "/tmp/djugular_deploy_mode_test"
+    provide { std.sys.Host } {
+        let _: Option<()> = try std.sys.Fs.remove_tree(tmp)
+        std.sys.Fs.make_dir_all(tmp)?
+        let script = "$tmp/build-wasm.sh"
+        std.sys.write_text(script, "#!/bin/sh\n")?
+        apply_mode(script, 493u32)?
+        assert current_mode(script) is .Some(m) && format_octal_mode(m) == "0755"
+        assert !mode_needs_chmod(.Unchanged, 493u32, current_mode(script))
+
+        let failed: Result<(), DeployError> = try apply_mode("$tmp/missing/nope.sh", 493u32)
+        match failed {
+            .Err(.Io { message }) => assert message.contains("chmod 0755")
+            _ => assert false
+        }
+        let _: Option<()> = try std.sys.Fs.remove_tree(tmp)
+    }
+}

@@ -187,14 +187,30 @@ pub fn Tray.create_many_with<M: hemorm.Model + std.Clone>(mut t: Tray, count: u6
 }
 
 /// Creates `count` specimens of `T` and attaches them to a saved row's `ManyToMany<T>` field.
+/// Refuses unsaved owners before creating anything, and creates + attaches atomically so a failed
+/// attachment never leaves orphan specimen rows behind.
 pub fn Tray.attach<T: hemorm.Model + std.Clone>(mut t: Tray, mut field: hemorm.ManyToMany<T>, count: u64) -> Vec<T> needs { hemorm.Db } fails { hemorm.Error } {
-    let made: Vec<T> = []
-    for _ in 0..count {
-        let item = t.create_one<T>()?
-        field.add(item.clone())?
-        made.push(item)
+    if !field.is_saved() {
+        fail hemorm.Error.DatabaseError { message: "`tray.attach` needs a saved owner row (got id = 0). Save it first with `tray.create(...)`." }
     }
-    made
+    if count == 0 { return [] }
+    let before = t.saved_count
+    let outcome: Result<Vec<T>, hemorm.Error> = try hemorm.atomic(|| {
+        let made: Vec<T> = []
+        for _ in 0..count {
+            let item = t.create_one<T>()?
+            field.add(item.clone())?
+            made.push(item)
+        }
+        made
+    })
+    match outcome {
+        .Ok(made) => made
+        .Err(e) => {
+            t.saved_count = before
+            fail e
+        }
+    }
 }
 
 // ── Auth helpers ────────────────────────────────────────────────────────────

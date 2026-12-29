@@ -243,6 +243,15 @@ pub fn rss(feed: Feed) -> http.Response {
 
 // ── Atom 1.0 (RFC 4287) ─────────────────────────────────────────────────────
 
+priv fn every_entry_has_author(feed: Feed) -> bool {
+    if feed.items.is_empty() { return false }
+    for item in feed.items {
+        let named = match item.author { .Some(a) => !a.name.trim().is_empty(), .None => false }
+        if !named { return false }
+    }
+    true
+}
+
 /// Renders a `Feed` to an RFC 4287 Atom 1.0 XML document string.
 pub fn atom_xml(feed: Feed) -> str {
     let lang_attr = if !feed.language.trim().is_empty() { " xml:lang=\"${xml_esc(feed.language.trim())}\"" } else { "" }
@@ -274,6 +283,10 @@ pub fn atom_xml(feed: Feed) -> str {
         let au = safe_feed_url(a.url)
         if !au.is_empty() { out.push("    <uri>${xml_esc(au)}</uri>\n") }
         out.push("  </author>\n")
+    } else if !every_entry_has_author(feed) {
+        // RFC 4287 §4.1.1: a feed needs an `<author>` unless every entry has one. Fall back to the feed title.
+        let fallback = if !feed.title.trim().is_empty() { feed.title.trim() } else { "$ch_link" }
+        out.push("  <author>\n    <name>${xml_esc("$fallback")}</name>\n  </author>\n")
     }
 
     for item in feed.items {
@@ -362,8 +375,13 @@ pub fn json_feed_str(feed: Feed) -> str {
         ]
         jf_field(mut obj, "url", item_link)
         jf_field(mut obj, "title", item.title)
-        jf_field(mut obj, "summary", item.description)
-        jf_field(mut obj, "content_html", item.content_html)
+        // JSON Feed 1.1 requires `content_html` and/or `content_text` on every item.
+        if !item.content_html.is_empty() {
+            jf_field(mut obj, "summary", item.description)
+            jf_field(mut obj, "content_html", item.content_html)
+        } else {
+            obj.push("\"content_text\":${std.json.encode(clean_ctrl(item.description))}")
+        }
         if item.published_at is .Some(ts) {
             obj.push("\"date_published\":${std.json.encode(format_rfc3339_sec(ts))}")
         }

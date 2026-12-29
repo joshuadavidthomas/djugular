@@ -357,3 +357,33 @@ test "auth helpers create active users, retry past collisions, and log in with c
         assert other.get("/office/").status == 302
     }
 }
+
+test "attach refuses an unsaved owner before creating rows and rolls back on failed attachment" {
+    provide { djugular.Host, hemorm.Memory } {
+        setup_sp_tables()?
+        let t = tray()
+
+        // Unsaved owner (id == 0): refused before any SpWeapon is created
+        let draft = t.build<SpIncident>()
+        let unsaved: Result<Vec<SpWeapon>, hemorm.Error> = try t.attach(mut draft.weapons, 2)
+        match unsaved {
+            .Err(hemorm.Error.DatabaseError { message }) => assert message.contains("saved owner")
+            _ => assert false
+        }
+        assert SpWeapon.objects().count()? == 0
+        assert t.created() == 0
+
+        // Saved-looking owner whose link table is missing: attachment fails and creation rolls back
+        let broken = hemorm.many_of<SpWeapon>(4242, "sp_missing_links", "incident_id", "weapon_id")
+        let failed: Result<Vec<SpWeapon>, hemorm.Error> = try t.attach(mut broken, 2)
+        assert failed is .Err(_)
+        assert SpWeapon.objects().count()? == 0
+        assert t.created() == 0
+
+        // A saved owner still attaches normally
+        let row = t.create(SpIncident { status: .Explained, ..t.build<SpIncident>() })?
+        let made = t.attach(mut row.weapons, 2)?
+        assert made.len() == 2
+        assert row.weapons.all()?.len() == 2
+    }
+}

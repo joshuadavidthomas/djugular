@@ -287,6 +287,8 @@ let paddled = Incident.objects()
     .all()?
 ```
 
+A new row's many-to-many field can't hold anything until the row is saved; `add`, `remove`, `set` and `all` fail until then. `incident.weapons.is_saved()` says whether it can.
+
 ## Count and add up
 
 ```blood

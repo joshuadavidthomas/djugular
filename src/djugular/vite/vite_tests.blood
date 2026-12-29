@@ -341,3 +341,50 @@ test "chunked SSR bodies are joined as bytes, so a letter split across chunks st
     push_text(mut short, "ff\r\nabc")
     assert decode_chunked_body(short).is_empty()
 }
+
+test "manifest parse failures are retried and stylesheet entries render <link rel=stylesheet>" {
+    let tmp = "/tmp/djugular_vite_manifest_retry"
+    provide { std.sys.Host } {
+        let _: Option<()> = try std.sys.Fs.remove_tree(tmp)
+        std.sys.Fs.make_dir_all("$tmp/static/build")?
+        provide { djugular.Host } {
+            provide { djugular.Config(vite_test_settings()), Assets(Options { root: tmp.clone(), mode: .BuildOnly }) } {
+                // 1. Half-written manifest: fails with the parse problem, and is not cached as empty.
+                std.sys.write_text("$tmp/static/build/manifest.json", "{\"frontend/app.tsx\": {\"file\": ")?
+                let first: Result<str, djugular.Error> = try Runtime.head_html("frontend/app.tsx", "")
+                match first {
+                    .Err(djugular.Error.Broken { message }) => assert message.contains("not valid JSON")
+                    _ => assert false
+                }
+
+                // 2. Build finishes: the next request re-reads the manifest and succeeds.
+                std.sys.write_text("$tmp/static/build/manifest.json", "{\"frontend/app.tsx\": {\"file\": \"assets/app-abc123.js\", \"src\": \"frontend/app.tsx\", \"isEntry\": true, \"css\": [\"assets/app-def456.css\"]}, \"frontend/theme.css\": {\"file\": \"assets/theme-777.css\", \"src\": \"frontend/theme.css\", \"isEntry\": true}}")?
+                let html = Runtime.head_html("frontend/app.tsx", "n0nce")?
+                assert html.contains("<link rel=\"stylesheet\" nonce=\"n0nce\" href=\"/static/build/assets/app-def456.css\">")
+                assert html.contains("<script type=\"module\" nonce=\"n0nce\" src=\"/static/build/assets/app-abc123.js\"></script>")
+                assert Runtime.version() != "1.0"
+
+                // 3. A CSS entry point renders a stylesheet link, never a module script.
+                let css_html = Runtime.asset_html("frontend/theme.css", "")?
+                assert css_html == "<link rel=\"stylesheet\" href=\"/static/build/assets/theme-777.css\">"
+                assert !css_html.contains("<script")
+            }
+
+            // 4. Dev server mode: CSS entries are linked, JS entries stay module scripts.
+            provide { djugular.Config(vite_test_settings()), Assets(Options { root: tmp.clone(), mode: .External { url: "http://localhost:5173/" }, react: .Some(false) }) } {
+                let dev_css = Runtime.asset_html("frontend/theme.css", "")?
+                assert dev_css.contains("<link rel=\"stylesheet\" href=\"http://localhost:5173/frontend/theme.css\">")
+                assert dev_css.contains("<script type=\"module\" src=\"http://localhost:5173/@vite/client\"></script>")
+                let dev_js = Runtime.head_html("frontend/app.tsx", "")?
+                assert dev_js.contains("<script type=\"module\" src=\"http://localhost:5173/frontend/app.tsx\"></script>")
+            }
+        }
+
+        // 5. Fake runtime follows the same rule.
+        provide { Fake } {
+            assert Runtime.head_html("frontend/theme.css", "")? == "<link rel=\"stylesheet\" href=\"/static/build/frontend/theme.css\">"
+            assert Runtime.head_html("frontend/app.tsx", "")? == "<script type=\"module\" src=\"/static/build/frontend/app.tsx\"></script>"
+        }
+        let _: Option<()> = try std.sys.Fs.remove_tree(tmp)
+    }
+}

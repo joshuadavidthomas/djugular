@@ -1,55 +1,127 @@
 #!/usr/bin/env bash
+# Live end-to-end smoke gate for the example site (src/camp): build, migrate, boot, probe, and
+# shut down. Run from the repository root: `scripts/smoke.sh` (set SMOKE_PORT to change the port).
 set -euo pipefail
 
 export PATH="$HOME/.blood:$PATH"
 PORT="${SMOKE_PORT:-18765}"
-BIN="/tmp/djugular-camp-smoke-bin"
-LOG="/tmp/djugular-camp-smoke.log"
+BASE="http://127.0.0.1:$PORT"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SHUTDOWN_TIMEOUT_SECS=10
+
+# Every artifact (binary, log, SQLite databases) lives in a private temp dir, never a fixed /tmp path.
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/djugular-smoke.XXXXXX")"
+BIN="$WORK/camp"
+LOG="$WORK/server.log"
+SERVER_PID=""
 
 cleanup() {
-    if [[ -n "${SERVER_PID:-}" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
-        kill -TERM "$SERVER_PID" 2>/dev/null || true
+    local status=$?
+    if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
+        kill -KILL "$SERVER_PID" 2>/dev/null || true
         wait "$SERVER_PID" 2>/dev/null || true
     fi
-    rm -f "$BIN" "$LOG"
+    if [[ $status -ne 0 && -f "$LOG" ]]; then
+        echo "smoke: FAIL (exit $status). Last server log lines:" >&2
+        # Drop bare stack-frame addresses so a trap message isn't pushed out of view.
+        grep -Ev '^[[:space:]]+#[0-9]+ 0x[0-9a-f]+$' "$LOG" | tail -n 40 >&2 || true
+    fi
+    rm -rf "$WORK"
 }
 trap cleanup EXIT
 
+fail() {
+    echo "smoke: $*" >&2
+    exit 1
+}
+
+# Returns the HTTP status for a request; `000` means no valid HTTP answer (crash, reset, or timeout).
+status_of() {
+    curl -s -o /dev/null --max-time 10 -w '%{http_code}' "$@" || true
+}
+
+expect_status() {
+    local want="$1"; shift
+    local got
+    got="$(status_of "$@")"
+    [[ "$got" == "$want" ]] || fail "expected HTTP $want, got $got for: $*"
+}
+
+# Any real HTTP status (100-599) is fine; the server just has to answer and stay alive.
+expect_answer_and_alive() {
+    local what="$1"; shift
+    local got
+    got="$(status_of "$@")"
+    [[ "$got" =~ ^[1-5][0-9][0-9]$ ]] || fail "$what: no valid HTTP status (got '$got')"
+    kill -0 "$SERVER_PID" 2>/dev/null || fail "$what: server process died"
+    echo "   $what -> HTTP $got (server alive)"
+}
+
 echo "1. Building src/camp..."
-blood build src/camp -o "$BIN"
+(cd "$ROOT" && blood build src/camp -o "$BIN")
+
+# The camp settings use paths relative to the repo root (src/camp/...). Mirror that layout in $WORK
+# with a copy (static serving refuses symlinks) of the real templates/static/sources, so the
+# databases are created in $WORK and the checkout is never touched.
+mkdir -p "$WORK/src/camp"
+for entry in "$ROOT"/src/camp/*; do
+    case "$(basename "$entry")" in
+        *.db|*.db-*|staticfiles) continue ;;
+    esac
+    cp -R "$entry" "$WORK/src/camp/"
+done
+cd "$WORK"
 
 echo "2. Migrating and inspecting src/camp..."
 "$BIN" migrate
-"$BIN" inspect --json | grep -q '"coroner_active":true'
-"$BIN" check --json | grep -q '"ok":true'
-"$BIN" coroner list --json | grep -q '^\['
+"$BIN" inspect --json | grep -q '"coroner_active":true' || fail "inspect --json: coroner not active"
+"$BIN" check --json | grep -q '"ok":true' || fail "check --json: not ok"
+"$BIN" coroner list --json | grep -q '^\[' || fail "coroner list --json: not a JSON list"
 
 echo "3. Booting live camp server on 127.0.0.1:$PORT..."
 "$BIN" runserver "127.0.0.1:$PORT" >"$LOG" 2>&1 &
 SERVER_PID=$!
 
+up=""
 for _ in $(seq 1 40); do
-    if curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then
+    if curl -fsS --max-time 2 "$BASE/healthz" >/dev/null 2>&1; then
+        up="yes"
         break
     fi
+    kill -0 "$SERVER_PID" 2>/dev/null || fail "server exited during boot"
     sleep 0.25
 done
+[[ -n "$up" ]] || fail "server did not answer /healthz within 10s"
 
 echo "4. Probing healthz, readyz, index, non-ASCII, and spoofed X-Djugular-Peer..."
-test "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/healthz")" = "200"
-test "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/readyz")" = "200"
-test "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/camp/")" = "200"
+expect_status 200 "$BASE/healthz"
+expect_status 200 "$BASE/readyz"
+expect_status 200 "$BASE/camp/"
 # Non-ASCII path/query must NEVER trap the server process (exit 101)
-CODE_UTF8="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/camp/?q=Caf%C3%A9-%C3%A9")"
-test "$CODE_UTF8" = "200"
+expect_status 200 "$BASE/camp/?q=Caf%C3%A9-%C3%A9"
 # Spoofed X-Djugular-Peer must be stripped cleanly by server.blood
-CODE_SPOOF="$(curl -s -o /dev/null -w '%{http_code}' -H "X-Djugular-Peer: 6.6.6.6" "http://127.0.0.1:$PORT/accounts/login/")"
-test "$CODE_SPOOF" = "200"
-# Server must still be alive after hostile probes
-kill -0 "$SERVER_PID"
+expect_status 200 -H "X-Djugular-Peer: 6.6.6.6" "$BASE/accounts/login/"
 
-echo "5. Sending SIGTERM and verifying graceful exit..."
+echo "5. Hostile header probes that previously crashed the server..."
+# Non-ASCII bytes in Authorization (UTF-8 byte-slicing trap in auth parsing)
+expect_answer_and_alive "Authorization: €€€" -H "Authorization: €€€" "$BASE/camp/"
+expect_answer_and_alive "Authorization: Bearer €€€" -H "Authorization: Bearer €€€" "$BASE/accounts/login/"
+# Non-ASCII bytes inside an Accept-Language q-value (locale negotiation trap)
+expect_answer_and_alive "Accept-Language: es;q=0.12é" -H "Accept-Language: es;q=0.12é" "$BASE/camp/"
+# Server must still be healthy after every hostile probe
+expect_status 200 "$BASE/healthz"
+
+echo "6. Sending SIGTERM and verifying graceful exit within ${SHUTDOWN_TIMEOUT_SECS}s..."
 kill -TERM "$SERVER_PID"
-wait "$SERVER_PID"
+deadline=$((SECONDS + SHUTDOWN_TIMEOUT_SECS))
+while kill -0 "$SERVER_PID" 2>/dev/null; do
+    if (( SECONDS >= deadline )); then
+        fail "server did not exit within ${SHUTDOWN_TIMEOUT_SECS}s of SIGTERM"
+    fi
+    sleep 0.1
+done
+exit_code=0
+wait "$SERVER_PID" || exit_code=$?
 SERVER_PID=""
+[[ "$exit_code" -eq 0 ]] || fail "server exited with status $exit_code after SIGTERM (expected 0)"
 echo "smoke: PASS"

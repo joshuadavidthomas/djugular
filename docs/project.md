@@ -210,9 +210,11 @@ Plain files in `static/` need no building. For TypeScript, React, Vue, Svelte or
 | `vite_asset_url("frontend/lake.jpg")` | Only the URL for an imported asset |
 | `vite_react_refresh()` | React Fast Refresh preamble alone (included automatically by `vite_head`) |
 
+A stylesheet entry such as `vite_head("frontend/theme.css")` (or `.scss`, `.less`, and the other preprocessors Vite builds to CSS) gets a `<link rel="stylesheet">` in both dev and prod, never a `<script>`.
+
 By default (`mode: .Managed`), `runserver` in `debug` mode writes `.djugular/vite.json`, spawns Vite (`bunx`, `pnpm`, or `npx`), and reverse-proxies everything under `/__vite/*` (HTTP modules and HMR WebSocket) on the same origin as your site (`http://localhost:8000`) so there's only one terminal and one port. To run Vite yourself in another terminal or container, pass `mode: .External { url: "http://localhost:5173" }`.
 
-For production, run `blood run -- build` (or `npx vite build` followed by `collectstatic`). Vite's `manifest.json` outputs are already content-hashed, so djugular serves them directly without double-hashing. In tests, provide `djugular.vite.Fake` so Blood tests never require Node or a built manifest.
+For production, run `blood run -- build` (or `npx vite build` followed by `collectstatic`). Vite's `manifest.json` outputs are already content-hashed, so djugular serves them directly without double-hashing. A missing or half-written `manifest.json` isn't cached, so a request made mid-build fails clearly and the next one picks up the finished manifest. In tests, provide `djugular.vite.Fake` so Blood tests never require Node or a built manifest.
 
 If you have [a policy](middleware.md#content-security-policy) with `'nonce'`, all Vite tags include it automatically.
 
