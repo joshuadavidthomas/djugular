@@ -4,7 +4,9 @@ ribosome is translation for Blood and templates. Declare your strings as a check
 
 ## Set it up
 
-Configure your supported languages and register your message enums in `Settings.i18n`:
+`djugular.ribosome` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.ribosome", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+
+Declare your message enums, and list your languages and messages in a `djugular.ribosome.Setup`:
 
 ```blood
 @derive(djugular.ribosome.Messages)
@@ -26,25 +28,42 @@ pub enum CampMsg {
     Welcome { name: str, cabin: str }
 }
 
-fn i18n_settings() -> djugular.Settings {
-    djugular.Settings {
-        i18n: djugular.I18nOptions {
-            default_language: "en"
-            languages: [
-                djugular.Language { code: "en", name: "English" }
-                djugular.Language { code: "es", name: "Español" }
-                djugular.Language { code: "pl", name: "Polski" }
-                djugular.Language { code: "ar", name: "العربية", rtl: true }
-            ]
-            locale_dirs: ["locale"]
-            messages: CampMsg.entries()
-        }
-        ..settings()
+pub fn camp_languages() -> djugular.ribosome.Setup {
+    djugular.ribosome.Setup {
+        default_language: "en"
+        languages: [
+            djugular.ribosome.Language { code: "en", name: "English" }
+            djugular.ribosome.Language { code: "es", name: "Español" }
+            djugular.ribosome.Language { code: "pl", name: "Polski" }
+            djugular.ribosome.Language { code: "ar", name: "العربية", rtl: true }
+        ]
+        locale_dirs: ["locale"]
+        messages: CampMsg.entries()
     }
 }
 ```
 
-In `main`, provide `djugular.ribosome.Compiled` to load `locale/<lang>/LC_MESSAGES/django.mo` at startup (falling back to `.po` files while `debug` is on). Without it, `djugular.ribosome.Catalog` defaults to `Disabled` and returns source strings.
+In `main`, provide `djugular.ribosome.Configured` with your `Setup`, then `djugular.ribosome.Compiled`, which loads `locale/<lang>/LC_MESSAGES/django.mo` at startup (falling back to `.po` files while `debug` is on). Let `djugular.ribosome.manage()` go before `djugular.manage()`, so it can run `makemessages` and `compilemessages`:
+
+```blood
+pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
+    provide {
+        djugular.Config(settings())
+        djugular.Workers
+        sql.sqlite.Open("camp.db", readers: 4)
+        djugular.hemorm.Sql
+        djugular.templatelet.Dir("templates")
+        djugular.ribosome.Configured(camp_languages())
+        djugular.ribosome.Compiled
+        visitors.Server
+    } {
+        if djugular.ribosome.manage()? { return }
+        djugular.manage()?
+    }
+}
+```
+
+`Compiled` is the site's `djugular.Translator`, which djugular asks for each request's language and for every translation in a template. Without it, `djugular.Host` provides `djugular.NoTranslator`: every request is in English and every message stays as it's written.
 
 To let visitors switch languages, mount `djugular.ribosome.I18n` at `/i18n` (which serves `POST /i18n/setlang/`):
 
@@ -62,7 +81,7 @@ layer I18nUrls: I18nSite needs { djugular.Web } {
 }
 ```
 
-`POST /i18n/setlang/` checks CSRF, validates `language` against `Settings.i18n.languages`, requires `next` to be a same-site path, sets the `django_language` cookie (`Path=/; Max-Age=31536000; SameSite=Lax`, plus `Secure` on HTTPS), and redirects with `303`.
+`POST /i18n/setlang/` checks CSRF, validates `language` against `Setup.languages`, requires `next` to be a same-site path, sets the `django_language` cookie (`Path=/; Max-Age=31536000; SameSite=Lax`, plus `Secure` on HTTPS), and redirects with `303`.
 
 ## Typed messages in Blood
 
@@ -85,13 +104,13 @@ fn roll_call(name: str, cabin: str, missing: u64) -> str needs { djugular.Web } 
     "$title — $hello ($count)"
 }
 
-fn counselor_email_subject(preferred_lang: str, missing: u64) -> str needs { djugular.Configuration, djugular.ribosome.Catalog } {
+fn counselor_email_subject(preferred_lang: str, missing: u64) -> str needs { djugular.Translator } {
     let t = djugular.ribosome.for_lang(preferred_lang)
     t.say(CampMsg.MissingCount { n: missing })
 }
 ```
 
-A `Locale` exposes `t.code`, `t.name`, `t.is_rtl`, `t.dir` (`"rtl"` or `"ltr"`), typed `t.say(msg)`, and dynamic string lookups (`t.gettext`, `t.ngettext`, `t.pgettext`, `t.npgettext`) for model labels or gradual migration. Request shorthands `djugular.ribosome.say(msg)`, `gettext(msg)`, `ngettext(one, many, n)`, `pgettext(ctx, msg)`, and `npgettext(ctx, one, many, n)` delegate to `locale()`.
+A `Locale` exposes `t.code`, `t.name`, `t.is_rtl`, `t.dir` (`"rtl"` or `"ltr"`), typed `t.say(msg)`, and dynamic string lookups (`t.gettext`, `t.ngettext`, `t.pgettext`, `t.npgettext`) for model labels or gradual migration. Request shorthands `djugular.ribosome.say(msg)`, `gettext(msg)`, `ngettext(one, many, n)`, `pgettext(ctx, msg)`, and `npgettext(ctx, one, many, n)` delegate to `locale()`. All of them need only `djugular.Translator`, which every view has in `djugular.Web`; outside a request, such as in a `drip` job, list `djugular.Translator` in `needs`.
 
 Interpolation runs in a single pass, so a user value like `"{cabin}"` cannot expand into another placeholder. `gettext("")` always returns `""` instead of exposing the `.po` header.
 
@@ -117,11 +136,11 @@ Every rendered template also gets lazy `{{ locale }}` (`code`, `name`, `is_rtl`,
 
 For each request, `ribosome` picks the visitor's language in order:
 
-1. The language cookie (`Settings.i18n.cookie_name`, default `django_language`), if it matches a supported language.
+1. The language cookie (`Setup.cookie_name`, default `django_language`), if it matches a supported language.
 2. The `Accept-Language` header, honoring RFC 9110 `q`-weights, `q=0` exclusions, case normalization, and script-aware subtag fallback (`es-MX` to `es`).
-3. `Settings.i18n.default_language`.
+3. `Setup.default_language`.
 
-When more than one language is configured, responses set `Content-Language` and merge `Accept-Language` and `Cookie` into `Vary` (single-language sites add no `Vary` headers). `{% cache %}` fragments and `djugular.cache.page()` include `locale.code` in their cache keys so Spanish HTML is never served to an English visitor.
+When more than one language is configured, responses set `Content-Language` and merge `Accept-Language` and `Cookie` into `Vary` (single-language sites add no `Vary` headers). [`{% cache %}` fragments and `djugular.cache.page()`](cache.md) include `locale.code` in their cache keys so Spanish HTML is never served to an English visitor. djugular puts it there from `djugular.Translator`, so the cache works the same with or without ribosome.
 
 ## Plural rules and `.po` / `.mo` files
 
@@ -142,17 +161,17 @@ blood run -- makemessages --all --check
 blood run -- compilemessages --check
 ```
 
-`makemessages` extracts strings from `Settings.i18n.messages`, parsed `.html` template ASTs, and model `label`/`help_text` metadata instead of regex-scanning `.blood` files. Model labels and help text land in the `.po` files for translators, but `intake` forms and `morgue` don't look them up at runtime yet, so they still show the source text. `runserver` runs `djugular.ribosome.check()` at startup to catch misconfigured languages, conflicting singular/plural keys across enums, and missing production `.mo` files for non-default languages.
+`makemessages` extracts strings from `Setup.messages`, parsed `.html` template ASTs, and model `label`/`help_text` metadata instead of regex-scanning `.blood` files. Model labels and help text land in the `.po` files for translators, but `intake` forms and `morgue` don't look them up at runtime yet, so they still show the source text. Before `runserver` and `check`, `djugular.ribosome.manage()` runs `djugular.ribosome.check()` to catch misconfigured languages, conflicting singular/plural keys across enums, and missing production `.mo` files for non-default languages.
 
 ## Testing
 
-Provide `djugular.ribosome.Memory([("es", po_source)])` in tests, with no files on disk:
+Provide `djugular.ribosome.Configured(..)` and `djugular.ribosome.Memory([("es", po_source)])` in tests, with no files on disk:
 
 ```blood
 test "translated greeting reorders placeholders" {
     let es = "msgid \"\"\nmsgstr \"Plural-Forms: nplurals=2; plural=(n != 1);\\n\"\n\nmsgid \"Welcome back, {name} ({cabin})\"\nmsgstr \"{cabin}: ¡hola, {name}!\"\n"
     provide { djugular.Host } {
-        provide { djugular.Config(i18n_settings()), djugular.ribosome.Memory([("es", es)]) } {
+        provide { djugular.ribosome.Configured(camp_languages()), djugular.ribosome.Memory([("es", es)]) } {
             let t = djugular.ribosome.for_lang("es")
             assert t.say(CampMsg.Welcome { name: "Ana", cabin: "Pino" }) == "Pino: ¡hola, Ana!"
         }

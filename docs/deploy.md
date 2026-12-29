@@ -57,7 +57,7 @@ pub fn deploy_main() needs { djugular.Host, djugular.Workers, djugular.deploy.Pl
 | `assets` | `.Disk` | Static/template delivery: `.Disk`, `.Embedded`, or `.Cdn`. |
 | `with_worker` | `false` | Run the `drip` background worker (via `runserver --with-worker` or a separate worker process). |
 | `with_vite` | `false` | Build Vite/Inertia frontend assets with `npx vite build` in a Node stage of the `Dockerfile` and copy the output (`--set vite_out_dir=...`, default `static/build`) into the image. Commit what `blood run -- typescript` generates; the image doesn't regenerate it. |
-| `with_ribosome` | `false` | Run the built binary's `compilemessages` while building the image. |
+| `with_ribosome` | `false` | Run the built binary's `compilemessages` while building the image (`main` has to call [`djugular.ribosome.manage()`](ribosome.md#set-it-up)). |
 | `health_live_path` | `"/healthz"` | Exact liveness probe path. |
 | `health_ready_path` | `"/readyz"` | Exact readiness probe path. |
 | `env_schema` | `.None` | Pass `Some(MyEnv.schema())` so plugins know every required secret and public variable without reading live values. |

@@ -2,6 +2,34 @@
 
 Keep the answer to something slow. Typed keys check their placeholders at compile time, concurrent misses share one loader call, tags invalidate by generation, and backends swap as Blood layers.
 
+## Set it up
+
+`djugular.cache` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.cache", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+
+Provide a [backend](#backends) in `main`, and `djugular.cache.Fragments` after your templates if they use [`{% cache %}`](#cache-parts-of-a-template). `djugular.Web` doesn't include the cache, so a view that uses it lists `djugular.cache.Cache` in `needs`, and so does the function with `@derive(djugular.Serve)`. Provide `djugular.cache.WatchCache` inside that function, so [vitals](#observability-in-vitals) sees each request's cache operations:
+
+```blood
+@derive(djugular.Serve)
+fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.cache.Cache, std.sys.Clock } {
+    provide { djugular.cache.WatchCache, Urls, Site.App } { http.App.handle(mut req) }
+}
+
+pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
+    provide {
+        djugular.Config(settings())
+        djugular.Workers
+        sql.sqlite.Open("camp.db", readers: 4)
+        djugular.hemorm.Sql
+        djugular.templatelet.Dir("templates")
+        djugular.cache.Fragments
+        djugular.cache.Memory(.{})
+        visitors.Server
+    } {
+        djugular.manage()?
+    }
+}
+```
+
 ## Typed cache keys
 
 Declare a cache entry as a struct with `@derive(djugular.cache.Key)`. Its format, TTL, version, and invalidation tags live in one place, and the compiler verifies every `{field}` placeholder against the struct:
@@ -95,7 +123,7 @@ Keep an expensive HTML fragment with `{% cache %}`. Pass a name, how many second
 {% cache "noticeboard", 300, user.id, tags=["incidents"] %} ... {% endcache %}
 ```
 
-The tag uses your active `djugular.cache.Cache` and renders uncached when `Disabled` is active. Referencing `{{ csrf_input }}` or `{{ csrf_token }}` inside `{% cache %}` fails with a template error so per-visitor tokens are never cached and shared across visitors.
+The tag keeps fragments in your `djugular.cache.Cache` through `djugular.cache.Fragments`, which goes after the templates in `main`. Without `Fragments`, or with `Disabled`, the block renders every time. On a site with [more than one language](ribosome.md), each fragment is kept per language. Referencing `{{ csrf_input }}` or `{{ csrf_token }}` inside `{% cache %}` fails with a template error so per-visitor tokens are never cached and shared across visitors.
 
 ## Cache whole HTTP responses
 
@@ -120,6 +148,8 @@ htmx requests (`HX-Request`, `HX-Boosted`, `HX-Target`, `HX-History-Restore-Requ
 
 `HEAD` requests never overwrite a cached `GET` body. When `etag: true` (the default), matching `If-None-Match` requests answer `304 Not Modified` with the preserved `ETag` header.
 
+On a site with [more than one language](ribosome.md), each language gets its own copy.
+
 A page that uses a [CSP nonce](middleware.md) (`{{ csp_nonce }}`, or `vite_head` with a `'nonce'` in `Settings.csp`) can still be cached. Each answer from the cache gets the visitor's own fresh nonce, in its `<script nonce>` and in the `Content-Security-Policy` header alike. Such a page differs every time, so it has no `ETag` and never answers `304`.
 
 ## Backends
@@ -133,10 +163,10 @@ Every backend is a Blood layer, named by protocol or storage rather than locked 
 | `djugular.cache.RespStore("valkey://localhost:6379", .{})` | RESP2/3 over TCP/TLS (`valkey://`, `valkeys://`, `redis://`, `rediss://`; works with Valkey, Redis, Dragonfly, KeyDB, Garnet). Also `RespStore.Secret(env.cache_url, .{})` | `Cache`, `Counters` | `Net`, `Dns`, `Poll`, `Clock`, `Random`, `TlsRoots`, `Coroner` |
 | `djugular.cache.Memcached("memcached://localhost:11211", .{})` | Memcached ASCII protocol over TCP with safe key sanitization | `Cache`, `Counters` | `Net`, `Dns`, `Poll`, `Clock`, `Coroner` |
 | `djugular.cache.CloudflareKv(.{ account_id, namespace_id, api_token })` | Cloudflare Workers KV REST API (`api_token` is a `djugular.Secret`). Workers KV has no bulk delete, so `Cache.clear()` fails with `djugular.Error.Broken`; invalidate by tag or `key_prefix` instead | `Cache` only | `http.Client`, `Clock`, `Coroner` |
-| `djugular.cache.Disabled` | Default no-op layer (`get` misses, `set` does nothing) | `Cache` only | none |
+| `djugular.cache.Disabled` | No-op layer (`get` misses, `set` does nothing), and the default for a `main` that needs `Cache` without providing one | `Cache` only | none |
 
 Network and database backends support `fail_open: true` (the default on `fetch`), reporting backend outages through `Coroner` and falling back to recomputing instead of returning a 500. Each outage is a `warning` from source `cache` (`djugular.cache.Outage`, grouped by backend and operation), with the key but never the value. `Host` provides `Coroner` (`djugular.PrintCoroner`); in a test without `Host`, provide `djugular.PrintCoroner`.
 
 ## Observability in `vitals`
 
-When [vitals](vitals.md) is active (`Monitor` or `Profiler`), every cache operation (`get` hit or miss, `set`, `delete`, `invalidate_tag`, `page`) is recorded in `Profile.cache_ops` alongside SQL queries and templates.
+`djugular.cache.WatchCache` records every cache operation (`get` hit or miss, `set`, `delete`, `invalidate_tag`, `page`) into the request's `djugular.Telemetry`. When [vitals](vitals.md) is active (`Monitor`, or `Profiler` in a test), they show up in `Profile.cache_ops` alongside SQL queries and templates. Each request gets its own telemetry, so `WatchCache` goes inside the function with `@derive(djugular.Serve)`, as in [Set it up](#set-it-up). In a test, provide it beside `djugular.vitals.Profiler`.

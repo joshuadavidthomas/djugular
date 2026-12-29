@@ -69,7 +69,7 @@ The toolbar and `history()` only record visitors in `internal_ips`, and a test c
 | Feature flags | `djugular.tourniquet.Rules(rules)`, `AllOn` / `AllOff`, or `Disabled` (`Switches` isn't in `djugular.Host`) |
 | Background jobs | `djugular.drip.Database` + `djugular.drip.Registered(...)` + `enqueued_of<J>()`, `inspect`, `run_next`, `drain`, `advance_secs`, `Ctx.fake()` |
 | Cache & files | `djugular.cache.Memory(.{})`, `djugular.files.Memory` |
-| Translations | `djugular.ribosome.Memory([("es", po_source)])` |
+| Translations | `djugular.ribosome.Configured(setup)`, `djugular.ribosome.Memory([("es", po_source)])` |
 | Error tracking | `djugular.coroner.Memory(.{ release: "v1.0" })` + `djugular.coroner.IdentityScrubber` + `djugular.coroner.Capture` |
 | Vite | `djugular.vite.Fake` |
 | Lambda / Edge / Deploy | `djugular.lambda.handle_event(json)`, `djugular.edge.MemoryBindings`, `djugular.deploy.run_plan_in_memory(...)` |
@@ -86,8 +86,8 @@ blood run -- env schema [--check] [--ts path]      # generate or verify .env.sch
 blood run -- env scan [dir...]                     # scan templates/frontend for leaked secret var names
 blood run -- tourniquet status [--json]            # flag states (via djugular.tourniquet.manage(specs))
 blood run -- typescript [--check] [path]           # generate or verify frontend/djugular.ts
-blood run -- makemessages [-l lang | --all] [--check]
-blood run -- compilemessages [--check]
+blood run -- makemessages [-l lang | --all] [--check]  # via djugular.ribosome.manage()
+blood run -- compilemessages [--check]             # via djugular.ribosome.manage()
 blood run -- deploy list [--json]
 blood run -- deploy doctor <target> [--json]
 blood run -- coroner list [--status open|resolved|all] [--release R] [--json]

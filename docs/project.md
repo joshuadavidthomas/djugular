@@ -81,7 +81,7 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `x_frame_options`, `ssl_redirect`, `hsts_seconds` | `DENY`, `false`, `0` | See [security headers](middleware.md#security-headers) |
 | `csp`, `csp_report_only` | `[]` | See [Content Security Policy](middleware.md#content-security-policy) |
 | `csrf_exempt`, `csrf_trusted_origins` | `[]` | Paths that don't need a [CSRF token](middleware.md#csrf), and other sites that may post to yours |
-| `time_zone`, `i18n` | `UTC`, `I18nOptions` (`en`) | Time zone for [schedules](drip.md#run-jobs-on-a-schedule) and [translation](ribosome.md) (`default_language`, `languages`, `locale_dirs`, `messages`) |
+| `time_zone` | `UTC` | Time zone for [schedules](drip.md#run-jobs-on-a-schedule) |
 | `internal_ips` | `["127.0.0.1", "::1"]` | Who counts as this machine with `debug` on, such as for [the debug toolbar](vitals.md) |
 | `site_url` | | Your site's address, such as `https://camp.example.com`. Links in [mail](capillary.md#set-it-up) start with it. If your site sends mail, `runserver` stops when it's empty, unless `debug` is on |
 | `password_reset_timeout` | `3600` | How long a link to [reset a password](auth.md#forgotten-passwords) works. An hour, in seconds |
@@ -99,7 +99,7 @@ What Django puts in settings as a class name, you provide:
 | `TASKS` | [`djugular.drip.Database`, `.Immediate`](drip.md#run-them) |
 | `STORAGES` | [`djugular.files.Dir(..)`, `.S3(..)`, `.Stores(..)`, `.FromStore(..)`, `.Memory`](files.md#configure-stores) |
 | `DJANGO_VITE` | [`djugular.vite.Assets(..)`, `djugular.vite.Fake`](project.md#build-scripts-and-styles-with-vite) |
-| `LOCALE_PATHS` | [`djugular.ribosome.Compiled`, `djugular.ribosome.Memory(..)`](ribosome.md#set-it-up) |
+| `LANGUAGES`, `LANGUAGE_CODE`, `LOCALE_PATHS` | [`djugular.ribosome.Configured(..)` with `djugular.ribosome.Compiled` or `djugular.ribosome.Memory(..)`](ribosome.md#set-it-up) |
 
 If a view needs one and `main` doesn't provide it, the program doesn't compile.
 
@@ -138,7 +138,7 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 | `coroner` | Error dossiers, test scaffolds, and proof-carrying resolution (`list`, `show`, `repro`, `verify`, `resolve`, `reopen`, `prune`, `test-event`). See [error tracking](coroner.md). Run by `djugular.coroner.manage()` |
 | `clearsessions` | Removes old sessions |
 | `typescript` | Writes `frontend/djugular.ts` with [API clients](api.md#typescript-client), [Inertia page types](inertia.md#typescript), and typed route helpers (`--check` fails if stale) |
-| `makemessages`, `compilemessages` | See [translation](ribosome.md) |
+| `makemessages`, `compilemessages` | Extract and compile [translations](ribosome.md). Run by `djugular.ribosome.manage()` |
 | `env` | `env schema [--check] [--ts path]`, `env check [--json]`, and `env scan`. See [environment and secrets](env.md) |
 | `deploy` | `deploy list [--json]`, `doctor [--json]`, `init`, `diff`, `env push`, `up`, `verify`, `embed`. See [deployment](deploy.md) |
 | `sendtestemail` | Checks that [mail](capillary.md) works |

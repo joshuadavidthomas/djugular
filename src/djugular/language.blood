@@ -1,0 +1,67 @@
+namespace djugular
+
+// The language each request is answered in. djugular asks `Translator` for it, for `{{ locale }}`, `{% trans %}`, `_()`,
+// `Content-Language`, and the language part of a cache key. `djugular.ribosome` provides one; without it every request
+// is answered in English, and nothing is translated.
+
+/// The language a request is answered in, as `Translator` picks it.
+@derive(Eq, Show, djugular.templatelet.Context)
+pub struct Speaking {
+    /// A BCP 47 code, such as `es` or `pt-BR`.
+    pub code: str = "en"
+    pub name: str = "English"
+    pub is_rtl: bool = false
+    /// `"rtl"` or `"ltr"`.
+    pub dir: str = "ltr"
+}
+
+/// Picks each request's language and translates what djugular's templates say. `djugular.ribosome.Compiled` and
+/// `djugular.ribosome.Memory(..)` are translators.
+pub service Translator default NoTranslator {
+    /// Whether the site speaks more than one language, so answers vary with the visitor's.
+    fn varies() -> bool
+    /// The cookie that keeps a visitor's choice.
+    fn cookie_name() -> str
+    /// The language for a visitor who sent this cookie and this `Accept-Language` header, or the site's own.
+    fn choose(cookie: Option<str>, accept_language: Option<str>) -> Speaking
+    /// The supported language that `code` names, if any.
+    fn find(code: str) -> Option<Speaking>
+    /// `msg` in the language `code`, with `ctx` to tell apart messages written the same way (`""` for none).
+    fn translate(code: str, ctx: str, msg: str) -> str
+    /// The form of `one`/`many` for `n`, in the language `code`.
+    fn ntranslate(code: str, ctx: str, one: str, many: str, n: u64) -> str
+}
+
+/// Speaks English only, and translates nothing.
+pub layer NoTranslator: Translator {
+    fn varies() -> bool { false }
+    fn cookie_name() -> str { "" }
+    fn choose(_cookie: Option<str>, _accept_language: Option<str>) -> Speaking { Speaking {} }
+    fn find(code: str) -> Option<Speaking> { if code == "en" { .Some(Speaking {}) } else { .None } }
+    fn translate(_code: str, _ctx: str, msg: str) -> str { msg.clone() }
+    fn ntranslate(_code: str, _ctx: str, one: str, many: str, n: u64) -> str { if n == 1 { one.clone() } else { many.clone() } }
+}
+
+/// The language this request is answered in: the visitor's cookie, then `Accept-Language`, then the site's own.
+pub fn speaking() -> Speaking needs { Request, Translator } {
+    if !Translator.varies() { return Translator.choose(.None, .None) }
+    let name = Translator.cookie_name()
+    let cookie: Option<str> = if name.is_empty() { .None } else { Request.cookie(name) }
+    Translator.choose(cookie, Request.header("Accept-Language"))
+}
+
+/// The language part of a cache key for this request: `""` on a site that speaks one language.
+pub fn cache_language() -> str needs { Request, Translator } {
+    if !Translator.varies() { return "" }
+    speaking().code
+}
+
+/// Says which language an answer is in, and that it varies with `Accept-Language` and `Cookie`, on a site that speaks
+/// more than one. A site that speaks one gets neither header.
+pub fn language_headers(move res: http.Response) -> http.Response needs { Request, Translator } {
+    if !Translator.varies() { return res }
+    let out = res
+    if out.header("Content-Language") is .None { out = out.with_header("Content-Language", speaking().code) }
+    let v1 = varying(move out, "Accept-Language")
+    varying(move v1, "Cookie")
+}

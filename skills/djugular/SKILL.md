@@ -83,7 +83,7 @@ Run after every change:
 ```sh
 blood check                                    # type, effect, and derive checks
 blood test                                     # unit and HTTP client tests
-blood run -- check --json                      # startup config, morgue, auth, drip, ribosome, capillary
+blood run -- check --json                      # startup config, morgue, auth, capillary (ribosome.manage() checks i18n first)
 ```
 
 Before shipping or opening a PR, run the full static/drift checks that apply to the project:

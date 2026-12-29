@@ -24,9 +24,9 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
         djugular.templatelet.Dir("templates")
         // Optional: djugular.capillary.Sender(way, from: "Camp <office@example.com>")
         // Optional: djugular.tourniquet.Database
-        // Optional: djugular.cache.Memory(.{})
+        // Optional: djugular.cache.Memory(.{}), djugular.cache.Fragments  // Fragments: {% cache %} in templates
         // Optional: djugular.files.Dir("media")
-        // Optional: djugular.ribosome.Compiled
+        // Optional: djugular.ribosome.Configured(camp_languages()), djugular.ribosome.Compiled  // the site's djugular.Translator
         // Optional: djugular.vite.Assets(.{ entry: "frontend/app.tsx" })
         // Optional: djugular.inertia.Config(layout: "app.html")
         // Optional: djugular.drip.Database, djugular.drip.Registered(.{ jobs: CampJob.specs() }), CampWorker
@@ -43,6 +43,7 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
         // Optional: if djugular.tourniquet.manage(Flag.specs())? { return } // tourniquet/flag CLI + runserver check
         // Optional: if djugular.coroner.manage()? { return }              // coroner CLI + crash-slot recovery
         // Optional: if djugular.drip.manage()? { return }                 // runworker + runserver job checks
+        // Optional: if djugular.ribosome.manage()? { return }             // makemessages, compilemessages + runserver/check i18n checks
         djugular.manage()?
     }
 }
@@ -50,9 +51,9 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
 
 ## Bundles and Mounting (`Site`, `Urls`, `visitors`)
 
-- `djugular.Host`: machine services (`std.sys.Host`) plus default no-op layers (`NoShared`, `PrintCoroner`, `NoErrorReports`, `NoBackground`, `NoBroker`, `NoSockets`, `NoVite`, `NoObserver`, `JobTelemetry`, `cache.Disabled`, `files.Disabled`, `auth.NoSocial`, `ribosome.Disabled`, `health.Healthy`). `djugular.coroner`, `djugular.vitals`, and `djugular.drip` are packages of their own; add each one you use to `deps`, and a test that uses them provides their services itself (tests get no service defaults).
+- `djugular.Host`: machine services (`std.sys.Host`) plus default no-op layers (`NoShared`, `PrintCoroner`, `NoErrorReports`, `NoBackground`, `NoBroker`, `NoSockets`, `NoVite`, `NoObserver`, `JobTelemetry`, `NoTranslator`, `files.Disabled`, `auth.NoSocial`, `health.Healthy`). `djugular.coroner`, `djugular.vitals`, `djugular.drip`, `djugular.cache`, and `djugular.ribosome` are packages of their own; add each one you use to `deps`, and a test that uses them provides their services itself (tests get no service defaults).
 - `djugular.Workers`: 8-worker concurrency pool (`std.tasks.PoolTasks`).
-- `djugular.Web`: request-scoped bundle needed by views (`Request`, `djugular.hemorm.Db`, `djugular.templatelet.Templates`, `Configuration`, `Shared`, `Cache`, `Storage`, `Telemetry`, `Observer`, `Social`, `Catalog`, `Readiness`). `djugular.Telemetry` is what the request records (breadcrumbs, tags, SQL trail, trace) for observers such as `coroner.Capture` and `vitals.Monitor`. Optional packages' services aren't in it: a view that checks flags lists `djugular.tourniquet.Switches` in `needs` too, a view that queues jobs lists `djugular.drip.Queue`, and so does the `@derive(djugular.Serve)` function.
+- `djugular.Web`: request-scoped bundle needed by views (`Request`, `djugular.hemorm.Db`, `djugular.templatelet.Templates`, `Configuration`, `Shared`, `Storage`, `Telemetry`, `Observer`, `Translator`, `Social`, `Readiness`). `djugular.Translator` picks each request's language and translates templates (`NoTranslator`: English, untranslated; `djugular.ribosome.Compiled`/`Memory(..)` are translators), so `ribosome.locale()`, `say`, and `gettext` need only `djugular.Web`. `djugular.Telemetry` is what the request records (breadcrumbs, tags, SQL trail, trace) for observers such as `coroner.Capture` and `vitals.Monitor`. Optional packages' services aren't in it: a view that checks flags lists `djugular.tourniquet.Switches` in `needs` too, a view that queues jobs lists `djugular.drip.Queue`, a view that caches lists `djugular.cache.Cache`, and so does the `@derive(djugular.Serve)` function. Provide `djugular.cache.WatchCache` inside that function (next to `Urls, Site.App`) so vitals sees cache operations; it needs each request's own `Telemetry`.
 
 Mount app services into a root `Site` service and wrap with `@derive(djugular.Serve)`:
 

@@ -1,0 +1,81 @@
+namespace djugular.cache
+
+// The cache app ships its migrations. A project with it has to be able to run plain `makemigrations`, and a database
+// made before the 64-bit migration has to come up to date with its rows.
+
+fn cache_apps() -> Vec<djugular.bloodline.App> {
+    let apps: Vec<djugular.App> = [app()]
+    [djugular.bloodline.App { name: a.name.clone(), folder: a.folder.clone(), installed: a.installed, models: a.models.clone(), migrations: a.migrations.clone() } for a in apps]
+}
+
+fn cache_makemigrations_says(args: Vec<str>) -> str needs { std.sys.Clock } fails { sql.Error } {
+    provide { std.sys.Stdio.Capture, std.sys.Fs.Empty, djugular.hemorm.Memory } {
+        let why = try { djugular.bloodline.command("makemigrations", args, cache_apps())?; "" } catch { djugular.bloodline.Error.Stopped { message } => "! $message", e => "! ${std.text.show(e)}" }
+        let printed: Option<str> = try std.sys.Stdio.Capture.stdout_text()
+        "${(printed ?? "").trim()}$why"
+    }
+}
+
+test "plain makemigrations finds nothing to change in the cache app" {
+    provide { std.sys.Clock.Fixed } {
+        assert cache_makemigrations_says(["--check"])? == "Nothing has changed."
+        assert cache_makemigrations_says([])? == "Nothing has changed."
+    }
+}
+
+fn cache_migrate_says(args: Vec<str>) -> str needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+    provide { std.sys.Stdio.Capture, std.sys.Fs.Empty } {
+        let why = try { djugular.bloodline.command("migrate", args, cache_apps())?; "" } catch { djugular.bloodline.Error.Stopped { message } => "! $message", e => fail e }
+        let printed: Option<str> = try std.sys.Stdio.Capture.stdout_text()
+        "${(printed ?? "").trim()}$why"
+    }
+}
+
+fn cache_sqlite_type(table: str, column: str) -> str needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+    for r in djugular.hemorm.raw_rows("PRAGMA table_info(${djugular.hemorm.quoted(table)})", [])? { if djugular.hemorm.Column.from_val<str>(r[1])? == column { return djugular.hemorm.Column.from_val<str>(r[2])? } }
+    ""
+}
+
+test "the cache app migrates from its first migration, and keeps its rows" {
+    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+        let why = try { cache_upgraded()?; "" } catch { e => e.message() }
+        assert why == ""
+    }
+}
+
+/// A database made before the 64-bit migration, brought up to date.
+fn cache_upgraded() needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+    assert cache_migrate_says(["cache", "0001"])?.ends_with("Done.")
+    assert cache_sqlite_type("cache_tags", "generation")? == "integer"
+    for q in [
+        "INSERT INTO cache_tags (tag, generation) VALUES ('incidents', 9)"
+        "INSERT INTO cache_entries (cache_key, value, expires_at) VALUES ('camp:card', '{}', 99)"
+    ] { let _ = djugular.hemorm.execute(q, [])? }
+    let applied = cache_migrate_says([])?
+    assert applied.contains("Applying cache.0002_bigint_expiry_and_generation") && applied.ends_with("Done.")
+    assert cache_sqlite_type("cache_tags", "generation")? == "bigint" && cache_sqlite_type("cache_entries", "expires_at")? == "bigint"
+    let kept = djugular.hemorm.raw_rows("SELECT (SELECT generation FROM cache_tags) + (SELECT expires_at FROM cache_entries)", [])?
+    assert djugular.hemorm.Column.from_val<i64>(kept[0][0])? == 9 + 99
+    assert cache_migrate_says([])? == "Nothing to do."
+}
+
+/// Needs a PostgreSQL with nothing in it worth keeping, as hemorm's tests do.
+test "the cache app migrates on PostgreSQL, from its first migration too" {
+    provide { std.sys.Host } {
+        let url = djugular.hemorm.test_postgres()?
+        if url.is_empty() { return }
+        provide { djugular.hemorm.Postgres(url) } {
+            for q in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = djugular.hemorm.execute(q, [])? }
+            assert cache_migrate_says(["cache", "0001"])?.ends_with("Done.")
+            let _ = djugular.hemorm.execute("INSERT INTO cache_tags (tag, generation) VALUES ('incidents', 9)", [])?
+            assert cache_migrate_says([])?.ends_with("Done.")
+            // 32 bits would have refused this.
+            let _ = djugular.hemorm.execute("UPDATE cache_tags SET generation = generation + 3000000000", [])?
+            let _ = djugular.hemorm.execute("INSERT INTO cache_entries (cache_key, value, expires_at) VALUES ('camp:card', '{}', 4102444800000)", [])?
+            let g = djugular.hemorm.raw_rows("SELECT generation FROM cache_tags", [])?
+            assert djugular.hemorm.Column.from_val<i64>(g[0][0])? == 3_000_000_009
+            assert cache_migrate_says([])? == "Nothing to do."
+            for q in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = djugular.hemorm.execute(q, [])? }
+        }
+    }
+}

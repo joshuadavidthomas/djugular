@@ -1,7 +1,7 @@
 namespace djugular.ribosome
 
-// Catalog layers (`Compiled`, `Memory`), `Locale` handle, RFC 9110 `Accept-Language` negotiation,
-// HTTP `Content-Language` / `Vary` headers, and CSRF-protected `/i18n/setlang/` switcher views.
+// Catalog layers (`Compiled`, `Memory`), which are also the site's `djugular.Translator`, the `Locale` handle, RFC 9110
+// `Accept-Language` negotiation, and CSRF-protected `/i18n/setlang/` switcher views.
 
 // ── Catalog lookup engine ───────────────────────────────────────────────────
 
@@ -125,18 +125,24 @@ priv fn parse_memory_po(po_files: [(str, str)]) -> Vec<LoadedLang> {
     [LoadedLang { code: p.0.clone(), catalog: parse_po(p.1) } for p in po_files]
 }
 
-/// In-memory translation catalog for tests: `djugular.ribosome.Memory([("es", po_source), ("pl", pl_po)])`.
-pub layer Memory(po_files: [(str, str)]): Catalog {
+/// In-memory translation catalog for tests, after `Configured(..)`: `djugular.ribosome.Memory([("es", po_source)])`.
+pub layer Memory(po_files: [(str, str)]): Catalog, djugular.Translator needs { Settings } {
     let loaded: Vec<LoadedLang> = parse_memory_po(po_files)
     fn is_disabled() -> bool { false }
     fn has_lang(lang: str) -> bool { loaded_has_lang(loaded, lang) }
     fn lookup(lang: str, ctx: str, msg: str) -> Option<str> { lookup_in_loaded(loaded, lang, ctx, msg) }
     fn nlookup(lang: str, ctx: str, one: str, many: str, n: u64) -> Option<str> { nlookup_in_loaded(loaded, lang, ctx, one, many, n) }
     fn check_errors(entries: Vec<MsgEntry>) -> Vec<str> { validate_loaded_catalogs(loaded, entries) }
+    fn varies() -> bool { Settings.setup().languages.len() > 1 }
+    fn cookie_name() -> str { Settings.setup().cookie_name }
+    fn choose(cookie: Option<str>, accept_language: Option<str>) -> djugular.Speaking { choose_in(Settings.setup(), cookie, accept_language) }
+    fn find(code: str) -> Option<djugular.Speaking> { find_in(Settings.setup(), code) }
+    fn translate(code: str, ctx: str, msg: str) -> str { translate_in(loaded, code, ctx, msg) }
+    fn ntranslate(code: str, ctx: str, one: str, many: str, n: u64) -> str { ntranslate_in(loaded, code, ctx, one, many, n) }
 }
 
-priv fn load_disk_catalogs() -> Vec<LoadedLang> needs { djugular.Configuration, std.sys.Fs } {
-    let opts = djugular.Configuration.i18n()
+priv fn load_disk_catalogs() -> Vec<LoadedLang> needs { Settings, djugular.Configuration, std.sys.Fs } {
+    let opts = Settings.setup()
     let debug = djugular.Configuration.debug()
     let loaded: Vec<LoadedLang> = []
     for lang in opts.languages {
@@ -169,15 +175,60 @@ priv fn load_disk_catalogs() -> Vec<LoadedLang> needs { djugular.Configuration, 
     loaded
 }
 
-/// Production catalog layer loading compiled `.mo` files from `Settings.i18n.locale_dirs` at startup
-/// (falling back to `.po` files while `debug: true`).
-pub layer Compiled: Catalog needs { djugular.Configuration, std.sys.Fs } {
+/// Production catalog layer loading compiled `.mo` files from `Setup.locale_dirs` at startup (falling back to `.po`
+/// files while `debug: true`), after `Configured(..)` in `main`. It's the site's `djugular.Translator` too.
+pub layer Compiled: Catalog, djugular.Translator needs { Settings, djugular.Configuration, std.sys.Fs } {
     let loaded: Vec<LoadedLang> = load_disk_catalogs()
     fn is_disabled() -> bool { false }
     fn has_lang(lang: str) -> bool { loaded_has_lang(loaded, lang) }
     fn lookup(lang: str, ctx: str, msg: str) -> Option<str> { lookup_in_loaded(loaded, lang, ctx, msg) }
     fn nlookup(lang: str, ctx: str, one: str, many: str, n: u64) -> Option<str> { nlookup_in_loaded(loaded, lang, ctx, one, many, n) }
     fn check_errors(entries: Vec<MsgEntry>) -> Vec<str> { validate_loaded_catalogs(loaded, entries) }
+    fn varies() -> bool { Settings.setup().languages.len() > 1 }
+    fn cookie_name() -> str { Settings.setup().cookie_name }
+    fn choose(cookie: Option<str>, accept_language: Option<str>) -> djugular.Speaking { choose_in(Settings.setup(), cookie, accept_language) }
+    fn find(code: str) -> Option<djugular.Speaking> { find_in(Settings.setup(), code) }
+    fn translate(code: str, ctx: str, msg: str) -> str { translate_in(loaded, code, ctx, msg) }
+    fn ntranslate(code: str, ctx: str, one: str, many: str, n: u64) -> str { ntranslate_in(loaded, code, ctx, one, many, n) }
+}
+
+// ── What `Compiled` and `Memory` tell djugular ──────────────────────────────
+
+/// The language for a visitor's cookie and `Accept-Language` header, or the site's own.
+priv fn choose_in(setup: Setup, cookie: Option<str>, accept_language: Option<str>) -> djugular.Speaking {
+    if setup.languages.len() > 1 {
+        if cookie is .Some(c) {
+            if match_supported_language(c, setup.languages) is .Some(l) { return make_speaking(l) }
+        }
+        if accept_language is .Some(al) {
+            if negotiate_accept_language(al, setup.languages) is .Some(l) { return make_speaking(l) }
+        }
+    }
+    default_in(setup)
+}
+
+/// `Setup.default_language`, as djugular speaks it.
+priv fn default_in(setup: Setup) -> djugular.Speaking {
+    if match_supported_language(setup.default_language, setup.languages) is .Some(l) { return make_speaking(l) }
+    let code = if setup.default_language.trim().is_empty() { "en" } else { setup.default_language.clone() }
+    make_speaking(Language { code: code.clone(), name: code, rtl: false })
+}
+
+priv fn find_in(setup: Setup, code: str) -> Option<djugular.Speaking> {
+    match match_supported_language(code, setup.languages) {
+        .Some(l) => .Some(make_speaking(l))
+        .None => .None
+    }
+}
+
+priv fn translate_in(loaded: [LoadedLang], code: str, ctx: str, msg: str) -> str {
+    if msg.is_empty() { return "" }
+    lookup_in_loaded(loaded, code, ctx, msg) ?? msg.clone()
+}
+
+priv fn ntranslate_in(loaded: [LoadedLang], code: str, ctx: str, one: str, many: str, n: u64) -> str {
+    if one.is_empty() { return "" }
+    nlookup_in_loaded(loaded, code, ctx, one, many, n) ?? (if n == 1 { one.clone() } else { many.clone() })
 }
 
 // ── RTL detection & BCP 47 negotiation ──────────────────────────────────────
@@ -196,9 +247,9 @@ pub fn is_rtl_code(code: str) -> bool {
     }
 }
 
-priv fn make_locale(lang: djugular.Language) -> Locale {
+priv fn make_speaking(lang: Language) -> djugular.Speaking {
     let rtl = lang.rtl || is_rtl_code(lang.code)
-    Locale {
+    djugular.Speaking {
         code: lang.code.clone()
         name: if lang.name.is_empty() { lang.code.clone() } else { lang.name.clone() }
         is_rtl: rtl
@@ -206,11 +257,15 @@ priv fn make_locale(lang: djugular.Language) -> Locale {
     }
 }
 
-/// Matches a requested BCP 47 tag against `Settings.i18n.languages`:
+priv fn to_locale(s: djugular.Speaking) -> Locale {
+    Locale { code: s.code.clone(), name: s.name.clone(), is_rtl: s.is_rtl, dir: s.dir.clone() }
+}
+
+/// Matches a requested BCP 47 tag against `Setup.languages`:
 /// 1. Exact case-insensitive match (`es-MX` == `es-mx`)
 /// 2. Script-preserving prefix match (`zh-Hant-TW` -> `zh-Hant`)
 /// 3. Primary language fallback (`es-MX` -> `es`), avoiding crossing explicit distinct scripts (`zh-Hant` won't match `zh-Hans`).
-priv fn match_supported_language(tag: str, supported: [djugular.Language]) -> Option<djugular.Language> {
+priv fn match_supported_language(tag: str, supported: [Language]) -> Option<Language> {
     let want = norm_lang_tag(tag)
     if want.is_empty() || want == "*" { return .None }
     for l in supported {
@@ -251,7 +306,7 @@ priv fn parse_q_weight(raw: str) -> i64 {
 }
 
 /// Parses an RFC 9110 `Accept-Language` header, honoring `q`-weights, `q=0` exclusions, and subtag fallback.
-pub fn negotiate_accept_language(header: str, supported: [djugular.Language]) -> Option<djugular.Language> {
+pub fn negotiate_accept_language(header: str, supported: [Language]) -> Option<Language> {
     if header.trim().is_empty() || supported.is_empty() { return .None }
     let candidates: Vec<(str, i64, u64)> = []
     let excluded: Vec<str> = []
@@ -315,90 +370,62 @@ pub fn negotiate_accept_language(header: str, supported: [djugular.Language]) ->
 // ── Public Locale API (identical inside and outside HTTP requests) ──────────
 
 /// Finds a supported `Locale` by BCP 47 code (returns `.None` if unsupported).
-pub fn find_lang(code: str) -> Option<Locale> needs { djugular.Configuration } {
-    let opts = djugular.Configuration.i18n()
-    match match_supported_language(code, opts.languages) {
-        .Some(l) => .Some(make_locale(l))
+pub fn find_lang(code: str) -> Option<Locale> needs { djugular.Translator } {
+    match djugular.Translator.find(code) {
+        .Some(sp) => .Some(to_locale(sp))
         .None => .None
     }
 }
 
-/// Resolves a supported `Locale` by code, falling back to `Settings.i18n.default_language`.
-pub fn for_lang(code: str) -> Locale needs { djugular.Configuration } {
+/// Resolves a supported `Locale` by code, falling back to `Setup.default_language`.
+pub fn for_lang(code: str) -> Locale needs { djugular.Translator } {
     if find_lang(code) is .Some(loc) { return loc }
     default_locale()
 }
 
-/// Returns the site's default `Locale` from `Settings.i18n.default_language`.
-pub fn default_locale() -> Locale needs { djugular.Configuration } {
-    let opts = djugular.Configuration.i18n()
-    if match_supported_language(opts.default_language, opts.languages) is .Some(l) {
-        return make_locale(l)
-    }
-    let code = if opts.default_language.trim().is_empty() { "en" } else { opts.default_language.clone() }
-    make_locale(djugular.Language { code: code.clone(), name: code, rtl: false })
+/// Returns the site's default `Locale` from `Setup.default_language`.
+pub fn default_locale() -> Locale needs { djugular.Translator } {
+    to_locale(djugular.Translator.choose(.None, .None))
 }
 
 /// Resolves the active `Locale` for the current HTTP request:
-/// language cookie (`Settings.i18n.cookie_name`) > `Accept-Language` > `default_language`.
-pub fn locale() -> Locale needs { djugular.Request, djugular.Configuration } {
-    let opts = djugular.Configuration.i18n()
-    if opts.languages.len() <= 1 { return default_locale() }
-    if djugular.Request.cookie(opts.cookie_name) is .Some(cookie_lang) {
-        if match_supported_language(cookie_lang, opts.languages) is .Some(l) {
-            return make_locale(l)
-        }
-    }
-    if djugular.Request.header("Accept-Language") is .Some(al) {
-        if negotiate_accept_language(al, opts.languages) is .Some(l) {
-            return make_locale(l)
-        }
-    }
-    default_locale()
-}
-
-/// Normalized active language code for cache keys (`""` when site is single-language so no cache overhead).
-pub fn active_cache_lang() -> str needs { djugular.Request, djugular.Configuration } {
-    let opts = djugular.Configuration.i18n()
-    if opts.languages.len() <= 1 { return "" }
-    locale().code
+/// language cookie (`Setup.cookie_name`) > `Accept-Language` > `default_language`.
+pub fn locale() -> Locale needs { djugular.Request, djugular.Translator } {
+    to_locale(djugular.speaking())
 }
 
 /// Translates a compile-time checked `@derive(djugular.ribosome.Messages)` value for this `Locale`.
-pub fn Locale.say<M: Messages>(t: Locale, msg: M) -> str needs { Catalog } {
+pub fn Locale.say<M: Messages>(t: Locale, msg: M) -> str needs { djugular.Translator } {
     let call = Messages.msg_call(msg)
     let raw = match call.plural {
-        .Some(many) => {
-            let n = call.count ?? 0
-            Catalog.nlookup(t.code, call.ctx, call.singular, many, n) ?? (if n == 1 { call.singular } else { many })
-        }
-        .None => Catalog.lookup(t.code, call.ctx, call.singular) ?? call.singular
+        .Some(many) => djugular.Translator.ntranslate(t.code, call.ctx, call.singular, many, call.count ?? 0)
+        .None => djugular.Translator.translate(t.code, call.ctx, call.singular)
     }
     format_single_pass(raw, call.args)
 }
 
 /// Translates a singular message string for this `Locale`. `gettext("")` always returns `""`.
-pub fn Locale.gettext(t: Locale, msg: str) -> str needs { Catalog } {
+pub fn Locale.gettext(t: Locale, msg: str) -> str needs { djugular.Translator } {
     if msg.is_empty() { return "" }
-    Catalog.lookup(t.code, "", msg) ?? msg.clone()
+    djugular.Translator.translate(t.code, "", msg)
 }
 
 /// Translates a plural message string for this `Locale`.
-pub fn Locale.ngettext(t: Locale, one: str, many: str, n: u64) -> str needs { Catalog } {
+pub fn Locale.ngettext(t: Locale, one: str, many: str, n: u64) -> str needs { djugular.Translator } {
     if one.is_empty() { return "" }
-    Catalog.nlookup(t.code, "", one, many, n) ?? (if n == 1 { one.clone() } else { many.clone() })
+    djugular.Translator.ntranslate(t.code, "", one, many, n)
 }
 
 /// Translates a singular message with disambiguating `ctx` (`msgctxt`) for this `Locale`.
-pub fn Locale.pgettext(t: Locale, ctx: str, msg: str) -> str needs { Catalog } {
+pub fn Locale.pgettext(t: Locale, ctx: str, msg: str) -> str needs { djugular.Translator } {
     if msg.is_empty() { return "" }
-    Catalog.lookup(t.code, ctx, msg) ?? msg.clone()
+    djugular.Translator.translate(t.code, ctx, msg)
 }
 
 /// Translates a plural message with disambiguating `ctx` (`msgctxt`) for this `Locale`.
-pub fn Locale.npgettext(t: Locale, ctx: str, one: str, many: str, n: u64) -> str needs { Catalog } {
+pub fn Locale.npgettext(t: Locale, ctx: str, one: str, many: str, n: u64) -> str needs { djugular.Translator } {
     if one.is_empty() { return "" }
-    Catalog.nlookup(t.code, ctx, one, many, n) ?? (if n == 1 { one.clone() } else { many.clone() })
+    djugular.Translator.ntranslate(t.code, ctx, one, many, n)
 }
 
 // ── Request-scoped convenience shorthands ───────────────────────────────────
@@ -410,21 +437,6 @@ pub fn pgettext(ctx: str, msg: str) -> str needs { djugular.Web } { locale().pge
 pub fn npgettext(ctx: str, one: str, many: str, n: u64) -> str needs { djugular.Web } { locale().npgettext(ctx, one, many, n) }
 pub fn language() -> str needs { djugular.Web } { locale().code }
 pub fn is_rtl() -> bool needs { djugular.Web } { locale().is_rtl }
-
-/// Adds `Content-Language` and merges `Vary: Accept-Language, Cookie` when `Settings.i18n.languages.len() > 1`.
-/// Single-language sites get zero extra headers and zero `Vary` overhead.
-pub fn apply_language_headers(move res: http.Response) -> http.Response needs { djugular.Request, djugular.Configuration, Catalog } {
-    let opts = djugular.Configuration.i18n()
-    if opts.languages.len() <= 1 { return res }
-    let loc = locale()
-    let out = res
-    if out.header("Content-Language") is .None {
-        let effective = if Catalog.is_disabled() { default_locale().code } else { loc.code }
-        out = out.with_header("Content-Language", effective)
-    }
-    let v1 = djugular.varying(move out, "Accept-Language")
-    djugular.varying(move v1, "Cookie")
-}
 
 // ── Built-in CSRF-protected language switcher (`POST /i18n/setlang/`) ───────
 
@@ -446,11 +458,12 @@ pub layer I18nViews: I18n needs { djugular.Web } {
         let post = djugular.Request.post()
         let chosen = (djugular.last_of(post, "language") ?? "").trim()
         let next = safe_redirect_target(djugular.last_of(post, "next") ?? djugular.Request.header("Referer") ?? "/")
-        let opts = djugular.Configuration.i18n()
         let resp = http.Response.status(303).with_header("Location", next)
-        if match_supported_language("$chosen", opts.languages) is .Some(found) {
+        let name = djugular.Translator.cookie_name()
+        if name.is_empty() { return resp }
+        if djugular.Translator.find("$chosen") is .Some(found) {
             let secure = if djugular.Configuration.https() { "; Secure" } else { "" }
-            let cookie = "${opts.cookie_name}=${found.code}; Max-Age=31536000; Path=/; SameSite=Lax$secure"
+            let cookie = "$name=${found.code}; Max-Age=31536000; Path=/; SameSite=Lax$secure"
             return resp.with_added_header("Set-Cookie", cookie)
         }
         resp

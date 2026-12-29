@@ -33,6 +33,6 @@ Declare routes on a `@derive(djugular.Views)` service (one HTTP method per metho
 
 ## Translations (`ribosome`) and Feeds (`feeds`)
 
-- Define messages with `@derive(djugular.ribosome.Messages)` (`text`, `one`/`many`, `ctx`, `count`), register `CampMsg.entries()` in `Settings.i18n.messages`, provide `djugular.ribosome.Compiled` in `main`, and mount `djugular.ribosome.I18n` at `/i18n`.
-- Use `djugular.ribosome.locale().say(CampMsg.X)` in views and `djugular.ribosome.for_lang(code).say(...)` in jobs/emails (always pass full enum variant names). Extract/compile with `makemessages` and `compilemessages`.
+- Define messages with `@derive(djugular.ribosome.Messages)` (`text`, `one`/`many`, `ctx`, `count`), list languages and `CampMsg.entries()` in a `djugular.ribosome.Setup`, provide `djugular.ribosome.Configured(setup)` and `djugular.ribosome.Compiled` in `main` (add the `djugular.ribosome` dep), call `if djugular.ribosome.manage()? { return }` before `djugular.manage()?`, and mount `djugular.ribosome.I18n` at `/i18n`.
+- Use `djugular.ribosome.locale().say(CampMsg.X)` in views (`needs { djugular.Web }`) and `djugular.ribosome.for_lang(code).say(...)` in jobs/emails (`needs { djugular.Translator }`; always pass full enum variant names). Extract/compile with `makemessages` and `compilemessages`.
 - Pure feeds & sitemaps: `djugular.feeds.rss(feed)`, `atom(feed)`, `json_feed(feed)`, `sitemap(pages)?`, `sitemap_index(refs)?` (both fail with `djugular.Error.Broken` past 50,000 entries instead of truncating), `robots(rules, sitemaps)`.

@@ -55,7 +55,7 @@ service BoardApp {
     fn cached_page() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
 }
 
-layer BoardViews: BoardApp needs { djugular.Web } {
+layer BoardViews: BoardApp needs { djugular.Web, djugular.cache.Cache } {
     fn board() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         let name = djugular.Request.get("name") ?? "Ana"
         let cabin = djugular.Request.get("cabin") ?? "Pino"
@@ -87,39 +87,42 @@ service RiboSite {
     fn board(mut r: http.At<BoardApp.Routes>) -> http.Response
 }
 
-layer RiboUrls: RiboSite needs { djugular.Web } {
+layer RiboUrls: RiboSite needs { djugular.Web, djugular.cache.Cache } {
     fn i18n(mut r: http.At<I18n.Routes>) -> http.Response { provide { I18nViews } { I18n.handle(mut r) } }
     fn board(mut r: http.At<BoardApp.Routes>) -> http.Response { provide { BoardViews } { BoardApp.handle(mut r) } }
 }
 
 @derive(djugular.Serve)
-fn ribo_visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+fn ribo_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.cache.Cache } {
     provide { RiboUrls, RiboSite.App } { http.App.handle(mut req) }
 }
 
-fn ribo_settings(single_lang: bool = false, locale_dir: str = "locale") -> djugular.Settings {
-    let langs: Vec<djugular.Language> = if single_lang {
-        [djugular.Language { code: "en", name: "English" }]
-    } else {
-        [
-            djugular.Language { code: "en", name: "English" }
-            djugular.Language { code: "es", name: "Español" }
-            djugular.Language { code: "pl", name: "Polski" }
-            djugular.Language { code: "ar", name: "العربية", rtl: true }
-        ]
-    }
+fn ribo_settings() -> djugular.Settings {
     djugular.Settings {
         apps: []
         urls: RiboSite.urls()
         secret_key: "ribo-test-secret-key-at-least-fifty-characters-long-1234567890"
         debug: true
         allowed_hosts: ["localhost"]
-        i18n: djugular.I18nOptions {
-            default_language: "en"
-            languages: langs
-            locale_dirs: [locale_dir.clone()]
-            messages: CampMsg.entries()
-        }
+    }
+}
+
+fn ribo_setup(single_lang: bool = false, locale_dir: str = "locale") -> Setup {
+    let langs: Vec<Language> = if single_lang {
+        [Language { code: "en", name: "English" }]
+    } else {
+        [
+            Language { code: "en", name: "English" }
+            Language { code: "es", name: "Español" }
+            Language { code: "pl", name: "Polski" }
+            Language { code: "ar", name: "العربية", rtl: true }
+        ]
+    }
+    Setup {
+        default_language: "en"
+        languages: langs
+        locale_dirs: [locale_dir.clone()]
+        messages: CampMsg.entries()
     }
 }
 
@@ -199,6 +202,7 @@ test "ribosome typed messages, single-pass substitution, Django percent compat, 
     provide { djugular.Host } {
         provide {
             djugular.Config(ribo_settings())
+            Configured(ribo_setup())
             Memory([("es", ES_PO), ("pl", PL_PO), ("ar", AR_PO)])
         } {
             // Doc comment exported into CampMsg.entries()
@@ -269,6 +273,8 @@ test "templatelet trans, negotiation, XSS escaping, setlang switcher, RTL, and c
             djugular.hemorm.Memory
             djugular.templatelet.Memory([("camp/board.html", BOARD_TPL)])
             djugular.cache.Memory(djugular.cache.MemoryOptions {})
+            djugular.cache.Fragments
+            Configured(ribo_setup())
             Memory([("es", ES_PO), ("pl", PL_PO), ("ar", AR_PO)])
             ribo_visitors.Server
         } {
@@ -334,9 +340,13 @@ test "templatelet trans, negotiation, XSS escaping, setlang switcher, RTL, and c
     // 6. Single-language site adds ZERO Content-Language and ZERO Vary overhead!
     provide { djugular.Host } {
         provide {
-            djugular.Config(ribo_settings(true))
+            djugular.Config(ribo_settings())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([("camp/board.html", BOARD_TPL)])
+            djugular.cache.Memory(djugular.cache.MemoryOptions {})
+            djugular.cache.Fragments
+            Configured(ribo_setup(true))
+            Memory([("es", ES_PO)])
             ribo_visitors.Server
         } {
             let plain = djugular.testing.visit(.Get, "/board/", "Host: localhost\r\n")
@@ -388,7 +398,7 @@ test "pure-Blood .po/.mo compiler round-trip, AST extraction, CLI makemessages/c
         let loc_dir = "$tmp/locale"
         defer { let _: Option<()> = try std.sys.Fs.remove_tree(tmp) }
 
-        provide { std.sys.Stdio.Capture, djugular.Config(ribo_settings(false, loc_dir)) } {
+        provide { std.sys.Stdio.Capture, djugular.Config(ribo_settings()), Configured(ribo_setup(false, loc_dir)) } {
             makemessages_command(["-l", "es"])?
             let po_path = "$loc_dir/es/LC_MESSAGES/django.po"
             let generated = std.sys.Fs.read_text(po_path)?
@@ -424,16 +434,11 @@ test "pure-Blood .po/.mo compiler round-trip, AST extraction, CLI makemessages/c
         }
 
         // 5. Startup `check()` catches default_language not in languages and cross-enum singular/plural conflict
-        let bad_cfg = djugular.Settings {
-            apps: []
-            urls: RiboSite.urls()
-            secret_key: "ribo-test-secret-key-at-least-fifty-characters-long-1234567890"
-            i18n: djugular.I18nOptions {
-                default_language: "fr"
-                languages: [djugular.Language { code: "en", name: "English" }]
-            }
+        let bad_setup = Setup {
+            default_language: "fr"
+            languages: [Language { code: "en", name: "English" }]
         }
-        provide { djugular.Config(bad_cfg) } {
+        provide { djugular.Config(ribo_settings()), Configured(bad_setup), Disabled } {
             let err = try { check()?; "" } catch { djugular.Error.Broken { message } => message, _ => "" }
             assert err.contains("default_language")
         }
@@ -441,7 +446,7 @@ test "pure-Blood .po/.mo compiler round-trip, AST extraction, CLI makemessages/c
 }
 
 test "Accept-Language q-values and .po escapes with non-ASCII letters never trap" {
-    let langs = [djugular.Language { code: "en", name: "English" }, djugular.Language { code: "es", name: "Español" }]
+    let langs = [Language { code: "en", name: "English" }, Language { code: "es", name: "Español" }]
     // A q-value with a non-digit is malformed, so its entry is skipped (not cut mid-letter).
     assert negotiate_accept_language("es;q=0.12é, en;q=0.5", langs).map { move l => l.code } == .Some("en")
     assert negotiate_accept_language("es;q=0.é", langs) == .None
