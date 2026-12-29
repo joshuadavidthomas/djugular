@@ -128,13 +128,13 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 | `makemigrations`, `migrate`, `showmigrations`, `sqlmigrate` | See [migrations](bloodline.md) |
 | `createsuperuser`, `changepassword` | See [users](auth.md) |
 | `check [--deploy] [--json]` | Looks for startup mistakes, and for production security issues with `--deploy` (`--json` writes structured findings to stdout) |
-| `inspect [--json]` | Lists every app, model, migration status, mounted route, admin model, background job, schedule, and feature flag (`--json` for scripts and agents) |
+| `inspect [--json]` | Lists every app, model, migration status, mounted route, admin model, background job, and schedule (`--json` for scripts and agents) |
 | `collectstatic` | Export hashed and compressed static files to `static_root` for nginx, Caddy or a bucket. See [static files](#static-files) |
 | `build` | Regenerate TypeScript types, run `vite build` (and `--ssr` if enabled), and export static files |
-| `backups`, `transfusion` | See [backups](bloodbank.md) (`restore` works as an alias for `transfusion`) |
+| `backups`, `transfusion` | See [backups](bloodbank.md) (`restore` works as an alias for `transfusion`). Run by `djugular.bloodbank.manage()` |
 | `dumpdata`, `loaddata`, `flush` | Save rows as JSON, load them, or delete them all |
 | `runworker` | Runs [background tasks](drip.md), and queues the ones on a schedule |
-| `tourniquet` | Controls [feature flags](tourniquet.md) (`status [--json]`, `sync`, `kill`, `unkill`, `on`, `off`, `percent`, `staff`) |
+| `tourniquet` | Controls [feature flags](tourniquet.md) (`status [--json]`, `sync`, `kill`, `unkill`, `on`, `off`, `percent`, `staff`). Run by `djugular.tourniquet.manage(specs)` |
 | `coroner` | Error dossiers, test scaffolds, and proof-carrying resolution (`list`, `show`, `repro`, `verify`, `resolve`, `reopen`, `prune`, `test-event`). See [error tracking](coroner.md) |
 | `clearsessions` | Removes old sessions |
 | `typescript` | Writes `frontend/djugular.ts` with [API clients](api.md#typescript-client), [Inertia page types](inertia.md#typescript), and typed route helpers (`--check` fails if stale) |

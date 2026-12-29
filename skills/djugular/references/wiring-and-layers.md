@@ -4,7 +4,7 @@ Open when wiring `main`, `Settings`, `App`, `Urls`, `@derive(djugular.Serve)`, p
 
 ## Canonical `main` Order
 
-Run pre-boot commands (`manage_env`, `deploy.manage`) *before* `read_env()` and before opening a database. Place `bloodbank.Backups` *before* `sql.sqlite.Open` so cold-boot restores run before SQLite creates an empty file. `djugular.Host` doesn't include deploy targets: list `djugular.deploy.Platforms` in `main`'s `needs` and `main` wires `djugular.deploy.Builtins`:
+Run pre-boot commands (`manage_env`, `deploy.manage`) *before* `read_env()` and before opening a database. Place `bloodbank.Backups` *before* `sql.sqlite.Open` so cold-boot restores run before SQLite creates an empty file. Optional packages (`djugular.deploy`, `djugular.bloodbank`, `djugular.tourniquet`, ...) are separate `Dep`s; the ones with commands get a `manage` call before `djugular.manage()?`. `djugular.Host` doesn't include deploy targets: list `djugular.deploy.Platforms` in `main`'s `needs` and `main` wires `djugular.deploy.Builtins`:
 
 ```blood
 pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugular.Error, sql.Error } {
@@ -20,6 +20,7 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
         // Optional: djugular.bloodbank.Backups("camp.db", .{ to: .S3(bucket) })  // MUST precede sql.sqlite.Open
         sql.sqlite.Open("camp.db", readers: 4)
         djugular.hemorm.Sql
+        // Optional: djugular.bloodbank.Copying  // runserver's djugular.Background: copies what Backups names
         djugular.templatelet.Dir("templates")
         // Optional: djugular.capillary.Sender(way, from: "Camp <office@example.com>")
         // Optional: djugular.tourniquet.Database
@@ -34,6 +35,8 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
         // djugular.RateLimit(.{ path: "/api/", max: 60, window_secs: 60 })
         // djugular.Cors(.{ origins: ["https://app.example.com"], paths: ["/api/"] })
     } {
+        // Optional: if djugular.bloodbank.manage()? { return }            // backups, transfusion
+        // Optional: if djugular.tourniquet.manage(Flag.specs())? { return } // tourniquet/flag CLI + runserver check
         djugular.manage()?
     }
 }
@@ -41,9 +44,9 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
 
 ## Bundles and Mounting (`Site`, `Urls`, `visitors`)
 
-- `djugular.Host`: machine services (`std.sys.Host`) plus default no-op layers (`NoShared`, `PrintCoroner`, `NoErrorReports`, `NoBackups`, `NoBroker`, `NoSockets`, `NoVite`, `NoWorker`, `NoTrace`, `cache.Disabled`, `files.Disabled`, `tourniquet.Disabled`, `auth.NoSocial`, `ribosome.Disabled`, `health.Healthy`, `deploy.Builtins`).
+- `djugular.Host`: machine services (`std.sys.Host`) plus default no-op layers (`NoShared`, `PrintCoroner`, `NoErrorReports`, `NoBackground`, `NoBroker`, `NoSockets`, `NoVite`, `NoWorker`, `NoTrace`, `cache.Disabled`, `files.Disabled`, `auth.NoSocial`, `ribosome.Disabled`, `health.Healthy`).
 - `djugular.Workers`: 8-worker concurrency pool (`std.tasks.PoolTasks`).
-- `djugular.Web`: request-scoped bundle needed by views (`Request`, `djugular.hemorm.Db`, `djugular.templatelet.Templates`, `Configuration`, `Shared`, `Cache`, `Storage`, `Switches`, `Social`, `Catalog`, `Readiness`).
+- `djugular.Web`: request-scoped bundle needed by views (`Request`, `djugular.hemorm.Db`, `djugular.templatelet.Templates`, `Configuration`, `Shared`, `Cache`, `Storage`, `vitals.Trace`, `Social`, `Catalog`, `Readiness`, coroner `Store`/`Scope`/`Scrubber`). Optional packages' services aren't in it: a view that checks flags lists `djugular.tourniquet.Switches` in `needs` too, and so does the `@derive(djugular.Serve)` function.
 
 Mount app services into a root `Site` service and wrap with `@derive(djugular.Serve)`:
 
@@ -86,7 +89,7 @@ apps: [
     djugular.morgue.app()
     djugular.capillary.app()   // if using send_later / Accounts
     djugular.drip.app()        // if using background jobs
-    djugular.tourniquet.app(Flag.specs())
+    djugular.tourniquet.app()  // if using feature flags (djugular.tourniquet package)
     djugular.cache.app()       // if using cache.Database
     djugular.api.app()         // if using OpenAPI /docs/ or PATs
     camp.app()

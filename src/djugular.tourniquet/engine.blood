@@ -1,11 +1,11 @@
 namespace djugular.tourniquet
 
 // Runtime layers (`Disabled`, `AllOn`, `AllOff`, `Rules`, `Database`, `DatabaseWith`),
-// public evaluation functions, startup checks, and `blood run -- tourniquet` CLI.
+// public evaluation functions, startup checks, and `blood run -- tourniquet` CLI (`manage`).
 
 // ── Layers ──────────────────────────────────────────────────────────────────
 
-/// Default layer on `djugular.Host`. Fails loudly if flags are evaluated without providing `Database` or `Rules`.
+/// Default layer for `Switches`. Fails loudly if flags are evaluated without providing `Database` or `Rules`.
 pub layer Disabled: Switches {
     fn is_configured() -> bool { false }
     fn evaluate_flag(spec: FlagSpec, _ctx: Context) -> Decision fails { djugular.Error } {
@@ -220,10 +220,24 @@ pub fn from_request() -> Context needs { djugular.Web } fails { djugular.Error }
     Context.anonymous(peer)
 }
 
-/// Evaluates `flag` for the current HTTP visitor.
+/// Evaluates `flag` for the current HTTP visitor. `djugular.vitals` and `djugular.coroner` see the answer.
 pub fn is_on<F: Flags>(flag: F) -> bool needs { Switches, djugular.Web } fails { djugular.Error } {
     let ctx = from_request()?
-    Switches.evaluate_flag(Flags.spec_of(flag), ctx)?.enabled
+    let spec = Flags.spec_of(flag)
+    let d = Switches.evaluate_flag(spec.clone(), ctx)?
+    observe(spec, d)
+    d.enabled
+}
+
+/// Tells the request's `djugular.vitals` trace and `djugular.coroner` scope how a flag came out, when they're listening.
+priv fn observe(spec: FlagSpec, d: Decision) needs { djugular.vitals.Trace, djugular.coroner.Scope } {
+    if djugular.vitals.Trace.active() {
+        let state = if d.enabled { "on" } else { "off" }
+        djugular.vitals.Trace.push_note("tourniquet", "${spec.key} -> $state (${d.reason})")
+    }
+    if djugular.coroner.Scope.active() {
+        djugular.coroner.Scope.push_flag(djugular.coroner.FlagDecision { key: spec.key.clone(), enabled: d.enabled })
+    }
 }
 
 /// Requires `flag` to be on for the current HTTP visitor, failing with `djugular.Error.NotFound` (404) otherwise.
@@ -245,7 +259,17 @@ pub fn decide<F: Flags>(flag: F, ctx: Context) -> Decision needs { Switches } fa
 /// Never leaks internal or off/unreleased flag names.
 pub fn active_exposed<F: Flags>() -> Vec<str> needs { Switches, djugular.Web } fails { djugular.Error } {
     let ctx = from_request()?
-    Switches.evaluate_exposed(Flags.specs<F>(), ctx)?
+    let specs = Flags.specs<F>()
+    let active = Switches.evaluate_exposed(specs.clone(), ctx)?
+    if djugular.vitals.Trace.active() {
+        djugular.vitals.Trace.push_note("tourniquet", "exposed -> [${std.text.join(active, ", ")}]")
+    }
+    if djugular.coroner.Scope.active() {
+        for s in specs {
+            if s.expose { djugular.coroner.Scope.push_flag(djugular.coroner.FlagDecision { key: s.key.clone(), enabled: active.contains(s.key) }) }
+        }
+    }
+    active
 }
 
 /// Returns ONLY the keys of `expose: true` variants on `F` that are active for `ctx`.
@@ -255,23 +279,35 @@ pub fn active_exposed_for<F: Flags>(ctx: Context) -> Vec<str> needs { Switches }
 
 // ── Startup check ───────────────────────────────────────────────────────────
 
-/// Validates registered flags at startup: rejects duplicate keys across apps and refuses to start
-/// when `djugular.tourniquet.app(...)` is installed without a configured `Switches` layer.
-pub fn check() needs { djugular.Configuration, Switches } fails { djugular.Error } {
-    let specs = djugular.Configuration.flags()
+/// Validates the flags at startup: rejects duplicate keys and refuses to start when `djugular.tourniquet.app()` is
+/// installed without a configured `Switches` layer. `manage` calls it before `runserver`.
+pub fn check(specs: Vec<FlagSpec>) needs { djugular.Configuration, Switches } fails { djugular.Error } {
     let seen: Vec<str> = []
     for s in specs {
         if seen.contains(s.key) {
-            fail djugular.Error.Broken { message: "duplicate tourniquet flag key `${s.key}` registered in `settings.apps`" }
+            fail djugular.Error.Broken { message: "duplicate tourniquet flag key `${s.key}` given to tourniquet" }
         }
         seen.push(s.key.clone())
     }
     if djugular.Configuration.has_app("tourniquet") && !Switches.is_configured() {
-        fail djugular.Error.Broken { message: "`djugular.tourniquet.app(...)` is in `settings.apps`, but `main` does not provide `djugular.tourniquet.Database` (or `DatabaseWith(...)`)." }
+        fail djugular.Error.Broken { message: "`djugular.tourniquet.app()` is in `settings.apps`, but `main` does not provide `djugular.tourniquet.Database` (or `DatabaseWith(...)`)." }
     }
 }
 
 // ── CLI (`blood run -- tourniquet ...`) ─────────────────────────────────────
+
+/// Runs `tourniquet` (alias: `flag`) and says it did, so `main` can stop there. Before `runserver`, it runs `check` and
+/// says it didn't. Call it first in `main`: `if djugular.tourniquet.manage(Flag.specs())? { return }`.
+pub fn manage(specs: Vec<FlagSpec>) -> bool needs { Switches, djugular.hemorm.Db, djugular.Configuration, std.sys.Env, std.sys.Stdio } fails { djugular.Error } {
+    let name = std.sys.Env.arg(0)
+    if name == .Some("runserver") { check(specs)?; return false }
+    if name != .Some("tourniquet") && name != .Some("flag") { return false }
+    let words: Vec<str> = []
+    let i: u64 = 1
+    while std.sys.Env.arg(i) is .Some(a) { words.push(a); i += 1 }
+    command(specs, words)?
+    true
+}
 
 priv const USAGE: str = "Usage:\n  tourniquet status [--json]\n  tourniquet sync\n  tourniquet <flag> status | kill | unkill | on | off | default | percent <0-100> | staff <on|off>"
 
@@ -296,9 +332,8 @@ pub struct FlagStatusReport {
     pub flags: Vec<FlagStatusItem>
 }
 
-/// Returns structured status for every registered and orphaned flag rule.
-pub fn status_report() -> FlagStatusReport needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.Error } {
-    let specs = djugular.Configuration.flags()
+/// Returns structured status for every flag in `specs`, and every orphaned flag rule.
+pub fn status_report(specs: Vec<FlagSpec>) -> FlagStatusReport needs { djugular.hemorm.Db } fails { djugular.Error } {
     let rows = try { FlagRule.objects().all()? } catch { e => fail djugular.Error.Broken { message: djugular.hemorm.Error.message(e) } }
     let items: Vec<FlagStatusItem> = []
     let shown: Vec<str> = []
@@ -373,9 +408,8 @@ priv fn format_status_line(spec: Option<FlagSpec>, row: Option<FlagRule>) -> str
     }
 }
 
-/// Runs `blood run -- tourniquet ...`.
-pub fn command(words: Vec<str>) needs { djugular.hemorm.Db, djugular.Configuration, std.sys.Stdio } fails { djugular.Error } {
-    let specs = djugular.Configuration.flags()
+/// Runs `blood run -- tourniquet ...` for the flags in `specs`.
+pub fn command(specs: Vec<FlagSpec>, words: Vec<str>) needs { djugular.hemorm.Db, djugular.Configuration, std.sys.Stdio } fails { djugular.Error } {
     if words.is_empty() || words[0] == "help" || words[0] == "--help" {
         std.sys.Stdio.eprintln(USAGE)
         return
@@ -387,7 +421,7 @@ pub fn command(words: Vec<str>) needs { djugular.hemorm.Db, djugular.Configurati
             else { fail djugular.Error.Broken { message: "unknown `tourniquet status` option `${words[i]}` (supported: `--json`)" } }
         }
         if as_json {
-            let report = status_report()?
+            let report = status_report(specs)?
             djugular.write_stdout_line(std.json.encode(report))
             return
         }

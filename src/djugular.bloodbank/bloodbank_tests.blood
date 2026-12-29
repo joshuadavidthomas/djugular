@@ -580,3 +580,48 @@ test "restore_if_missing restores absent db, no-ops when present, and refuses bl
         })?
     }
 }
+
+/// What `manage` does when the command line says `word`: `.None` when it fails.
+fn manage_says(word: str) -> Option<bool> needs { Copies, djugular.Background, std.sys.Host, std.tasks.Tasks } {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.push_arg(word)
+        let said: Option<bool> = try manage()
+        said
+    }
+}
+
+/// Runs `djugular.Background` while something writes, and stops it after, the way `runserver` does.
+fn beside_a_site() needs { djugular.Background, djugular.hemorm.Db, std.sys.Host, std.tasks.Tasks } fails { djugular.hemorm.Error } {
+    let stop = std.sync.Shared.new(std.sync.Latch.new(1))
+    defer std.sync.Shared.release(move stop)
+    scope {
+        let copier = fork { djugular.Background.run_until(stop) }
+        defer { std.sync.Shared.with(stop) { l => l.count_down() }; std.tasks.Task.join_ok(move copier) }
+        write("INSERT INTO line (note) VALUES ('last')")?
+    }
+}
+
+test "Copying is runserver's Background work, and manage wants it beside Backups" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()), NoBackups, djugular.NoBackground } {
+        in_a_folder(|dir| {
+            std.sys.Fs.create_dir("$dir/vault")?
+            let path = "$dir/camp.db"
+            assert manage_says("runserver") == .Some(false)
+            assert manage_says("backups") is .None
+            provide { std.sys.Stdio.Capture, Backups(path, BackupOptions { to: .Folder("$dir/vault") }) } {
+                assert manage_says("runserver") is .None
+                assert manage_says("migrate") == .Some(false)
+                provide { sql.sqlite.Open(path, readers: 2), djugular.hemorm.Sql, Copying } {
+                    assert djugular.Background.wanted()
+                    assert manage_says("runserver") == .Some(false)
+                    write("CREATE TABLE line (id INTEGER PRIMARY KEY, note TEXT)")?
+                    beside_a_site()?
+                    assert manage_says("backups") == .Some(true)
+                    let shelf = Shelf { place: .Folder("$dir/vault"), name: "camp.db" }
+                    let _ = rebuild(shelf, plan(everything(shelf)?, std.u64.MAX)?, "$dir/back.db")?
+                    assert all_of("$dir/back.db")?.contains("last")
+                }
+            }
+        })?
+    }
+}

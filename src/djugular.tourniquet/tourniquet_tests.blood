@@ -29,7 +29,7 @@ fn test_settings(apps: Vec<djugular.App>, secret: str = "test-secret-key-at-leas
 }
 
 fn migrate_tourniquet() needs { djugular.hemorm.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { djugular.bloodline.Error, djugular.hemorm.Error, sql.Error } {
-    let apps = [djugular.auth.app(), app(Flags.specs<CampFlag>())]
+    let apps = [djugular.auth.app(), app()]
     let m_apps = [djugular.bloodline.App { name: a.name.clone(), models: a.models.clone(), migrations: a.migrations.clone(), installed: a.installed } for a in apps]
     djugular.bloodline.command("migrate", [], m_apps)?
 }
@@ -119,29 +119,31 @@ test "percentage rollout is deterministic, strictly monotonic (0% -> 10% -> 25% 
 
 test "Disabled fails loudly and startup check rejects missing Database or duplicate keys" {
     provide { djugular.Host } {
-        let res = try is_on_for(CampFlag.NightSwimming, Context.key("k"))
-        assert res is .Err(_)
+        provide { Disabled } {
+            let res = try is_on_for(CampFlag.NightSwimming, Context.key("k"))
+            assert res is .Err(_)
+        }
 
         // Installing tourniquet.app without Database fails check()
-        let s1 = test_settings([djugular.auth.app(), app(CampFlag.specs())])
-        provide { djugular.Config(s1) } {
-            let chk = try check()
+        let s1 = test_settings([djugular.auth.app(), app()])
+        provide { djugular.Config(s1), Disabled } {
+            let chk = try check(CampFlag.specs())
             assert chk is .Err(_)
         }
 
         // Duplicate keys across apps fail check() even when Database/AllOff is provided
         let combined = Flags.specs<CampFlag>()
         for f in Flags.specs<ClashingFlag>() { combined.push(f.clone()) }
-        let s2 = test_settings([djugular.auth.app(), app(combined)])
+        let s2 = test_settings([djugular.auth.app(), app()])
         provide { djugular.Config(s2), AllOff } {
-            let dup = try check()
+            let dup = try check(combined)
             assert dup is .Err(_)
         }
 
         // Valid config + configured layer passes check()
-        let s3 = test_settings([djugular.auth.app(), app(CampFlag.specs())])
+        let s3 = test_settings([djugular.auth.app(), app()])
         provide { djugular.Config(s3), AllOn } {
-            check()?
+            check(CampFlag.specs())?
         }
     }
 }
@@ -150,7 +152,7 @@ test "Database layer, bloodline migration, user/group M2M targeting, CLI command
     provide { djugular.Host } {
         provide { std.sys.Stdio.Capture, djugular.hemorm.Memory } {
             migrate_tourniquet()?
-            let s = test_settings([djugular.auth.app(), app(Flags.specs<CampFlag>())])
+            let s = test_settings([djugular.auth.app(), app()])
 
             provide { djugular.Config(s), Database } {
                 // Missing DB rows fall back to compile-time defaults
@@ -159,30 +161,30 @@ test "Database layer, bloodline migration, user/group M2M targeting, CLI command
                 assert is_on_for(CampFlag.NewBunkMatcher, anon)?
 
                 // `sync` creates mode="default" rows and NEVER flips default_on: true!
-                command(["sync"])?
+                command(CampFlag.specs(), ["sync"])?
                 assert FlagRule.objects().count()? == 4
                 assert !is_on_for(CampFlag.NightSwimming, anon)?
                 assert is_on_for(CampFlag.NewBunkMatcher, anon)?
 
                 // Emergency kill overrides default_on: true immediately
-                command(["new_bunk_matcher", "kill"])?
+                command(CampFlag.specs(), ["new_bunk_matcher", "kill"])?
                 assert decide(CampFlag.NewBunkMatcher, anon)? == Decision { enabled: false, reason: .Killed }
 
                 // `on` and `percent` refuse while killed!
-                assert (try command(["new_bunk_matcher", "on"])) is .Err(_)
-                assert (try command(["new_bunk_matcher", "percent", "50"])) is .Err(_)
+                assert (try command(CampFlag.specs(), ["new_bunk_matcher", "on"])) is .Err(_)
+                assert (try command(CampFlag.specs(), ["new_bunk_matcher", "percent", "50"])) is .Err(_)
 
                 // `unkill` restores prior mode ("default" -> true)
-                command(["new_bunk_matcher", "unkill"])?
+                command(CampFlag.specs(), ["new_bunk_matcher", "unkill"])?
                 assert decide(CampFlag.NewBunkMatcher, anon)? == Decision { enabled: true, reason: .Default }
 
                 // Unknown key exits with error
-                assert (try command(["no_such_flag", "kill"])) is .Err(_)
+                assert (try command(CampFlag.specs(), ["no_such_flag", "kill"])) is .Err(_)
 
                 // Commands change only their own columns: one that read the rule before somebody else's `kill` can't
                 // write the old `killed: false` back, as saving the whole row would.
                 let read_before = FlagRule.objects().filter { r => r.key.eq("new_bunk_matcher") }.get()?
-                command(["new_bunk_matcher", "kill"])?
+                command(CampFlag.specs(), ["new_bunk_matcher", "kill"])?
                 assert !read_before.killed
                 let f = FlagRule.fields()
                 assert update_rule("new_bunk_matcher", [f.mode.set("targeted"), f.percent.set(40i32)], false)? == 1
@@ -192,8 +194,8 @@ test "Database layer, bloodline migration, user/group M2M targeting, CLI command
                 // Turning a flag on never lands on a killed rule, however late the kill came.
                 assert update_rule("new_bunk_matcher", [f.mode.set("on")], true)? == 0
                 assert FlagRule.objects().filter { r => r.key.eq("new_bunk_matcher") }.get()?.mode == "targeted"
-                command(["new_bunk_matcher", "unkill"])?
-                command(["new_bunk_matcher", "default"])?
+                command(CampFlag.specs(), ["new_bunk_matcher", "unkill"])?
+                command(CampFlag.specs(), ["new_bunk_matcher", "default"])?
                 assert decide(CampFlag.NewBunkMatcher, anon)? == Decision { enabled: true, reason: .Default }
 
                 // User and Group M2M targeting with Context.user (no HTTP Request!)
@@ -214,11 +216,11 @@ test "Database layer, bloodline migration, user/group M2M targeting, CLI command
                 assert !is_on_for(CampFlag.NightSwimming, Context.user(ghost)?)?
 
                 // CLI `percent` + secret_key rotation invariance
-                command(["cabin.radio", "percent", "35"])?
+                command(CampFlag.specs(), ["cabin.radio", "percent", "35"])?
                 let cohort_a: Vec<i64> = []
                 for id in 1..101 { if is_on_for(CampFlag.CabinRadio, Context.entity("cabin", id.to_i64()))? { cohort_a.push(id.to_i64()) } }
 
-                let rotated = test_settings([djugular.auth.app(), app(Flags.specs<CampFlag>())], "completely-different-rotated-secret-key-9999999999")
+                let rotated = test_settings([djugular.auth.app(), app()], "completely-different-rotated-secret-key-9999999999")
                 provide { djugular.Config(rotated) } {
                     let cohort_b: Vec<i64> = []
                     for id in 1..101 { if is_on_for(CampFlag.CabinRadio, Context.entity("cabin", id.to_i64()))? { cohort_b.push(id.to_i64()) } }
@@ -227,7 +229,7 @@ test "Database layer, bloodline migration, user/group M2M targeting, CLI command
 
                 // Orphaned DB row shows up in `status`
                 let _ = FlagRule.create(FlagRule { key: "old_deleted_flag", mode: "on" })?
-                command(["status"])?
+                command(CampFlag.specs(), ["status"])?
             }
         }
     }
@@ -237,12 +239,12 @@ test "DatabaseWith TTL caches rules and refreshes after expiry" {
     provide { djugular.Host } {
         provide { std.sys.Stdio.Capture, djugular.hemorm.Memory } {
             migrate_tourniquet()?
-            let s = test_settings([djugular.auth.app(), app(Flags.specs<CampFlag>())])
+            let s = test_settings([djugular.auth.app(), app()])
             provide { djugular.Config(s.clone()), DatabaseWith(Options { cache_ttl_secs: 60 }) } {
                 let anon = Context.anonymous("c1")
                 assert !is_on_for(CampFlag.NightSwimming, anon)?
                 // Update DB behind cache: still cached false within TTL
-                command(["night_swimming", "on"])?
+                command(CampFlag.specs(), ["night_swimming", "on"])?
                 assert !is_on_for(CampFlag.NightSwimming, anon)?
             }
             // Fresh Database (ttl=0) sees the DB update immediately
@@ -261,7 +263,7 @@ pub service FlagSite {
     fn exposed_route() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
 }
 
-pub layer FlagSiteViews: FlagSite needs { djugular.Web } {
+pub layer FlagSiteViews: FlagSite needs { djugular.Web, Switches } {
     fn lake() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         require(CampFlag.NightSwimming)?
         http.Response.text(200, "lake open")
@@ -273,13 +275,13 @@ pub layer FlagSiteViews: FlagSite needs { djugular.Web } {
 }
 
 @derive(djugular.Serve)
-fn flag_visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+fn flag_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, Switches } {
     provide { FlagSiteViews, FlagSite.App } { http.App.handle(mut req) }
 }
 
 test "HTTP require returns 404 when off, 200 when on, exposed filters internal flags, and vitals observes evaluations" {
     let s = djugular.Settings {
-        apps: [djugular.auth.app(), app(Flags.specs<CampFlag>())]
+        apps: [djugular.auth.app(), app()]
         urls: FlagSite.urls()
         secret_key: "test-secret-key-at-least-fifty-characters-long-12345"
         debug: true
@@ -293,7 +295,7 @@ test "HTTP require returns 404 when off, 200 when on, exposed filters internal f
             let exp = c.get("/exposed/")
             assert exp.status == 200 && std.text.from_utf8_lossy(exp.body.as_bytes().to_vec()) == "night_swimming"
 
-            // vitals ObserveSwitches recorded tourniquet notes
+            // `require` and `active_exposed` left notes in the vitals trace
             let hist = djugular.vitals.history()
             assert !hist.is_empty()
             let saw_note = false
@@ -322,22 +324,95 @@ test "tourniquet on PostgreSQL: migrations and turning a flag on, off and killin
         provide { djugular.hemorm.Postgres(url) } { for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = djugular.hemorm.execute(sql, [])? } }
         provide { std.sys.Stdio.Capture, djugular.hemorm.Postgres(url) } {
             migrate_tourniquet()?
-            provide { djugular.Config(test_settings([djugular.auth.app(), app(Flags.specs<CampFlag>())])), Database } {
+            provide { djugular.Config(test_settings([djugular.auth.app(), app()])), Database } {
                 let anon = Context.anonymous("a1")
-                command(["sync"])?
+                command(CampFlag.specs(), ["sync"])?
                 assert FlagRule.objects().count()? == 4
                 assert !is_on_for(CampFlag.NightSwimming, anon)?
-                command(["night_swimming", "on"])?
+                command(CampFlag.specs(), ["night_swimming", "on"])?
                 assert decide(CampFlag.NightSwimming, anon)? == Decision { enabled: true, reason: .ForceOn }
-                command(["night_swimming", "kill"])?
+                command(CampFlag.specs(), ["night_swimming", "kill"])?
                 assert decide(CampFlag.NightSwimming, anon)? == Decision { enabled: false, reason: .Killed }
-                command(["night_swimming", "unkill"])?
-                command(["night_swimming", "off"])?
+                command(CampFlag.specs(), ["night_swimming", "unkill"])?
+                command(CampFlag.specs(), ["night_swimming", "off"])?
                 assert !is_on_for(CampFlag.NightSwimming, anon)?
-                command(["cabin.radio", "percent", "35"])?
+                command(CampFlag.specs(), ["cabin.radio", "percent", "35"])?
                 assert FlagRule.objects().filter { r => r.key.eq("cabin.radio") }.get()?.percent == 35
             }
         }
         provide { djugular.hemorm.Postgres(url) } { for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = djugular.hemorm.execute(sql, [])? } }
+    }
+}
+
+test "is_on and active_exposed tell coroner's scope how the flags came out" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(test_settings([djugular.auth.app(), app()]))
+            djugular.hemorm.Memory
+            djugular.templatelet.Memory([])
+            djugular.Request.Of(djugular.testing.get("/lake/"))
+            Rules(rules().on(CampFlag.NightSwimming))
+        } {
+            assert is_on(CampFlag.NightSwimming)?
+            assert active_exposed<CampFlag>()? == ["night_swimming"]
+            let seen = djugular.coroner.Scope.snapshot().flags
+            assert seen.len() == 2
+            assert seen[0] == djugular.coroner.FlagDecision { key: "night_swimming", enabled: true }
+            assert seen[1] == djugular.coroner.FlagDecision { key: "boathouse_map", enabled: false }
+        }
+    }
+}
+
+test "manage runs tourniquet and flag commands, leaves the rest, and checks the flags before runserver" {
+    provide { djugular.Host } {
+        provide { std.sys.Stdio.Capture, djugular.hemorm.Memory } {
+            migrate_tourniquet()?
+            provide { djugular.Config(test_settings([djugular.auth.app(), app()])), Database } {
+                provide { std.sys.Env.Test } {
+                    for word in ["flag", "night_swimming", "on"] { std.sys.Env.Test.push_arg(word) }
+                    assert manage(CampFlag.specs())?
+                }
+                assert is_on_for(CampFlag.NightSwimming, Context.anonymous("m1"))?
+                provide { std.sys.Env.Test } {
+                    std.sys.Env.Test.push_arg("migrate")
+                    assert !manage(CampFlag.specs())?
+                }
+                provide { std.sys.Env.Test } {
+                    std.sys.Env.Test.push_arg("runserver")
+                    assert !manage(CampFlag.specs())?
+                }
+            }
+            provide { djugular.Config(test_settings([djugular.auth.app(), app()])), Disabled, std.sys.Env.Test } {
+                std.sys.Env.Test.push_arg("runserver")
+                assert (try manage(CampFlag.specs())) is .Err(_)
+            }
+        }
+    }
+}
+
+test "status_report returns structured JSON for the given and orphaned flags" {
+    provide { djugular.Host } {
+        provide { djugular.hemorm.Memory } {
+            djugular.hemorm.create_tables([FlagRule.model()])?
+            let _ = FlagRule.create(FlagRule { key: "night_swimming", mode: "on", killed: true })?
+            let _ = FlagRule.create(FlagRule { key: "old_flag", mode: "off" })?
+            let rep = status_report(CampFlag.specs())?
+            assert rep.flags.len() == 5
+            assert rep.flags[0].key == "night_swimming" && rep.flags[0].killed && !rep.flags[0].orphaned
+            assert rep.flags[1].key == "new_bunk_matcher" && !rep.flags[1].has_row && rep.flags[1].default_on
+            assert rep.flags[4].key == "old_flag" && rep.flags[4].orphaned
+            let encoded = std.json.encode(rep)
+            assert encoded.contains("\"night_swimming\"") && encoded.contains("\"orphaned\":true")
+        }
+    }
+}
+
+test "plain makemigrations finds nothing to change in tourniquet" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Fs.Empty, djugular.hemorm.Memory } {
+        let apps = [djugular.auth.app(), app()]
+        let m_apps = [djugular.bloodline.App { name: a.name.clone(), folder: a.folder.clone(), models: a.models.clone(), migrations: a.migrations.clone(), installed: a.installed } for a in apps]
+        djugular.bloodline.command("makemigrations", ["--check"], m_apps)?
+        let printed: Option<str> = try std.sys.Stdio.Capture.stdout_text()
+        assert (printed ?? "").trim() == "Nothing has changed."
     }
 }

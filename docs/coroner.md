@@ -72,7 +72,7 @@ When `coroner` is active, `@derive(djugular.Serve)` runs a cheap per-request rec
 - Structured error identity (`source`, `error_kind`, `table`, `culprit`, `release`) so `djugular.hemorm.Error.DoesNotExist` and dynamic paths like `/incidents/42/` and `/incidents/99/` group cleanly instead of splintering.
 - Last-N parameterized SQL queries, **including the failing query** and each query's row count (e.g. `SELECT ... FROM camp_incident WHERE id = ? -> 0 rows`), never storing bind values or raw SQL literals.
 - Value-free input shape (query, form, and path parameter names, presence, empty vs non-empty, byte length, and whether a value parses as an integer), never storing raw input values.
-- Active `tourniquet` flag evaluations (`flag -> bool`), active `ribosome` locale, user role flags (`authenticated`, `is_staff`, `is_superuser`, never passwords or session keys), and exact `std.sys.Clock` timestamp.
+- [Feature flags](tourniquet.md) the request checked with `is_on`, `require`, or `active_exposed` (`flag -> bool`), active `ribosome` locale, user role flags (`authenticated`, `is_staff`, `is_superuser`, never passwords or session keys), and exact `std.sys.Clock` timestamp.
 - Breadcrumbs, tags, and extra entries from `Scope`.
 
 Blood traps (such as out-of-bounds indexing or division by zero) end the process immediately and cannot be caught in-process. `coroner` keeps small on-disk worker slots when `trap_dir` is set so the next `runserver` boot detects uncleared slots and files a `fatal` issue naming the method and route that was in flight.

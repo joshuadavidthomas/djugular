@@ -13,15 +13,47 @@ pub struct BackupOptions {
 /// What `main` asked for.
 pub struct Wanted { priv path: str, priv shelf: Shelf, priv keep_days: u64 }
 
-/// Tells djugular's commands about the backups.
+/// Tells bloodbank's commands about the backups.
 pub service Copies default NoBackups { fn wanted() -> Option<Wanted> }
 pub layer NoBackups: Copies { fn wanted() -> Option<Wanted> { .None } }
 
-/// Copies the SQLite database at `path` as it changes, while `runserver` runs. If the file isn't there, this fetches the
-/// newest copy, so it has to come before `sql.sqlite.Open` in `main`.
+/// Says where the SQLite database at `path` is backed up. If the file isn't there, this fetches the newest copy, so it
+/// has to come before `sql.sqlite.Open` in `main`. `Copying` does the copying, while `runserver` runs.
 pub layer Backups(path: str, options: BackupOptions): Copies needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { djugular.Error } {
     let what: Option<Wanted> = prepare(path, options)?
     fn wanted() -> Option<Wanted> { what.clone() }
+}
+
+/// Copies the database that `Backups` names as it changes, beside `runserver`: it's the `djugular.Background` work.
+/// It runs whatever `djugular.Background` it wraps too.
+pub layer Copying: djugular.Background needs { djugular.Background, Copies, djugular.hemorm.Db, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+    fn wanted() -> bool { Copies.wanted() is .Some(_) || djugular.Background.wanted() }
+    fn run_until(stop: std.sync.Shared<std.sync.Latch>) {
+        let beneath = djugular.Background.wanted()
+        let w = Copies.wanted()
+        scope {
+            let other = fork { if beneath { djugular.Background.run_until(stop) } }
+            if w is .Some(wanted) { copy_until(stop, wanted) }
+            std.tasks.Task.join_ok(move other)
+        }
+    }
+}
+
+/// Runs `backups` and `transfusion` (alias: `restore`), and says it did, so `main` can stop there. Before `runserver`,
+/// it makes sure `Copying` is there to copy what `Backups` names. Call it first in `main`:
+/// `if djugular.bloodbank.manage()? { return }`.
+pub fn manage() -> bool needs { Copies, djugular.Background, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { djugular.Error } {
+    let .Some(name) = std.sys.Env.arg(0) else { return false }
+    if name == "runserver" {
+        if Copies.wanted() is .Some(w) && !djugular.Background.wanted() { fail djugular.Error.Broken { message: "`main` has `djugular.bloodbank.Backups` for ${w.path}, but not `djugular.bloodbank.Copying`, so nothing would copy it" } }
+        return false
+    }
+    if name != "backups" && name != "transfusion" && name != "restore" { return false }
+    let words: Vec<str> = []
+    let i: u64 = 1
+    while std.sys.Env.arg(i) is .Some(a) { words.push(a); i += 1 }
+    command(name, words)?
+    true
 }
 
 /// Restores `path` from the newest backup in `options.to` if `path` does not yet exist.

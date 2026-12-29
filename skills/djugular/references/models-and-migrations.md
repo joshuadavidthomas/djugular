@@ -54,5 +54,5 @@ blood run -- sqlmigrate app name    # preview SQL without running it
 ## SQLite in Production and `bloodbank`
 
 - Provide `sql.sqlite.Open("camp.db", readers: 4)` + `djugular.hemorm.Sql`. SQLite uses WAL mode with multiple readers and one writer; keep transactions short.
-- Continuous Litestream-compatible backups: provide `djugular.bloodbank.Backups("camp.db", .{ to: .S3(bucket) })` **before** `sql.sqlite.Open(...)`, or call `djugular.bloodbank.restore_if_missing(path, opts)?` before `provide`.
-- CLI commands: `blood run -- backups` and `blood run -- transfusion /data/camp.db [--at <utc> | --if-missing]`.
+- Continuous Litestream-compatible backups live in the opt-in `djugular.bloodbank` package (add its `Dep`). Provide `djugular.bloodbank.Backups("camp.db", .{ to: .S3(bucket) })` **before** `sql.sqlite.Open(...)` and `djugular.bloodbank.Copying` after `djugular.hemorm.Sql` (it's `runserver`'s `djugular.Background`; `manage()` refuses `runserver` with `Backups` but no `Copying`), or call `djugular.bloodbank.restore_if_missing(path, opts)?` before `provide`.
+- CLI commands: `blood run -- backups` and `blood run -- transfusion /data/camp.db [--at <utc> | --if-missing]`, run by `if djugular.bloodbank.manage()? { return }` before `djugular.manage()?`.

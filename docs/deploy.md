@@ -5,7 +5,7 @@
 > [!WARNING]
 > **Experimental scaffolding.** Every built-in target generates configs and runs provider CLIs, and the plans are covered by offline tests, but none has been verified end to end in a live cloud deployment yet. Read what `deploy init` writes (and `deploy up --dry-run`) before pointing it at production. See [current limitations](#current-limitations).
 
-`djugular.deploy`, `djugular.lambda`, and `djugular.edge` are packages of their own, next to `djugular`. Add the ones your site uses to `deps` in its `package.blood`, for example `Dep { name: "djugular.deploy", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }`.
+`djugular.deploy`, `djugular.lambda`, `djugular.edge`, and [`djugular.bloodbank`](bloodbank.md) are packages of their own, next to `djugular`. Add the ones your site uses to `deps` in its `package.blood`, for example `Dep { name: "djugular.deploy", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }`.
 
 ## Describe your deployment (`Manifest`)
 
@@ -165,7 +165,7 @@ pub layer CacheReadiness: djugular.health.Readiness needs { djugular.health.Read
 
 ## Single-binary supervision (`runserver --with-worker`)
 
-On a VPS or single container, one binary can supervise HTTP, `drip` background jobs, `capillary` mail, and `bloodbank` continuous SQLite backups together:
+On a VPS or single container, one binary can supervise HTTP, `drip` background jobs, `capillary` mail, and whatever `main` gives it as `djugular.Background`, such as [`djugular.bloodbank.Copying`](bloodbank.md) copying SQLite, together:
 
 ```sh
 blood run -- runserver 0.0.0.0:8080 --with-worker
@@ -176,11 +176,11 @@ On `SIGINT` or `SIGTERM`, djugular shuts down in order:
 
 1. Flips `/readyz` to `503` while still accepting connections for a short readiness window (300 ms), so a load balancer's probe sees the `503` instead of a refused connection. Then it stops accepting new HTTP connections and drains in-flight requests.
 2. Signals `drip` workers and `capillary` mail loops to stop and waits for active jobs to finish.
-3. Signals `bloodbank` last so the final WAL changes written by draining jobs are replicated before the process exits.
+3. Signals `djugular.Background` last, so `bloodbank` copies the final WAL changes written by draining jobs before the process exits.
 
 ## Cold-boot SQLite restore (`bloodbank.restore_if_missing`)
 
-Never open SQLite before restoring: `sql.sqlite.Open` creates an empty file before the `provide` body runs. Place `djugular.bloodbank.Backups(path, opts)` before `sql.sqlite.Open`, or call `djugular.bloodbank.restore_if_missing(path, opts)` before `provide`:
+Never open SQLite before restoring: `sql.sqlite.Open` creates an empty file before the `provide` body runs. Place `djugular.bloodbank.Backups(path, opts)` before `sql.sqlite.Open` (with `djugular.bloodbank.Copying` after it), or call `djugular.bloodbank.restore_if_missing(path, opts)` before `provide`:
 
 ```blood
 pub fn restore_before_open(db_path: str, bucket: djugular.storage.Bucket) needs { djugular.Host, djugular.Workers } fails { djugular.Error } {

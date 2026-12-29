@@ -149,7 +149,7 @@ Read [the docs](docs/README.md) for the full inventory, or start at [coming from
 
 djugular is licensed under the MIT License. See the [LICENSE](./LICENSE) file for more information.
 
-Anything copied or adapted from Django is under Django's BSD 3-Clause License, in [LICENSE-django](./LICENSE-django). bloodbank's file format is adapted from [ltx](https://github.com/superfly/ltx), under [its Apache License 2.0](./src/djugular/bloodbank/LICENSE-ltx). The [test cases](./src/djugular.templatelet/cases/README.md) from MiniJinja are under [its Apache License 2.0](./src/djugular.templatelet/cases/LICENSE-minijinja).
+Anything copied or adapted from Django is under Django's BSD 3-Clause License, in [LICENSE-django](./LICENSE-django). bloodbank's file format is adapted from [ltx](https://github.com/superfly/ltx), under [its Apache License 2.0](./src/djugular.bloodbank/LICENSE-ltx). The [test cases](./src/djugular.templatelet/cases/README.md) from MiniJinja are under [its Apache License 2.0](./src/djugular.templatelet/cases/LICENSE-minijinja).
 
 ---
 

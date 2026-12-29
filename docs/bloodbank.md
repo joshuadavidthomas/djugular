@@ -6,7 +6,9 @@ This is for [SQLite](sqlite.md). Whoever runs your PostgreSQL server should have
 
 ## Turn them on
 
-Say where the copies go, with a [bucket](files.md#configure-stores) that has nothing else in it. Then provide `djugular.bloodbank.Backups` before the database:
+`djugular.bloodbank` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.bloodbank", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+
+Say where the copies go, with a [bucket](files.md#configure-stores) that has nothing else in it. Then provide `djugular.bloodbank.Backups` before the database, and `djugular.bloodbank.Copying` anywhere after it. Let `djugular.bloodbank.manage()` go first, so it can run its own commands:
 
 ```blood
 fn boathouse() -> djugular.storage.Bucket needs { djugular.Host } fails { djugular.Error } {
@@ -28,9 +30,11 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.bloodbank.Backups("camp.db", to: place)
         sql.sqlite.Open("camp.db", readers: 4)
         djugular.hemorm.Sql
+        djugular.bloodbank.Copying
         djugular.templatelet.Dir("templates")
         visitors.Server
     } {
+        if djugular.bloodbank.manage()? { return }
         djugular.manage()?
     }
 }
@@ -42,7 +46,9 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 | `.Folder("/mnt/spare/camp")` | A folder that's already there. If it's on the same disk as the database, they'll drown together |
 | `.Nowhere` | No copies, and nothing is fetched |
 
-`runserver` does the copying while it serves your site. It starts with a full copy, then sends only what changed. When you stop it, it copies the last of it before it leaves.
+`Backups` says where the copies go, and fetches the newest one if the database isn't there, so it has to come before `sql.sqlite.Open`. `Copying` does the copying, so it needs the database. It's what `runserver` runs beside your site (its `djugular.Background`): it starts with a full copy, then sends only what changed. When you stop the site, it copies the last of it before it leaves. If `main` has `Backups` and not `Copying`, `manage()` stops `runserver` from starting, instead of letting it run without copies.
+
+`manage()` runs `backups` and `transfusion`, and says it did. For any other command it does nothing, and `djugular.manage()` runs it.
 
 There's a new file next to the database, `camp.db-bloodbank`. It's empty, and it makes sure only one program copies at a time. When you put up a new version of your site, the old one can still be running, and the new one takes over the copying when it's gone.
 

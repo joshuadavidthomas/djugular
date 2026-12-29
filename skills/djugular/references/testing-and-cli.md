@@ -66,7 +66,7 @@ The toolbar and `history()` only record visitors in `internal_ips`, and a test c
 | Social login | `djugular.auth.FakeSocial(providers, exchanges)` |
 | WebAuthn / TOTP | `djugular.auth.FakeAuthenticator.new(rp_id, origin)`, `djugular.auth.totp_code_at(secret_b32, unix_secs)?` |
 | Env & secrets | `djugular.EnvSources.empty()` + `djugular.read_env_from<T>(sources)?` |
-| Feature flags | `djugular.tourniquet.Rules(rules)` or `AllOn` / `AllOff` |
+| Feature flags | `djugular.tourniquet.Rules(rules)`, `AllOn` / `AllOff`, or `Disabled` (`Switches` isn't in `djugular.Host`) |
 | Background jobs | `djugular.drip.Database` + `enqueued_of<J>()`, `inspect`, `run_next`, `drain`, `advance_secs`, `Ctx.fake()` |
 | Cache & files | `djugular.cache.Memory(.{})`, `djugular.files.Memory` |
 | Translations | `djugular.ribosome.Memory([("es", po_source)])` |
@@ -79,12 +79,12 @@ The toolbar and `history()` only record visitors in `internal_ips`, and a test c
 ### Inspect and Verify (Machine-Readable `--json`)
 
 ```sh
-blood run -- inspect [--json]                      # full app/model/route/job/flag/migration graph
+blood run -- inspect [--json]                      # full app/model/route/job/migration graph
 blood run -- check [--deploy] [--json]             # multi-pass startup + security checks with fix hints
 blood run -- env check [--allow-exec] [--json]     # masked env validation (never prints secret values)
 blood run -- env schema [--check] [--ts path]      # generate or verify .env.schema and public TS types
 blood run -- env scan [dir...]                     # scan templates/frontend for leaked secret var names
-blood run -- tourniquet status [--json]            # registered + orphaned feature flag states
+blood run -- tourniquet status [--json]            # flag states (via djugular.tourniquet.manage(specs))
 blood run -- typescript [--check] [path]           # generate or verify frontend/djugular.ts
 blood run -- makemessages [-l lang | --all] [--check]
 blood run -- compilemessages [--check]
@@ -117,7 +117,7 @@ blood run -- clearsessions
 blood run -- sendtestemail <address>
 blood run -- collectstatic [--clear] [--dry-run]
 blood run -- build [--collectstatic]
-blood run -- backups
+blood run -- backups                                # via djugular.bloodbank.manage()
 blood run -- transfusion <file> [--at <utc>] [--if-missing]
 blood run -- tourniquet <flag> kill | unkill | on | off | default | percent <0-100> | staff <on|off>
 blood run -- deploy init | diff | env push | up | verify | embed ...

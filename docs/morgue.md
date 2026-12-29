@@ -22,7 +22,7 @@ Several built-in apps register models of their own when listed in `settings.apps
 
 - `djugular.auth.app()` registers `User` (searchable by `username` and `email`), `Group` (searchable by `name`), read-only two-factor devices (`TotpDevice`, `Passkey`), and superuser-only `AuthLockout` and `ImpersonationLog` views. Adding a user checks the password with `password_problems` and stores a hash; editing never shows the hash and links to a separate "Change password" page that logs out their other sessions. Only superusers can grant or change `is_superuser`, `is_staff`, `groups`, `user.permissions` or `Group.permissions`, or touch a superuser account; those guards stay on even if you replace `User`'s or `Group`'s `ModelAdmin`.
 - `djugular.capillary.app()` registers waiting mail (`Waiting`) as read-only with **Try sending again** (for `"gave up"` rows) and **Delete selected**.
-- `djugular.drip.app()`, `djugular.tourniquet.app(...)`, `djugular.cache.app()`, and `djugular.api.app()` register their own admin views for background jobs and schedules, feature flags (with bulk kill/unkill), database cache rows, and read-only API tokens (with bulk revoke).
+- `djugular.drip.app()`, `djugular.tourniquet.app()`, `djugular.cache.app()`, and `djugular.api.app()` register their own admin views for background jobs and schedules, feature flags (with bulk kill/unkill), database cache rows, and read-only API tokens (with bulk revoke).
 
 To replace a built-in model's admin with your own, put a `ModelAdmin` for it in an app listed after that one in `settings.apps`. The later one wins, while the model keeps its original app's URL and permissions.
 

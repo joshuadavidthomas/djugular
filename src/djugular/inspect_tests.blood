@@ -11,14 +11,6 @@ priv struct InspectItem {
     @djugular.hemorm.Model(on_delete: .Cascade) owner: djugular.hemorm.ForeignKey<djugular.auth.User>
 }
 
-@derive(Eq, Show, djugular.tourniquet.Flags)
-priv enum InspectFlagEnum {
-    @djugular.tourniquet.Flags(description: "Night patrol", expose: true)
-    NightPatrol
-    @djugular.tourniquet.Flags(description: "New siren", default_on: true)
-    NewSiren
-}
-
 @derive(std.Json, djugular.drip.Job)
 @djugular.drip.Job(queue: "alerts", kind: "inspect.ping")
 priv struct InspectPingJob { pub id: i64 }
@@ -56,7 +48,6 @@ priv fn inspect_test_settings(secret: str, debug: bool) -> Settings {
         admin: [.{ model: InspectItem.model() }]
         jobs: InspectJobs.specs()
         schedules: [djugular.drip.cron("nightly_ping", "0 21 * * *", InspectPingJob { id: 1 }, .RunOnce)]
-        flags: InspectFlagEnum.specs()
     }
     Settings {
         apps: [djugular.auth.app(), djugular.morgue.app(), djugular.drip.app(), app]
@@ -67,7 +58,7 @@ priv fn inspect_test_settings(secret: str, debug: bool) -> Settings {
     }
 }
 
-test "inspect_report captures models, routes, jobs, flags, and never leaks secrets" {
+test "inspect_report captures models, routes, jobs, and never leaks secrets" {
     let secret = "super-secret-do-not-leak-0123456789abcdef"
     provide { djugular.Host } {
         provide {
@@ -82,21 +73,17 @@ test "inspect_report captures models, routes, jobs, flags, and never leaks secre
             assert report.routes[0].method == "GET" && report.routes[0].path == "/items/"
             assert report.jobs.len() == 1 && report.jobs[0].kind == "inspect.ping"
             assert report.schedules.len() == 1 && report.schedules[0].name == "nightly_ping"
-            assert report.flags.len() == 2 && report.flags[0].key == "night_patrol"
             assert report.settings.has_secret_key && report.settings.debug
             assert !report.services.coroner_active
             assert !report.services.cache_active
-            assert !report.services.tourniquet_configured
 
             let encoded = std.json.encode(report)
             assert encoded.contains("\"InspectItem\"")
-            assert encoded.contains("\"night_patrol\"")
             assert !encoded.contains(secret)
 
             let text = format_inspect_text(report)
             assert text.contains("Models (")
             assert text.contains("GET /items/")
-            assert text.contains("Feature flags (2): night_patrol, new_siren")
         }
     }
 }
@@ -156,25 +143,4 @@ test "check_env_json returns structured masked JSON without leaking secret value
     assert !ok2
     assert json_bad.contains("\"status\":\"invalid\"")
     assert !json_bad.contains("short")
-}
-
-test "tourniquet status_report returns structured JSON for registered and orphaned flags" {
-    provide { djugular.Host } {
-        provide {
-            Config(inspect_test_settings("0123456789abcdef0123456789abcdef", true))
-            djugular.hemorm.Memory
-            djugular.templatelet.Memory([])
-        } {
-            djugular.hemorm.create_tables([djugular.tourniquet.FlagRule.model()])?
-            let _ = djugular.tourniquet.FlagRule.create(djugular.tourniquet.FlagRule { key: "night_patrol", mode: "on", killed: true })?
-            let _ = djugular.tourniquet.FlagRule.create(djugular.tourniquet.FlagRule { key: "old_flag", mode: "off" })?
-            let rep = djugular.tourniquet.status_report()?
-            assert rep.flags.len() == 3
-            assert rep.flags[0].key == "night_patrol" && rep.flags[0].killed && !rep.flags[0].orphaned
-            assert rep.flags[1].key == "new_siren" && !rep.flags[1].has_row && rep.flags[1].default_on
-            assert rep.flags[2].key == "old_flag" && rep.flags[2].orphaned
-            let encoded = std.json.encode(rep)
-            assert encoded.contains("\"night_patrol\"") && encoded.contains("\"orphaned\":true")
-        }
-    }
 }

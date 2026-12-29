@@ -27,9 +27,9 @@ pub enum Flag {
 
 ## Set it up
 
-1. Register your flag specs in `apps` via `djugular.tourniquet.app(Flag.specs())` (concatenate specs if multiple apps define their own flag enums; duplicate keys are rejected at startup).
-2. Run `makemigrations` / `migrate` (tourniquet ships its own initial migration for `tourniquet_flagrule` and a `morgue` admin panel).
-3. Provide `djugular.tourniquet.Database` (or `djugular.tourniquet.DatabaseWith(.{ cache_ttl_secs: 5 })`) in `main`:
+1. `djugular.tourniquet` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.tourniquet", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+2. Add `djugular.tourniquet.app()` to `apps`, and run `migrate` (tourniquet ships its own initial migration for `tourniquet_flagrule` and a `morgue` admin panel).
+3. Provide `djugular.tourniquet.Database` (or `djugular.tourniquet.DatabaseWith(.{ cache_ttl_secs: 5 })`) in `main`, and give your flags to `djugular.tourniquet.manage` before `djugular.manage()`. If several enums have flags, put their `specs()` together; duplicate keys are rejected at startup.
 
 ```blood
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
@@ -40,14 +40,22 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.hemorm.Sql
         djugular.templatelet.Dir("templates")
         djugular.tourniquet.Database
-        visitors.Server
+        lake_visitors.Server
     } {
+        if djugular.tourniquet.manage(Flag.specs())? { return }
         djugular.manage()?
     }
 }
 ```
 
-If `djugular.tourniquet.app(...)` is in `settings.apps` and `main` forgets `Database` / `DatabaseWith(...)`, `djugular.manage()` refuses to start instead of silently turning flags off.
+`manage` runs the [`tourniquet` command](#control-flags-from-the-admin-or-cli) (alias: `flag`) and says it did. Before `runserver`, it checks the flags instead: if `djugular.tourniquet.app()` is in `settings.apps` and `main` forgets `Database` / `DatabaseWith(...)`, the site refuses to start instead of silently turning flags off.
+
+4. A view that checks flags lists `djugular.tourniquet.Switches` in `needs`, beside `djugular.Web`, and so does the function that derives [`djugular.Serve`](views.md):
+
+```blood
+@derive(djugular.Serve)
+fn lake_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.tourniquet.Switches } { provide { Urls, Site.App } { http.App.handle(mut req) } }
+```
 
 ## Check flags in views, jobs, and entities
 
@@ -56,7 +64,7 @@ If `djugular.tourniquet.app(...)` is in `settings.apps` and `main` forgets `Data
 `is_on` and `require` read the current visitor from `djugular.Web` (logged-in user, or anonymous sticky key):
 
 ```blood
-pub fn night_swim() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+pub fn night_swim() -> http.Response needs { djugular.Web, djugular.tourniquet.Switches } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.tourniquet.require(Flag.NightSwimming)?
     http.Response.text(200, "Stay where the lifeguard can see you.")
 }
@@ -86,7 +94,9 @@ fn headcount_uses_new_matcher(user: djugular.auth.User) -> bool needs { djugular
 }
 ```
 
-Use `djugular.tourniquet.decide(Flag.NightSwimming, ctx)?` when you also want the `Reason` (`.Killed`, `.ForceOn`, `.Everyone`, `.Staff`, `.Superuser`, `.Authenticated`, `.User`, `.Group`, `.Percent`, `.Default`, `.Override`). When `djugular.vitals` is recording, every evaluation logs a note with the flag key and reason.
+Use `djugular.tourniquet.decide(Flag.NightSwimming, ctx)?` when you also want the `Reason` (`.Killed`, `.ForceOn`, `.Everyone`, `.Staff`, `.Superuser`, `.Authenticated`, `.User`, `.Group`, `.Percent`, `.Default`, `.Override`).
+
+In a view, `is_on`, `require`, and `active_exposed` tell the request's [vitals](vitals.md) trace and [coroner](coroner.md) report how each flag came out: vitals notes the flag key and reason, and a crash report lists the flags the request checked. Flags checked for an explicit `Context` (`is_on_for`, `decide`, `active_exposed_for`) aren't recorded.
 
 ## Evaluation order and the kill-switch
 
@@ -110,7 +120,7 @@ Templates never run queries. Call `active_exposed<Flag>()?` in the view and pass
 @derive(djugular.templatelet.Context)
 struct LakeMenu { active_flags: Vec<str> }
 
-pub fn lake_menu() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+pub fn lake_menu() -> http.Response needs { djugular.Web, djugular.tourniquet.Switches } fails { djugular.Error, djugular.hemorm.Error } {
     let active_flags = djugular.tourniquet.active_exposed<Flag>()?
     djugular.render("camp/menu.html", LakeMenu { active_flags })?
 }
