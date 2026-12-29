@@ -8,7 +8,7 @@ Enough to serve a page, in [src/djugular/](../../src/djugular). [examples/camp/]
 
 - **[Views](../../docs/views.md):** the request, `render`, `redirect`, `json`, errors, mounts, names such as `camp:detail`, and htmx.
 - **[Around the views](../../docs/middleware.md):** allowed hosts, static files with `debug` on or off, the missing slash, CSRF, error pages and three security headers, then the project's own rules in `visitors`.
-- **[Users, sessions and messages](../../docs/auth.md),** in [src/djugular/auth/](../../src/djugular/auth): login pages, permissions, and `createsuperuser`.
+- **[Users, sessions and messages](../../docs/auth.md),** in [src/djugular.auth/](../../src/djugular.auth): login pages, permissions, and `createsuperuser`.
 - **[Projects](../../docs/project.md):** the settings those need, `Shared`, `runserver`, and [bloodline's commands](bloodline.md).
 - **With a database:** `get_object_or_404`, `paginate`, and pages for hemorm's errors.
 
@@ -79,5 +79,6 @@ What building it settled:
 
 ## Open
 
+- **Expanding external bundles in `@derive(djugular.Serve)`:** `@derive(djugular.Serve)` currently expands only `djugular.Web` and `djugular.Workers`, so `visitors` functions mounting opt-in packages like `djugular.auth` or `djugular.inertia` spell out their service lists individually.
 - **Two sites in one program:** if the settings have one `Site`'s URLs and `visitors` serves another, nothing notices. Nobody has tried it.
 - **Asking Blood for a default status:** if `http.Api` answered 500 for an error without a status, `djugular.Views` could shrink, but it would still have to fix `/camp/` and the names. Nobody has asked.

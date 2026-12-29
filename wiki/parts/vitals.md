@@ -10,7 +10,7 @@ Proposal B won overall (55 vs 53) on Expressiveness and Blood Fit thanks to one 
 
 ## In the framework today
 
-Built in `src/djugular/vitals/`, with its stub deleted so [docs/vitals.md](../../docs/vitals.md) type-checks against the real package:
+Built in `src/djugular.vitals/` as an opt-in sibling package over core `djugular.Telemetry` + `djugular.Observer` (`Monitor` before `visitors.Server`, `WatchDb`/`WatchTemplates`, `Profiler`), with [docs/vitals.md](../../docs/vitals.md) type-checking against the real package:
 
 - **Query introspection (`src/hemorm/db.blood`):** `hemorm.Query.describe()` builds parameterized SQL via `hemorm`'s own SQL writer, computes a normalized structural `fingerprint` and `@overflow(wrap)` FNV-1a `param_hash` (so exact duplicate vs similar-param N+1 grouping works with `capture_params: false`), marks transaction/DDL queries `is_internal`, and flags single-row PK lookups (`is_pk_lookup`) for automatic `.select_related(...)` hints. `Answer.row_count()` reports rows returned/affected.
 - **Per-request fiber-isolated tracing (`trace.blood`, `views.blood`, `config.blood`):** `Monitor(opts)` enables the `StoreSlot` ring buffer on `djugular.Configuration`. Inside `visitors.Server.handle(mut req)`, `@derive(djugular.Serve)` checks `should_record()` (`vitals_enabled && debug && is_internal_ip && !/__vitals/*`). When off, it runs the fast path with `NoTrace` (zero allocations, zero wrappers, zero headers). When on, it opens a per-request `TraceSlot` and provides `LiveTrace(slot)`, `ObserveDb`, `ObserveTemplates`, and (if the site uses `drip`) `ObserveQueue` around `visitors(mut req)` and `complete(...)`.

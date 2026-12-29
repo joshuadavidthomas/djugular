@@ -4,7 +4,7 @@ Users, sessions, permissions, email confirmation, password reset, OAuth2 / OpenI
 
 ## In the framework today
 
-Built in [`src/djugular/auth/`](../../src/djugular/auth/models.blood) and documented in [docs/auth.md](../../docs/auth.md). All auth stubs have been removed.
+Built in [`src/djugular.auth/`](../../src/djugular.auth/models.blood) as an opt-in sibling package (`djugular.auth.Defaults`, `djugular.auth.Middleware`, `djugular.auth.Letters`, `djugular.auth.manage()`) and documented in [docs/auth.md](../../docs/auth.md). All auth stubs have been removed.
 
 - **Core auth:** `User`, `Group`, `Permission`, `Session`, Argon2id password hashing (19 MiB / 2 passes, transparently upgrading older/Django hashes), `Accounts` / `Logins` views, password reset, email confirmation ([Mail](mail.md)), and `is_auth_query(query)` for row-level `hemorm.Db` layers.
 - **Social login:** approved after [a blind 2x2 A/B test](../sources/2026-12-28-josh-social-login.md).

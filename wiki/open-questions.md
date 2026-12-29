@@ -63,6 +63,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 
 ## The other parts
 
+- **Expanding external bundles in `@derive(djugular.Serve)`:** `@derive(djugular.Serve)` currently expands only `djugular.Web` and `djugular.Workers`, so `visitors` functions mounting `djugular.auth` or `djugular.inertia` spell out their service lists individually. → [Views](parts/views.md#open)
 - **Two sites in one program:** nothing notices if the settings and `visitors` disagree about which one it is. → [Views](parts/views.md#open)
 - **Asking Blood for a default error status,** which could replace part of `djugular.Views`. → [Views](parts/views.md#open)
 - **A form field its model doesn't have:** whether `check` reports it. → [intake](parts/intake.md#open)

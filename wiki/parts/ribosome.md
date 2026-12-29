@@ -4,7 +4,7 @@ Internationalization and translation for Blood code and templates (ported from D
 
 ## In the framework today
 
-Built in [`src/djugular/ribosome/`](../../src/djugular/ribosome/types.blood) and [`src/djugular.templatelet/`](../../src/djugular.templatelet/parser.blood), documented in [docs/ribosome.md](../../docs/ribosome.md), with the `djugular.ribosome` stub deleted from `tools/doctest/`.
+Built in [`src/djugular.ribosome/`](../../src/djugular.ribosome/types.blood) and [`src/djugular.templatelet/`](../../src/djugular.templatelet/parser.blood) as an opt-in sibling package (`djugular.ribosome.Configured`, `Compiled`, `manage()`), documented in [docs/ribosome.md](../../docs/ribosome.md).
 
 - **Typed messages (`@derive(djugular.ribosome.Messages)`):** validates `{placeholders}` against variant fields (`str`, `i64`, `u64`, `f64` only), supports literal `{{`/`}}` escapes, requires `count: "field"` when a plural variant has more than one integer field, refuses duplicate `(ctx, text)` entries at compile time, exports `///` doc comments into `.po` translator comments, and emits `entries()` + pure `msg_call(value)`.
 - **Explicit `Locale` handle & `Catalog` service (`default Disabled`):** `locale()` inside HTTP requests and `for_lang(code)` / `find_lang(code)` in `drip` jobs, `capillary` emails, and tests share the same API (`code`, `name`, `is_rtl`, `dir`, `say`, `gettext`, `ngettext`, `pgettext`, `npgettext`). Layers: `Compiled` (loads `.mo` from `Settings.i18n.locale_dirs`, falling back to `.po` when `debug: true`), positional `Memory([("es", po_src)])` for tests, and `Disabled`.

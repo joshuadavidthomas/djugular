@@ -8,7 +8,7 @@ Josh adopted the name `tourniquet` ([source](../sources/2026-12-28-josh-naming.m
 
 ## In the framework today
 
-Built in [src/djugular/tourniquet/](../../src/djugular/tourniquet), with its stub removed so [docs/tourniquet.md](../../docs/tourniquet.md) type-checks against the real package:
+Built in [src/djugular.tourniquet/](../../src/djugular.tourniquet) as an opt-in sibling package (`djugular.tourniquet.manage(specs)`), with [docs/tourniquet.md](../../docs/tourniquet.md) type-checking against the real package:
 
 - **Enum derive (`derive.blood`, `types.blood`):** `@derive(djugular.tourniquet.Flags)` validates unit enums, derives snake_case keys (or explicit `key:`), reads `description:` or variant doc comments, `default_on:`, and `expose:`, and rejects duplicate keys at compile time (and across apps at startup via `djugular.tourniquet.check()`). Deleting a variant breaks every callsite at compile time.
 - **State machine and kill-switch (`types.blood`, `models.blood`):** `FlagRule` (`tourniquet_flagrule`, initial `bloodline` migration depending on `auth.0001_initial`, `morgue` admin with bulk Kill/Unkill actions) stores `mode` (`default` | `on` | `off` | `targeted`) separately from `killed: bool`. `killed == true` always wins over every rule and `default_on`, and only `unkill` clears it (`on`/`percent`/`staff` refuse while killed). `sync` creates `mode = "default"` rows so it never changes behavior.

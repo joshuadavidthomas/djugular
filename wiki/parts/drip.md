@@ -10,7 +10,7 @@ Proposal B (Job-Struct-First) won on Blood fit (54 vs 53 overall, with Opus scor
 
 ## In the framework today
 
-Built in `src/djugular/drip/`, with its stub deleted so [docs/drip.md](../../docs/drip.md) and [docs/hemorm.md](../../docs/hemorm.md) type-check against the real package:
+Built in `src/djugular.drip/` as an opt-in sibling package (`djugular.drip.Registered`, `Alongside`, `manage()`), with [docs/drip.md](../../docs/drip.md) and [docs/hemorm.md](../../docs/hemorm.md) type-checking against the real package:
 
 - **Derives (`derive.blood`):** `@derive(djugular.drip.Job)` implements `Job` (`spec`, `kind`, `aliases`, JSON encode/decode, and compile-time-validated `lock_key` field interpolation like `"incident:{incident_id}"`). `@derive(djugular.drip.Jobs)` generates `try_decode(raw)` (distinguishing unknown kinds `.None` from corrupt payloads `fail`) and `specs()` for app enums (supporting both positional and named-field variants).
 - **Models & admin (`models.blood`, `migrations/`):** `JobRecord` (`drip_job`), `BatchRecord` (`drip_batch`), and `ScheduleState` (`drip_schedulestate`) with a `bloodline` initial migration, registered via `djugular.drip.app()`. Ships `morgue` `ModelAdmin` panels with `"Retry failed jobs"` and `"Cancel waiting jobs"` on `JobRecord`, read-only `BatchRecord` summaries, and `"Run now"` on `ScheduleState`.
