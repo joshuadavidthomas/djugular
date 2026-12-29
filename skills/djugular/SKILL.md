@@ -92,7 +92,7 @@ Before shipping or opening a PR, run the full static/drift checks that apply to 
 blood run -- check --deploy --json             # production security settings
 blood run -- env check --json                  # masked env validation (zero secrets printed)
 blood run -- env schema --check                # .env.schema matches @derive(djugular.Env)
-blood run -- typescript --check                # frontend/djugular.ts matches routes/API/Inertia
+blood run -- typescript --check                # frontend/djugular.ts matches routes/API/Inertia (djugular.api.manage())
 blood run -- makemessages --all --check        # .po catalogs up to date
 blood run -- compilemessages --check           # .mo catalogs valid and up to date
 blood run -- deploy doctor <target> --json     # target topology and CLI preflight

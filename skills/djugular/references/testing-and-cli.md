@@ -63,6 +63,7 @@ The toolbar and `history()` only record visitors in `internal_ips`, and a test c
 | Database | `djugular.hemorm.Memory` + `djugular.testing.create_tables()?` |
 | Templates | `djugular.templatelet.Memory([("path.html", "...")])` |
 | Email | `djugular.capillary.Memory` |
+| Bearer tokens / PATs | `djugular.api.Tokens` before `visitors.Server` (the default `djugular.auth.NoBearerTokens` lets no token in), then `djugular.api.create_token(user, name)?` or `create_pat(..)?` |
 | Social login | `djugular.auth.FakeSocial(providers, exchanges)` |
 | WebAuthn / TOTP | `djugular.auth.FakeAuthenticator.new(rp_id, origin)`, `djugular.auth.totp_code_at(secret_b32, unix_secs)?` |
 | Env & secrets | `djugular.EnvSources.empty()` + `djugular.read_env_from<T>(sources)?` |
@@ -85,7 +86,7 @@ blood run -- env check [--allow-exec] [--json]     # masked env validation (neve
 blood run -- env schema [--check] [--ts path]      # generate or verify .env.schema and public TS types
 blood run -- env scan [dir...]                     # scan templates/frontend for leaked secret var names
 blood run -- tourniquet status [--json]            # flag states (via djugular.tourniquet.manage(specs))
-blood run -- typescript [--check] [path]           # generate or verify frontend/djugular.ts
+blood run -- typescript [--check] [path]           # generate or verify frontend/djugular.ts (via djugular.api.manage())
 blood run -- makemessages [-l lang | --all] [--check]  # via djugular.ribosome.manage()
 blood run -- compilemessages [--check]             # via djugular.ribosome.manage()
 blood run -- deploy list [--json]

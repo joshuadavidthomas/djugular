@@ -1,0 +1,85 @@
+namespace djugular.auth
+
+// Bearer tokens, as auth sees them: who a token belongs to, and the self-service `/accounts/tokens/` page. Auth asks
+// `BearerTokens`, and `djugular.api.Tokens` answers with the tokens it keeps. Without it, no token lets anybody in.
+
+/// Who an `Authorization: Bearer` token belongs to, and what it may do.
+pub struct BearerUser {
+    pub user: User
+    pub token_id: i64 = 0
+    /// True for a Personal Access Token, which only works where a view asks for one of its scopes.
+    pub is_scoped: bool = false
+    /// The scope keys it was given.
+    pub scopes: Vec<str> = []
+}
+
+/// One of somebody's tokens, as `/accounts/tokens/` lists it. It never holds the secret, or its hash.
+@derive(djugular.templatelet.Context)
+pub struct TokenInfo {
+    pub id: i64
+    pub name: str
+    pub prefix: str
+    pub scopes: Vec<str>
+    pub is_scoped: bool
+    pub created_at: str
+    pub expires_at: str
+    pub last_used_at: str
+    pub is_expired: bool
+    pub revoked: bool
+    pub revoke_url: str
+    pub rotate_url: str
+}
+
+/// Where auth's Bearer tokens come from. djugular reads the token once per request, before CSRF and the views, and
+/// [[user]], [[login_required]], and `djugular.api.require_scope` use what it found. Provide `djugular.api.Tokens`
+/// in `main`, before `visitors.Server`, to let tokens in.
+pub service BearerTokens default NoBearerTokens {
+    /// Whether anything keeps tokens, so `/accounts/tokens/` has something to show.
+    fn installed() -> bool
+    /// Who `token` belongs to, if it's live. `ip` is the visitor's address, kept as where it was last used.
+    fn authenticate(token: str, ip: str) -> Option<BearerUser> fails { djugular.hemorm.Error }
+    /// Revokes every token `user` has, when their password is reset or their second factors are. Gives back how many.
+    fn revoke_all(user: User) -> u64 fails { djugular.hemorm.Error }
+    /// `user`'s tokens, newest first, with revoke and rotate addresses under `base` (such as `/accounts`).
+    fn list(user: User, base: str) -> Vec<TokenInfo> fails { djugular.hemorm.Error }
+    /// Makes a Personal Access Token with `scopes`, and gives back its secret, once.
+    fn create(user: User, name: str, scopes: Vec<str>, expires_in_days: Option<u64>, ip: str) -> str fails { djugular.Error, djugular.hemorm.Error }
+    /// Revokes one of `user`'s tokens and makes another like it, and gives back the new secret.
+    fn rotate(user: User, token_id: i64) -> str fails { djugular.Error, djugular.hemorm.Error }
+    /// Revokes one of `user`'s tokens. Gives back whether there was a live one to revoke.
+    fn revoke(user: User, token_id: i64) -> bool fails { djugular.hemorm.Error }
+}
+
+/// No tokens: a request with one is turned away, as a stranger's would be.
+pub layer NoBearerTokens: BearerTokens {
+    fn installed() -> bool { false }
+    fn authenticate(_token: str, _ip: str) -> Option<BearerUser> fails { djugular.hemorm.Error } { .None }
+    fn revoke_all(_user: User) -> u64 fails { djugular.hemorm.Error } { 0 }
+    fn list(_user: User, _base: str) -> Vec<TokenInfo> fails { djugular.hemorm.Error } { [] }
+    fn create(_user: User, _name: str, _scopes: Vec<str>, _expires_in_days: Option<u64>, _ip: str) -> str fails { djugular.Error, djugular.hemorm.Error } { fail djugular.Error.NotFound }
+    fn rotate(_user: User, _token_id: i64) -> str fails { djugular.Error, djugular.hemorm.Error } { fail djugular.Error.NotFound }
+    fn revoke(_user: User, _token_id: i64) -> bool fails { djugular.hemorm.Error } { false }
+}
+
+/// What the request's `Authorization: Bearer` token turned out to be: `None` without one, or with one nobody knows.
+pub fn bearer() -> Option<BearerUser> needs { djugular.Request } { djugular.Request.visit().bearer }
+
+/// Reads the request's `Authorization: Bearer` token, for [[bearer]] and [[user]]. djugular does it once per request,
+/// before CSRF and the views. Code that makes a request of its own, as `djugular.pulse.ws_user` does for a WebSocket,
+/// calls it first.
+pub fn find_bearer() needs { djugular.Request, djugular.Configuration, BearerTokens } fails { djugular.hemorm.Error } {
+    let .Some(raw) = djugular.api.bearer_from_header(djugular.Request.header("Authorization")) else { return }
+    let found = BearerTokens.authenticate(raw, djugular.auth_client_ip())?
+    let v = djugular.Request.visit()
+    v.bearer = found
+    djugular.Request.keep(v)
+}
+
+/// [[find_bearer]], for middleware, which can't fail: a database that can't be asked is a 500.
+pub fn read_bearer() -> Option<http.Response> needs { djugular.Request, djugular.Configuration, BearerTokens } {
+    let found: Result<(), djugular.hemorm.Error> = try find_bearer()
+    match found {
+        .Ok(_) => .None
+        .Err(e) => .Some(djugular.error_answer(e))
+    }
+}

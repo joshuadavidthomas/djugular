@@ -2,6 +2,37 @@
 
 Some of the people asking about Camp Redwater are programs. A view for them takes a struct and gives one back, and djugular handles the wire format, validation, errors, OpenAPI document and TypeScript client.
 
+## Turn it on
+
+A view that takes and gives back schema structs is part of `djugular` itself, and so are [the formats](#formats), `djugular.api.check`, and [Problem Details](#when-it-fails). The rest of this page is `djugular.api`, a package of its own, next to `djugular`: pagination, Bearer tokens and scopes, `rate_limit`, the OpenAPI document, and the `typescript` command. Add `Dep { name: "djugular.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+
+Add `djugular.api.app()` to `apps` in your [settings](project.md#settings) for the table tokens are kept in, provide `djugular.api.Tokens` and `djugular.api.Docs` before `visitors.Server` in `main`, and let `djugular.api.manage()` run the `typescript` command before `djugular.manage()`:
+
+```blood
+pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
+    provide {
+        djugular.Config(settings())
+        djugular.Workers
+        sql.sqlite.Open("camp.db", readers: 4)
+        djugular.hemorm.Sql
+        djugular.templatelet.Dir("templates")
+        djugular.api.Tokens
+        djugular.api.Docs
+        visitors.Server
+    } {
+        if djugular.api.manage()? { return }
+        djugular.manage()?
+    }
+}
+```
+
+| Provide | What happens |
+|---|---|
+| `djugular.api.Tokens` | Lets in requests that carry an `Authorization: Bearer` token, and keeps the tokens [`/accounts/tokens/`](#scoped-expiring-personal-access-tokens-pats) makes. It's a `djugular.auth.BearerTokens`. Without it, the default `djugular.auth.NoBearerTokens` lets no token in |
+| `djugular.api.Docs` | Serves [`/openapi.json`](#describe-it-and-generate-clients), and `/docs/` while `debug` is on. It's a `djugular.Observer`, so it answers before CSRF and your views |
+
+`djugular.api.manage()` runs `typescript` and says it did, so `main` stops there. Before `runserver` and `check`, it stops if `Settings.account.tokens.enabled` is on and `Tokens` isn't provided. In a test, provide `djugular.api.Tokens` before `visitors.Server` too, for requests with a token to get in.
+
 ## Write one
 
 It's the same as [any other view](views.md), with structs that derive `djugular.intake.Schema`:
@@ -204,7 +235,7 @@ With `debug` on, `detail` says what happened. An address that no view matches is
 
 ## Say who is asking
 
-`djugular.api.login_required()?` gives you the user, or answers `401`. It accepts either:
+`djugular.api.login_required()?` gives you the user, or answers `401`. It accepts either, with [`Tokens`](#turn-it-on) provided:
 
 | From | How |
 |---|---|
@@ -263,7 +294,7 @@ fn write_incident_user() -> djugular.auth.User needs { djugular.Web } fails { dj
 | `require_scope(Scope.X)?` | Accepts browser sessions and Bearer tokens holding `Scope.X` (`require_token_scope` rejects browser sessions; `require_all_scopes` requires every listed scope) |
 | `has_scope(Scope.X)?` | Returns `true` for browser sessions, or checks granted scopes on a Bearer token |
 | `rotate_token(user, token_id)?` | Atomically revokes an existing token and mints a replacement with the same name, scopes, and expiry |
-| `user_tokens(user)?` | Lists `TokenInfo` summaries without hashes (`revoke_user_token`, `revoke_all_tokens`, and `prune_expired_tokens` manage lifecycle; password reset and `reset2fa` revoke all PATs) |
+| `user_tokens(user)?` | Lists `djugular.auth.TokenInfo` summaries without hashes (`revoke_user_token`, `revoke_all_tokens`, and `prune_expired_tokens` manage lifecycle; password reset and `reset2fa` revoke all PATs) |
 
 The older unscoped `djugular.api.create_token(user, name)?` stays available for internal scripts and is rejected on `require_scope(...)` endpoints unless `Settings.account.tokens.allow_unscoped_legacy: true`. In [morgue](morgue.md), `ApiToken` is read-only with a bulk **Revoke selected** action.
 
@@ -302,7 +333,7 @@ Ordinary views run on djugular's 8-worker pool, which is built for short request
 
 ## Describe it and generate clients
 
-Add `djugular.api.app()` to `apps` in your settings:
+Provide [`djugular.api.Docs`](#turn-it-on) in `main`:
 
 - **`/openapi.json`** serves an OpenAPI 3.1 document built from your mounted services and compile-time `djugular.intake.Schema` definitions, including field constraints, discriminated unions and RFC 9457 error shapes.
 - **`/docs/`** shows an interactive Scalar UI when `debug` is on.
@@ -313,9 +344,9 @@ Add `djugular.api.app()` to `apps` in your settings:
 blood run -- typescript
 ```
 
-`typescript` emits TypeScript types and a typed client (covering `fetch` endpoints and structured Problem Details errors) directly from your registered services. Rename a field in Blood and TypeScript flags every caller.
+`djugular.api.manage()` runs it. `typescript` emits TypeScript types and a typed client (covering `fetch` endpoints and structured Problem Details errors) directly from your registered services. Rename a field in Blood and TypeScript flags every caller.
 
-Packages beside djugular add to the same file through `djugular.Extras`: `djugular.pulse.Registered` adds [typed SSE subscriptions and WebSocket clients](pulse.md#wire-it-up), and `djugular.inertia.Registered` adds [Inertia page types](inertia.md#typescript). A layer of your own can add more, with a `djugular.api.TypescriptPart`.
+Packages beside djugular add to the same file through `djugular.Extras`: `djugular.pulse.Registered` adds [typed SSE subscriptions and WebSocket clients](pulse.md#wire-it-up), and `djugular.inertia.Registered` adds [Inertia page types](inertia.md#typescript). A layer of your own can add more, with a `djugular.TypescriptPart`, using `djugular.ts_type` for a schema's TypeScript type.
 
 JavaScript can't represent integers above `9,007,199,254,740,991` (`2^53 - 1`) without precision loss. Annotate large 64-bit IDs with `@djugular.intake.Schema(ts_type: .String)` to emit and serialize them as strings.
 

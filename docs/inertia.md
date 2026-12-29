@@ -222,6 +222,8 @@ export const routes = {
 };
 ```
 
+`djugular.vite.manage()` writes the same file before `runserver` with `debug` on, and in `build`. The `typescript` command itself comes with [`djugular.api`](api.md#turn-it-on): add it to `deps` and let `djugular.api.manage()` run it.
+
 Rename a field or URL parameter in Blood and TypeScript flags every component that used the old name. Use `blood run -- typescript --check` in CI to fail if the generated file is stale.
 
 JavaScript can't hold a whole number above 9,007,199,254,740,991 (`2^53 - 1`) without precision loss. Annotate large 64-bit IDs with `@djugular.intake.Schema(ts_type: .String)` to emit and serialize them as strings.

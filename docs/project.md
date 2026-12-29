@@ -140,7 +140,7 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 | `tourniquet` | Controls [feature flags](tourniquet.md) (`status [--json]`, `sync`, `kill`, `unkill`, `on`, `off`, `percent`, `staff`). Run by `djugular.tourniquet.manage(specs)` |
 | `coroner` | Error dossiers, test scaffolds, and proof-carrying resolution (`list`, `show`, `repro`, `verify`, `resolve`, `reopen`, `prune`, `test-event`). See [error tracking](coroner.md). Run by `djugular.coroner.manage()` |
 | `clearsessions` | Removes old sessions |
-| `typescript` | Writes `frontend/djugular.ts` with [API clients](api.md#typescript-client), typed route helpers, and what other packages add, such as [Inertia page types](inertia.md#typescript) (`--check` fails if stale) |
+| `typescript` | Writes `frontend/djugular.ts` with [API clients](api.md#typescript-client), typed route helpers, and what other packages add, such as [Inertia page types](inertia.md#typescript) (`--check` fails if stale). Run by `djugular.api.manage()` |
 | `makemessages`, `compilemessages` | Extract and compile [translations](ribosome.md). Run by `djugular.ribosome.manage()` |
 | `env` | `env schema [--check] [--ts path]`, `env check [--json]`, and `env scan`. See [environment and secrets](env.md) |
 | `deploy` | `deploy list [--json]`, `doctor [--json]`, `init`, `diff`, `env push`, `up`, `verify`, `embed`. See [deployment](deploy.md) |

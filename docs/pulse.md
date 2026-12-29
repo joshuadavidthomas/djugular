@@ -84,7 +84,7 @@ layer CounselorSocketImpl: CounselorSocket needs { djugular.pulse.Broker } {
 A `djugular.pulse.Sockets` layer tells the server which paths are WebSockets, checks each upgrade, and hands the connection to its socket:
 
 ```blood
-layer CampSockets: djugular.pulse.Sockets needs { CounselorSocket, djugular.pulse.Broker, djugular.hemorm.Db, djugular.Configuration, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+layer CampSockets: djugular.pulse.Sockets needs { CounselorSocket, djugular.pulse.Broker, djugular.hemorm.Db, djugular.Configuration, djugular.auth.BearerTokens, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     fn paths() -> Vec<str> { ["/ws/counselors/"] }
     fn handshake(_path: str, req: http.Request) -> djugular.pulse.WsHandshake { djugular.pulse.ws_login_required(req) }
     fn serve(path: str, conn_id: u64, move duplex: http.Duplex) -> Option<http.Duplex> {
@@ -98,7 +98,7 @@ layer CampSockets: djugular.pulse.Sockets needs { CounselorSocket, djugular.puls
 The handshake runs before `101 Switching Protocols`, so a rejected client gets a real HTTP answer:
 
 - `djugular.pulse.ws_handshake(req)` checks the upgrade headers (`400`) and, when the browser sends cookies, that `Origin` is the site's own or in `csrf_trusted_origins` (`403`).
-- `djugular.pulse.ws_login_required(req)` does the same, then turns away a visitor without a session or an unscoped `Authorization: Bearer` token with `401`. `djugular.pulse.ws_user(req)` says who they are, for a check of your own.
+- `djugular.pulse.ws_login_required(req)` does the same, then turns away a visitor without a session or an unscoped `Authorization: Bearer` token with `401`. `djugular.pulse.ws_user(req)` says who they are, for a check of your own. Both need `djugular.auth.BearerTokens`, and a token only gets in with [`djugular.api.Tokens`](api.md#turn-it-on) provided.
 
 Messages can arrive in fragments, which djugular puts back together. A message longer than `djugular.pulse.WS_MAX_MESSAGE` (1 MiB), or an unmasked frame, closes the connection.
 
@@ -112,7 +112,7 @@ Messages can arrive in fragments, which djugular puts back together. A message l
 - `djugular.pulse.MemoryBroker()`, the pub/sub that `publish`, `broadcast`, and `conn.join` use. It needs the `SseHub`, so it comes after it.
 - Your socket layers, and the `Sockets` layer that lists them. A site with SSE and no WebSockets provides `djugular.pulse.NoSockets` instead.
 - `djugular.pulse.Live`, which hands the server's WebSocket upgrades to `Sockets` and its SSE streams to the broker. It comes after them.
-- `djugular.pulse.Registered(..)` with your streams and sockets, so [`blood run -- typescript`](api.md#typescript-client) emits typed `EventSource` subscriptions and `TypedSocket<In, Out>` wrappers alongside your REST client, and `inspect` lists them.
+- `djugular.pulse.Registered(..)` with your streams and sockets, so [`blood run -- typescript`](api.md#typescript-client) (from [`djugular.api`](api.md#turn-it-on)) emits typed `EventSource` subscriptions and `TypedSocket<In, Out>` wrappers alongside your REST client, and `inspect` lists them.
 
 ```blood
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error, std.sys.IoError } {

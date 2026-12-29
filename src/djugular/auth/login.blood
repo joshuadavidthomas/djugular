@@ -8,14 +8,15 @@ priv fn session_hash(u: User) -> str needs { djugular.Configuration } { djugular
 
 /// Who's asking, or nobody. Supports browser sessions (returning the impersonated target user
 /// while staff impersonation is active) and unscoped legacy `Authorization: Bearer` tokens.
-/// Scoped PATs are never accepted here; API views must call `djugular.api.require_scope(...)`.
+/// Scoped PATs are never accepted here; API views must call `djugular.api.require_scope(...)`. The token is the one
+/// [[BearerTokens]] found before the views ran.
 pub fn user() -> Option<User> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
     let v = djugular.Request.visit()
     if v.user_known { return v.user }
     let found: Option<User> = match djugular.api.bearer_from_header(djugular.Request.header("Authorization")) {
-        .Some(tok) => {
-            match djugular.api.bearer_auth_for(tok, djugular.auth_client_ip())? {
-                .Some(ba) if !ba.is_scoped => .Some(ba.user)
+        .Some(_) => {
+            match v.bearer {
+                .Some(b) if !b.is_scoped => .Some(b.user.clone())
                 _ => .None
             }
         }
@@ -102,12 +103,12 @@ pub fn logout() needs { djugular.Request, djugular.hemorm.Db, djugular.Configura
 /// Whoever is logged in. A stranger is sent to log in, and comes back afterwards.
 /// Scoped PATs fail closed with 403 `insufficient_scope` — use `djugular.api.require_scope(...)` on scoped endpoints.
 pub fn login_required() -> User needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
-    if djugular.api.bearer_from_header(djugular.Request.header("Authorization")) is .Some(raw) {
-        if djugular.api.bearer_auth_for(raw, djugular.auth_client_ip())? is .Some(ba) {
-            if ba.is_scoped {
+    if djugular.api.bearer_from_header(djugular.Request.header("Authorization")).is_some() {
+        if bearer() is .Some(b) {
+            if b.is_scoped {
                 fail djugular.Error.Answered { response: djugular.api.insufficient_scope_response("") }
             }
-            return ba.user
+            return b.user
         }
         fail djugular.Error.Unauthorized
     }
@@ -116,9 +117,8 @@ pub fn login_required() -> User needs { djugular.Web } fails { djugular.Error, d
 
 /// For middleware, which can't fail: the way to the login page, or nothing for somebody who's logged in.
 pub fn turned_away() -> Option<http.Response> needs { djugular.Web } {
-    if djugular.api.bearer_from_header(djugular.Request.header("Authorization")) is .Some(raw) {
-        let ba = try { djugular.api.bearer_auth_for(raw, djugular.auth_client_ip())? } catch { e => return .Some(djugular.error_answer(e)) }
-        return match ba {
+    if djugular.api.bearer_from_header(djugular.Request.header("Authorization")).is_some() {
+        return match bearer() {
             .Some(b) if b.is_scoped => .Some(djugular.api.insufficient_scope_response(""))
             .Some(_) => .None
             .None => .Some(djugular.error_answer(djugular.Error.Unauthorized))
