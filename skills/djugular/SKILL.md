@@ -18,6 +18,8 @@ blood run -- check --json          # multi-pass startup diagnostics with fix hin
 
 If `blood` is not on `PATH`, prefix commands with `export PATH="$HOME/.blood:$PATH"`.
 
+Starting a brand-new app in a clone of the djugular repo: add `"src/<app>"` to `members` in `workspace.blood`, copy `src/camp/package.blood` (updating `name` and `entry`, keeping the `deps` and `caps` grants), and model `main.blood` on `src/camp/main.blood`.
+
 ## Critical Rules and Blood 0.0.21 Gotchas
 
 1. **Never declare `needs` on a `trait` method.** Blood traits are strictly pure (`trait method cannot declare 'needs'`). Use a `service` + `layer` for effectful abstractions, or return plain data from a pure trait method and execute effects in an ordinary function.

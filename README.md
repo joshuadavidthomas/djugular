@@ -118,6 +118,21 @@ blood run src/camp -- runserver
 
 Then open <http://127.0.0.1:8000/camp/>, and log in to file an incident. Don't use a password you use anywhere else: nobody has audited the code that hashes it.
 
+## Give it to your agent
+
+Install the [djugular skill](skills/djugular/SKILL.md):
+
+```sh
+npx @sentry/dotagents add joshuadavidthomas/djugular djugular
+# or: npx skills add joshuadavidthomas/djugular
+```
+
+Or paste one line into your agent and let it figure the rest out:
+
+```text
+Clone https://github.com/joshuadavidthomas/djugular, read llms.txt and skills/djugular/SKILL.md, and build a djugular app in Blood.
+```
+
 ## What got out of hand
 
 Somebody built an experimental, agent-first programming language and called it Blood. Naturally, the next step was to port Django and the best parts of its ecosystem into it, to see whether a strict, effect-typed language can make a full-stack web framework that agents don't trip over.
