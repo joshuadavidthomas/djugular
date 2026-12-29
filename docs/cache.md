@@ -113,7 +113,10 @@ fn stats_page() -> http.Response needs { djugular.Web, djugular.cache.Cache } fa
 
 - non-`GET`/`HEAD` requests
 - requests carrying an `Authorization` header or a `sessionid` or `session` cookie
-- responses that set a `Set-Cookie` header, return a status other than `200`, or generated a CSRF token (`Request.csrf`)
+- [Inertia](inertia.md) requests (`X-Inertia`, `X-Inertia-Partial-Data`, `X-Inertia-Partial-Component`), so their JSON is never cached and never served to a browser loading the page, nor HTML to Inertia
+- responses that set a `Set-Cookie` header, return a status other than `200`, generated a CSRF token (`Request.csrf`), carry `X-Inertia`, or say `Cache-Control: private`, `no-store` or `no-cache` (in the response, or in `cache_control`)
+
+htmx requests (`HX-Request`, `HX-Boosted`, `HX-Target`, `HX-History-Restore-Request`) are cached apart from full page loads. A cached response comes back with its exact bytes and every header it was sent with, such as `Content-Security-Policy`.
 
 `HEAD` requests never overwrite a cached `GET` body. When `etag: true` (the default), matching `If-None-Match` requests answer `304 Not Modified` with the preserved `ETag` header.
 

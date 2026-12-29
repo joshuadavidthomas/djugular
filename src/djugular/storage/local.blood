@@ -17,6 +17,18 @@ priv fn local_root_ready(dir: str, require_exists: bool) needs { std.sys.Fs } fa
     }
 }
 
+/// Percent-encodes each segment of an object key for use in a URL, keeping the `/` between segments,
+/// so a key such as `notes/a b#1.txt` becomes `notes/a%20b%231.txt`.
+pub fn url_path(key: str) -> str {
+    let parts: Vec<str> = []
+    for seg in key.split("/") {
+        let out = ""
+        std.enc.push_percent(mut out, seg, .Component)
+        parts.push(out)
+    }
+    std.text.join(parts, "/")
+}
+
 priv fn local_parent(path: str) -> str {
     let i = path.len()
     while i > 0 {
@@ -26,18 +38,55 @@ priv fn local_parent(path: str) -> str {
     ""
 }
 
+/// Hidden folder (skipped by `list`) where multipart uploads are staged, one folder per upload id.
+pub const LOCAL_MULTIPART_DIR: str = ".djugular-multipart"
+
+priv fn local_base(dir: str) -> str {
+    dir.strip_suffix("/") ?? dir.clone()
+}
+
 priv fn local_full_path(dir: str, key: str) -> str fails { Error } {
     let clean = validate_key(key)?
-    let base = dir.strip_suffix("/") ?? dir.clone()
-    "$base/$clean"
+    if clean == LOCAL_MULTIPART_DIR || clean.starts_with("$LOCAL_MULTIPART_DIR/") {
+        fail Error.Misconfigured { message: "object keys can't start with `$LOCAL_MULTIPART_DIR/`; that folder holds unfinished uploads" }
+    }
+    "${local_base(dir)}/$clean"
+}
+
+/// Writes `data` next to `full` and publishes it with a hard link, which the operating system refuses if
+/// `full` already exists. Nothing is ever overwritten, and no other writer can slip in between a check and the write.
+priv fn local_publish_new(full: str, data: Vec<u8>, modified_ms: i64) needs { std.sys.Fs } fails { Error } {
+    let file = std.sys.AtomicFile.create(full.clone(), 0o600) catch { e => fail local_io(e) }
+    let written = try file.write_all(data.view_of())
+    if written is .Err(e) { file.abort(); fail local_io(e) }
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move file)
+    let tmp_str = std.path.OsPath.to_str_lossy(tmp)
+    let synced = try std.sys.Fs.sync(fd, .Ordered)
+    std.sys.Fs.close_quiet(move fd)
+    let staged = if synced is .Err(_) { synced } else if modified_ms > 0 {
+        try std.sys.Fs.set_times(tmp_str.clone(), .Now, .At { value: std.time.Timestamp { ns: modified_ms * 1_000_000 } })
+    } else { synced }
+    if staged is .Err(e) {
+        let _: Option<()> = try std.sys.Fs.remove(tmp_str.clone())
+        fail local_io(e)
+    }
+    let linked = try std.sys.Fs.link_os(tmp.clone(), std.path.OsPath.from_str(full))
+    let _: Option<()> = try std.sys.Fs.remove(tmp_str)
+    match linked {
+        .Ok(_) => ()
+        .Err(e) => if e.kind is .Exists { fail Error.AlreadyExists } else {
+            fail Error.Unavailable { message: "couldn't publish ${full} without overwriting (${e.kind.message()}); this folder's disk must support hard links for conditional writes" }
+        }
+    }
 }
 
 pub fn local_put(dir: str, require_exists: bool, key: str, data: Vec<u8>, opts: PutOptions) needs { std.sys.Fs } fails { Error } {
     local_root_ready(dir, require_exists)?
     let full = local_full_path(dir, key)?
     if opts.if_none_match {
-        let ex = std.sys.Fs.exists(full) catch { e => fail local_io(e) }
-        if ex { fail Error.AlreadyExists }
+        let par = local_parent(full)
+        if !par.is_empty() { std.sys.Fs.make_dir_all(par) catch { e => fail local_io(e) } }
+        return local_publish_new(full, data, opts.modified_ms)?
     }
     try {
         let par = local_parent(full)
@@ -128,23 +177,62 @@ pub fn local_list(dir: str, require_exists: bool, prefix: str) -> Vec<ObjectMeta
     out
 }
 
+priv fn local_hex(n: u64, digits: u64) -> str {
+    let out = ""
+    let i = digits
+    while i > 0 {
+        i -= 1
+        let nib = ((n >> (i * 4)) & 0xFu64).to_u8()
+        out.push(std.text.from_utf8_lossy([if nib < 10u8 { '0' + nib } else { 'a' + nib - 10u8 }]))
+    }
+    out
+}
+
+/// Accepts only the ids `local_begin_multipart` makes: lower-case hex, so an id can never be `..` or hold a `/`.
+pub fn local_valid_upload_id(id: str) -> bool {
+    if id.len() < 16 || id.len() > 64 { return false }
+    for b in std.bytes.of_str(id) {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn local_staging(dir: str, session: MultipartSession) -> str fails { Error } {
+    if !local_valid_upload_id(session.upload_id) {
+        fail Error.Misconfigured { message: "invalid local multipart upload id `${session.upload_id}`" }
+    }
+    "${local_base(dir)}/$LOCAL_MULTIPART_DIR/${session.upload_id}"
+}
+
 pub fn local_begin_multipart(dir: str, require_exists: bool, key: str) -> MultipartSession needs { std.sys.Fs } fails { Error } {
     local_root_ready(dir, require_exists)?
     let clean = validate_key(key)?
-    let full = local_full_path(dir, clean)?
-    try {
-        let par = local_parent(full)
-        if !par.is_empty() { std.sys.Fs.make_dir_all(par)? }
-        std.sys.Fs.write("$full.tmp", [])?
-    } catch { e => fail local_io(e) }
-    MultipartSession { key: clean, upload_id: "local" }
+    let _ = local_full_path(dir, clean)?
+    let root = "${local_base(dir)}/$LOCAL_MULTIPART_DIR"
+    std.sys.Fs.make_dir_all(root.clone()) catch { e => fail local_io(e) }
+    // Each upload gets a folder of its own. `create_dir` refuses one that exists, so two uploads never share one.
+    for _ in 0..8 {
+        let (pid, seed) = std.sys.Fs.temp_seed(clean)
+        let (_, seed2) = std.sys.Fs.temp_seed(root)
+        let id = "${local_hex(seed, 16)}${local_hex(seed2 ^ pid.to_i64().to_u64(), 16)}"
+        let made = try std.sys.Fs.create_dir_mode("$root/$id", 0o700)
+        match made {
+            .Ok(_) => {
+                std.sys.Fs.write("$root/$id/data", []) catch { e => fail local_io(e) }
+                return MultipartSession { key: clean, upload_id: id }
+            }
+            .Err(e) => if e.kind is .Exists { continue } else { fail local_io(e) }
+        }
+    }
+    fail Error.Unavailable { message: "couldn't make a folder for a new upload in $root" }
 }
 
 pub fn local_put_part(dir: str, require_exists: bool, mut session: MultipartSession, data: Vec<u8>) needs { std.sys.Fs } fails { Error } {
     local_root_ready(dir, require_exists)?
-    let full = local_full_path(dir, session.key)?
+    let _ = local_full_path(dir, session.key)?
+    let staged = local_staging(dir, session)?
     try {
-        let fd = std.sys.Fs.open("$full.tmp", .ReadWrite)?
+        let fd = std.sys.Fs.open("$staged/data", .ReadWrite)?
         defer std.sys.Fs.close_quiet(move fd)
         let done: u64 = 0
         while done < data.len() {
@@ -157,7 +245,8 @@ pub fn local_put_part(dir: str, require_exists: bool, mut session: MultipartSess
 pub fn local_complete_multipart(dir: str, require_exists: bool, session: MultipartSession, modified_ms: i64) needs { std.sys.Fs } fails { Error } {
     local_root_ready(dir, require_exists)?
     let full = local_full_path(dir, session.key)?
-    let from = "$full.tmp"
+    let staged = local_staging(dir, session)?
+    let from = "$staged/data"
     try {
         let fd = std.sys.Fs.open(from.clone(), .ReadWrite)?
         defer std.sys.Fs.close_quiet(move fd)
@@ -165,13 +254,17 @@ pub fn local_complete_multipart(dir: str, require_exists: bool, session: Multipa
         if modified_ms > 0 {
             std.sys.Fs.set_times(from.clone(), .Now, .At { value: std.time.Timestamp { ns: modified_ms * 1_000_000 } })?
         }
+        let par = local_parent(full)
+        if !par.is_empty() { std.sys.Fs.make_dir_all(par)? }
         std.sys.Fs.rename(from, full)?
     } catch { e => fail local_io(e) }
+    let _: Option<()> = try std.sys.Fs.remove_tree(staged)
 }
 
 pub fn local_abort_multipart(dir: str, session: MultipartSession) needs { std.sys.Fs } {
-    if (try local_full_path(dir, session.key)) is .Ok(full) {
-        let _: Option<()> = try std.sys.Fs.remove("$full.tmp")
+    // Only ever removes this upload's own staging folder, never anything in the objects' namespace.
+    if (try local_staging(dir, session)) is .Ok(staged) {
+        let _: Option<()> = try std.sys.Fs.remove_tree(staged)
     }
 }
 
@@ -186,7 +279,7 @@ pub layer Local(dir: str): ObjectStore needs { std.sys.Fs } {
     fn list(prefix: str) -> Vec<ObjectMeta> fails { Error } { local_list(dir, false, prefix)? }
     fn public_url(key: str) -> Option<str> {
         let clean = match (try validate_key(key)) { .Ok(k) => k, .Err(_) => return .None }
-        .Some("/media/$clean")
+        .Some("/media/${url_path(clean)}")
     }
     fn presign_get(_key: str, _po: PresignOptions) -> str fails { Error } {
         fail Error.Misconfigured { message: "Local ObjectStore requires `djugular.files.Dir` (with `Settings.secret_key`) for signed URLs" }
@@ -215,7 +308,7 @@ pub layer LocalWith(dir: str, opts: LocalOptions): ObjectStore needs { std.sys.F
         if opts.private { return .None }
         let clean = match (try validate_key(key)) { .Ok(k) => k, .Err(_) => return .None }
         let pref = if opts.url_prefix.ends_with("/") { opts.url_prefix.clone() } else { "${opts.url_prefix}/" }
-        .Some("$pref$clean")
+        .Some("$pref${url_path(clean)}")
     }
     fn presign_get(_key: str, _po: PresignOptions) -> str fails { Error } {
         fail Error.Misconfigured { message: "Local ObjectStore requires `djugular.files.Dir` (with `Settings.secret_key`) for signed URLs" }

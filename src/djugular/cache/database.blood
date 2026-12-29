@@ -111,115 +111,132 @@ priv fn db_read_one(k: str, now_s: i64) -> Option<str> needs { hemorm.Db } fails
     }
 }
 
+// Writes are single SQL statements that the database applies atomically (`INSERT .. ON CONFLICT .. DO UPDATE`, with
+// a `WHERE` for "only if expired"), never a read in this program followed by a write: under PostgreSQL's
+// READ COMMITTED two of those can both read the old row, and both "win".
+
 priv fn db_write_one(k: str, value: str, ttl_secs: u64, now_s: i64, default_ttl: u64) needs { hemorm.Db } fails { djugular.Error } {
     let eff_ttl = if ttl_secs == 0 { default_ttl } else { ttl_secs }
     let exp = now_s + eff_ttl.to_i64()
     try {
-        hemorm.atomic(|| {
-            let existing = CacheEntry.objects().filter { c => c.cache_key.eq(k.clone()) }.first()?
-            match existing {
-                .Some(row) => {
-                    let _ = CacheEntry.objects().filter { c => c.id.eq(row.id) }.update { c => [c.value.set(value.clone()), c.expires_at.set(exp)] }?
-                }
-                .None => {
-                    let _ = CacheEntry.create(CacheEntry { cache_key: k.clone(), value: value.clone(), expires_at: exp })?
-                }
-            }
-        })?
+        let _ = hemorm.execute(
+            "INSERT INTO cache_entries (cache_key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT (cache_key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at"
+            [hemorm.value(k.clone()), hemorm.value(value.clone()), hemorm.value(exp)]
+        )?
     } catch { e => fail db_err("write", e) }
 }
 
 priv fn db_add_one(k: str, value: str, ttl_secs: u64, now_s: i64, default_ttl: u64) -> bool needs { hemorm.Db } fails { djugular.Error } {
     let eff_ttl = if ttl_secs == 0 { default_ttl } else { ttl_secs }
     let exp = now_s + eff_ttl.to_i64()
-    try {
-        hemorm.atomic(|| {
-            let existing = CacheEntry.objects().filter { c => c.cache_key.eq(k.clone()) }.first()?
-            match existing {
-                .Some(row) => {
-                    if row.expires_at > now_s { return false }
-                    let _ = CacheEntry.objects().filter { c => c.id.eq(row.id) }.update { c => [c.value.set(value.clone()), c.expires_at.set(exp)] }?
-                    true
-                }
-                .None => {
-                    let _ = CacheEntry.create(CacheEntry { cache_key: k.clone(), value: value.clone(), expires_at: exp })?
-                    true
-                }
-            }
-        })?
+    // Inserts, or takes over a row that has expired. A live row is left alone, and nothing changes.
+    let changed = try {
+        hemorm.execute(
+            "INSERT INTO cache_entries (cache_key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT (cache_key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at WHERE cache_entries.expires_at <= ?"
+            [hemorm.value(k.clone()), hemorm.value(value.clone()), hemorm.value(exp), hemorm.value(now_s)]
+        )?
     } catch { e => fail db_err("add", e) }
+    changed > 0
+}
+
+priv fn db_text(v: hemorm.Val) -> str {
+    match v {
+        .Text { value } => value.clone()
+        .Int { value } => "$value"
+        _ => ""
+    }
+}
+
+priv fn db_int(v: hemorm.Val) -> Option<i64> {
+    match v {
+        .Int { value } => .Some(value)
+        .Text { value } => { let n: Option<i64> = try std.num.parse_i64(value.trim()); n }
+        _ => .None
+    }
 }
 
 priv fn db_incr_one(k: str, delta: i64, ttl_secs: u64, now_s: i64, default_ttl: u64) -> i64 needs { hemorm.Db } fails { djugular.Error } {
     let eff_ttl = if ttl_secs == 0 { default_ttl } else { ttl_secs }
     let exp = now_s + eff_ttl.to_i64()
-    let bad_int = false
+    let trouble = ""
     let out = try {
         hemorm.atomic(|| {
-            let existing = CacheEntry.objects().filter { c => c.cache_key.eq(k.clone()) }.first()?
-            match existing {
-                .Some(row) if row.expires_at > now_s => {
-                    let parsed: Option<i64> = try std.num.parse_i64(row.value.trim())
-                    match parsed {
-                        .Some(cur) => {
-                            let next = cur + delta
-                            let _ = CacheEntry.objects().filter { c => c.id.eq(row.id) }.update { c => [c.value.set("$next")] }?
-                            next
-                        }
-                        .None => {
-                            bad_int = true
-                            0i64
-                        }
-                    }
+            let result: Option<i64> = .None
+            // Each round either changes the row or finds that another writer just did, so two or three are plenty.
+            for _ in 0..8 {
+                if result is .Some(_) || !trouble.is_empty() { break }
+                // Lock a live row first. PostgreSQL holds the lock until the transaction ends, and SQLite's
+                // transactions already hold its write lock, so nobody can change the value between the read and the write.
+                let locked = hemorm.execute(
+                    "UPDATE cache_entries SET expires_at = expires_at WHERE cache_key = ? AND expires_at > ?"
+                    [hemorm.value(k.clone()), hemorm.value(now_s)]
+                )?
+                // Only an integer is added to, so text in the row is reported, not turned into `delta`.
+                let live = if locked == 0 { [] } else { hemorm.raw_rows(
+                    "SELECT value FROM cache_entries WHERE cache_key = ? AND expires_at > ?"
+                    [hemorm.value(k.clone()), hemorm.value(now_s)]
+                )? }
+                if !live.is_empty() && !live[0].is_empty() {
+                    let current = db_int(live[0][0].clone())
+                    let .Some(cur) = current else { trouble = "does not hold an integer"; break }
+                    let sum: Option<i64> = try std.i64.checked_add(cur, delta)
+                    let .Some(next) = sum else { trouble = "would overflow"; break }
+                    // `value = ?` makes it a compare-and-set as well, in case a backend doesn't hold the lock.
+                    let moved = hemorm.execute(
+                        "UPDATE cache_entries SET value = ? WHERE cache_key = ? AND expires_at > ? AND value = ?"
+                        [hemorm.value("$next"), hemorm.value(k.clone()), hemorm.value(now_s), hemorm.value(db_text(live[0][0].clone()))]
+                    )?
+                    if moved > 0 { result = .Some(next) }
+                    continue
                 }
-                .Some(row) => {
-                    let _ = CacheEntry.objects().filter { c => c.id.eq(row.id) }.update { c => [c.value.set("$delta"), c.expires_at.set(exp)] }?
-                    delta
-                }
-                .None => {
-                    let _ = CacheEntry.create(CacheEntry { cache_key: k.clone(), value: "$delta", expires_at: exp })?
-                    delta
-                }
+                // No live row: insert one, or take over the expired one, unless another writer made it live meanwhile.
+                let made = hemorm.execute(
+                    "INSERT INTO cache_entries (cache_key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT (cache_key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at WHERE cache_entries.expires_at <= ?"
+                    [hemorm.value(k.clone()), hemorm.value("$delta"), hemorm.value(exp), hemorm.value(now_s)]
+                )?
+                if made > 0 { result = .Some(delta) }
             }
+            result
         })?
     } catch { e => fail db_err("incr", e) }
-    if bad_int { fail djugular.Error.Broken { message: "cache.incr: key `$k` does not hold an integer" } }
-    out
+    if !trouble.is_empty() { fail djugular.Error.Broken { message: "cache.incr: key `$k` $trouble" } }
+    match out {
+        .Some(v) => v
+        .None => fail djugular.Error.Broken { message: "cache.incr: key `$k` kept changing under other writers; try again" }
+    }
 }
 
 priv fn db_tag_gen(tag: str, now_ns: i64) -> u64 needs { hemorm.Db } fails { djugular.Error } {
-    try {
-        let existing = CacheTag.objects().filter { t => t.tag.eq(tag.clone()) }.first()?
-        match existing {
-            .Some(row) => if row.generation <= 0 { 1u64 } else { row.generation.to_u64() }
-            .None => {
-                let gen = (initial_tag_gen(now_ns) & 0x3FFF_FFFF_FFFF_FFFFu64)
-                let safe_gen = if gen == 0u64 { 1u64 } else { gen }
-                let _ = CacheTag.create(CacheTag { tag: tag.clone(), generation: safe_gen.to_i64() })?
-                safe_gen
-            }
-        }
+    let gen = (initial_tag_gen(now_ns) & 0x3FFF_FFFF_FFFF_FFFFu64)
+    let safe_gen = if gen == 0u64 { 1u64 } else { gen }
+    let rows = try {
+        // Two first readers race to create the row; `DO NOTHING` lets the loser read the winner's generation.
+        let _ = hemorm.execute(
+            "INSERT INTO cache_tags (tag, generation) VALUES (?, ?) ON CONFLICT (tag) DO NOTHING"
+            [hemorm.value(tag.clone()), hemorm.value(safe_gen.to_i64())]
+        )?
+        hemorm.raw_rows("SELECT generation FROM cache_tags WHERE tag = ?", [hemorm.value(tag.clone())])?
     } catch { e => fail db_err("tag_gen", e) }
+    let g: Option<i64> = if rows.is_empty() || rows[0].is_empty() { .None } else { db_int(rows[0][0].clone()) }
+    match g {
+        .Some(n) if n > 0 => n.to_u64()
+        _ => 1u64
+    }
 }
 
 priv fn db_bump_tag(tag: str, now_ns: i64) -> u64 needs { hemorm.Db } fails { djugular.Error } {
-    try {
-        hemorm.atomic(|| {
-            let existing = CacheTag.objects().filter { t => t.tag.eq(tag.clone()) }.first()?
-            match existing {
-                .Some(row) => {
-                    let next = if row.generation <= 0 { 2i64 } else { row.generation + 1i64 }
-                    let _ = CacheTag.objects().filter { t => t.id.eq(row.id) }.update { t => [t.generation.set(next)] }?
-                    next.to_u64()
-                }
-                .None => {
-                    let gen = (initial_tag_gen(now_ns) & 0x3FFF_FFFF_FFFF_FFFFu64) + 1u64
-                    let _ = CacheTag.create(CacheTag { tag: tag.clone(), generation: gen.to_i64() })?
-                    gen
-                }
-            }
-        })?
+    let gen = (initial_tag_gen(now_ns) & 0x3FFF_FFFF_FFFF_FFFFu64) + 1u64
+    let rows = try {
+        hemorm.raw_rows(
+            "INSERT INTO cache_tags (tag, generation) VALUES (?, ?) ON CONFLICT (tag) DO UPDATE SET generation = CASE WHEN cache_tags.generation <= 0 THEN 2 ELSE cache_tags.generation + 1 END RETURNING generation"
+            [hemorm.value(tag.clone()), hemorm.value(gen.to_i64())]
+        )?
     } catch { e => fail db_err("bump_tag", e) }
+    let g: Option<i64> = if rows.is_empty() || rows[0].is_empty() { .None } else { db_int(rows[0][0].clone()) }
+    match g {
+        .Some(n) if n > 0 => n.to_u64()
+        _ => fail djugular.Error.Broken { message: "cache.Database.bump_tag: the database didn't return the new generation for `$tag`" }
+    }
 }
 
 /// Database-backed cache layer using `hemorm.Db`. Provides BOTH `Cache` and atomic `Counters`.

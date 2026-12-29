@@ -267,10 +267,35 @@ pub fn fragment_set(key: str, html: str, ttl_secs: u64, tags: [str]) needs { Cac
 priv struct CachedHttpPage {
     status: u16
     content_type: str
-    body: str
+    /// Every header the response was sent with (`Content-Security-Policy`, `Cache-Control`, custom ones), as `http.Response.headers` holds them.
+    headers: str
+    /// The body's exact bytes, in base64, so binary and non-UTF-8 bodies come back unchanged.
+    body_b64: str
     etag: str
     vary: str
     cache_control: str
+}
+
+/// Request headers that switch a view between whole pages and fragments or JSON. They're always part of the key,
+/// so an `htmx` fragment is never served for a full page load.
+priv fn fragment_headers() -> Vec<str> {
+    ["hx-request", "hx-boosted", "hx-target", "hx-history-restore-request"]
+}
+
+/// Inertia requests (`X-Inertia`) get JSON instead of HTML from the same URL, and partial reloads differ again,
+/// so they're never cached, and never answered from the cache.
+priv fn is_inertia_request() -> bool needs { djugular.Request } {
+    djugular.Request.header("X-Inertia").is_some() || djugular.Request.header("X-Inertia-Partial-Data").is_some()
+        || djugular.Request.header("X-Inertia-Partial-Component").is_some()
+}
+
+/// Whether a `Cache-Control` value forbids keeping a shared copy.
+priv fn forbids_shared_copy(cc: str) -> bool {
+    for part in std.text.lower(cc).split(",") {
+        let d = part.trim()
+        if d == "private" || d == "no-store" || d == "no-cache" || d.starts_with("private=") || d.starts_with("no-cache=") { return true }
+    }
+    false
 }
 
 /// Caches a public read-only HTTP response with `ETag` (`304 Not Modified`), `Vary`,
@@ -289,6 +314,7 @@ pub fn page(ttl_secs: u64, opts: PageOptions, render: || -> http.Response fails 
         }
     }
     let bypass = Cache.is_disabled() || opts.bypass || !is_get_or_head || has_auth_hdr || has_session_cookie
+        || is_inertia_request() || forbids_shared_copy(opts.cache_control)
 
     let eff_opt: Option<str> = if bypass {
         .None
@@ -302,7 +328,7 @@ pub fn page(ttl_secs: u64, opts: PageOptions, render: || -> http.Response fails 
     if !bypass {
         if eff_opt is .Some(eff) {
             if get<CachedHttpPage>(eff.clone())? is .Some(hit) {
-                return response_from_cached(hit, method == .Head, opts.etag)
+                if response_from_cached(hit, method == .Head, opts.etag) is .Some(r) { return r }
             }
         }
     }
@@ -324,32 +350,24 @@ pub fn page(ttl_secs: u64, opts: PageOptions, render: || -> http.Response fails 
     // - Never cache responses that set cookies (`Set-Cookie`)
     // - Never cache requests that issued a CSRF token (`Request.csrf("")` non-empty)
     // - Never let a `HEAD` response overwrite `GET`'s cached body
+    // - Never cache what the view marked `private`, `no-store` or `no-cache`, or an Inertia answer
     let has_set_cookie = res.header("Set-Cookie").is_some()
     let csrf_used = !djugular.Request.csrf("").is_empty()
-    if res.status != 200u16 || has_set_cookie || csrf_used || method == .Head {
+    let view_forbids = match res.header("Cache-Control") { .Some(cc) => forbids_shared_copy(cc), .None => false }
+    let inertia_answer = res.header("X-Inertia").is_some()
+    if res.status != 200u16 || has_set_cookie || csrf_used || method == .Head || view_forbids || inertia_answer {
         return res
     }
 
-    let body_text = std.text.from_utf8_lossy(res.body.as_bytes().to_vec())
+    let body_bytes = res.body.as_bytes().to_vec()
     let etag = if opts.etag {
-        "\"${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(body_text).view_of())[0..12])}\""
+        "\"${std.enc.hex_str(std.crypto.sha256(body_bytes.view_of())[0..12])}\""
     } else {
         ""
     }
     let vary_hdr = build_vary_header(opts.vary)
-    let cached = CachedHttpPage {
-        status: res.status
-        content_type: res.content_type.clone()
-        body: body_text
-        etag: etag.clone()
-        vary: vary_hdr.clone()
-        cache_control: opts.cache_control.clone()
-    }
-    if eff_opt is .Some(eff) {
-        let _: Option<()> = try set<CachedHttpPage>(eff, cached.clone(), ttl_secs)
-    }
 
-    // Apply ETag / Vary / Cache-Control and evaluate If-None-Match on first response too.
+    // Apply ETag / Vary / Cache-Control, then keep the response exactly as it's sent.
     let out = res
     if opts.etag && !etag.is_empty() && out.header("ETag") is .None {
         out = out.with_header("ETag", etag.clone())
@@ -359,6 +377,18 @@ pub fn page(ttl_secs: u64, opts: PageOptions, render: || -> http.Response fails 
     }
     if !opts.cache_control.is_empty() && out.header("Cache-Control") is .None {
         out = out.with_header("Cache-Control", opts.cache_control.clone())
+    }
+    let cached = CachedHttpPage {
+        status: out.status
+        content_type: out.content_type.clone()
+        headers: out.headers.clone()
+        body_b64: std.enc.base64_str(body_bytes.view_of(), .Standard)
+        etag: out.header("ETag") ?? ""
+        vary: out.header("Vary") ?? ""
+        cache_control: out.header("Cache-Control") ?? ""
+    }
+    if eff_opt is .Some(eff) {
+        let _: Option<()> = try set<CachedHttpPage>(eff, cached, ttl_secs)
     }
     if opts.etag && etag_matches_request(etag) {
         return not_modified_response(etag, vary_hdr, opts.cache_control)
@@ -387,6 +417,9 @@ priv fn page_cache_key(vary_headers: [str]) -> str needs { djugular.Request, dju
         }
     }
     let v_parts: Vec<str> = []
+    for h in fragment_headers() {
+        if djugular.Request.header(h) is .Some(hv) { v_parts.push("${escape_key_part(h)}=${escape_key_part(hv)}") }
+    }
     for h in vary_headers {
         let low = std.text.lower(h.trim())
         if low.is_empty() { continue }
@@ -423,14 +456,13 @@ priv fn not_modified_response(etag: str, vary: str, cache_control: str) -> http.
     r
 }
 
-priv fn response_from_cached(hit: CachedHttpPage, is_head: bool, use_etag: bool) -> http.Response needs { djugular.Request } {
+/// The cached response, or `.None` if the entry is damaged and the page should be rendered again.
+priv fn response_from_cached(hit: CachedHttpPage, is_head: bool, use_etag: bool) -> Option<http.Response> needs { djugular.Request } {
+    let decoded: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(hit.body_b64).view_of(), .Standard)
+    let .Some(bytes) = decoded else { return .None }
     if use_etag && etag_matches_request(hit.etag) {
-        return not_modified_response(hit.etag, hit.vary, hit.cache_control)
+        return .Some(not_modified_response(hit.etag, hit.vary, hit.cache_control))
     }
-    let body = if is_head { "" } else { hit.body.clone() }
-    let r = http.Response.text(hit.status, body).with_content_type(hit.content_type)
-    if !hit.etag.is_empty() { r = r.with_header("ETag", hit.etag) }
-    if !hit.vary.is_empty() { r = r.with_header("Vary", hit.vary) }
-    if !hit.cache_control.is_empty() { r = r.with_header("Cache-Control", hit.cache_control) }
-    r
+    let body: http.Body = if is_head { .SizedEmpty(bytes.len()) } else { .Bytes(bytes) }
+    .Some(http.Response { status: hit.status, content_type: hit.content_type.clone(), headers: hit.headers.clone(), body })
 }

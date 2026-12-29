@@ -429,3 +429,234 @@ test "End-to-end multipart CSRF upload, safe /media/ & signed private serving, a
         }
     }
 }
+
+// ── 5. Round 2 hardening: parser edge cases, UTF-8 sniffing, swapped uploads, storage outages, HEAD
+
+priv fn mp_bytes(parts: [str], file: [u8], tail: str) -> Vec<u8> {
+    let raw: Vec<u8> = []
+    for p in parts { for b in std.bytes.of_str(p) { raw.push(b) } }
+    for b in file { raw.push(b) }
+    for b in std.bytes.of_str(tail) { raw.push(b) }
+    raw
+}
+
+test "multipart keeps file bytes that start like the boundary, and reads quoted and RFC 5987 filenames" {
+    let bnd = "XyZBoundary"
+    // The file holds `\r\n--XyZBoundaryNOT` and `\r\n--XyZBoundary-x`: boundary prefixes, not delimiters.
+    let file: Vec<u8> = png_bytes()
+    for b in std.bytes.of_str("\r\n--XyZBoundaryNOT a delimiter\r\n--XyZBoundary-x\r\nend") { file.push(b) }
+    let raw = mp_bytes(
+        ["--$bnd\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"a;b.png\"\r\nContent-Type: image/png\r\n\r\n"]
+        file.view_of()
+        "\r\n--$bnd  \r\nContent-Disposition: form-data; name=\"scan\"; filename*=UTF-8''na%C3%AFve%20scan.pdf\r\n\r\n%PDF-1.7\r\n--$bnd\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhi; there\r\n--$bnd--\r\n"
+    )
+    let parsed = parse_multipart("multipart/form-data; boundary=$bnd", raw.view_of(), 1_000_000, 10)
+    assert parsed.limit_error is .None
+    assert parsed.files.len() == 2
+    assert parsed.files[0].field == "photo" && parsed.files[0].name == "a;b.png"
+    assert parsed.files[0].bytes() == file
+    // `filename*=` alone makes the part a file upload, with its name decoded from UTF-8.
+    assert parsed.files[1].field == "scan" && parsed.files[1].name == "naïve scan.pdf"
+    assert parsed.files[1].bytes() == std.bytes.of_str("%PDF-1.7")
+    assert parsed.post == [("note", "hi; there")]
+
+    // Escaped quotes inside a quoted filename, and `filename*` winning over `filename`.
+    let raw2 = mp_bytes(
+        ["--$bnd\r\nContent-Disposition: form-data; name=\"f\"; filename=\"say \\\"hi\\\".txt\"; filename*=utf-8''real.txt\r\n\r\n"]
+        std.bytes.of_str("x").view_of()
+        "\r\n--$bnd--"
+    )
+    let p2 = parse_multipart("multipart/form-data; boundary=$bnd", raw2.view_of(), 1_000_000, 10)
+    assert p2.limit_error is .None && p2.files.len() == 1 && p2.files[0].name == "real.txt"
+    assert decode_ext_value("UTF-8''say%20%22hi%22.txt") == .Some("say \"hi\".txt")
+    assert decode_ext_value("iso-8859-1''x.txt") is .None
+    assert decode_ext_value("UTF-8''bad%2") is .None
+}
+
+test "multipart refuses a body without its closing delimiter instead of keeping a truncated file" {
+    let bnd = "XyZBoundary"
+    let cut = mp_bytes(
+        ["--$bnd\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"a.png\"\r\n\r\n"]
+        png_bytes().view_of()
+        "\r\n--XyZBoundaryAND-THEN-THE-CONNECTION-DROPPED"
+    )
+    let parsed = parse_multipart("multipart/form-data; boundary=$bnd", cut.view_of(), 1_000_000, 10)
+    assert parsed.limit_error is .Some(why) && why.contains("incomplete")
+    assert parsed.files.is_empty()
+
+    let no_end = mp_bytes(["--$bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nvalue"], [], "")
+    assert parse_multipart("multipart/form-data; boundary=$bnd", no_end.view_of(), 1_000_000, 10).limit_error.is_some()
+    assert parse_multipart("multipart/form-data", no_end.view_of(), 1_000_000, 10).limit_error.is_some()
+}
+
+test "text sniffing rejects invalid UTF-8, including a sequence cut off by the end of the file" {
+    assert sniff_mime(std.bytes.of_str("plain camp notes")) == "text/plain"
+    assert sniff_mime(std.bytes.of_str("naïve café ☕ 🏕")) == "text/plain"
+    // Stray continuation byte, overlong form, surrogate, and bytes that are never UTF-8.
+    assert sniff_mime([0x61u8, 0x80u8, 0x62u8]) == "application/octet-stream"
+    assert sniff_mime([0x61u8, 0xC0u8, 0x80u8]) == "application/octet-stream"
+    assert sniff_mime([0x61u8, 0xEDu8, 0xA0u8, 0x80u8]) == "application/octet-stream"
+    assert sniff_mime([0x61u8, 0xFFu8, 0xFEu8]) == "application/octet-stream"
+    // Cut off by the end of the data.
+    assert sniff_mime([0x61u8, 0xE2u8, 0x98u8]) == "application/octet-stream"
+    // A letter that starts inside the 512-byte sample and ends after it is still text...
+    let long: Vec<u8> = []
+    for _ in 0..511 { long.push('a') }
+    for b in std.bytes.of_str("☕ and more") { long.push(b) }
+    assert sniff_mime(long.view_of()) == "text/plain"
+    // ...but not if its continuation bytes are wrong.
+    let broken: Vec<u8> = []
+    for _ in 0..511 { broken.push('a') }
+    for b in [0xE2u8, 0x41u8, 0x41u8] { broken.push(b) }
+    assert sniff_mime(broken.view_of()) == "application/octet-stream"
+}
+
+// A memory `ObjectStore` that can fail `head` like an outage, or swap an object right after it's sniffed.
+priv struct SwapCtl {
+    head_fails: bool = false
+    swap_after_range: bool = false
+}
+
+priv layer SwapStore(ctl: std.sync.Shared<std.sync.Mutex<SwapCtl>>): djugular.storage.ObjectStore needs { std.sys.Clock } {
+    let box: std.sync.Shared<std.sync.Mutex<djugular.storage.MemoryState>> = djugular.storage.new_memory_box()
+    defer djugular.storage.drop_memory_box(move box)
+
+    fn put(key: str, data: Vec<u8>, opts: djugular.storage.PutOptions) fails { djugular.storage.Error } { djugular.storage.mem_put(box, key, data, opts, std.sys.Clock.wall().ns / 1_000_000)? }
+    fn get(key: str) -> Vec<u8> fails { djugular.storage.Error } { djugular.storage.mem_get(box, key)? }
+    fn get_range(key: str, from: u64, len: u64) -> Vec<u8> fails { djugular.storage.Error } {
+        let out = djugular.storage.mem_get_range(box, key, from, len)?
+        let swap = std.sync.Shared.with_mutex<SwapCtl, bool>(ctl) { mut c => let s = c.swap_after_range; c.swap_after_range = false; s }
+        if swap {
+            // Same size, so only the bytes give it away.
+            let size = djugular.storage.mem_head(box, key)?.size
+            let evil = std.bytes.of_str("<script>alert(1)</script>")
+            let data: Vec<u8> = []
+            for i in 0..size { data.push(evil[i % evil.len()]) }
+            djugular.storage.mem_put(box, key, data, .{}, std.sys.Clock.wall().ns / 1_000_000)?
+        }
+        out
+    }
+    fn head(key: str) -> djugular.storage.ObjectMeta fails { djugular.storage.Error } {
+        let down = std.sync.Shared.with_mutex<SwapCtl, bool>(ctl) { mut c => c.head_fails }
+        if down {
+            fail djugular.storage.Error.Unavailable { message: "the bucket is down" }
+        }
+        let m = djugular.storage.mem_head(box, key)?
+        // Pin the time so a swap can't be told apart by it.
+        djugular.storage.ObjectMeta { modified_ms: 0, ..m }
+    }
+    fn delete(key: str) fails { djugular.storage.Error } { djugular.storage.mem_delete(box, key)? }
+    fn copy(src: str, dst: str, if_none_match: bool) fails { djugular.storage.Error } { djugular.storage.mem_copy(box, src, dst, if_none_match, std.sys.Clock.wall().ns / 1_000_000)? }
+    fn list(prefix: str) -> Vec<djugular.storage.ObjectMeta> fails { djugular.storage.Error } { djugular.storage.mem_list(box, prefix) }
+    fn public_url(_key: str) -> Option<str> { .None }
+    fn presign_get(_key: str, _opts: djugular.storage.PresignOptions) -> str fails { djugular.storage.Error } { fail djugular.storage.Error.Misconfigured { message: "no" } }
+    fn presign_put(_key: str, _opts: djugular.storage.PresignOptions) -> djugular.storage.PresignedRequest fails { djugular.storage.Error } { fail djugular.storage.Error.Misconfigured { message: "no" } }
+    fn begin_multipart(key: str, opts: djugular.storage.PutOptions) -> djugular.storage.MultipartSession fails { djugular.storage.Error } { djugular.storage.mem_begin_multipart(box, key, opts)? }
+    fn put_part(mut session: djugular.storage.MultipartSession, data: Vec<u8>) fails { djugular.storage.Error } { djugular.storage.mem_put_part(box, mut session, data)? }
+    fn complete_multipart(session: djugular.storage.MultipartSession, modified_ms: i64) fails { djugular.storage.Error } { djugular.storage.mem_complete_multipart(box, session, modified_ms, std.sys.Clock.wall().ns / 1_000_000)? }
+    fn abort_multipart(session: djugular.storage.MultipartSession) { djugular.storage.mem_abort_multipart(box, session) }
+    fn is_private() -> bool { true }
+    fn is_disabled() -> bool { false }
+}
+
+priv fn begin_and_put(video: Vec<u8>) -> str needs { Storage, djugular.Configuration } fails { Error, djugular.Error } {
+    let up = begin_upload<TestVideoPolicy>("clip.mp4", video.len(), "video/mp4", "counselor-7", 900)?
+    let tok = up.upload_url[16..up.upload_url.len()].clone()
+    let r = Storage.handle_signed_put(tok, "video/mp4", video)
+    assert r.status == 200u16
+    up.ticket
+}
+
+/// Why `finish_upload` refused `ticket`, or `""` if it promoted it.
+priv fn finish_refusal(ticket: str) -> str needs { Storage, djugular.Configuration } {
+    try { let _ = finish_upload<TestVideoPolicy>(ticket, "counselor-7")?; "" } catch {
+        Error.Missing { field } => "No file was uploaded for `$field`."
+        Error.InvalidTicket { message } | Error.Unavailable { message } | Error.InvalidKey { message } => message.clone()
+        Error.TooLarge { .. } => "too large"
+        Error.WrongType { detected, .. } => "wrong type $detected"
+        djugular.Error.Broken { message } => message.clone()
+        _ => "refused"
+    }
+}
+
+test "finish_upload rejects an object swapped after it was sniffed, and reports outages as outages" {
+    let settings = djugular.Settings {
+        apps: []
+        urls: FilesTestSite.urls()
+        secret_key: "files-swap-secret-0123456789abcdef"
+        allowed_hosts: ["localhost"]
+    }
+    let ctl = std.sync.Shared.new_mutex(SwapCtl {})
+    defer std.sync.Shared.release_mutex(move ctl)
+    provide { djugular.Host } {
+        provide { djugular.Config(settings), SwapStore(ctl), FromStore(.{ name: "private" }) } {
+            // An honest upload is promoted with the sniffed type.
+            let ok_ticket = begin_and_put(mp4_bytes())?
+            let stored = finish_upload<TestVideoPolicy>(ok_ticket, "counselor-7")?
+            assert stored.mime == "video/mp4" && stored.key.starts_with("evidence/videos/")
+            assert list("evidence/videos/", "private")?.len() == 1
+
+            // Swapped for HTML of the same size right after the magic bytes were read: refused, nothing promoted.
+            let swap_ticket = begin_and_put(mp4_bytes())?
+            std.sync.Shared.with_mutex(ctl) { mut c => c.swap_after_range = true }
+            assert finish_refusal(swap_ticket).contains("changed")
+            assert list("evidence/videos/", "private")?.len() == 1
+            assert list("pending/", "private")?.is_empty()
+
+            // Nothing was uploaded: the visitor should send the file.
+            let missing_ticket = begin_upload<TestVideoPolicy>("clip.mp4", 16, "video/mp4", "counselor-7", 900)?.ticket
+            assert finish_refusal(missing_ticket).contains("No file was uploaded")
+
+            // The store is down: that's an outage (503), not a missing upload, and the pending object is kept.
+            let down_ticket = begin_and_put(mp4_bytes())?
+            std.sync.Shared.with_mutex(ctl) { mut c => c.head_fails = true }
+            let down = finish_refusal(down_ticket)
+            std.sync.Shared.with_mutex(ctl) { mut c => c.head_fails = false }
+            assert down.contains("couldn't be reached")
+            assert list("pending/", "private")?.len() == 1
+        }
+    }
+}
+
+test "HEAD keeps every GET header but no body, and public URLs are percent-encoded" {
+    let settings = djugular.Settings {
+        apps: []
+        urls: FilesTestSite.urls()
+        secret_key: "files-head-secret-0123456789abcdef"
+        debug: true
+        allowed_hosts: ["localhost"]
+    }
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(settings.clone())
+            hemorm.Memory
+            templatelet.Memory([])
+            Stores([
+                ("public", .Memory { private: false })
+                ("private", .Memory { private: true })
+            ])
+            files_visitors.Server
+        } {
+            Storage.put("public", "camp photos/bear #1.png", png_bytes(), "image/png", true, false)?
+            let pub_u = url("camp photos/bear #1.png", "public")?
+            assert pub_u == "/media/camp%20photos/bear%20%231.png"
+            let got = djugular.testing.visit(.Get, pub_u, "Host: localhost\r\n", "")
+            assert got.status == 200u16 && got.body.as_bytes().to_vec() == png_bytes()
+
+            Storage.put("private", "reports/r.pdf", pdf_bytes(), "application/pdf", true, true)?
+            let priv_u = url("reports/r.pdf", "private", true, 3600, "r.pdf")?
+            let full = djugular.testing.visit(.Get, priv_u, "Host: localhost\r\n", "")
+            let head = djugular.testing.visit(.Head, priv_u, "Host: localhost\r\n", "")
+            assert head.status == 200u16
+            assert head.body.as_bytes().is_empty()
+            for h in ["Content-Disposition", "Cache-Control", "X-Content-Type-Options"] {
+                assert head.header(h).is_some() && head.header(h) == full.header(h)
+            }
+            assert head.content_type == full.content_type && head.content_type == "application/pdf"
+            assert head.header("Cache-Control") == .Some("private, no-store")
+
+            let head_pub = head_of(http.Response.bytes(200, png_bytes()).with_content_type("image/png").with_header("X-Content-Type-Options", "nosniff"))
+            assert head_pub.header("X-Content-Type-Options") == .Some("nosniff") && head_pub.body.len() == png_bytes().len()
+        }
+    }
+}

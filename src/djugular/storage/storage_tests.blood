@@ -1,0 +1,241 @@
+namespace djugular.storage
+
+// Regression tests for `Local` multipart staging and no-clobber writes, and for S3 answers that say `200 OK`
+// but carry an `<Error>`, or refuse a conditional write with `501`.
+
+// ── Local ─────────────────────────────────────────────────────────────────────
+
+priv fn local_text(root: str, key: str) -> str needs { std.sys.Fs } fails { Error } {
+    std.text.from_utf8_lossy(local_get(root, false, key)?)
+}
+
+test "local multipart uploads stage outside the object namespace and never touch `x.tmp`" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("djugular-local-mp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+
+        // An ordinary object that happens to be named like the old staging file.
+        local_put(root, false, "x.tmp", std.bytes.of_str("keep me"), PutOptions {})?
+
+        // Starting and aborting an upload for `x` leaves `x.tmp` exactly as it was.
+        let s = local_begin_multipart(root, false, "x")?
+        assert local_valid_upload_id(s.upload_id)
+        assert local_text(root, "x.tmp")? == "keep me"
+        local_put_part(root, false, mut s, std.bytes.of_str("half"))?
+        assert local_text(root, "x.tmp")? == "keep me"
+        local_abort_multipart(root, s)
+        assert local_text(root, "x.tmp")? == "keep me"
+        assert (try local_head(root, false, "x")) is .Err(Error.NotFound)
+
+        // Two uploads of the same key at once get their own ids and staging files.
+        let a = local_begin_multipart(root, false, "x")?
+        let b = local_begin_multipart(root, false, "x")?
+        assert a.upload_id != b.upload_id
+        local_put_part(root, false, mut a, std.bytes.of_str("from-a"))?
+        local_put_part(root, false, mut b, std.bytes.of_str("from-b"))?
+        // Aborting one doesn't disturb the other.
+        local_abort_multipart(root, b)
+        local_put_part(root, false, mut a, std.bytes.of_str("-done"))?
+        local_complete_multipart(root, false, a, 0)?
+        assert local_text(root, "x")? == "from-a-done"
+        assert local_text(root, "x.tmp")? == "keep me"
+
+        // Staging never shows up in listings, and its folder is gone once the upload finishes.
+        let keys = [m.key.clone() for m in local_list(root, false, "")?]
+        assert keys == ["x", "x.tmp"]
+        assert !std.sys.Fs.exists("$root/$LOCAL_MULTIPART_DIR/${a.upload_id}")?
+        assert !std.sys.Fs.exists("$root/$LOCAL_MULTIPART_DIR/${b.upload_id}")?
+    }
+}
+
+test "local multipart refuses forged upload ids and staging-folder keys" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("djugular-local-ids")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        local_put(root, false, "victim.txt", std.bytes.of_str("safe"), PutOptions {})?
+
+        for bad in ["local", "..", "../victim.txt", "0123456789abcdef/../../x", "0123456789ABCDEF0123", ""] {
+            assert !local_valid_upload_id(bad)
+            let forged = MultipartSession { key: "victim.txt", upload_id: bad.clone() }
+            assert (try local_put_part(root, false, mut forged, [1u8])) is .Err(Error.Misconfigured { .. })
+            assert (try local_complete_multipart(root, false, forged, 0)) is .Err(Error.Misconfigured { .. })
+            local_abort_multipart(root, forged)
+        }
+        assert local_text(root, "victim.txt")? == "safe"
+        assert (try local_put(root, false, "$LOCAL_MULTIPART_DIR/0123456789abcdef0123456789abcdef/data", [1u8], PutOptions {})) is .Err(Error.Misconfigured { .. })
+    }
+}
+
+test "local conditional writes never overwrite an existing object" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("djugular-local-inm")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+
+        local_put(root, false, "a/once.txt", std.bytes.of_str("first"), PutOptions { if_none_match: true, modified_ms: 1_700_000_000_000 })?
+        assert local_head(root, false, "a/once.txt")?.modified_ms == 1_700_000_000_000
+        assert (try local_put(root, false, "a/once.txt", std.bytes.of_str("second"), PutOptions { if_none_match: true })) is .Err(Error.AlreadyExists)
+        assert local_text(root, "a/once.txt")? == "first"
+        // A copy onto an existing key is refused the same way.
+        local_put(root, false, "a/other.txt", std.bytes.of_str("other"), PutOptions {})?
+        assert (try local_copy(root, false, "a/other.txt", "a/once.txt", true)) is .Err(Error.AlreadyExists)
+        assert local_text(root, "a/once.txt")? == "first"
+        // No temporary files are left behind, so the folder lists just the two objects.
+        assert [m.key.clone() for m in local_list(root, false, "a/")?] == ["a/once.txt", "a/other.txt"]
+        // Unconditional writes still replace.
+        local_put(root, false, "a/once.txt", std.bytes.of_str("replaced"), PutOptions {})?
+        assert local_text(root, "a/once.txt")? == "replaced"
+    }
+}
+
+test "public URLs percent-encode each key segment and keep the slashes" {
+    assert url_path("notes/a b#1?.txt") == "notes/a%20b%231%3F.txt"
+    assert url_path("plain/key.png") == "plain/key.png"
+    provide { std.sys.Host } {
+        provide { Local("/nowhere") } {
+            assert ObjectStore.public_url("evidence/bear & moose.jpg") == .Some("/media/evidence/bear%20%26%20moose.jpg")
+        }
+    }
+}
+
+// ── S3, against a scripted fake HTTP client ──────────────────────────────────
+
+priv struct FakeS3 {
+    /// Answers to give, in order: status and body.
+    answers: Vec<(u16, str)> = []
+    /// One line per request: method, path and the conditional/copy headers it sent.
+    seen: Vec<str> = []
+    bodies: Vec<Vec<u8>> = []
+}
+
+priv fn fake_cap() -> http.BodyMintCap { http.next_client_issuer() }
+
+priv fn fake_line(req: http.ClientRequest) -> str {
+    let path = match (try req.url.find("://")) {
+        .Ok(at) => {
+            let rest = req.url[at + 3..req.url.len()].clone()
+            match (try rest.find("/")) { .Ok(p) => rest[p..rest.len()].clone(), .Err(_) => "/" }
+        }
+        .Err(_) => req.url.clone()
+    }
+    let line = "${http.method_name(req.method)} $path"
+    for h in ["if-none-match", "x-amz-copy-source", "x-amz-copy-source-if-match", "x-amz-metadata-directive", "content-type"] {
+        if req.headers.get(h) is .Some(v) { line.push(" $h=$v") }
+    }
+    line
+}
+
+priv layer FakeS3Client(st: std.sync.Shared<std.sync.Mutex<FakeS3>>): http.Client {
+    let cap: http.BodyMintCap = fake_cap()
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let line = fake_line(req)
+        let (status, slot) = std.sync.Shared.with_mutex<FakeS3, (u16, u64)>(st) { mut s =>
+            s.seen.push(line.clone())
+            let (code, body) = if s.answers.is_empty() { (500u16, "<Error><Code>NoScript</Code></Error>") } else { s.answers.remove(0) ?? (500u16, "") }
+            s.bodies.push(std.bytes.of_str(body))
+            (code, s.bodies.len() - 1)
+        }
+        http.OpenedResponse.new(status, http.ClientHeaders.new(), http.BodyHandle.mint(cap, slot.to_u32(), 0u32))
+    }
+    fn read_body(mut handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((slot, _)) = http.BodyHandle.parts(cap, handle) else { fail http.invalid_body_handle_error(.Get, "", "not ours") }
+        let data = std.sync.Shared.with_mutex<FakeS3, Vec<u8>>(st) { mut s => std.mem.replace<Vec<u8>>(mut s.bodies[slot.to_u64()], []) }
+        http.ClientBodyChunk { data, done: true }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let _ = http.BodyHandle.unpack(cap, move handle)
+    }
+    fn execute_all(_reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { [] }
+}
+
+priv fn fake_bucket() -> Bucket {
+    Bucket { name: "camp", location: "auto", key: "AKIAFAKE", secret: "fake-secret", endpoint: "http://127.0.0.1:9" }
+}
+
+priv fn scripted(answers: Vec<(u16, str)>) -> std.sync.Shared<std.sync.Mutex<FakeS3>> {
+    std.sync.Shared.new_mutex(FakeS3 { answers: answers.clone() })
+}
+
+priv fn seen(st: std.sync.Shared<std.sync.Mutex<FakeS3>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<FakeS3, Vec<str>>(st) { mut s => s.seen.clone() }
+}
+
+test "S3 copy fails on 200 OK with an <Error> body, so the source is never deleted after a failed copy" {
+    let st = scripted([
+        (200u16, "<?xml version=\"1.0\"?>\n<Error><Code>InternalError</Code><Message>We encountered an internal error.</Message></Error>")
+        (200u16, "<?xml version=\"1.0\"?>\n<Nothing/>")
+        (200u16, "<CopyObjectResult><ETag>\"abc\"</ETag></CopyObjectResult>")
+    ])
+    defer std.sync.Shared.release_mutex(move st)
+    provide { std.sys.Host } {
+        provide { FakeS3Client(st) } {
+            let b = fake_bucket()
+            let failed = try s3_copy(b, "pending/1", "final/1", true)
+            assert failed is .Err(Error.Unavailable { message }) && message.contains("InternalError")
+            assert (try s3_copy(b, "pending/1", "final/1", true)) is .Err(Error.Unavailable { message }) && message.contains("CopyObjectResult")
+            s3_copy(b, "pending/1", "final/1", true)?
+        }
+    }
+    assert seen(st).len() == 3
+}
+
+test "S3 CompleteMultipartUpload needs <CompleteMultipartUploadResult> and no <Error>, even on 200" {
+    let st = scripted([
+        (200u16, "<Error><Code>InvalidPart</Code></Error>")
+        (200u16, "")
+        (200u16, "<CompleteMultipartUploadResult><ETag>\"x-2\"</ETag></CompleteMultipartUploadResult>")
+    ])
+    defer std.sync.Shared.release_mutex(move st)
+    provide { std.sys.Host } {
+        provide { FakeS3Client(st) } {
+            let session = MultipartSession { key: "backups/a.ltx", upload_id: "u1", etags: ["\"e1\"", "\"e2\""] }
+            assert (try s3_complete_multipart(fake_bucket(), session)) is .Err(Error.Unavailable { message }) && message.contains("InvalidPart")
+            assert (try s3_complete_multipart(fake_bucket(), session)) is .Err(Error.Unavailable { .. })
+            s3_complete_multipart(fake_bucket(), session)?
+        }
+    }
+}
+
+test "S3 refuses to downgrade a conditional write to an overwrite when the server answers 501" {
+    let st = scripted([
+        (501u16, "<Error><Code>NotImplemented</Code></Error>")
+        (501u16, "<Error><Code>NotImplemented</Code></Error>")
+    ])
+    defer std.sync.Shared.release_mutex(move st)
+    provide { std.sys.Host } {
+        provide { FakeS3Client(st) } {
+            let b = fake_bucket()
+            assert (try s3_put(b, "backups/one", [1u8], PutOptions { if_none_match: true })) is .Err(Error.Misconfigured { message }) && message.contains("If-None-Match")
+            assert (try s3_copy(b, "pending/1", "final/1", true)) is .Err(Error.Misconfigured { .. })
+        }
+    }
+    // Exactly one request each: nothing was sent again without the condition.
+    let lines = seen(st)
+    assert lines.len() == 2
+    assert lines[0].starts_with("PUT /camp/backups/one") && lines[0].contains("if-none-match=*")
+    assert lines[1].contains("if-none-match=*")
+}
+
+test "S3 copy_with sends x-amz-copy-source-if-match and replaces Content-Type" {
+    let st = scripted([
+        (200u16, "<CopyObjectResult><ETag>\"abc\"</ETag></CopyObjectResult>")
+        (412u16, "<Error><Code>PreconditionFailed</Code></Error>")
+    ])
+    defer std.sync.Shared.release_mutex(move st)
+    provide { std.sys.Host } {
+        provide { FakeS3Client(st) } {
+            let b = fake_bucket()
+            s3_copy_with(b, "pending/1", "final/1.png", S3CopyOptions { if_none_match: true, if_match: "\"abc\"", content_type: "image/png" })?
+            assert (try s3_copy_with(b, "pending/1", "final/2.png", S3CopyOptions { if_match: "\"abc\"" })) is .Err(Error.Unavailable { message }) && message.contains("changed")
+        }
+    }
+    let lines = seen(st)
+    assert lines[0].contains("x-amz-copy-source=/camp/pending/1")
+    assert lines[0].contains("x-amz-copy-source-if-match=\"abc\"")
+    assert lines[0].contains("x-amz-metadata-directive=REPLACE")
+    assert lines[0].contains("content-type=image/png")
+    assert lines[0].contains("if-none-match=*")
+    assert !lines[1].contains("x-amz-metadata-directive")
+}

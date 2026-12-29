@@ -230,13 +230,51 @@ pub fn s3_put(b: Bucket, key: str, data: Vec<u8>, opts: PutOptions) needs { http
     let hdrs: Vec<(str, str)> = []
     if opts.if_none_match { hdrs.push(("if-none-match", "*")) }
     for m in opts.metadata { hdrs.push((std.text.lower(m.0), m.1.clone())) }
-    let r = s3_ask(b, S3Ask { method: .Put, key: clean.clone(), headers: hdrs.clone(), content_type: opts.content_type.clone(), body: data.clone() })?
-    // Some S3-compatible servers don't implement conditional `If-None-Match` and answer 501.
-    if r.status == 501 && opts.if_none_match {
-        let plain_hdrs: Vec<(str, str)> = [(std.text.lower(m.0), m.1.clone()) for m in opts.metadata]
-        r = s3_ask(b, S3Ask { method: .Put, key: clean, headers: plain_hdrs, content_type: opts.content_type.clone(), body: data.clone() })?
+    let r = s3_ask(b, S3Ask { method: .Put, key: clean.clone(), headers: hdrs, content_type: opts.content_type.clone(), body: data.clone() })?
+    s3_written(r, opts.if_none_match, clean)?
+}
+
+/// Some S3-compatible servers don't implement `If-None-Match: *` and answer 501. Writing again without it
+/// would quietly overwrite whatever is there, so a conditional write they can't honour fails instead.
+priv fn s3_no_conditional(r: http.ClientResponse, conditional: bool, key: str) fails { Error } {
+    if r.status == 501 && conditional {
+        fail Error.Misconfigured { message: "the bucket can't write `$key` only if it's new (it doesn't support `If-None-Match: *` or `x-amz-copy-source-if-match`), so it can't promise not to overwrite it. Use a provider that does, such as Amazon S3, Cloudflare R2 or a recent MinIO" }
     }
+}
+
+/// Checks a `PutObject` answer.
+pub fn s3_written(r: http.ClientResponse, conditional: bool, key: str) fails { Error } {
+    s3_no_conditional(r, conditional, key)?
     if !r.is_ok() { fail s3_refusal(r) }
+}
+
+priv fn s3_error_body(text: str) -> bool {
+    text.contains("<Error>") || text.contains("<Error ")
+}
+
+/// S3 can answer `CopyObject` and `CompleteMultipartUpload` with `200 OK` and then report an `<Error>` in the body,
+/// so an answer only counts when its body says it finished, with `<$want`, and holds no `<Error>`.
+priv fn s3_finished(r: http.ClientResponse, want: str, what: str) fails { Error } {
+    if !r.is_ok() { fail s3_refusal(r) }
+    let text = s3_text(r)
+    if s3_error_body(text) {
+        let code = match s3_element(text, "Code", 0) { .Some((c, _)) => c, .None => "an error" }
+        fail Error.Unavailable { message: "the bucket couldn't $what (it answered ${r.status} but said $code)" }
+    }
+    if !text.contains("<$want") {
+        fail Error.Unavailable { message: "the bucket's answer didn't say it could $what (no `<$want>`)" }
+    }
+}
+
+/// Checks a `CopyObject` answer.
+pub fn s3_copied(r: http.ClientResponse, conditional: bool, key: str) fails { Error } {
+    s3_no_conditional(r, conditional, key)?
+    s3_finished(r, "CopyObjectResult", "copy to `$key`")?
+}
+
+/// Checks a `CompleteMultipartUpload` answer.
+pub fn s3_assembled(r: http.ClientResponse) fails { Error } {
+    s3_finished(r, "CompleteMultipartUploadResult", "put a big file together")?
 }
 
 pub fn s3_get(b: Bucket, key: str) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { Error } {
@@ -276,17 +314,34 @@ pub fn s3_delete(b: Bucket, key: str) needs { http.Client, std.sys.Clock } fails
     if !r.is_ok() && r.status != 404 { fail s3_refusal(r) }
 }
 
+/// Options for `s3_copy_with`.
+@derive(Eq, Show)
+pub struct S3CopyOptions {
+    /// Fail if `dst` already exists (`If-None-Match: *`).
+    pub if_none_match: bool = false
+    /// Copy only if `src` still has this ETag (`x-amz-copy-source-if-match`), so an object swapped after it was checked isn't copied.
+    pub if_match: str = ""
+    /// Give the copy this `Content-Type` instead of the source's (`x-amz-metadata-directive: REPLACE`).
+    pub content_type: str = ""
+}
+
 pub fn s3_copy(b: Bucket, src: str, dst: str, if_none_match: bool) needs { http.Client, std.sys.Clock } fails { Error } {
+    s3_copy_with(b, src, dst, S3CopyOptions { if_none_match })?
+}
+
+pub fn s3_copy_with(b: Bucket, src: str, dst: str, opts: S3CopyOptions) needs { http.Client, std.sys.Clock } fails { Error } {
     let clean_src = validate_key(src)?
     let clean_dst = validate_key(dst)?
     let copy_src = s3_escaped_path("/${b.name}/$clean_src")
-    let hdrs: Vec<(str, str)> = [("x-amz-copy-source", copy_src.clone())]
-    if if_none_match { hdrs.push(("if-none-match", "*")) }
-    let r = s3_ask(b, S3Ask { method: .Put, key: clean_dst.clone(), headers: hdrs })?
-    if r.status == 501 && if_none_match {
-        r = s3_ask(b, S3Ask { method: .Put, key: clean_dst, headers: [("x-amz-copy-source", copy_src)] })?
+    let hdrs: Vec<(str, str)> = [("x-amz-copy-source", copy_src)]
+    if opts.if_none_match { hdrs.push(("if-none-match", "*")) }
+    if !opts.if_match.is_empty() { hdrs.push(("x-amz-copy-source-if-match", opts.if_match.clone())) }
+    if !opts.content_type.is_empty() { hdrs.push(("x-amz-metadata-directive", "REPLACE")) }
+    let r = s3_ask(b, S3Ask { method: .Put, key: clean_dst.clone(), headers: hdrs, content_type: opts.content_type.clone() })?
+    if r.status == 412 && !opts.if_match.is_empty() {
+        fail Error.Unavailable { message: "`$clean_src` changed before it could be copied to `$clean_dst`, or `$clean_dst` already exists" }
     }
-    if !r.is_ok() { fail s3_refusal(r) }
+    s3_copied(r, opts.if_none_match || !opts.if_match.is_empty(), clean_dst)?
 }
 
 pub fn s3_list(b: Bucket, prefix: str) -> Vec<ObjectMeta> needs { http.Client, std.sys.Clock } fails { Error } {
@@ -351,8 +406,7 @@ pub fn s3_complete_multipart(b: Bucket, session: MultipartSession) needs { http.
         query: [("uploadId", session.upload_id.clone())]
         body: std.bytes.of_str("<CompleteMultipartUpload>$parts</CompleteMultipartUpload>")
     })?
-    if r.is_ok() && !s3_text(r).contains("<Error>") { return }
-    fail if r.is_ok() { Error.Unavailable { message: "the bucket couldn't put a big file together" } } else { s3_refusal(r) }
+    s3_assembled(r)?
 }
 
 pub fn s3_abort_multipart(b: Bucket, session: MultipartSession) needs { http.Client, std.sys.Clock } {

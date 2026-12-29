@@ -297,20 +297,43 @@ pub fn finish_upload<P: Policy>(ticket: str, owner: str = "") -> Stored<P> needs
         fail Error.InvalidTicket { message: "upload ticket belongs to a different user" }
     }
 
-    let meta = Storage.head(t.store, t.pending_key) catch { _ => fail Error.Missing { field: spec.name.clone() } }
+    let meta = pending_head(t.store, t.pending_key, spec.name)?
     if meta.size == 0 || meta.size > spec.max_bytes {
         let _: Option<()> = try Storage.delete(t.store, t.pending_key)
         fail Error.TooLarge { field: spec.name.clone(), size: meta.size, max_bytes: spec.max_bytes }
     }
-    let sample = Storage.get_range(t.store, t.pending_key, 0, 4096)?
+    let sample = Storage.get_range(t.store, t.pending_key, 0, 4096) catch { e => fail storage_trouble(e, spec.name) }
     let detected = sniff_mime(sample.view_of())
     if !mime_allowed(detected, spec.allow) {
         let _: Option<()> = try Storage.delete(t.store, t.pending_key)
         fail Error.WrongType { field: spec.name.clone(), detected, allowed: std.text.join(spec.allow, ", ") }
     }
+    // The visitor can PUT to the pending key again until the ticket expires, so check it's still what was sniffed.
+    let again = pending_head(t.store, t.pending_key, spec.name)?
+    if !same_object(meta, again) {
+        let _: Option<()> = try Storage.delete(t.store, t.pending_key)
+        fail Error.InvalidTicket { message: "the uploaded file changed while it was being checked; upload it again" }
+    }
 
     let final_key = generate_key(spec.folder, spec.naming, t.filename, detected)
-    Storage.copy(t.store, t.pending_key, final_key.clone(), true)?
+    // S3 copies only if the pending object still has the ETag checked above, and records the sniffed type.
+    let promoted = try Storage.promote(t.store, t.pending_key, final_key.clone(), meta.etag, detected)
+    if promoted is .Err(e) {
+        let _: Option<()> = try Storage.delete(t.store, t.pending_key)
+        fail e
+    }
+    // Backends without an ETag check: make sure what landed is what was checked.
+    let landed = try Storage.head(t.store, final_key)
+    let landed_sample = try Storage.get_range(t.store, final_key, 0, 4096)
+    let intact = match (landed, landed_sample) {
+        (.Ok(m), .Ok(bytes)) => m.size == meta.size && bytes == sample
+        _ => false
+    }
+    if !intact {
+        let _: Option<()> = try Storage.delete(t.store, final_key)
+        let _: Option<()> = try Storage.delete(t.store, t.pending_key)
+        fail Error.InvalidTicket { message: "the uploaded file changed while it was being saved; upload it again" }
+    }
     let _: Option<()> = try Storage.delete(t.store, t.pending_key)
 
     Stored<P> {
@@ -320,6 +343,24 @@ pub fn finish_upload<P: Policy>(ticket: str, owner: str = "") -> Stored<P> needs
         original_name: t.filename
         store: t.store
     }
+}
+
+/// `head` of a pending upload: a missing object is `Error.Missing`, but trouble reaching the store is reported as that,
+/// not as a missing upload the visitor should send again.
+priv fn pending_head(store: str, key: str, field: str) -> djugular.storage.ObjectMeta needs { Storage } fails { Error } {
+    Storage.head(store, key) catch { e => fail storage_trouble(e, field) }
+}
+
+priv fn storage_trouble(e: djugular.Error, field: str) -> Error {
+    match e {
+        .NotFound => Error.Missing { field: field.clone() }
+        .Broken { message } => Error.Unavailable { message: "file storage couldn't be reached to check the upload: $message" }
+        _ => Error.Unavailable { message: "file storage couldn't be reached to check the upload" }
+    }
+}
+
+priv fn same_object(a: djugular.storage.ObjectMeta, b: djugular.storage.ObjectMeta) -> bool {
+    a.size == b.size && a.etag == b.etag && a.modified_ms == b.modified_ms
 }
 
 // ── 5. Simple Untyped Helpers (`save`, `url`, `delete`, `open`, `list`) ──────
@@ -377,15 +418,22 @@ pub fn serve_files(method: http.Method, path: str, content_type: str, body: Vec<
     if (method == .Get || method == .Head) && path.starts_with("/__files/signed/") {
         let tok = path[16..path.len()].clone()
         return match Storage.serve_signed(tok) {
-            .Some(r) => .Some(if method == .Head { http.Response.empty(r.status).with_content_type(r.content_type) } else { r })
+            .Some(r) => .Some(if method == .Head { head_of(move r) } else { r })
             .None => .None
         }
     }
     if method == .Get || method == .Head {
         return match Storage.serve_media(path) {
-            .Some(r) => .Some(if method == .Head { http.Response.empty(r.status).with_content_type(r.content_type) } else { r })
+            .Some(r) => .Some(if method == .Head { head_of(move r) } else { r })
             .None => .None
         }
     }
     .None
+}
+
+/// The answer to `HEAD`: every header the `GET` would send (`Content-Type`, `Content-Disposition`, `Cache-Control`,
+/// `X-Content-Type-Options`, ...) and its length, without the body.
+pub fn head_of(move r: http.Response) -> http.Response {
+    let size = r.body.len()
+    http.Response { status: r.status, content_type: r.content_type, headers: r.headers, body: .SizedEmpty(size) }
 }

@@ -98,8 +98,9 @@ pub fn sniff_mime(data: [u8]) -> str {
     let has_binary = false
     for i in 0..sample_len {
         let b = data[i]
-        if b == 0u8 || (b < 0x09u8) || (b > 0x0Du8 && b < 0x20u8) { has_binary = true; break }
+        if b == 0u8 || (b < 0x09u8) || (b > 0x0Du8 && b < 0x20u8) || b == 0x7Fu8 { has_binary = true; break }
     }
+    if !has_binary && !utf8_sample_ok(data, sample_len) { has_binary = true }
     if !has_binary {
         let low = std.text.lower(std.text.from_utf8_lossy(data[0..sample_len].to_vec())).trim()
         if low.starts_with("<svg") || (low.starts_with("<?xml") && low.contains("<svg")) { return "image/svg+xml" }
@@ -109,6 +110,33 @@ pub fn sniff_mime(data: [u8]) -> str {
         return "text/plain"
     }
     "application/octet-stream"
+}
+
+/// Whether the letters starting in `data[0..len]` are valid UTF-8, rejecting overlong forms, surrogates and
+/// stray continuation bytes. One that starts in the sample but ends after it is checked against the bytes that follow.
+priv fn utf8_sample_ok(data: [u8], len: u64) -> bool {
+    let i: u64 = 0
+    while i < len {
+        let b = data[i]
+        if b < 0x80u8 { i += 1; continue }
+        let need: u64 = if b >= 0xC2u8 && b <= 0xDFu8 { 1 } else if b >= 0xE0u8 && b <= 0xEFu8 { 2 } else if b >= 0xF0u8 && b <= 0xF4u8 { 3 } else { return false }
+        // The second byte's allowed range rules out overlong forms, UTF-16 surrogates, and code points past U+10FFFF.
+        let lo: u8 = if b == 0xE0u8 { 0xA0u8 } else if b == 0xF0u8 { 0x90u8 } else { 0x80u8 }
+        let hi: u8 = if b == 0xEDu8 { 0x9Fu8 } else if b == 0xF4u8 { 0x8Fu8 } else { 0xBFu8 }
+        for j in 1..need + 1 {
+            // A letter that crosses the end of the sample is finished from the bytes after it.
+            // One that's cut off by the end of `data` itself isn't text.
+            if i + j >= data.len() { return false }
+            let c = data[i + j]
+            if j == 1 {
+                if c < lo || c > hi { return false }
+            } else if c < 0x80u8 || c > 0xBFu8 {
+                return false
+            }
+        }
+        i += need + 1
+    }
+    true
 }
 
 /// Safe canonical extension derived from a verified MIME type (never from the browser's filename).
@@ -206,19 +234,102 @@ priv fn find_bytes_from(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
     .None
 }
 
-priv fn parse_disposition_param(header_val: str, key: str) -> Option<str> {
-    let want = "${std.text.lower(key)}="
-    for part in header_val.split(";") {
-        let p = part.trim()
-        if std.text.lower(p).starts_with(want) {
-            let v = p[want.len()..p.len()].trim()
-            if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") {
-                v = v[1..v.len() - 1].clone().replace("\\\"", "\"").replace("\\\\", "\\")
+/// Splits a `Content-Disposition` value into its lower-cased parameter names and values, reading quoted strings
+/// whole, so `filename="a;b.png"` stays `a;b.png`, and undoing `\"` and `\\` inside them.
+priv fn disposition_params(header_val: str) -> Vec<(str, str)> {
+    let raw = std.bytes.of_str(header_val)
+    let n = raw.len()
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    // Skip the disposition type (`form-data`).
+    while i < n && raw[i] != ';' { i += 1 }
+    while i < n {
+        i += 1
+        while i < n && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+        let name: Vec<u8> = []
+        while i < n && raw[i] != '=' && raw[i] != ';' { name.push(raw[i]); i += 1 }
+        let key = std.text.lower(std.text.from_utf8_lossy(name)).trim()
+        let value: Vec<u8> = []
+        if i < n && raw[i] == '=' {
+            i += 1
+            while i < n && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+            if i < n && raw[i] == '"' {
+                i += 1
+                while i < n && raw[i] != '"' {
+                    if raw[i] == '\\' && i + 1 < n { i += 1 }
+                    value.push(raw[i])
+                    i += 1
+                }
+                // Past the closing quote, up to the next `;`.
+                while i < n && raw[i] != ';' { i += 1 }
+            } else {
+                while i < n && raw[i] != ';' { value.push(raw[i]); i += 1 }
+                while !value.is_empty() && (value[value.len() - 1] == ' ' || value[value.len() - 1] == '\t') { let _: Option<u8> = try value.pop() }
             }
-            return .Some(v)
+        }
+        if !key.is_empty() { out.push((key, std.text.from_utf8_lossy(value))) }
+    }
+    out
+}
+
+priv fn param_named(params: [(str, str)], key: str) -> Option<str> {
+    for p in params { if p.0 == key { return .Some(p.1.clone()) } }
+    .None
+}
+
+/// Decodes an RFC 5987 / RFC 8187 extended value such as `UTF-8''na%C3%AFve.png`.
+/// Only UTF-8 is accepted (browsers send nothing else); anything else is `.None`.
+pub fn decode_ext_value(v: str) -> Option<str> {
+    let raw = std.bytes.of_str(v.trim())
+    let first: Option<u64> = .None
+    let second: Option<u64> = .None
+    for i in 0..raw.len() {
+        if raw[i] == '\'' {
+            if first is .None { first = .Some(i) } else { second = .Some(i); break }
         }
     }
+    let .Some(a) = first else { return .None }
+    let .Some(b) = second else { return .None }
+    let charset = std.text.lower(std.text.from_utf8_lossy(raw[0..a].to_vec()))
+    if charset != "utf-8" { return .None }
+    let out: Vec<u8> = []
+    let i = b + 1
+    while i < raw.len() {
+        let c = raw[i]
+        if c == '%' {
+            if i + 2 >= raw.len() { return .None }
+            match (std.enc.hex_nibble(raw[i + 1]), std.enc.hex_nibble(raw[i + 2])) {
+                (.Some(h), .Some(l)) => out.push((h << 4) | l)
+                _ => return .None
+            }
+            i += 3
+        } else {
+            out.push(c)
+            i += 1
+        }
+    }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+/// Where a delimiter line `--boundary` that starts at `at` ends: just past its CRLF, or past `--` for the closing one.
+/// A boundary followed by anything else is file data that happens to start like the boundary.
+priv fn delimiter_end(raw: [u8], at: u64, blen: u64) -> Option<(u64, bool)> {
+    let i = at + blen
+    if i + 2 <= raw.len() && raw[i] == '-' && raw[i + 1] == '-' { return .Some((i + 2, true)) }
+    // RFC 2046 allows spaces and tabs ("transport padding") before the line break.
+    while i < raw.len() && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+    if i + 2 <= raw.len() && raw[i] == '\r' && raw[i + 1] == '\n' { return .Some((i + 2, false)) }
     .None
+}
+
+/// Finds the next full delimiter (`\r\n--boundary` then CRLF or `--`) at or after `from`.
+priv fn next_delimiter(raw: [u8], sep: [u8], from: u64) -> Option<(u64, u64, bool)> {
+    let at = from
+    loop {
+        let .Some(hit) = find_bytes_from(raw, sep, at) else { return .None }
+        if delimiter_end(raw, hit, sep.len()) is .Some((end, closing)) { return .Some((hit, end, closing)) }
+        at = hit + 1
+    }
 }
 
 /// Parses a `multipart/form-data` byte buffer into text fields (`post`) and binary files (`files`),
@@ -229,28 +340,42 @@ pub fn parse_multipart(content_type: str, raw: [u8], max_bytes: u64, max_files: 
         out.limit_error = .Some("upload exceeds maximum request size of $max_bytes bytes")
         return out
     }
-    let .Some(boundary) = extract_boundary(content_type) else { return out }
+    let .Some(boundary) = extract_boundary(content_type) else {
+        out.limit_error = .Some("multipart body has no boundary")
+        return out
+    }
     let dash = std.bytes.of_str("--$boundary")
     let sep = std.bytes.of_str("\r\n--$boundary")
     let header_end = std.bytes.of_str("\r\n\r\n")
+    let incomplete = "multipart body is incomplete: it doesn't end with its closing `--boundary--`"
 
-    let .Some(first) = find_bytes_from(raw, dash.view_of(), 0) else { return out }
-    let pos = first + dash.len()
+    // The first delimiter may open the body, or follow a preamble, which is ignored.
+    let opening: Option<(u64, bool)> = if starts_bytes(raw, dash.view_of()) { delimiter_end(raw, 0, dash.len()) } else { .None }
+    let first: Option<(u64, bool)> = match opening {
+        .Some(o) => .Some(o)
+        .None => match next_delimiter(raw, sep.view_of(), 0) { .Some((_, end, closing)) => .Some((end, closing)), .None => .None }
+    }
+    let .Some((first_end, first_closing)) = first else {
+        out.limit_error = .Some(incomplete)
+        return out
+    }
+    if first_closing { return out }
+    let pos = first_end
     let total_parts: u64 = 0
+    let finished = false
 
     loop {
-        if pos + 2 <= raw.len() && raw[pos] == '-' && raw[pos + 1] == '-' { break }
-        if pos + 2 <= raw.len() && raw[pos] == '\r' && raw[pos + 1] == '\n' { pos += 2 }
-        else if pos < raw.len() && raw[pos] == '\n' { pos += 1 }
-        else { break }
-
+        if finished { break }
         total_parts += 1
         if total_parts > 1000 {
             out.limit_error = .Some("too many multipart form parts")
             return out
         }
 
-        let .Some(hdr_end) = find_bytes_from(raw, header_end.view_of(), pos) else { break }
+        let .Some(hdr_end) = find_bytes_from(raw, header_end.view_of(), pos) else {
+            out.limit_error = .Some(incomplete)
+            return out
+        }
         if hdr_end - pos > 16_384 {
             out.limit_error = .Some("multipart part headers exceed 16 KB limit")
             return out
@@ -258,9 +383,13 @@ pub fn parse_multipart(content_type: str, raw: [u8], max_bytes: u64, max_files: 
         let hdr_text = std.text.from_utf8_lossy(raw[pos..hdr_end].to_vec())
         let body_start = hdr_end + 4
 
-        let .Some(next_sep) = find_bytes_from(raw, sep.view_of(), body_start) else { break }
+        let .Some((next_sep, next_end, closing)) = next_delimiter(raw, sep.view_of(), body_start) else {
+            out.limit_error = .Some(incomplete)
+            return out
+        }
         let body_bytes = raw[body_start..next_sep].to_vec()
-        pos = next_sep + 2 + dash.len()
+        pos = next_end
+        finished = closing
 
         let field_name = ""
         let file_name: Option<str> = .None
@@ -271,8 +400,20 @@ pub fn parse_multipart(content_type: str, raw: [u8], max_bytes: u64, max_files: 
             let k = std.text.lower(line[0..c].trim())
             let v = line[c + 1..line.len()].trim()
             if k == "content-disposition" {
-                field_name = parse_disposition_param(v, "name") ?? ""
-                file_name = parse_disposition_param(v, "filename")
+                let params = disposition_params(v)
+                field_name = param_named(params, "name") ?? ""
+                // `filename*` (RFC 5987, UTF-8) wins over plain `filename`, and on its own still makes the part a file.
+                let extended: Option<str> = match param_named(params, "filename*") {
+                    .Some(ev) => decode_ext_value(ev)
+                    .None => .None
+                }
+                file_name = match extended {
+                    .Some(f) => .Some(f)
+                    .None => match param_named(params, "filename") {
+                        .Some(f) => .Some(f)
+                        .None => if param_named(params, "filename*") is .Some(_) { .Some("") } else { .None }
+                    }
+                }
             } else if k == "content-type" {
                 part_ct = v
             }
