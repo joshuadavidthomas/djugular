@@ -3,7 +3,7 @@ namespace djugular.vitals
 // Comprehensive tests for `djugular.vitals`:
 // - N+1 / duplicate / similar SQL detection, automatic `select_related` hints, spans, notes, `capture`, `profile`, `assert_budget`, `over_budget`
 // - Security eligibility gate (`debug` + `internal_ips`), `also_redact` additive scrubbing, HTML toolbar injection, `/__vitals/` dashboard & self-exclusion
-// - Concurrent request fiber isolation, JSON & 302 redirect History correlation (`X-Vitals-Id` -> `find`), drip job capture, and 500 autopsy integration
+// - Concurrent request fiber isolation, JSON & 302 redirect History correlation (`X-Vitals-Id` -> `find`), queued job capture, and 500 autopsy integration
 
 @derive(djugular.hemorm.Model)
 @djugular.hemorm.Model(display: "name")
@@ -20,13 +20,7 @@ struct VitalsIncident {
     @djugular.hemorm.Model(on_delete: .Cascade) reporter: djugular.hemorm.ForeignKey<VitalsReporter>
 }
 
-@derive(std.Json, djugular.drip.Job)
-@djugular.drip.Job(queue: "alerts")
-struct VitalsPingJob {
-    tag: str
-}
-
-fn bylines_buggy() -> Vec<str> needs { djugular.hemorm.Db, Trace } fails { djugular.hemorm.Error } {
+fn bylines_buggy() -> Vec<str> needs { djugular.hemorm.Db, djugular.Telemetry } fails { djugular.hemorm.Error } {
     span("load_bylines_slow", || {
         let names: Vec<str> = []
         for inc in VitalsIncident.objects().all()? {
@@ -36,7 +30,7 @@ fn bylines_buggy() -> Vec<str> needs { djugular.hemorm.Db, Trace } fails { djugu
     })?
 }
 
-fn bylines_fixed() -> Vec<str> needs { djugular.hemorm.Db, Trace } fails { djugular.hemorm.Error } {
+fn bylines_fixed() -> Vec<str> needs { djugular.hemorm.Db, djugular.Telemetry } fails { djugular.hemorm.Error } {
     span("load_bylines", || {
         let names: Vec<str> = []
         let rows = VitalsIncident.objects().select_related { i => i.reporter }.all()?
@@ -69,7 +63,7 @@ service VitalsSite {
     fn boom() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
 }
 
-layer VitalsSiteViews: VitalsSite needs { djugular.Web, djugular.drip.Queue, Trace } {
+layer VitalsSiteViews: VitalsSite needs { djugular.Web } {
     fn page() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         let _ = bylines_fixed()?
         // `İ` lowers to a shorter `i`, so offsets from `std.text.lower` would land mid-letter.
@@ -78,7 +72,8 @@ layer VitalsSiteViews: VitalsSite needs { djugular.Web, djugular.drip.Queue, Tra
 
     fn go() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         let _ = VitalsIncident.objects().count()?
-        let _ = djugular.drip.enqueue(VitalsPingJob { tag: "redirected" })?
+        // What `djugular.drip.enqueue(...)` records about a job it queued.
+        djugular.Telemetry.push_job("vcamp.ping", "alerts")
         djugular.redirect("/page/")
     }
 
@@ -107,7 +102,7 @@ layer VitalsSiteViews: VitalsSite needs { djugular.Web, djugular.drip.Queue, Tra
 }
 
 @derive(djugular.Serve)
-fn vitals_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.drip.Queue, Trace } {
+fn vitals_visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
     provide { VitalsSiteViews, VitalsSite.App } { http.App.handle(mut req) }
 }
 
@@ -117,7 +112,7 @@ fn vitals_settings(debug: bool) -> djugular.Settings {
         models: [VitalsReporter.model(), VitalsIncident.model()]
     }
     djugular.Settings {
-        apps: [djugular.auth.app(), djugular.drip.app(), camp]
+        apps: [djugular.auth.app(), camp]
         urls: VitalsSite.urls()
         secret_key: "vitals-test-secret"
         debug
@@ -195,9 +190,8 @@ test "vitals enforces debug + internal_ips gate, additive redaction, toolbar inj
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.Config(vitals_settings(true))
-            djugular.drip.Database
-            vitals_visitors.Server
             Monitor(Options { history: 25, slow_query_ms: 20, also_redact: ["secret_note"] })
+            vitals_visitors.Server
         } {
             djugular.testing.create_tables()?
             seed_incidents()?
@@ -254,9 +248,8 @@ test "vitals enforces debug + internal_ips gate, additive redaction, toolbar inj
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.Config(vitals_settings(false))
-            djugular.drip.Database
-            vitals_visitors.Server
             Monitor(Options {})
+            vitals_visitors.Server
         } {
             djugular.testing.create_tables()?
             seed_incidents()?
@@ -274,16 +267,15 @@ test "vitals enforces debug + internal_ips gate, additive redaction, toolbar inj
     }
 }
 
-test "vitals isolates concurrent requests, records redirects/JSON/drip jobs in History, and embeds panels in 500 autopsy" {
+test "vitals isolates concurrent requests, records redirects/JSON/queued jobs in History, and embeds panels in 500 autopsy" {
     provide { djugular.Host } {
         provide {
             djugular.Workers
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.Config(vitals_settings(true))
-            djugular.drip.Database
-            vitals_visitors.Server
             Monitor(Options { history: 25 })
+            vitals_visitors.Server
         } {
             djugular.testing.create_tables()?
             seed_incidents()?
@@ -316,7 +308,7 @@ test "vitals isolates concurrent requests, records redirects/JSON/drip jobs in H
             assert redir.header("Server-Timing").is_some()
             let rid = std.num.parse_u64(redir.header("X-Vitals-Id") ?? "0") ?? 0u64
             let rec_redir = find(rid) ?? fail djugular.Error.Broken { message: "missing redirect" }
-            assert rec_redir.status == 302u16 && rec_redir.profile.drip_jobs.len() == 1
+            assert rec_redir.status == 302u16 && rec_redir.profile.jobs.len() == 1
             assert rec_redir.post_params.len() == 1 && rec_redir.post_params[0].1 == "[REDACTED]"
 
             let api_r = c.get("/api/")

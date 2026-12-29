@@ -1,0 +1,129 @@
+namespace djugular.drip
+
+// What a site's workers run (`Registered`), the `runworker` command (`manage`), and workers beside the site's server
+// (`Alongside`, a `djugular.Background`).
+
+/// The jobs and schedules a site's workers know about.
+pub struct Setup {
+    /// Registered job specs (`CampJobs.specs()`), for startup checks.
+    pub jobs: Vec<JobSpec> = []
+    /// Recurring cron tasks (`djugular.drip.cron(...)`), queued by the workers.
+    pub schedules: Vec<Scheduled> = []
+    /// Days to keep finished (`done`, `discarded`, `cancelled`) jobs before pruning them. `0` keeps them.
+    pub retain_days: i64 = 7
+}
+
+/// What `runworker`, `Alongside`, and `check` read.
+pub service Registry default Unregistered {
+    fn jobs() -> Vec<JobSpec>
+    fn schedules() -> Vec<Scheduled>
+    fn retain_days() -> i64
+}
+
+/// No jobs or schedules listed.
+pub layer Unregistered: Registry {
+    fn jobs() -> Vec<JobSpec> { [] }
+    fn schedules() -> Vec<Scheduled> { [] }
+    fn retain_days() -> i64 { 7 }
+}
+
+/// The site's jobs and schedules: `djugular.drip.Registered(.{ jobs: CampJobs.specs(), schedules: [...] })` in `main`.
+pub layer Registered(setup: Setup): Registry {
+    fn jobs() -> Vec<JobSpec> { setup.jobs.clone() }
+    fn schedules() -> Vec<Scheduled> { setup.schedules.clone() }
+    fn retain_days() -> i64 { setup.retain_days }
+}
+
+/// What `runserver` was told about workers beside it.
+pub struct WorkerOptions {
+    pub with_worker: bool = false
+    pub queues: Vec<str> = []
+    pub concurrency: u64 = 1
+}
+
+/// Reads `--with-worker`, `--queues a,b`, and `--worker-concurrency N` from the `runserver` command line.
+pub fn runserver_options() -> WorkerOptions needs { std.sys.Env } fails { djugular.Error } {
+    let opts = WorkerOptions {}
+    let i: u64 = 1
+    while std.sys.Env.arg(i) is .Some(a) {
+        if a == "--with-worker" {
+            opts.with_worker = true
+        } else if a == "--queues" || a == "--queue" {
+            let .Some(list) = std.sys.Env.arg(i + 1) else { fail djugular.Error.Broken { message: "runserver: `$a` needs a value" } }
+            for part in list.split(",") {
+                let t = part.trim()
+                if !t.is_empty() { opts.queues.push(t) }
+            }
+            i += 1
+        } else if a == "--worker-concurrency" {
+            let .Some(raw) = std.sys.Env.arg(i + 1) else { fail djugular.Error.Broken { message: "runserver: `$a` needs a value" } }
+            let n = std.num.parse_i64(raw) catch { _ => fail djugular.Error.Broken { message: "runserver: invalid --worker-concurrency `$raw`" } }
+            if n < 1 { fail djugular.Error.Broken { message: "runserver: --worker-concurrency must be at least 1" } }
+            opts.concurrency = n.to_u64()
+            i += 1
+        }
+        i += 1
+    }
+    opts
+}
+
+/// Runs `runworker`, and says it did, so `main` can stop there. Before `runserver`, it checks the jobs and schedules,
+/// and that `--with-worker` has drip's tables to work with. Call it first in `main`:
+/// `if djugular.drip.manage()? { return }`.
+pub fn manage() -> bool needs { Registry, Worker, djugular.Background, djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, djugular.Telemetry, std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { djugular.Error } {
+    let .Some(name) = std.sys.Env.arg(0) else { return false }
+    if name == "runserver" {
+        let opts = runserver_options()?
+        if opts.with_worker && !djugular.Configuration.has_app("drip") {
+            fail djugular.Error.Broken { message: "`runserver --with-worker` requires `djugular.drip.app()` in `Settings.apps`" }
+        }
+        if opts.with_worker && !djugular.Background.wanted() {
+            fail djugular.Error.Broken { message: "`runserver --with-worker` needs `djugular.drip.Alongside(djugular.drip.worker_options())` in `main`" }
+        }
+        if opts.with_worker || djugular.Configuration.has_app("drip") { check()? }
+        return false
+    }
+    if name != "runworker" { return false }
+    let words: Vec<str> = []
+    let i: u64 = 1
+    while std.sys.Env.arg(i) is .Some(a) { words.push(a); i += 1 }
+    runworker_command(words)?
+    true
+}
+
+/// What `runserver` was told about workers, for `Alongside`: the defaults for any other command, or when an option is
+/// wrong (`manage` reports that).
+pub fn worker_options() -> WorkerOptions needs { std.sys.Env } {
+    if std.sys.Env.arg(0) != .Some("runserver") { return WorkerOptions {} }
+    try { runserver_options()? } catch { _ => WorkerOptions {} }
+}
+
+priv fn new_latch() -> std.sync.Shared<std.sync.Latch> { std.sync.Shared.new(std.sync.Latch.new(1)) }
+
+/// Runs drip workers beside the site when `runserver` is given `--with-worker` (with `--queues a,b` and
+/// `--worker-concurrency N`): `djugular.drip.Alongside(djugular.drip.worker_options())` in `main`. They stop once HTTP
+/// and mail have finished, and then the `djugular.Background` beneath stops, so put `djugular.bloodbank.Copying` before
+/// this layer and it copies what the last jobs wrote.
+pub layer Alongside(opts: WorkerOptions): djugular.Background needs { djugular.Background, Registry, Worker, djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, djugular.Telemetry, std.sys.Stdio, std.tasks.Tasks } {
+    fn wanted() -> bool { opts.with_worker || djugular.Background.wanted() }
+    fn run_until(stop: std.sync.Shared<std.sync.Latch>) {
+        let beneath = djugular.Background.wanted()
+        if !opts.with_worker {
+            if beneath { djugular.Background.run_until(stop) }
+            return
+        }
+        let after = new_latch()
+        defer std.sync.Shared.release(move after)
+        scope {
+            let other = fork { if beneath { djugular.Background.run_until(after) } }
+            djugular.drip.run_until(stop, opts.queues, opts.concurrency)
+            std.sync.Shared.with(after) { l => l.count_down() }
+            std.tasks.Task.join_ok(move other)
+        }
+    }
+    fn takes(name: str) -> Option<bool> {
+        if name == "--with-worker" { return .Some(false) }
+        if name == "--queues" || name == "--queue" || name == "--worker-concurrency" { return .Some(true) }
+        djugular.Background.takes(name)
+    }
+}

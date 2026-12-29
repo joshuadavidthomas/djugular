@@ -54,9 +54,9 @@ pub fn prune(days: i64 = 30) -> u64 needs { Store } fails { djugular.Error } {
 }
 pub fn clear() needs { Store } { Store.clear_all() }
 
-/// Captures a manual event into the active `Store` (merging active `Scope` context,
+/// Captures a manual event into the active `Store` (merging the request's or job's `djugular.Telemetry` context,
 /// running `Scrubber`, and applying Secret Guard scrubbing before storage).
-pub fn capture(ev: EventInput) -> RecordOutcome needs { Store, Scope, Scrubber, djugular.Configuration } {
+pub fn capture(ev: EventInput) -> RecordOutcome needs { Store, djugular.Telemetry, Scrubber, djugular.Configuration } {
     if !Store.active() {
         return RecordOutcome { kind: "dropped", issue_id: 0, event_id: "", fingerprint: "" }
     }
@@ -68,16 +68,16 @@ pub fn capture(ev: EventInput) -> RecordOutcome needs { Store, Scope, Scrubber, 
     Store.record(scrubbed)
 }
 
-priv fn merge_scope_into_event(ev: EventInput) -> EventInput needs { Scope, djugular.Configuration } {
+priv fn merge_scope_into_event(ev: EventInput) -> EventInput needs { djugular.Telemetry, djugular.Configuration } {
     let base_ctx = match ev.context {
         .Some(c) => c.clone()
-        .None => if Scope.active() { Scope.snapshot() } else { EventContext {} }
+        .None => if djugular.Telemetry.active() { djugular.Telemetry.context() } else { djugular.EventContext {} }
     }
     if base_ctx.timestamp_ns == 0 {
         base_ctx.timestamp_ns = djugular.Configuration.now().ns
     }
-    for t in ev.tags { base_ctx.tags.push(KeyValue { key: t.0.clone(), value: t.1.clone() }) }
-    for x in ev.extra { base_ctx.extra.push(KeyValue { key: x.0.clone(), value: x.1.clone() }) }
+    for t in ev.tags { base_ctx.tags.push(djugular.KeyValue { key: t.0.clone(), value: t.1.clone() }) }
+    for x in ev.extra { base_ctx.extra.push(djugular.KeyValue { key: x.0.clone(), value: x.1.clone() }) }
     EventInput {
         source: ev.source.clone()
         level: ev.level
@@ -96,10 +96,30 @@ priv fn merge_scope_into_event(ev: EventInput) -> EventInput needs { Scope, djug
     }
 }
 
-/// Bridges `djugular.Coroner.failed(report)` into `djugular.coroner.Store`.
+/// Bridges `djugular.Coroner.failed(report)` into `djugular.coroner.Store`, and, as a `djugular.Observer`, gives every
+/// request a scope of its own (breadcrumbs, tags, flags, and value-free SQL) and an in-flight trap slot when
+/// `Options.trap_dir` is set. Provide it after the store and before `visitors.Server` in `main`.
 /// Always forwards a scrubbed report to the inner `Coroner` (e.g. `PrintCoroner`) on fallback
 /// or when `Store` fails, never recursing.
-pub layer Capture: djugular.Coroner needs { djugular.Coroner, Store, Scrubber, djugular.Configuration } {
+pub layer Capture: djugular.Coroner, djugular.Observer needs { djugular.Coroner, djugular.Observer, Store, Scrubber, djugular.Configuration, std.sys.Fs, std.sys.Clock } {
+    fn watch(method: http.Method, path: str, peer_ip: str) -> djugular.Watching {
+        let opts = Store.options()
+        let mine = djugular.Watching { on: true, trail_queries: opts.max_queries, max_breadcrumbs: opts.max_breadcrumbs }
+        mine.with(djugular.Observer.watch(method, path, peer_ip))
+    }
+    fn answer(method: http.Method, path: str, peer_ip: str) -> Option<http.Response> { djugular.Observer.answer(method, path, peer_ip) }
+    fn opened(method: str, path: str) -> str {
+        let beneath = djugular.Observer.opened(method, path)
+        let opts = Store.options()
+        if opts.trap_dir.is_empty() { return beneath }
+        let sid = arm_inflight(opts.trap_dir, method, path, opts.release)
+        if sid.is_empty() { beneath } else { "coroner:$sid" }
+    }
+    fn closed(token: str) {
+        if token.starts_with("coroner:") { clear_inflight(Store.options().trap_dir, token["coroner:".len()..token.len()]) } else { djugular.Observer.closed(token) }
+    }
+    fn finished(seen: djugular.Seen, trace: djugular.Trace, move res: http.Response) -> http.Response { djugular.Observer.finished(seen, trace, move res) }
+    fn panels(trace: djugular.Trace) -> str { djugular.Observer.panels(trace) }
     fn failed(report: djugular.Report) {
         let src = if !report.source.is_empty() {
             report.source.clone()
@@ -269,7 +289,7 @@ pub layer Memory(opts: Options): Store needs { std.sys.Clock, std.sys.Random } {
                     }
                 }
             }
-            let ctx = ev.context.clone() ?? EventContext { timestamp_ns: now_ns }
+            let ctx = ev.context.clone() ?? djugular.EventContext { timestamp_ns: now_ns }
             if ctx.timestamp_ns == 0 { ctx.timestamp_ns = now_ns }
             let row_id = st.next_event_id
             st.next_event_id += 1
@@ -539,7 +559,7 @@ priv fn sqlite_record_in_db(mut db: bsqlite.Database, opts: Options, ev: EventIn
         }
     }
 
-    let ctx = ev.context.clone() ?? EventContext { timestamp_ns: now_ns }
+    let ctx = ev.context.clone() ?? djugular.EventContext { timestamp_ns: now_ns }
     if ctx.timestamp_ns == 0 { ctx.timestamp_ns = now_ns }
     let ctx_json = std.json.encode(ctx)
     let _ = db.exec_params(
@@ -751,10 +771,10 @@ pub layer Sqlite(path: str, opts: Options): Store needs { std.sys.Fs, std.sys.Cl
                     if rs_res is .Ok(rs) {
                         for r in rs.rows {
                             let ctx_raw = cell_str(r, 16)
-                            let ctx_res = try std.json.decode<EventContext>(ctx_raw)
+                            let ctx_res = try std.json.decode<djugular.EventContext>(ctx_raw)
                             let ctx = match ctx_res {
                                 .Ok(c) => c
-                                .Err(_) => EventContext {}
+                                .Err(_) => djugular.EventContext {}
                             }
                             out.push(Event {
                                 id: cell_i64(r, 0)

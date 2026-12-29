@@ -165,7 +165,7 @@ pub layer CacheReadiness: djugular.health.Readiness needs { djugular.health.Read
 
 ## Single-binary supervision (`runserver --with-worker`)
 
-On a VPS or single container, one binary can supervise HTTP, `drip` background jobs, `capillary` mail, and whatever `main` gives it as `djugular.Background`, such as [`djugular.bloodbank.Copying`](bloodbank.md) copying SQLite, together:
+On a VPS or single container, one binary can supervise HTTP, `drip` background jobs, `capillary` mail, and whatever `main` gives it as `djugular.Background`, such as [`djugular.bloodbank.Copying`](bloodbank.md) copying SQLite, together. The workers are [`djugular.drip.Alongside(djugular.drip.worker_options())`](drip.md#run-them), a `djugular.Background` too: put `Copying` before it in `main`, so it copies what the last jobs wrote.
 
 ```sh
 blood run -- runserver 0.0.0.0:8080 --with-worker
@@ -175,8 +175,8 @@ blood run -- runserver 0.0.0.0:8080 --with-worker --queues default,mail --worker
 On `SIGINT` or `SIGTERM`, djugular shuts down in order:
 
 1. Flips `/readyz` to `503` while still accepting connections for a short readiness window (300 ms), so a load balancer's probe sees the `503` instead of a refused connection. Then it stops accepting new HTTP connections and drains in-flight requests.
-2. Signals `drip` workers and `capillary` mail loops to stop and waits for active jobs to finish.
-3. Signals `djugular.Background` last, so `bloodbank` copies the final WAL changes written by draining jobs before the process exits.
+2. Signals `capillary` mail loops to stop, then `djugular.Background`: `Alongside` stops its `drip` workers and waits for active jobs to finish.
+3. Then the `djugular.Background` beneath it stops, so `bloodbank` copies the final WAL changes written by draining jobs before the process exits.
 
 ## Cold-boot SQLite restore (`bloodbank.restore_if_missing`)
 

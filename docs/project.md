@@ -81,8 +81,8 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `x_frame_options`, `ssl_redirect`, `hsts_seconds` | `DENY`, `false`, `0` | See [security headers](middleware.md#security-headers) |
 | `csp`, `csp_report_only` | `[]` | See [Content Security Policy](middleware.md#content-security-policy) |
 | `csrf_exempt`, `csrf_trusted_origins` | `[]` | Paths that don't need a [CSRF token](middleware.md#csrf), and other sites that may post to yours |
-| `time_zone`, `i18n` | `UTC`, `I18nOptions` (`en`) | Cron time zone and [translation](ribosome.md) (`default_language`, `languages`, `locale_dirs`, `messages`) |
-| `internal_ips` | `["127.0.0.1", "::1"]` | Who sees [the debug toolbar](vitals.md) when `debug` is on |
+| `time_zone`, `i18n` | `UTC`, `I18nOptions` (`en`) | Time zone for [schedules](drip.md#run-jobs-on-a-schedule) and [translation](ribosome.md) (`default_language`, `languages`, `locale_dirs`, `messages`) |
+| `internal_ips` | `["127.0.0.1", "::1"]` | Who counts as this machine with `debug` on, such as for [the debug toolbar](vitals.md) |
 | `site_url` | | Your site's address, such as `https://camp.example.com`. Links in [mail](capillary.md#set-it-up) start with it. If your site sends mail, `runserver` stops when it's empty, unless `debug` is on |
 | `password_reset_timeout` | `3600` | How long a link to [reset a password](auth.md#forgotten-passwords) works. An hour, in seconds |
 | `confirm_email` | `false` | Nobody can log in before they've [confirmed their address](auth.md#confirm-an-email-address) |
@@ -96,7 +96,7 @@ What Django puts in settings as a class name, you provide:
 | `EMAIL_BACKEND`, `DEFAULT_FROM_EMAIL` | [`djugular.capillary.Sender(..)`, `djugular.capillary.Memory`](capillary.md#set-it-up) |
 | `ADMINS` | [`djugular.capillary.ErrorReports(..)`](capillary.md#hear-about-errors) |
 | `CACHES` | [`djugular.cache.Memory(..)`, `.Database(..)`, `.RespStore(..)`, `.Memcached(..)`, `.CloudflareKv(..)`, `.Disabled`](cache.md#backends) |
-| `TASKS` | `djugular.drip.Database`, `.Immediate` |
+| `TASKS` | [`djugular.drip.Database`, `.Immediate`](drip.md#run-them) |
 | `STORAGES` | [`djugular.files.Dir(..)`, `.S3(..)`, `.Stores(..)`, `.FromStore(..)`, `.Memory`](files.md#configure-stores) |
 | `DJANGO_VITE` | [`djugular.vite.Assets(..)`, `djugular.vite.Fake`](project.md#build-scripts-and-styles-with-vite) |
 | `LOCALE_PATHS` | [`djugular.ribosome.Compiled`, `djugular.ribosome.Memory(..)`](ribosome.md#set-it-up) |
@@ -128,14 +128,14 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 | `makemigrations`, `migrate`, `showmigrations`, `sqlmigrate` | See [migrations](bloodline.md) |
 | `createsuperuser`, `changepassword` | See [users](auth.md) |
 | `check [--deploy] [--json]` | Looks for startup mistakes, and for production security issues with `--deploy` (`--json` writes structured findings to stdout) |
-| `inspect [--json]` | Lists every app, model, migration status, mounted route, admin model, background job, and schedule (`--json` for scripts and agents) |
+| `inspect [--json]` | Lists every app, model, migration status, mounted route, and admin model (`--json` for scripts and agents) |
 | `collectstatic` | Export hashed and compressed static files to `static_root` for nginx, Caddy or a bucket. See [static files](#static-files) |
 | `build` | Regenerate TypeScript types, run `vite build` (and `--ssr` if enabled), and export static files |
 | `backups`, `transfusion` | See [backups](bloodbank.md) (`restore` works as an alias for `transfusion`). Run by `djugular.bloodbank.manage()` |
 | `dumpdata`, `loaddata`, `flush` | Save rows as JSON, load them, or delete them all |
-| `runworker` | Runs [background tasks](drip.md), and queues the ones on a schedule |
+| `runworker` | Runs [background tasks](drip.md), and queues the ones on a schedule. Run by `djugular.drip.manage()` |
 | `tourniquet` | Controls [feature flags](tourniquet.md) (`status [--json]`, `sync`, `kill`, `unkill`, `on`, `off`, `percent`, `staff`). Run by `djugular.tourniquet.manage(specs)` |
-| `coroner` | Error dossiers, test scaffolds, and proof-carrying resolution (`list`, `show`, `repro`, `verify`, `resolve`, `reopen`, `prune`, `test-event`). See [error tracking](coroner.md) |
+| `coroner` | Error dossiers, test scaffolds, and proof-carrying resolution (`list`, `show`, `repro`, `verify`, `resolve`, `reopen`, `prune`, `test-event`). See [error tracking](coroner.md). Run by `djugular.coroner.manage()` |
 | `clearsessions` | Removes old sessions |
 | `typescript` | Writes `frontend/djugular.ts` with [API clients](api.md#typescript-client), [Inertia page types](inertia.md#typescript), and typed route helpers (`--check` fails if stale) |
 | `makemessages`, `compilemessages` | See [translation](ribosome.md) |

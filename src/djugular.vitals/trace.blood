@@ -1,0 +1,197 @@
+namespace djugular.vitals
+
+// `Monitor`, the `djugular.Observer` that keeps recent requests' traces (`history`, `find`), spans and notes over
+// `djugular.Telemetry`, and test profiling (`Profiler`, `capture`, `profile`, `assert_queries`, `assert_no_n_plus_one`).
+
+/// Recent requests, newest last, held by `Monitor`.
+priv struct StoreState {
+    opts: Options = Options {}
+    next_id: u64 = 1
+    entries: Vec<RecordedRequest> = []
+}
+
+priv fn new_store(opts: Options) -> std.sync.Shared<std.sync.Mutex<StoreState>> {
+    std.sync.Shared.new_mutex(StoreState { opts: opts.clone() })
+}
+
+priv fn drop_store(move s: std.sync.Shared<std.sync.Mutex<StoreState>>) { std.sync.Shared.release_mutex(move s) }
+
+priv fn store_record(s: std.sync.Shared<std.sync.Mutex<StoreState>>, entry: RecordedRequest) -> u64 {
+    std.sync.Shared.with_mutex<StoreState, u64>(s) { mut st =>
+        let cap = if st.opts.history == 0 { 1 } else { st.opts.history }
+        let id = st.next_id
+        st.next_id = id + 1
+        let saved = entry.clone()
+        saved.id = id
+        st.entries.push(saved)
+        if st.entries.len() > cap {
+            let drop_n = st.entries.len() - cap
+            let trimmed: Vec<RecordedRequest> = []
+            for i in drop_n..st.entries.len() { trimmed.push(st.entries[i].clone()) }
+            st.entries = trimmed
+        }
+        id
+    }
+}
+
+priv fn store_history(s: std.sync.Shared<std.sync.Mutex<StoreState>>) -> Vec<RecordedRequest> {
+    std.sync.Shared.with_mutex<StoreState, Vec<RecordedRequest>>(s) { mut st =>
+        let out: Vec<RecordedRequest> = []
+        let i = st.entries.len()
+        while i > 0 {
+            i -= 1
+            out.push(st.entries[i].clone())
+        }
+        out
+    }
+}
+
+priv fn store_find(s: std.sync.Shared<std.sync.Mutex<StoreState>>, id: u64) -> Option<RecordedRequest> {
+    std.sync.Shared.with_mutex<StoreState, Option<RecordedRequest>>(s) { mut st =>
+        for e in st.entries {
+            if e.id == id { return .Some(e.clone()) }
+        }
+        .None
+    }
+}
+
+/// The requests `Monitor` kept.
+pub service History default NoHistory {
+    /// Newest first.
+    fn history() -> Vec<RecordedRequest>
+    /// One by its `X-Vitals-Id`.
+    fn find(id: u64) -> Option<RecordedRequest>
+}
+
+/// Keeps nothing.
+pub layer NoHistory: History {
+    fn history() -> Vec<RecordedRequest> { [] }
+    fn find(_id: u64) -> Option<RecordedRequest> { .None }
+}
+
+priv fn is_vitals_path(path: str) -> bool { path == "/__vitals" || path.starts_with("/__vitals/") }
+
+/// Whether `peer_ip` may see vitals: `debug` is on and the visitor is in `Settings.internal_ips`.
+pub fn eligible(peer_ip: str) -> bool needs { djugular.Configuration } {
+    djugular.Configuration.debug() && djugular.Configuration.is_internal_ip(peer_ip)
+}
+
+/// Keeps a trace of each request from an internal IP while `debug` is on, adds `Server-Timing`, `X-Vitals-Id`, and the
+/// toolbar to its answer, serves `/__vitals/`, and adds panels to the debug error page. It is a `djugular.Observer`,
+/// so it goes before `visitors.Server` in `main`.
+pub layer Monitor(opts: Options): djugular.Observer, History needs { djugular.Observer, djugular.Configuration } {
+    let store: std.sync.Shared<std.sync.Mutex<StoreState>> = new_store(opts)
+    defer drop_store(move store)
+
+    fn watch(method: http.Method, path: str, peer_ip: str) -> djugular.Watching {
+        let inner = djugular.Observer.watch(method, path, peer_ip)
+        if is_vitals_path(path) || !eligible(peer_ip) { return inner }
+        djugular.Watching { on: true, trace: true, capture_params: opts.capture_params, max_queries: opts.max_queries_per_request }.with(inner)
+    }
+    fn answer(method: http.Method, path: str, peer_ip: str) -> Option<http.Response> {
+        if !is_vitals_path(path) { return djugular.Observer.answer(method, path, peer_ip) }
+        dashboard(method, path, eligible(peer_ip), store_history(store))
+    }
+    fn opened(method: str, path: str) -> str { djugular.Observer.opened(method, path) }
+    fn closed(token: str) { djugular.Observer.closed(token) }
+    fn finished(seen: djugular.Seen, trace: djugular.Trace, move res: http.Response) -> http.Response {
+        let out = djugular.Observer.finished(seen, trace, move res)
+        if is_vitals_path(seen.path) || !eligible(seen.peer_ip) { return out }
+        let prof = Profile.of(trace, opts.slow_query_ms)
+        let entry = recorded(seen, prof, out.status, out.content_type, opts.also_redact)
+        let id = store_record(store, entry.clone())
+        entry.id = id
+        decorate(move out, entry, store_history(store), seen.headers, prof.server_timing())
+    }
+    fn panels(trace: djugular.Trace) -> str {
+        let inner = djugular.Observer.panels(trace)
+        if !djugular.Configuration.debug() { return inner }
+        "${autopsy_html(Profile.of(trace, opts.slow_query_ms))}$inner"
+    }
+
+    fn history() -> Vec<RecordedRequest> { store_history(store) }
+    fn find(id: u64) -> Option<RecordedRequest> { store_find(store, id) }
+}
+
+/// The requests `Monitor` kept, newest first.
+pub fn history() -> Vec<RecordedRequest> needs { History } { History.history() }
+
+/// One kept request by its `X-Vitals-Id`.
+pub fn find(id: u64) -> Option<RecordedRequest> needs { History } { History.find(id) }
+
+// ── Spans and notes ──────────────────────────────────────────────────────────
+
+/// Wraps a block in a named waterfall span; every SQL query inside inherits the span path.
+pub fn span<T>(name: str, body: || -> T fails E) -> T needs { djugular.Telemetry } fails { E } {
+    let sid = if djugular.Telemetry.tracing() { djugular.Telemetry.enter_span(name) } else { 0u64 }
+    defer { if sid != 0u64 { djugular.Telemetry.exit_span(sid) } }
+    body()?
+}
+
+/// Records a note on the trace (nothing when no trace is kept).
+pub fn note(category: str, detail: str) needs { djugular.Telemetry } {
+    if djugular.Telemetry.tracing() { djugular.Telemetry.push_note(category, detail) }
+}
+
+// ── Test profiling ───────────────────────────────────────────────────────────
+
+/// For tests and scripts: keeps a trace of everything, so `capture`, `profile`, `assert_queries`, and
+/// `assert_no_n_plus_one` can see it. Provide it with `djugular.hemorm.Memory` / `djugular.templatelet.Memory`.
+pub bundle Profiler = { djugular.Recording, djugular.WatchDb, djugular.WatchTemplates }
+
+priv fn tail<T: std.Clone>(items: [T], from: u64) -> Vec<T> {
+    let out: Vec<T> = []
+    for i in from..items.len() { out.push(items[i].clone()) }
+    out
+}
+
+/// What was recorded between two looks at the trace.
+priv fn between(before: djugular.Trace, after: djugular.Trace) -> Profile {
+    let total = after.total_us - before.total_us
+    Profile {
+        total_us: if total < 0 { 0 } else { total }
+        queries: tail(after.queries, before.queries.len())
+        templates: tail(after.templates, before.templates.len())
+        spans: tail(after.spans, before.spans.len())
+        notes: tail(after.notes, before.notes.len())
+        jobs: tail(after.jobs, before.jobs.len())
+        cache_ops: tail(after.cache_ops, before.cache_ops.len())
+    }
+}
+
+priv fn need_trace(what: str) needs { djugular.Telemetry } fails { djugular.Error } {
+    if !djugular.Telemetry.tracing() {
+        fail djugular.Error.Broken { message: "djugular.vitals.$what requires `provide { djugular.vitals.Profiler }` in scope" }
+    }
+}
+
+/// Runs `body` and returns `(value, Profile)` of what it did. Needs `djugular.vitals.Profiler` (fails loudly otherwise).
+pub fn capture<T>(body: || -> T fails E) -> (T, Profile) needs { djugular.Telemetry } fails { djugular.Error, E } {
+    need_trace("capture")?
+    let before = djugular.Telemetry.trace()
+    let out = body()?
+    (out, between(before, djugular.Telemetry.trace()))
+}
+
+/// Runs an infallible closure (such as `|| { try { ... } }`) and returns `(value, Profile)`, even when an inner
+/// operation failed. Needs `djugular.vitals.Profiler`.
+pub fn profile<T>(body: || -> T) -> (T, Profile) needs { djugular.Telemetry } fails { djugular.Error } {
+    need_trace("profile")?
+    let before = djugular.Telemetry.trace()
+    let res = body()
+    (res, between(before, djugular.Telemetry.trace()))
+}
+
+/// Runs `body` and fails with a detailed query dump if more than `max` SQL queries execute.
+pub fn assert_queries<T>(max: u64, body: || -> T fails E) -> T needs { djugular.Telemetry } fails { djugular.Error, E } {
+    let (val, prof) = capture(body)?
+    prof.assert_budget(Budget { max_queries: max.to_i64() })?
+    val
+}
+
+/// Runs `body` and fails with grouped SQL fingerprints if any query fingerprint runs 2 or more times.
+pub fn assert_no_n_plus_one<T>(body: || -> T fails E) -> T needs { djugular.Telemetry } fails { djugular.Error, E } {
+    let (val, prof) = capture(body)?
+    prof.assert_budget(Budget { max_n_plus_one: 0 })?
+    val
+}

@@ -12,7 +12,7 @@ Build, debug, test, and deploy full-stack web applications in [Blood](https://bl
 Inspect the live app before grepping files. From the djugular workspace root, qualify the app package directory (e.g. `examples/camp` or `src/<app>`); inside a standalone single-package repo, omit the path (`blood run -- ...`):
 
 ```sh
-blood run examples/camp -- inspect --json   # apps, models, FKs, pending migrations, live/disabled services, routes, jobs, flags
+blood run examples/camp -- inspect --json   # apps, models, FKs, pending migrations, live/disabled services, routes, flags
 blood run examples/camp -- check --json     # multi-pass startup diagnostics + warnings with fix hints
 ```
 

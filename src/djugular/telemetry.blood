@@ -1,0 +1,838 @@
+namespace djugular
+
+// What a request or a background job leaves behind while it runs: breadcrumbs, tags, flags, and value-free SQL for an
+// error report, and, when somebody asks for it, a full trace of queries, templates, spans, notes, jobs, and cache use.
+// djugular records it into `Telemetry`; packages such as `djugular.coroner` and `djugular.vitals` read it through
+// `Observer`, which djugular asks about every request. Neither package has to wrap anything inside a request.
+
+// ── What gets recorded ───────────────────────────────────────────────────────
+
+@derive(std.Json, Eq, Show)
+pub struct Breadcrumb {
+    pub category: str
+    pub message: str
+    pub level: str = "info"
+    pub timestamp_ns: i64 = 0
+}
+
+/// One query an error report keeps: its SQL without any values.
+@derive(std.Json, Eq, Show)
+pub struct QueryTrailItem {
+    pub kind: str
+    pub table: str
+    pub sql: str
+    pub rows: u64
+    pub duration_us: i64
+    pub failed: bool = false
+    pub is_pk_lookup: bool = false
+}
+
+/// The shape of one input, never its value.
+@derive(std.Json, Eq, Show)
+pub struct InputFieldShape {
+    pub location: str
+    pub name: str
+    pub present: bool
+    pub empty: bool
+    pub byte_len: u64
+    pub parses_int: bool
+}
+
+/// How a feature flag came out.
+@derive(std.Json, Eq, Show)
+pub struct FlagDecision {
+    pub key: str
+    pub enabled: bool
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct UserSummary {
+    pub authenticated: bool = false
+    pub is_staff: bool = false
+    pub is_superuser: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KeyValue {
+    pub key: str
+    pub value: str
+}
+
+/// What an error report knows about the request or job it came from.
+@derive(std.Json, Eq, Show)
+pub struct EventContext {
+    pub timestamp_ns: i64 = 0
+    pub locale: str = ""
+    pub user: UserSummary = UserSummary {}
+    pub headers: Vec<KeyValue> = []
+    pub input_shape: Vec<InputFieldShape> = []
+    pub flags: Vec<FlagDecision> = []
+    pub breadcrumbs: Vec<Breadcrumb> = []
+    pub tags: Vec<KeyValue> = []
+    pub extra: Vec<KeyValue> = []
+    pub queries: Vec<QueryTrailItem> = []
+}
+
+/// One SQL query in a trace.
+@derive(Eq, Show)
+pub struct QueryEntry {
+    pub sql: str
+    pub fingerprint: str
+    pub param_hash: u64
+    pub params: Vec<str> = []
+    pub table: str = ""
+    pub kind: str = "SELECT"
+    pub duration_us: i64 = 0
+    pub rows: u64 = 0
+    pub span: str = ""
+    pub is_pk_lookup: bool = false
+}
+
+/// One template loaded in a trace.
+@derive(Eq, Show)
+pub struct TemplateEntry {
+    pub name: str
+    pub duration_us: i64 = 0
+}
+
+/// One span, such as `djugular.vitals.span("name", || { ... })`.
+@derive(Eq, Show)
+pub struct SpanEntry {
+    pub name: str
+    pub path: str
+    pub start_us: i64 = 0
+    pub duration_us: i64 = 0
+}
+
+/// One note, such as `djugular.vitals.note(category, detail)` or a feature flag.
+@derive(Eq, Show)
+pub struct NoteEntry {
+    pub category: str
+    pub detail: str
+    pub at_us: i64 = 0
+}
+
+/// One background job queued in a trace.
+@derive(Eq, Show)
+pub struct JobEntry {
+    pub kind: str
+    pub queue: str
+}
+
+/// One `djugular.cache` operation in a trace.
+@derive(Eq, Show)
+pub struct CacheEntry {
+    pub op: str
+    pub key: str
+    pub hit: bool = false
+    pub duration_us: i64 = 0
+}
+
+/// A trace so far.
+@derive(Eq, Show)
+pub struct Trace {
+    pub total_us: i64 = 0
+    pub queries: Vec<QueryEntry> = []
+    pub templates: Vec<TemplateEntry> = []
+    pub spans: Vec<SpanEntry> = []
+    pub notes: Vec<NoteEntry> = []
+    pub jobs: Vec<JobEntry> = []
+    pub cache_ops: Vec<CacheEntry> = []
+}
+
+// ── How closely to watch ─────────────────────────────────────────────────────
+
+/// What an `Observer` wants kept about a request. A `0` limit means the default.
+@derive(Eq, Show)
+pub struct Watching {
+    /// Whether to record anything.
+    pub on: bool = false
+    /// Whether to keep a full `Trace` as well as the error context.
+    pub trace: bool = false
+    /// Whether a trace keeps the values bound to its queries.
+    pub capture_params: bool = false
+    /// The most queries a trace keeps, the first ones (500).
+    pub max_queries: u64 = 0
+    /// The most value-free queries the error context keeps, the last ones (30).
+    pub trail_queries: u64 = 0
+    /// The most breadcrumbs the error context keeps, the last ones (30).
+    pub max_breadcrumbs: u64 = 0
+}
+
+/// Both at once: whatever either wants, and the larger of each limit.
+pub fn Watching.with(a: Watching, b: Watching) -> Watching {
+    Watching {
+        on: a.on || b.on
+        trace: a.trace || b.trace
+        capture_params: a.capture_params || b.capture_params
+        max_queries: if a.max_queries > b.max_queries { a.max_queries } else { b.max_queries }
+        trail_queries: if a.trail_queries > b.trail_queries { a.trail_queries } else { b.trail_queries }
+        max_breadcrumbs: if a.max_breadcrumbs > b.max_breadcrumbs { a.max_breadcrumbs } else { b.max_breadcrumbs }
+    }
+}
+
+// ── Telemetry: where it's recorded ───────────────────────────────────────────
+
+/// What the request or job that's running records. `@derive(djugular.Serve)` gives each watched request one of its own;
+/// outside a request, `djugular.Host` provides `JobTelemetry`, which a worker clears around each job.
+pub service Telemetry default NoTelemetry {
+    /// Whether anything is kept.
+    fn active() -> bool
+    /// Whether a full trace is kept too.
+    fn tracing() -> bool
+    fn capture_params() -> bool
+    fn push_crumb(crumb: Breadcrumb)
+    fn set_tag(key: str, value: str)
+    fn set_extra(key: str, value: str)
+    fn push_flag(flag: FlagDecision)
+    fn set_locale(code: str)
+    fn set_user(user: UserSummary)
+    /// Marks the tags and extras so far, for `pop_frame` to go back to.
+    fn push_frame() -> u64
+    fn pop_frame(mark: u64)
+    /// Forgets everything recorded so far, as a background job starts and finishes.
+    fn clear()
+    /// The error context so far.
+    fn context() -> EventContext
+    fn push_trail(item: QueryTrailItem)
+    fn push_query(entry: QueryEntry)
+    fn push_template(entry: TemplateEntry)
+    fn push_cache(entry: CacheEntry)
+    fn push_note(category: str, detail: str)
+    fn push_job(kind: str, queue: str)
+    fn enter_span(name: str) -> u64
+    fn exit_span(id: u64)
+    fn current_span() -> str
+    /// The trace so far.
+    fn trace() -> Trace
+    /// Keeps a report for `djugular.Coroner`, for code that can't reach it, such as a page's rescued Inertia prop.
+    /// djugular sends it on when the request is answered.
+    fn push_report(report: Report)
+    fn take_reports() -> Vec<Report>
+}
+
+/// Keeps nothing.
+pub layer NoTelemetry: Telemetry {
+    fn active() -> bool { false }
+    fn tracing() -> bool { false }
+    fn capture_params() -> bool { false }
+    fn push_crumb(_crumb: Breadcrumb) {}
+    fn set_tag(_key: str, _value: str) {}
+    fn set_extra(_key: str, _value: str) {}
+    fn push_flag(_flag: FlagDecision) {}
+    fn set_locale(_code: str) {}
+    fn set_user(_user: UserSummary) {}
+    fn push_frame() -> u64 { 0 }
+    fn pop_frame(_mark: u64) {}
+    fn clear() {}
+    fn context() -> EventContext { EventContext {} }
+    fn push_trail(_item: QueryTrailItem) {}
+    fn push_query(_entry: QueryEntry) {}
+    fn push_template(_entry: TemplateEntry) {}
+    fn push_cache(_entry: CacheEntry) {}
+    fn push_note(_category: str, _detail: str) {}
+    fn push_job(_kind: str, _queue: str) {}
+    fn enter_span(_name: str) -> u64 { 0 }
+    fn exit_span(_id: u64) {}
+    fn current_span() -> str { "" }
+    fn trace() -> Trace { Trace {} }
+    fn push_report(_report: Report) {}
+    fn take_reports() -> Vec<Report> { [] }
+}
+
+@derive(Copy)
+priv struct WatchFrame {
+    tags_len: u64
+    extra_len: u64
+}
+
+priv struct WatchState {
+    opts: Watching
+    started_ns: i64 = 0
+    locale: str = ""
+    user: UserSummary = UserSummary {}
+    breadcrumbs: Vec<Breadcrumb> = []
+    tags: Vec<KeyValue> = []
+    extra: Vec<KeyValue> = []
+    trail: Vec<QueryTrailItem> = []
+    flags: Vec<FlagDecision> = []
+    frames: Vec<WatchFrame> = []
+    queries: Vec<QueryEntry> = []
+    templates: Vec<TemplateEntry> = []
+    spans: Vec<SpanEntry> = []
+    open_spans: Vec<(u64, str, str, i64)> = []
+    next_span_id: u64 = 1
+    notes: Vec<NoteEntry> = []
+    jobs: Vec<JobEntry> = []
+    cache_ops: Vec<CacheEntry> = []
+    reports: Vec<Report> = []
+}
+
+/// One request's or job's record, made by `open_watch` and freed by `close_watch`.
+pub struct WatchSlot {
+    priv inner: std.sync.Shared<std.sync.Mutex<WatchState>>
+    /// What `Observer.opened` said, for `Observer.closed`.
+    priv token: str = ""
+}
+
+priv fn new_slot(opts: Watching, started_ns: i64) -> WatchSlot {
+    WatchSlot { inner: std.sync.Shared.new_mutex(WatchState { opts: opts.clone(), started_ns }) }
+}
+
+priv fn release_slot(move slot: WatchSlot) {
+    let WatchSlot { inner, token: _ } = move slot
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn job_slot() -> WatchSlot { new_slot(Watching { on: true }, 0) }
+
+priv fn recording_slot() -> WatchSlot { new_slot(Watching { on: true, trace: true, max_queries: 100000, trail_queries: 100000, max_breadcrumbs: 100000 }, 0) }
+
+priv fn or_default(n: u64, d: u64) -> u64 { if n == 0 { d } else { n } }
+
+priv fn age_us(st: WatchState, now: i64) -> i64 {
+    let us = (now - st.started_ns) / 1000
+    if us < 0 { 0 } else { us }
+}
+
+priv fn w_active(s: WatchSlot) -> bool { std.sync.Shared.with_mutex<WatchState, bool>(s.inner) { mut st => st.opts.on } }
+priv fn w_tracing(s: WatchSlot) -> bool { std.sync.Shared.with_mutex<WatchState, bool>(s.inner) { mut st => st.opts.on && st.opts.trace } }
+priv fn w_capture_params(s: WatchSlot) -> bool { std.sync.Shared.with_mutex<WatchState, bool>(s.inner) { mut st => st.opts.capture_params } }
+
+priv fn w_push_crumb(s: WatchSlot, crumb: Breadcrumb) {
+    std.sync.Shared.with_mutex<WatchState, ()>(s.inner) { mut st =>
+        let cap = or_default(st.opts.max_breadcrumbs, 30)
+        if st.breadcrumbs.len() >= cap {
+            let kept: Vec<Breadcrumb> = []
+            for i in (st.breadcrumbs.len() + 1 - cap)..st.breadcrumbs.len() { kept.push(st.breadcrumbs[i].clone()) }
+            st.breadcrumbs = kept
+        }
+        st.breadcrumbs.push(crumb.clone())
+    }
+}
+
+priv fn set_pair(mut pairs: Vec<KeyValue>, key: str, value: str) {
+    for i in 0..pairs.len() {
+        if pairs[i].key == key { pairs[i] = KeyValue { key: key.clone(), value: value.clone() }; return }
+    }
+    if pairs.len() < 64 { pairs.push(KeyValue { key: key.clone(), value: value.clone() }) }
+}
+
+priv fn w_set_tag(s: WatchSlot, key: str, value: str) {
+    std.sync.Shared.with_mutex<WatchState, ()>(s.inner) { mut st => set_pair(mut st.tags, key, value) }
+}
+
+priv fn w_set_extra(s: WatchSlot, key: str, value: str) {
+    std.sync.Shared.with_mutex<WatchState, ()>(s.inner) { mut st => set_pair(mut st.extra, key, value) }
+}
+
+priv fn w_push_flag(s: WatchSlot, flag: FlagDecision) {
+    std.sync.Shared.with_mutex<WatchState, ()>(s.inner) { mut st =>
+        for i in 0..st.flags.len() {
+            if st.flags[i].key == flag.key { st.flags[i] = flag.clone(); return }
+        }
+        if st.flags.len() < 64 { st.flags.push(flag.clone()) }
+    }
+}
+
+priv fn w_set_locale(s: WatchSlot, code: str) {
+    std.sync.Shared.with_mutex<WatchState, ()>(s.inner) { mut st => st.locale = code.clone() }
+}
+
+priv fn w_set_user(s: WatchSlot, user: UserSummary) {
+    std.sync.Shared.with_mutex<WatchState, ()>(s.inner) { mut st => st.user = user }
+}
+
+priv fn w_push_frame(s: WatchSlot) -> u64 {
+    std.sync.Shared.with_mutex<WatchState, u64>(s.inner) { mut st =>
+        let idx = st.frames.len()
+        st.frames.push(WatchFrame { tags_len: st.tags.len(), extra_len: st.extra.len() })
+        idx
+    }
+}
+
+priv fn w_pop_frame(s: WatchSlot, mark: u64) {
+    std.sync.Shared.with_mutex<WatchState, ()>(s.inner) { mut st =>
+        if mark >= st.frames.len() { return }
+        let f = st.frames[mark]
+        st.frames.truncate(mark)
+        st.tags.truncate(f.tags_len)
+        st.extra.truncate(f.extra_len)
+    }
+}
+
+priv fn w_clear(s: WatchSlot) {
+    std.sync.Shared.with_mutex<WatchState, ()>(s.inner) { mut st =>
+        st.locale = ""
+        st.user = UserSummary {}
+        st.breadcrumbs = []
+        st.tags = []
+        st.extra = []
+        st.trail = []
+        st.flags = []
+        st.frames = []
+        st.queries = []
+        st.templates = []
+        st.spans = []
+        st.open_spans = []
+        st.notes = []
+        st.jobs = []
+        st.cache_ops = []
+        st.reports = []
+    }
+}
+
+priv fn w_context(s: WatchSlot) -> EventContext {
+    std.sync.Shared.with_mutex<WatchState, EventContext>(s.inner) { mut st =>
+        EventContext {
+            locale: st.locale.clone()
+            user: st.user
+            flags: st.flags.clone()
+            breadcrumbs: st.breadcrumbs.clone()
+            tags: st.tags.clone()
+            extra: st.extra.clone()
+            queries: st.trail.clone()
+        }
+    }
+}
+
+priv fn w_push_trail(s: WatchSlot, item: QueryTrailItem) {
+    std.sync.Shared.with_mutex<WatchState, ()>(s.inner) { mut st =>
+        let cap = or_default(st.opts.trail_queries, 30)
+        if st.trail.len() >= cap {
+            let kept: Vec<QueryTrailItem> = []
+            for i in (st.trail.len() + 1 - cap)..st.trail.len() { kept.push(st.trail[i].clone()) }
+            st.trail = kept
+        }
+        st.trail.push(item.clone())
+    }
+}
+
+priv fn w_push_query(s: WatchSlot, entry: QueryEntry) {
+    std.sync.Shared.with_mutex<WatchState, ()>(s.inner) { mut st =>
+        if st.opts.trace && st.queries.len() < or_default(st.opts.max_queries, 500) { st.queries.push(entry.clone()) }
+    }
+}
+
+priv fn w_push_template(s: WatchSlot, entry: TemplateEntry) {
+    std.sync.Shared.with_mutex<WatchState, ()>(s.inner) { mut st => if st.opts.trace { st.templates.push(entry.clone()) } }
+}
+
+priv fn w_push_cache(s: WatchSlot, entry: CacheEntry) {
+    std.sync.Shared.with_mutex<WatchState, ()>(s.inner) { mut st => if st.opts.trace { st.cache_ops.push(entry.clone()) } }
+}
+
+priv fn w_push_note(s: WatchSlot, category: str, detail: str, now: i64) {
+    std.sync.Shared.with_mutex<WatchState, ()>(s.inner) { mut st =>
+        if st.opts.trace { st.notes.push(NoteEntry { category: category.clone(), detail: detail.clone(), at_us: age_us(st, now) }) }
+    }
+}
+
+priv fn w_push_job(s: WatchSlot, kind: str, queue: str) {
+    std.sync.Shared.with_mutex<WatchState, ()>(s.inner) { mut st => if st.opts.trace { st.jobs.push(JobEntry { kind: kind.clone(), queue: queue.clone() }) } }
+}
+
+priv fn w_enter_span(s: WatchSlot, name: str, now: i64) -> u64 {
+    std.sync.Shared.with_mutex<WatchState, u64>(s.inner) { mut st =>
+        if !st.opts.trace { return 0 }
+        let id = st.next_span_id
+        st.next_span_id = id + 1
+        let path = if st.open_spans.is_empty() { name.clone() } else { "${st.open_spans[st.open_spans.len() - 1].2} > $name" }
+        st.open_spans.push((id, name.clone(), path, now))
+        id
+    }
+}
+
+priv fn w_exit_span(s: WatchSlot, id: u64, now: i64) {
+    std.sync.Shared.with_mutex<WatchState, ()>(s.inner) { mut st =>
+        let found: Option<u64> = .None
+        let i = st.open_spans.len()
+        while i > 0 {
+            i -= 1
+            if st.open_spans[i].0 == id { found = .Some(i); break }
+        }
+        let .Some(idx) = found else { return }
+        let item = st.open_spans[idx].clone()
+        let kept: Vec<(u64, str, str, i64)> = []
+        for j in 0..st.open_spans.len() { if j != idx { kept.push(st.open_spans[j].clone()) } }
+        st.open_spans = kept
+        let start_us = (item.3 - st.started_ns) / 1000
+        let dur_us = (now - item.3) / 1000
+        st.spans.push(SpanEntry {
+            name: item.1
+            path: item.2
+            start_us: if start_us < 0 { 0 } else { start_us }
+            duration_us: if dur_us < 0 { 0 } else { dur_us }
+        })
+    }
+}
+
+priv fn w_current_span(s: WatchSlot) -> str {
+    std.sync.Shared.with_mutex<WatchState, str>(s.inner) { mut st =>
+        if st.open_spans.is_empty() { "" } else { st.open_spans[st.open_spans.len() - 1].2.clone() }
+    }
+}
+
+priv fn w_trace(s: WatchSlot, now: i64) -> Trace {
+    std.sync.Shared.with_mutex<WatchState, Trace>(s.inner) { mut st =>
+        Trace {
+            total_us: age_us(st, now)
+            queries: st.queries.clone()
+            templates: st.templates.clone()
+            spans: st.spans.clone()
+            notes: st.notes.clone()
+            jobs: st.jobs.clone()
+            cache_ops: st.cache_ops.clone()
+        }
+    }
+}
+
+priv fn w_push_report(s: WatchSlot, report: Report) {
+    std.sync.Shared.with_mutex<WatchState, ()>(s.inner) { mut st => if st.reports.len() < 16 { st.reports.push(report.clone()) } }
+}
+
+priv fn w_take_reports(s: WatchSlot) -> Vec<Report> {
+    std.sync.Shared.with_mutex<WatchState, Vec<Report>>(s.inner) { mut st =>
+        let out = st.reports.clone()
+        st.reports = []
+        out
+    }
+}
+
+/// Records into one request's slot. `@derive(djugular.Serve)` provides it around each watched request.
+pub layer Watched(slot: WatchSlot): Telemetry needs { std.sys.Clock } {
+    fn active() -> bool { w_active(slot) }
+    fn tracing() -> bool { w_tracing(slot) }
+    fn capture_params() -> bool { w_capture_params(slot) }
+    fn push_crumb(crumb: Breadcrumb) { w_push_crumb(slot, crumb) }
+    fn set_tag(key: str, value: str) { w_set_tag(slot, key, value) }
+    fn set_extra(key: str, value: str) { w_set_extra(slot, key, value) }
+    fn push_flag(flag: FlagDecision) { w_push_flag(slot, flag) }
+    fn set_locale(code: str) { w_set_locale(slot, code) }
+    fn set_user(user: UserSummary) { w_set_user(slot, user) }
+    fn push_frame() -> u64 { w_push_frame(slot) }
+    fn pop_frame(mark: u64) { w_pop_frame(slot, mark) }
+    fn clear() { w_clear(slot) }
+    fn context() -> EventContext { w_context(slot) }
+    fn push_trail(item: QueryTrailItem) { w_push_trail(slot, item) }
+    fn push_query(entry: QueryEntry) { w_push_query(slot, entry) }
+    fn push_template(entry: TemplateEntry) { w_push_template(slot, entry) }
+    fn push_cache(entry: CacheEntry) { w_push_cache(slot, entry) }
+    fn push_note(category: str, detail: str) { w_push_note(slot, category, detail, std.sys.Clock.now().to_i64()) }
+    fn push_job(kind: str, queue: str) { w_push_job(slot, kind, queue) }
+    fn enter_span(name: str) -> u64 { w_enter_span(slot, name, std.sys.Clock.now().to_i64()) }
+    fn exit_span(id: u64) { w_exit_span(slot, id, std.sys.Clock.now().to_i64()) }
+    fn current_span() -> str { w_current_span(slot) }
+    fn trace() -> Trace { w_trace(slot, std.sys.Clock.now().to_i64()) }
+    fn push_report(report: Report) { w_push_report(slot, report) }
+    fn take_reports() -> Vec<Report> { w_take_reports(slot) }
+}
+
+/// The `Telemetry` that `djugular.Host` provides to everything outside a request, such as a background job's worker,
+/// which clears it around each job, so a failing job's report carries the breadcrumbs, tags, and extras it left. It
+/// keeps the error context only, never a trace.
+pub layer JobTelemetry: Telemetry needs { std.sys.Clock } {
+    let slot: WatchSlot = job_slot()
+    defer release_slot(move slot)
+    fn active() -> bool { w_active(slot) }
+    fn tracing() -> bool { w_tracing(slot) }
+    fn capture_params() -> bool { w_capture_params(slot) }
+    fn push_crumb(crumb: Breadcrumb) { w_push_crumb(slot, crumb) }
+    fn set_tag(key: str, value: str) { w_set_tag(slot, key, value) }
+    fn set_extra(key: str, value: str) { w_set_extra(slot, key, value) }
+    fn push_flag(flag: FlagDecision) { w_push_flag(slot, flag) }
+    fn set_locale(code: str) { w_set_locale(slot, code) }
+    fn set_user(user: UserSummary) { w_set_user(slot, user) }
+    fn push_frame() -> u64 { w_push_frame(slot) }
+    fn pop_frame(mark: u64) { w_pop_frame(slot, mark) }
+    fn clear() { w_clear(slot) }
+    fn context() -> EventContext { w_context(slot) }
+    fn push_trail(item: QueryTrailItem) { w_push_trail(slot, item) }
+    fn push_query(entry: QueryEntry) { w_push_query(slot, entry) }
+    fn push_template(entry: TemplateEntry) { w_push_template(slot, entry) }
+    fn push_cache(entry: CacheEntry) { w_push_cache(slot, entry) }
+    fn push_note(category: str, detail: str) { w_push_note(slot, category, detail, std.sys.Clock.now().to_i64()) }
+    fn push_job(kind: str, queue: str) { w_push_job(slot, kind, queue) }
+    fn enter_span(name: str) -> u64 { w_enter_span(slot, name, std.sys.Clock.now().to_i64()) }
+    fn exit_span(id: u64) { w_exit_span(slot, id, std.sys.Clock.now().to_i64()) }
+    fn current_span() -> str { w_current_span(slot) }
+    fn trace() -> Trace { w_trace(slot, std.sys.Clock.now().to_i64()) }
+    fn push_report(report: Report) { w_push_report(slot, report) }
+    fn take_reports() -> Vec<Report> { w_take_reports(slot) }
+}
+
+/// Keeps everything, with no limits, for tests and scripts. `djugular.vitals.Profiler` is this with `WatchDb` and
+/// `WatchTemplates`.
+pub layer Recording: Telemetry needs { std.sys.Clock } {
+    let slot: WatchSlot = recording_slot()
+    defer release_slot(move slot)
+    fn active() -> bool { w_active(slot) }
+    fn tracing() -> bool { w_tracing(slot) }
+    fn capture_params() -> bool { w_capture_params(slot) }
+    fn push_crumb(crumb: Breadcrumb) { w_push_crumb(slot, crumb) }
+    fn set_tag(key: str, value: str) { w_set_tag(slot, key, value) }
+    fn set_extra(key: str, value: str) { w_set_extra(slot, key, value) }
+    fn push_flag(flag: FlagDecision) { w_push_flag(slot, flag) }
+    fn set_locale(code: str) { w_set_locale(slot, code) }
+    fn set_user(user: UserSummary) { w_set_user(slot, user) }
+    fn push_frame() -> u64 { w_push_frame(slot) }
+    fn pop_frame(mark: u64) { w_pop_frame(slot, mark) }
+    fn clear() { w_clear(slot) }
+    fn context() -> EventContext { w_context(slot) }
+    fn push_trail(item: QueryTrailItem) { w_push_trail(slot, item) }
+    fn push_query(entry: QueryEntry) { w_push_query(slot, entry) }
+    fn push_template(entry: TemplateEntry) { w_push_template(slot, entry) }
+    fn push_cache(entry: CacheEntry) { w_push_cache(slot, entry) }
+    fn push_note(category: str, detail: str) { w_push_note(slot, category, detail, std.sys.Clock.now().to_i64()) }
+    fn push_job(kind: str, queue: str) { w_push_job(slot, kind, queue) }
+    fn enter_span(name: str) -> u64 { w_enter_span(slot, name, std.sys.Clock.now().to_i64()) }
+    fn exit_span(id: u64) { w_exit_span(slot, id, std.sys.Clock.now().to_i64()) }
+    fn current_span() -> str { w_current_span(slot) }
+    fn trace() -> Trace { w_trace(slot, std.sys.Clock.now().to_i64()) }
+    fn push_report(report: Report) { w_push_report(slot, report) }
+    fn take_reports() -> Vec<Report> { w_take_reports(slot) }
+}
+
+// ── What records into it ─────────────────────────────────────────────────────
+
+priv fn query_kind(k: djugular.hemorm.QueryKind) -> str {
+    match k {
+        .Select => "SELECT"
+        .Insert => "INSERT"
+        .Update => "UPDATE"
+        .Delete => "DELETE"
+        .Other => "SQL"
+    }
+}
+
+priv fn since_us(t0: i64) -> i64 needs { std.sys.Clock } {
+    let us = (std.sys.Clock.now().to_i64() - t0) / 1000
+    if us < 0 { 0 } else { us }
+}
+
+/// Records each query into `Telemetry`: its SQL without values for an error report, and, when tracing, its fingerprint,
+/// parameters (only with `capture_params`), and span. A failed query is recorded before its error goes on.
+pub layer WatchDb: djugular.hemorm.Db needs { djugular.hemorm.Db, Telemetry, std.sys.Clock } {
+    fn run(query: djugular.hemorm.Query) -> djugular.hemorm.Answer fails { djugular.hemorm.Error } {
+        if !Telemetry.active() { return djugular.hemorm.Db.run(query)? }
+        let safe = query.describe_safe()
+        let full: Option<djugular.hemorm.QueryInfo> = if Telemetry.tracing() { .Some(query.describe()) } else { .None }
+        let t0 = std.sys.Clock.now().to_i64()
+        let res = try djugular.hemorm.Db.run(query)
+        let dt_us = since_us(t0)
+        let (rows, failed): (u64, bool) = match res {
+            .Ok(a) => (a.row_count(), false)
+            .Err(_) => (0u64, true)
+        }
+        if !safe.is_internal {
+            Telemetry.push_trail(QueryTrailItem { kind: query_kind(safe.kind), table: safe.table, sql: safe.sql, rows, duration_us: dt_us, failed, is_pk_lookup: safe.is_pk_lookup })
+        }
+        if full is .Some(info) && !info.is_internal {
+            Telemetry.push_query(QueryEntry {
+                sql: info.sql
+                fingerprint: info.fingerprint
+                param_hash: info.param_hash
+                params: if Telemetry.capture_params() { info.params } else { [] }
+                table: info.table
+                kind: query_kind(info.kind)
+                duration_us: dt_us
+                rows
+                span: Telemetry.current_span()
+                is_pk_lookup: info.is_pk_lookup
+            })
+        }
+        match res {
+            .Ok(a) => a
+            .Err(e) => fail e
+        }
+    }
+}
+
+/// Records each template loaded into a trace.
+pub layer WatchTemplates: djugular.templatelet.Templates needs { djugular.templatelet.Templates, Telemetry, std.sys.Clock } {
+    fn load(name: str) -> std.sync.Shared<djugular.templatelet.Template> fails { djugular.templatelet.Error } {
+        if !Telemetry.tracing() { return djugular.templatelet.Templates.load(name)? }
+        let t0 = std.sys.Clock.now().to_i64()
+        let tpl = djugular.templatelet.Templates.load(name)?
+        Telemetry.push_template(TemplateEntry { name: name.clone(), duration_us: since_us(t0) })
+        tpl
+    }
+    fn forget() { djugular.templatelet.Templates.forget() }
+    fn has(kind: djugular.templatelet.Kind, name: str) -> bool { djugular.templatelet.Templates.has(kind, name) }
+    fn run_filter(name: str, value: djugular.templatelet.Value, args: djugular.templatelet.Args) -> djugular.templatelet.Value { djugular.templatelet.Templates.run_filter(name, value, args) }
+    fn run_function(name: str, args: djugular.templatelet.Args) -> djugular.templatelet.Value fails { djugular.templatelet.Refused } { djugular.templatelet.Templates.run_function(name, args)? }
+    fn run_test(name: str, value: djugular.templatelet.Value, args: djugular.templatelet.Args) -> bool { djugular.templatelet.Templates.run_test(name, value, args) }
+    fn variable(name: str) -> Option<djugular.templatelet.Value> { djugular.templatelet.Templates.variable(name) }
+    fn strict() -> bool { djugular.templatelet.Templates.strict() }
+    fn now() -> std.time.Timestamp { djugular.templatelet.Templates.now() }
+    fn seed() -> u64 { djugular.templatelet.Templates.seed() }
+    fn cache_get(key: str, tags: Vec<str>) -> Option<str> { djugular.templatelet.Templates.cache_get(key, tags) }
+    fn cache_set(key: str, value: str, ttl_secs: u64, tags: Vec<str>) { djugular.templatelet.Templates.cache_set(key, value, ttl_secs, tags) }
+}
+
+/// Records cache hits, misses, writes, deletes, and tag bumps into a trace.
+pub layer WatchCache: djugular.cache.Cache needs { djugular.cache.Cache, Telemetry, std.sys.Clock } {
+    fn raw_read(key: str) -> Option<str> fails { Error } {
+        if !Telemetry.tracing() { return djugular.cache.Cache.raw_read(key)? }
+        let t0 = std.sys.Clock.now().to_i64()
+        let res = try djugular.cache.Cache.raw_read(key)
+        let hit = match res { .Ok(v) => v.is_some(), .Err(_) => false }
+        Telemetry.push_cache(CacheEntry { op: "get", key: key.clone(), hit, duration_us: since_us(t0) })
+        match res { .Ok(v) => v, .Err(e) => fail e }
+    }
+    fn raw_write(key: str, value: str, ttl_secs: u64) fails { Error } {
+        if !Telemetry.tracing() { djugular.cache.Cache.raw_write(key, value, ttl_secs)?; return }
+        let t0 = std.sys.Clock.now().to_i64()
+        djugular.cache.Cache.raw_write(key, value, ttl_secs)?
+        Telemetry.push_cache(CacheEntry { op: "set", key: key.clone(), duration_us: since_us(t0) })
+    }
+    fn raw_delete(key: str) fails { Error } {
+        if !Telemetry.tracing() { djugular.cache.Cache.raw_delete(key)?; return }
+        let t0 = std.sys.Clock.now().to_i64()
+        djugular.cache.Cache.raw_delete(key)?
+        Telemetry.push_cache(CacheEntry { op: "delete", key: key.clone(), duration_us: since_us(t0) })
+    }
+    fn raw_read_many(keys: [str]) -> Vec<(str, str)> fails { Error } { djugular.cache.Cache.raw_read_many(keys)? }
+    fn raw_write_many(entries: [(str, str)], ttl_secs: u64) fails { Error } { djugular.cache.Cache.raw_write_many(entries, ttl_secs)? }
+    fn tag_gen(tag: str) -> u64 fails { Error } { djugular.cache.Cache.tag_gen(tag)? }
+    fn bump_tag(tag: str) -> u64 fails { Error } {
+        if !Telemetry.tracing() { return djugular.cache.Cache.bump_tag(tag)? }
+        let t0 = std.sys.Clock.now().to_i64()
+        let g = djugular.cache.Cache.bump_tag(tag)?
+        Telemetry.push_cache(CacheEntry { op: "invalidate_tag", key: tag.clone(), duration_us: since_us(t0) })
+        g
+    }
+    fn is_disabled() -> bool { djugular.cache.Cache.is_disabled() }
+    fn fail_open() -> bool { djugular.cache.Cache.fail_open() }
+    fn clear() fails { Error } { djugular.cache.Cache.clear()? }
+    fn flight_enter(key: str) -> djugular.cache.FlightTicket { djugular.cache.Cache.flight_enter(key) }
+    fn flight_finish(key: str, ticket_id: u64) { djugular.cache.Cache.flight_finish(key, ticket_id) }
+    fn outage(op: str, key: str, e: Error) { djugular.cache.Cache.outage(op, key, e) }
+}
+
+// ── Observer: who reads it ───────────────────────────────────────────────────
+
+/// A watched request, as an `Observer` sees it once it's answered. Nothing in it is a secret that the request didn't
+/// carry itself; an `Observer` that keeps it scrubs it.
+pub struct Seen {
+    pub method: http.Method = http.Method.Get
+    pub path: str = "/"
+    /// The view's address as it's written in the code, or `""`.
+    pub route: str = ""
+    /// The visitor's address, as for [[auth_client_ip]].
+    pub peer_ip: str = ""
+    pub headers: Vec<(str, str)> = []
+    pub query: Vec<(str, str)> = []
+    pub post: Vec<(str, str)> = []
+    pub session_keys: Vec<str> = []
+}
+
+/// Hears about every request `@derive(djugular.Serve)` answers, to say how closely to watch it and to see what it left.
+/// `djugular.coroner.Capture` and `djugular.vitals.Monitor` are observers. Each layer wraps the one beneath it, and
+/// they go before `visitors.Server` in `main`, so the server sees them.
+pub service Observer default NoObserver {
+    /// How closely to watch this request. `Watching.on` false leaves it alone, at no cost.
+    fn watch(method: http.Method, path: str, peer_ip: str) -> Watching
+    /// An answer of its own, before the site's, such as vitals' `/__vitals/`.
+    fn answer(method: http.Method, path: str, peer_ip: str) -> Option<http.Response>
+    /// A watched request has started. What it gives back comes to `closed` when the request is done.
+    fn opened(method: str, path: str) -> str
+    fn closed(token: str)
+    /// A watched request's answer, on its way out.
+    fn finished(seen: Seen, trace: Trace, move res: http.Response) -> http.Response
+    /// HTML for the debug error page about the request so far, when a trace is kept.
+    fn panels(trace: Trace) -> str
+}
+
+/// Watches nothing.
+pub layer NoObserver: Observer {
+    fn watch(_method: http.Method, _path: str, _peer_ip: str) -> Watching { Watching {} }
+    fn answer(_method: http.Method, _path: str, _peer_ip: str) -> Option<http.Response> { .None }
+    fn opened(_method: str, _path: str) -> str { "" }
+    fn closed(_token: str) {}
+    fn finished(_seen: Seen, _trace: Trace, move res: http.Response) -> http.Response { res }
+    fn panels(_trace: Trace) -> str { "" }
+}
+
+/// Whether an `Observer` wants this request watched.
+pub fn watching(req: http.Request) -> bool needs { Request, Configuration, Observer } {
+    Observer.watch(req.method(), Request.path(), auth_client_ip()).on
+}
+
+/// Starts watching a request.
+pub fn open_watch(req: http.Request) -> WatchSlot needs { Request, Configuration, Observer, std.sys.Clock } {
+    let opts = Observer.watch(req.method(), Request.path(), auth_client_ip())
+    let token = Observer.opened(http.method_name(req.method()), std.text.from_utf8_lossy(req.path().to_vec()))
+    let slot = new_slot(opts, std.sys.Clock.now().to_i64())
+    slot.token = token
+    slot
+}
+
+/// Stops watching it.
+pub fn close_watch(move slot: WatchSlot) needs { Observer } {
+    if !slot.token.is_empty() { Observer.closed(slot.token) }
+    release_slot(move slot)
+}
+
+/// Shows the `Observer` what a watched request answered and left behind.
+pub fn finish_watch(move res: http.Response, req: http.Request, slot: WatchSlot) -> http.Response needs { Request, Configuration, Observer, std.sys.Clock } {
+    let inc = Request.incoming()
+    let seen = Seen {
+        method: inc.method
+        path: inc.path.clone()
+        route: (req.route_pattern() ?? "").to_owned()
+        peer_ip: auth_client_ip()
+        headers: inc.headers.clone()
+        query: inc.query.clone()
+        post: inc.post.clone()
+        session_keys: session_keys()
+    }
+    Observer.finished(seen, w_trace(slot, std.sys.Clock.now().to_i64()), move res)
+}
+
+/// The `Observer`'s HTML about the request so far, for a debug error page.
+pub fn observed_panels() -> str needs { Telemetry, Observer } {
+    if !Telemetry.tracing() { return "" }
+    Observer.panels(Telemetry.trace())
+}
+
+// ── Error context helpers ────────────────────────────────────────────────────
+
+/// Allowlisted request headers that carry no secrets, for an error report.
+pub fn safe_request_headers(headers: [(str, str)]) -> Vec<KeyValue> {
+    let allow: Vec<str> = ["accept", "accept-language", "content-type", "hx-request", "hx-target", "x-inertia", "x-inertia-version", "user-agent"]
+    let out: Vec<KeyValue> = []
+    for h in headers {
+        let low = std.text.lower(h.0)
+        if allow.contains(low) && !h.1.is_empty() { out.push(KeyValue { key: low, value: h.1.clone() }) }
+    }
+    out
+}
+
+/// The shape of a request's path, query, and form inputs (names, presence, emptiness, length, whether each reads as a
+/// number), never their values.
+pub fn extract_input_shape(route: Option<str>, raw_path: str, query_pairs: Vec<(str, str)>, form_pairs: Vec<(str, str)>) -> Vec<InputFieldShape> {
+    let out: Vec<InputFieldShape> = []
+    if route is .Some(pat) {
+        let p_segs = pat.split("/")
+        let a_segs = raw_path.split("/")
+        for i in 0..p_segs.len() {
+            if p_segs[i].starts_with("{") && p_segs[i].ends_with("}") && i < a_segs.len() {
+                let pname = p_segs[i].replace("{", "").replace("}", "")
+                let val = a_segs[i]
+                let parsed: Option<i64> = try std.num.parse_i64(val)
+                out.push(InputFieldShape { location: "path", name: pname, present: true, empty: val.is_empty(), byte_len: val.len(), parses_int: parsed.is_some() })
+            }
+        }
+    }
+    for pair in query_pairs {
+        let parsed: Option<i64> = try std.num.parse_i64(pair.1)
+        out.push(InputFieldShape { location: "query", name: pair.0.clone(), present: true, empty: pair.1.is_empty(), byte_len: pair.1.len(), parses_int: parsed.is_some() })
+    }
+    for pair in form_pairs {
+        if std.text.lower(pair.0).contains("csrf") { continue }
+        let parsed: Option<i64> = try std.num.parse_i64(pair.1)
+        out.push(InputFieldShape { location: "form", name: pair.0.clone(), present: true, empty: pair.1.is_empty(), byte_len: pair.1.len(), parses_int: parsed.is_some() })
+    }
+    out
+}

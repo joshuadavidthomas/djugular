@@ -6,7 +6,9 @@ If you already use Sentry, GlitchTip, or Bugsink, swap in `djugular.coroner.Sent
 
 ## Turn it on
 
-Provide `djugular.coroner.Sqlite` (its own WAL SQLite file, separate from your app database so a locked or down `camp.db` never blocks error recording) and `djugular.coroner.Capture` in `main`:
+`djugular.coroner` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.coroner", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+
+Provide `djugular.coroner.Sqlite` (its own WAL SQLite file, separate from your app database so a locked or down `camp.db` never blocks error recording), `djugular.coroner.IdentityScrubber`, and `djugular.coroner.Capture` before `visitors.Server` in `main`, and let `djugular.coroner.manage()` run the `coroner` command before `djugular.manage()`:
 
 ```blood
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
@@ -17,27 +19,34 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.hemorm.Sql
         djugular.templatelet.Dir("templates")
         djugular.coroner.Sqlite("coroner.db", .{ release: "v1.0", environment: "production" })
+        djugular.coroner.IdentityScrubber
         djugular.coroner.Capture
         visitors.Server
     } {
+        if djugular.coroner.manage()? { return }
         djugular.manage()?
     }
 }
 ```
 
+`djugular.coroner.manage()` runs `coroner ...` and says it did, so `main` stops there. Before `runserver`, it files the crashes that the last run's trap slots recorded (see `trap_dir` below).
+
 | Provide | What happens |
 |---|---|
 | `djugular.coroner.Sqlite("coroner.db", .{ ... })` | Stores issues, releases, events, and resolution proofs in an isolated WAL SQLite database (tables are created automatically) |
 | `djugular.coroner.Memory(.{ ... })` | Synchronous in-memory store for tests |
-| `djugular.coroner.Disabled` | Default no-op on `djugular.Host` and `djugular.Web` (zero per-request recording overhead) |
-| `djugular.coroner.Capture` | Bridges `djugular.Coroner` reports into `Store`, falling back to scrubbed stderr if storage fails |
+| `djugular.coroner.Disabled` | The default: stores nothing |
+| `djugular.coroner.IdentityScrubber` | The `Scrubber` that changes nothing. Secret Guard still runs. Stack your own on it (below) |
+| `djugular.coroner.Capture` | Bridges `djugular.Coroner` reports into `Store`, falling back to scrubbed stderr if storage fails. It's a `djugular.Observer` too, so it has every request watched for the error context below |
+
+Without coroner, djugular reports through `djugular.PrintCoroner`, which prints each report to stderr.
 
 ## Breadcrumbs, tags, and manual capture
 
-Leave breadcrumbs and tags during a request or background job. On a 500, or a [drip](drip.md) job that fails for good, djugular snapshots them onto the report before unwinding. A request gets a scope of its own; outside one, `djugular.Host` provides `djugular.coroner.JobScope`, which `runworker` clears around each job:
+Leave breadcrumbs and tags during a request or background job. On a 500, or a [drip](drip.md) job that fails for good, djugular snapshots them onto the report before unwinding. They go on `djugular.Telemetry`: a request `Capture` watches gets one of its own, and outside a request `djugular.Host` provides `djugular.JobTelemetry`, which `runworker` clears around each job:
 
 ```blood
-fn check_boathouse(cabin: str) needs { djugular.Configuration, djugular.coroner.Scope, djugular.coroner.Store, djugular.coroner.Scrubber } {
+fn check_boathouse(cabin: str) needs { djugular.Configuration, djugular.Telemetry, djugular.coroner.Store, djugular.coroner.Scrubber } {
     djugular.coroner.tag("cabin", cabin.clone())
     djugular.coroner.crumb("boathouse", "counting canoes")
     djugular.coroner.extra("dock", "north")
@@ -53,7 +62,7 @@ fn check_boathouse(cabin: str) needs { djugular.Configuration, djugular.coroner.
 Use `djugular.coroner.with_scope` to attach temporary breadcrumbs and tags around a block. Even when the block fails with `?`, its scoped context stays attached to the captured failure:
 
 ```blood
-fn run_headcount(count: i64) -> i64 needs { djugular.coroner.Scope } fails { djugular.Error } {
+fn run_headcount(count: i64) -> i64 needs { djugular.Telemetry } fails { djugular.Error } {
     djugular.coroner.with_scope { mut s =>
         s.tag("job", "headcount")
         s.crumb("step", "checking eleven cabins")
@@ -63,19 +72,19 @@ fn run_headcount(count: i64) -> i64 needs { djugular.coroner.Scope } fails { dju
 }
 ```
 
-Stack a custom `djugular.coroner.Scrubber` layer (`needs { djugular.coroner.Scrubber }`) to drop noisy events or redact app-specific fields before storage. Secret Guard always runs *after* your scrubber and *before* fingerprinting, persistence, or stderr fallback.
+Stack a custom `djugular.coroner.Scrubber` layer (`needs { djugular.coroner.Scrubber }`) after `IdentityScrubber` and before `Capture` to drop noisy events or redact app-specific fields before storage. Secret Guard always runs *after* your scrubber and *before* fingerprinting, persistence, or stderr fallback.
 
 ## What gets captured
 
-When `coroner` is active, `@derive(djugular.Serve)` runs a cheap per-request recorder (bounded last-N ring buffer):
+With `Capture` provided, `@derive(djugular.Serve)` runs a cheap per-request recorder (bounded last-N ring buffer):
 
 - Structured error identity (`source`, `error_kind`, `table`, `culprit`, `release`) so `djugular.hemorm.Error.DoesNotExist` and dynamic paths like `/incidents/42/` and `/incidents/99/` group cleanly instead of splintering.
 - Last-N parameterized SQL queries, **including the failing query** and each query's row count (e.g. `SELECT ... FROM camp_incident WHERE id = ? -> 0 rows`), never storing bind values or raw SQL literals.
 - Value-free input shape (query, form, and path parameter names, presence, empty vs non-empty, byte length, and whether a value parses as an integer), never storing raw input values.
 - [Feature flags](tourniquet.md) the request checked with `is_on`, `require`, or `active_exposed` (`flag -> bool`), active `ribosome` locale, user role flags (`authenticated`, `is_staff`, `is_superuser`, never passwords or session keys), and exact `std.sys.Clock` timestamp.
-- Breadcrumbs, tags, and extra entries from `Scope`.
+- Breadcrumbs, tags, and extra entries from `djugular.Telemetry`.
 
-Blood traps (such as out-of-bounds indexing or division by zero) end the process immediately and cannot be caught in-process. `coroner` keeps small on-disk worker slots when `trap_dir` is set so the next `runserver` boot detects uncleared slots and files a `fatal` issue naming the method and route that was in flight.
+Blood traps (such as out-of-bounds indexing or division by zero) end the process immediately and cannot be caught in-process. `coroner` keeps small on-disk worker slots when `trap_dir` is set so the next `runserver` boot (through `djugular.coroner.manage()`) detects uncleared slots and files a `fatal` issue naming the method and route that was in flight.
 
 ## Agent dossier and triage CLI
 
@@ -123,7 +132,7 @@ fn sentry_dsn(raw: djugular.Secret) -> djugular.coroner.SentryOptions {
 }
 ```
 
-Provide `Sentry` inside the `provide` that holds `Sqlite` and `Capture` (or alone, over the defaults), so it can wrap them:
+Provide `Sentry` inside the `provide` that holds `Sqlite`, `IdentityScrubber`, and `Capture` (or over just `djugular.coroner.Disabled` and `IdentityScrubber`, to keep nothing locally), so it can wrap them:
 
 ```blood
 fn serve_with_sentry(dsn: djugular.Secret) needs { djugular.Host, std.tasks.Tasks, http.Client } fails { djugular.Error, sql.Error } {
@@ -133,24 +142,26 @@ fn serve_with_sentry(dsn: djugular.Secret) needs { djugular.Host, std.tasks.Task
         djugular.hemorm.Sql
         djugular.templatelet.Dir("templates")
         djugular.coroner.Sqlite("coroner.db", .{ release: "v1.0" })
+        djugular.coroner.IdentityScrubber
         djugular.coroner.Capture
     } {
         provide { djugular.coroner.Sentry(sentry_dsn(dsn)), visitors.Server } {
+            if djugular.coroner.manage()? { return }
             djugular.manage()?
         }
     }
 }
 ```
 
-Reports go to Sentry first. Ones Sentry can't take (a network failure, a bad DSN) are handed, scrubbed, to the `Coroner` inside it, so they aren't lost. Set `forward: true` in `SentryOptions` to hand every report on, so issues are both sent to Sentry and kept for `repro`, `verify`, and `show --json`; those need `Sqlite` or `Memory` underneath. With `Sentry` provided, requests and jobs keep breadcrumbs and `check --deploy` doesn't warn `coroner.disabled`, even with no local store.
+Reports go to Sentry first. Ones Sentry can't take (a network failure, a bad DSN) are handed, scrubbed, to the `Coroner` inside it, so they aren't lost. Set `forward: true` in `SentryOptions` to hand every report on, so issues are both sent to Sentry and kept for `repro`, `verify`, and `show --json`; those need `Sqlite` or `Memory` underneath. Requests keep breadcrumbs while `Capture` watches them; jobs always do.
 
 ## Testing
 
-Provide `djugular.coroner.Memory` and `djugular.coroner.Capture` in tests for synchronous, zero-disk capture:
+Provide `djugular.coroner.Memory`, `djugular.coroner.IdentityScrubber`, and `djugular.coroner.Capture` in tests for synchronous, zero-disk capture:
 
 ```blood
 test "coroner groups dynamic ids and scrubs secrets" {
-    provide { djugular.Host } {
+    provide { djugular.Host, djugular.coroner.IdentityScrubber } {
         provide {
             djugular.Config(settings())
             djugular.coroner.Memory(.{ release: "v1.0" })

@@ -7,7 +7,9 @@ vitals is a server-side debug toolbar, request inspector, and test query profile
 
 ## Turn it on
 
-Provide `djugular.vitals.Monitor(...)` after `visitors.Server` in `main`:
+`djugular.vitals` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.vitals", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+
+Provide `djugular.vitals.Monitor(...)` before `visitors.Server` in `main`. It's a `djugular.Observer`, which the server asks about each request, so the server has to see it:
 
 ```blood
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
@@ -17,19 +19,19 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         sql.sqlite.Open("camp.db", readers: 4)
         djugular.hemorm.Sql
         djugular.templatelet.Dir("templates")
-        visitors.Server
         djugular.vitals.Monitor(.{
             history: 50
             slow_query_ms: 20
             also_redact: ["secret_note"]
         })
+        visitors.Server
     } {
         djugular.manage()?
     }
 }
 ```
 
-Pass `djugular.vitals.Monitor(.{})` for the defaults (`history: 50`, `slow_query_ms: 50`, `capture_params: false`). `also_redact` only adds fields; built-in redaction for passwords, tokens, cookies, authorization headers, and `@djugular.hemorm.Model(secret: true)` fields stays on. Query parameter values stay hidden unless you set `capture_params: true`, while duplicate and N+1 grouping work from hashed params either way.
+It goes with [coroner](coroner.md)'s `Capture`, in either order. Pass `djugular.vitals.Monitor(.{})` for the defaults (`history: 50`, `slow_query_ms: 50`, `capture_params: false`). `also_redact` only adds fields; built-in redaction for passwords, tokens, cookies, authorization headers, and `@djugular.hemorm.Model(secret: true)` fields stays on. Query parameter values stay hidden unless you set `capture_params: true`, while duplicate and N+1 grouping work from hashed params either way.
 
 When `debug` is off or the visitor is outside `internal_ips`, vitals does nothing. No trace is allocated, no wrapper runs, no diagnostic header or HTML is added, and `/__vitals/` answers `404`.
 
@@ -48,7 +50,7 @@ In tests, say where a visit comes from with `djugular.testing.client().from_ip("
 | Pulse | Total duration, database time, template time, and custom span waterfall |
 | Queries | Parameterized SQL, duration, row count, duplicate and N+1 groups, `select_related` hints, and active span tags |
 | Templates | Each template loaded during the request and how long it took |
-| Drip | Background [jobs](drip.md) queued during the request |
+| Jobs | Background [jobs](drip.md) queued during the request |
 | Request | Matched route, method, path, status, scrubbed headers, query and POST keys, and session keys |
 | History | Ring buffer of the last `history` requests, including JSON APIs, Inertia XHRs, redirects, and 500/404 autopsies |
 
@@ -59,7 +61,7 @@ Monitored responses carry `Server-Timing` and `X-Vitals-Id` headers. Full HTML r
 The usual cause of a slow page is a loop that follows a foreign key, one query per row:
 
 ```blood
-fn bylines_slow() -> Vec<str> needs { djugular.hemorm.Db, djugular.vitals.Trace } fails { djugular.hemorm.Error } {
+fn bylines_slow() -> Vec<str> needs { djugular.hemorm.Db, djugular.Telemetry } fails { djugular.hemorm.Error } {
     djugular.vitals.span("load_bylines", || {
         let names: Vec<str> = []
         for incident in Incident.objects().all()? {
@@ -70,12 +72,12 @@ fn bylines_slow() -> Vec<str> needs { djugular.hemorm.Db, djugular.vitals.Trace 
 }
 ```
 
-Even without a span, vitals flags repeated primary-key lookups by table (`auth_user queried by id 4 times, consider .select_related(...)`). Call `djugular.vitals.span("name", || { ... })` or `djugular.vitals.note("cache", "miss")` to label queries and add entries to the Pulse waterfall.
+Even without a span, vitals flags repeated primary-key lookups by table (`auth_user queried by id 4 times, consider .select_related(...)`). Call `djugular.vitals.span("name", || { ... })` or `djugular.vitals.note("cache", "miss")` to label queries and add entries to the Pulse waterfall. Both need `djugular.Telemetry`, which every view has in `djugular.Web`, and do nothing when no trace is kept.
 
 Load the rows together with [`select_related`](hemorm.md#follow-a-foreign-key) so one query answers the loop:
 
 ```blood
-fn bylines() -> Vec<str> needs { djugular.hemorm.Db, djugular.vitals.Trace } fails { djugular.hemorm.Error } {
+fn bylines() -> Vec<str> needs { djugular.hemorm.Db, djugular.Telemetry } fails { djugular.hemorm.Error } {
     djugular.vitals.span("load_bylines", || {
         let names: Vec<str> = []
         let rows = Incident.objects().select_related { i => i.reporter }.all()?
@@ -89,7 +91,7 @@ fn bylines() -> Vec<str> needs { djugular.hemorm.Db, djugular.vitals.Trace } fai
 
 ## Assert query budgets in tests
 
-Provide `djugular.vitals.Profiler` in a test alongside `djugular.hemorm.Memory` and `djugular.templatelet.Memory` to catch N+1 regressions:
+Provide `djugular.vitals.Profiler` in a test alongside `djugular.hemorm.Memory` and `djugular.templatelet.Memory` to catch N+1 regressions. It's `djugular.Recording`, which keeps a trace of everything, with `djugular.WatchDb` and `djugular.WatchTemplates` recording into it:
 
 ```blood
 fn check_bylines() needs { djugular.hemorm.Db, djugular.templatelet.Templates, std.sys.Clock } fails { djugular.Error, djugular.hemorm.Error } {
@@ -107,12 +109,12 @@ fn check_bylines() needs { djugular.hemorm.Db, djugular.templatelet.Templates, s
 
 | Helper | What it does |
 |---|---|
-| `djugular.vitals.capture(\|\| { ... })?` | Runs the block in a fresh trace slot and returns `(value, Profile)`. Fails if `Profiler` wasn't provided, preventing false-zero passes. |
+| `djugular.vitals.capture(\|\| { ... })?` | Runs the block and returns `(value, Profile)` of what it did. Fails if `Profiler` wasn't provided, preventing false-zero passes. |
 | `djugular.vitals.profile(\|\| { try { ... } })?` | Runs an infallible block and returns `(value, Profile)`, keeping the profile even if an inner call fails. |
 | `prof.over_budget(budget)` | Returns `Option<BudgetViolation>` without failing, for negative tests. |
 | `djugular.vitals.assert_queries(max, \|\| { ... })?` | Asserts the block runs at most `max` queries. |
 | `djugular.vitals.assert_no_n_plus_one(\|\| { ... })?` | Asserts no SQL fingerprint ran two or more times. |
-| `djugular.vitals.history()` and `djugular.vitals.find(id)` | Reads recorded HTTP requests (matched by the `X-Vitals-Id` header) without scraping HTML. |
+| `djugular.vitals.history()` and `djugular.vitals.find(id)` | Reads the requests `Monitor` kept (matched by the `X-Vitals-Id` header) without scraping HTML. They need `djugular.vitals.History`, which `Monitor` provides. |
 
 Both the toolbar and test budgets count queries the same way:
 

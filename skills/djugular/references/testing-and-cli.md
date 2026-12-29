@@ -52,7 +52,7 @@ provide { djugular.vitals.Profiler } {
 }
 ```
 
-Shorthands: `djugular.vitals.assert_queries(max, || { ... })?`, `djugular.vitals.assert_no_n_plus_one(|| { ... })?`, `djugular.vitals.history()`, `djugular.vitals.find(id)`.
+Shorthands: `djugular.vitals.assert_queries(max, || { ... })?`, `djugular.vitals.assert_no_n_plus_one(|| { ... })?`, `djugular.vitals.history()`, `djugular.vitals.find(id)` (these two need `djugular.vitals.Monitor(...)`, provided before `visitors.Server`). `Profiler` is `djugular.Recording` + `djugular.WatchDb` + `djugular.WatchTemplates`; `capture`, `span`, and `note` need `djugular.Telemetry`.
 
 The toolbar and `history()` only record visitors in `internal_ips`, and a test client without an address isn't one: use `djugular.testing.client().from_ip("127.0.0.1")`, or send `X-Djugular-Peer: 127.0.0.1` with `djugular.testing.visit`. `X-Forwarded-For` counts only with `trust_proxy_headers: true`, for vitals, `RateLimit`, and lockouts alike.
 
@@ -67,10 +67,10 @@ The toolbar and `history()` only record visitors in `internal_ips`, and a test c
 | WebAuthn / TOTP | `djugular.auth.FakeAuthenticator.new(rp_id, origin)`, `djugular.auth.totp_code_at(secret_b32, unix_secs)?` |
 | Env & secrets | `djugular.EnvSources.empty()` + `djugular.read_env_from<T>(sources)?` |
 | Feature flags | `djugular.tourniquet.Rules(rules)`, `AllOn` / `AllOff`, or `Disabled` (`Switches` isn't in `djugular.Host`) |
-| Background jobs | `djugular.drip.Database` + `enqueued_of<J>()`, `inspect`, `run_next`, `drain`, `advance_secs`, `Ctx.fake()` |
+| Background jobs | `djugular.drip.Database` + `djugular.drip.Registered(...)` + `enqueued_of<J>()`, `inspect`, `run_next`, `drain`, `advance_secs`, `Ctx.fake()` |
 | Cache & files | `djugular.cache.Memory(.{})`, `djugular.files.Memory` |
 | Translations | `djugular.ribosome.Memory([("es", po_source)])` |
-| Error tracking | `djugular.coroner.Memory(.{ release: "v1.0" })` + `djugular.coroner.Capture` |
+| Error tracking | `djugular.coroner.Memory(.{ release: "v1.0" })` + `djugular.coroner.IdentityScrubber` + `djugular.coroner.Capture` |
 | Vite | `djugular.vite.Fake` |
 | Lambda / Edge / Deploy | `djugular.lambda.handle_event(json)`, `djugular.edge.MemoryBindings`, `djugular.deploy.run_plan_in_memory(...)` |
 
@@ -79,7 +79,7 @@ The toolbar and `history()` only record visitors in `internal_ips`, and a test c
 ### Inspect and Verify (Machine-Readable `--json`)
 
 ```sh
-blood run -- inspect [--json]                      # full app/model/route/job/migration graph
+blood run -- inspect [--json]                      # full app/model/route/migration graph
 blood run -- check [--deploy] [--json]             # multi-pass startup + security checks with fix hints
 blood run -- env check [--allow-exec] [--json]     # masked env validation (never prints secret values)
 blood run -- env schema [--check] [--ts path]      # generate or verify .env.schema and public TS types
@@ -103,8 +103,8 @@ blood run -- coroner test-event [--json]
 ### Run and Operate
 
 ```sh
-blood run -- runserver [addr:port] [--with-worker] [--queues a,b] [--worker-concurrency N]
-blood run -- runworker [--queues a,b] [--concurrency N] [--once] [--shutdown-timeout 30]
+blood run -- runserver [addr:port] [--with-worker] [--queues a,b] [--worker-concurrency N]   # worker flags need djugular.drip.Alongside
+blood run -- runworker [--queues a,b] [--concurrency N] [--once] [--shutdown-timeout 30]   # djugular.drip.manage()
 blood run -- makemigrations [app]
 blood run -- migrate [app] [name]
 blood run -- showmigrations [app]

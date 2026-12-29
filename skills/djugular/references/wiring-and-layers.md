@@ -29,14 +29,20 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
         // Optional: djugular.ribosome.Compiled
         // Optional: djugular.vite.Assets(.{ entry: "frontend/app.tsx" })
         // Optional: djugular.inertia.Config(layout: "app.html")
+        // Optional: djugular.drip.Database, djugular.drip.Registered(.{ jobs: CampJob.specs() }), CampWorker
+        // Optional: djugular.drip.Alongside(djugular.drip.worker_options())  // runserver --with-worker (after Copying)
+        // Observers go BEFORE visitors.Server, which asks them about each request:
+        // Optional: djugular.coroner.Sqlite("coroner.db", .{ release: "v1" }), djugular.coroner.IdentityScrubber, djugular.coroner.Capture
+        // Optional: djugular.vitals.Monitor(.{})
         visitors.Server
         // Wrappers around Website go AFTER visitors.Server:
-        // djugular.vitals.Monitor(.{})
         // djugular.RateLimit(.{ path: "/api/", max: 60, window_secs: 60 })
         // djugular.Cors(.{ origins: ["https://app.example.com"], paths: ["/api/"] })
     } {
         // Optional: if djugular.bloodbank.manage()? { return }            // backups, transfusion
         // Optional: if djugular.tourniquet.manage(Flag.specs())? { return } // tourniquet/flag CLI + runserver check
+        // Optional: if djugular.coroner.manage()? { return }              // coroner CLI + crash-slot recovery
+        // Optional: if djugular.drip.manage()? { return }                 // runworker + runserver job checks
         djugular.manage()?
     }
 }
@@ -44,9 +50,9 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
 
 ## Bundles and Mounting (`Site`, `Urls`, `visitors`)
 
-- `djugular.Host`: machine services (`std.sys.Host`) plus default no-op layers (`NoShared`, `PrintCoroner`, `NoErrorReports`, `NoBackground`, `NoBroker`, `NoSockets`, `NoVite`, `NoWorker`, `NoTrace`, `cache.Disabled`, `files.Disabled`, `auth.NoSocial`, `ribosome.Disabled`, `health.Healthy`).
+- `djugular.Host`: machine services (`std.sys.Host`) plus default no-op layers (`NoShared`, `PrintCoroner`, `NoErrorReports`, `NoBackground`, `NoBroker`, `NoSockets`, `NoVite`, `NoObserver`, `JobTelemetry`, `cache.Disabled`, `files.Disabled`, `auth.NoSocial`, `ribosome.Disabled`, `health.Healthy`). `djugular.coroner`, `djugular.vitals`, and `djugular.drip` are packages of their own; add each one you use to `deps`, and a test that uses them provides their services itself (tests get no service defaults).
 - `djugular.Workers`: 8-worker concurrency pool (`std.tasks.PoolTasks`).
-- `djugular.Web`: request-scoped bundle needed by views (`Request`, `djugular.hemorm.Db`, `djugular.templatelet.Templates`, `Configuration`, `Shared`, `Cache`, `Storage`, `vitals.Trace`, `Social`, `Catalog`, `Readiness`, coroner `Store`/`Scope`/`Scrubber`). Optional packages' services aren't in it: a view that checks flags lists `djugular.tourniquet.Switches` in `needs` too, and so does the `@derive(djugular.Serve)` function.
+- `djugular.Web`: request-scoped bundle needed by views (`Request`, `djugular.hemorm.Db`, `djugular.templatelet.Templates`, `Configuration`, `Shared`, `Cache`, `Storage`, `Telemetry`, `Observer`, `Social`, `Catalog`, `Readiness`). `djugular.Telemetry` is what the request records (breadcrumbs, tags, SQL trail, trace) for observers such as `coroner.Capture` and `vitals.Monitor`. Optional packages' services aren't in it: a view that checks flags lists `djugular.tourniquet.Switches` in `needs` too, a view that queues jobs lists `djugular.drip.Queue`, and so does the `@derive(djugular.Serve)` function.
 
 Mount app services into a root `Site` service and wrap with `@derive(djugular.Serve)`:
 

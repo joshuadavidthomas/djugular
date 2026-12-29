@@ -63,11 +63,11 @@ Pass an id, not a row. The row may change before the job runs.
 Queue a job with `djugular.drip.enqueue`, or customize delay, priority, lock key, or uniqueness via `djugular.drip.job`:
 
 ```blood
-fn after_sign_up(user: djugular.auth.User) needs { djugular.drip.Queue } fails { djugular.Error } {
+fn after_sign_up(user: djugular.auth.User) needs { djugular.drip.Queue, djugular.Telemetry } fails { djugular.Error } {
     let _ = djugular.drip.enqueue(SendWelcome { user_id: user.id })?
 }
 
-fn alert_soon(incident_id: i64) needs { djugular.drip.Queue } fails { djugular.Error } {
+fn alert_soon(incident_id: i64) needs { djugular.drip.Queue, djugular.Telemetry } fails { djugular.Error } {
     let _ = djugular.drip.job(NotifyParents { incident_id, urgent: true })
         .in_secs(60)
         .priority(10)
@@ -76,12 +76,12 @@ fn alert_soon(incident_id: i64) needs { djugular.drip.Queue } fails { djugular.E
 }
 ```
 
-Enqueue returns a `JobHandle` with `id` and `deduplicated`. Queue a job inside `djugular.hemorm.atomic` with `djugular.drip.Database`, and it's committed or rolled back with your transaction.
+Queuing needs `djugular.Telemetry` as well as the queue, so [the debug toolbar](vitals.md) lists the jobs a request queued; a view has it in `djugular.Web`. Enqueue returns a `JobHandle` with `id` and `deduplicated`. Queue a job inside `djugular.hemorm.atomic` with `djugular.drip.Database`, and it's committed or rolled back with your transaction.
 
 Chain dependent steps with `djugular.drip.chain`, or fan out and wait with `djugular.drip.batch`. The whole workflow saves atomically:
 
 ```blood
-fn start_weekly_report(incident_id: i64) needs { djugular.drip.Queue } fails { djugular.Error } {
+fn start_weekly_report(incident_id: i64) needs { djugular.drip.Queue, djugular.Telemetry } fails { djugular.Error } {
     let _ = djugular.drip.batch([
         djugular.drip.job(NotifyParents { incident_id, urgent: false }),
         djugular.drip.job(SendWelcome { user_id: 1 }),
@@ -108,7 +108,7 @@ Implement `djugular.drip.Worker` to dispatch decoded jobs. Return `Option<djugul
 Any error raised with `?` retries with backoff up to `max_attempts`, then marks the job `failed` and reports it to `djugular.Coroner`. Jobs run at least once, so write handlers to be idempotent.
 
 ```blood
-pub layer CampWorker: djugular.drip.Worker needs { djugular.hemorm.Db, djugular.Configuration, djugular.capillary.Mailer, djugular.coroner.Scope } {
+pub layer CampWorker: djugular.drip.Worker needs { djugular.hemorm.Db, djugular.Configuration, djugular.capillary.Mailer, djugular.Telemetry } {
     fn perform(raw: djugular.drip.RawJob, ctx: djugular.drip.Ctx) -> Option<djugular.drip.Outcome> fails { djugular.Error, djugular.hemorm.Error, djugular.capillary.Error } {
         if CampJob.try_decode(raw)? is .Some(job) {
             return .Some(match job {
@@ -128,7 +128,7 @@ pub layer CampWorker: djugular.drip.Worker needs { djugular.hemorm.Db, djugular.
                     .Done
                 }
                 .NightlyHeadCount(_) => {
-                    djugular.coroner.crumb("head_count", "counting cabins")
+                    djugular.Telemetry.push_crumb(.{ category: "head_count", message: "counting cabins" })
                     ctx.heartbeat()?
                     ctx.progress(100, "all cabins counted")?
                     let _ = Incident.objects().filter { i => i.status.eq(.Unexplained) }.delete()?
@@ -143,16 +143,50 @@ pub layer CampWorker: djugular.drip.Worker needs { djugular.hemorm.Db, djugular.
 
 `ctx` also exposes `ctx.job_id()`, `ctx.attempt()`, `ctx.max_attempts()`, `ctx.snoozes()`, and `ctx.scheduled_for()`. `ctx.heartbeat()`, `ctx.progress()`, and the job's outcome only count while this claim still holds the job: once its lease ran out and another worker claimed it, they change nothing.
 
-Breadcrumbs, tags, and extras a job leaves with `djugular.coroner.crumb`, `tag`, and `extra` go into the [Coroner](coroner.md) report if it fails for good, along with the job's kind, queue, and attempt. With `--concurrency` above 1, jobs running side by side would share them, so they're left out. For multi-app projects, chain each app's `try_decode` inside one `SiteWorker`.
+Breadcrumbs, tags, and extras a job leaves on `djugular.Telemetry` (or with [coroner](coroner.md)'s `crumb`, `tag`, and `extra`) go into the `djugular.Coroner` report if it fails for good, along with the job's kind, queue, and attempt. With `--concurrency` above 1, jobs running side by side would share them, so they're left out. For multi-app projects, chain each app's `try_decode` inside one `SiteWorker`.
 
 ## Run them
 
-Add `djugular.drip.app()` to `settings.apps` (and run `migrate`), register each app's `jobs: CampJob.specs()`, then provide your worker and a queue in `main`:
+`djugular.drip` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.drip", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+
+Add `djugular.drip.app()` to `settings.apps` (and run `migrate`). Then, in `main`, provide a queue, your worker, and `djugular.drip.Registered` with your jobs and [schedules](#run-jobs-on-a-schedule), and let `djugular.drip.manage()` go before `djugular.manage()`, so it can run `runworker`:
+
+```blood
+pub fn camp_jobs() -> djugular.drip.Setup {
+    djugular.drip.Setup {
+        jobs: CampJob.specs()
+        retain_days: 14
+    }
+}
+
+pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
+    provide {
+        djugular.Config(settings())
+        djugular.Workers
+        sql.sqlite.Open("camp.db", readers: 4)
+        djugular.hemorm.Sql
+        djugular.templatelet.Dir("templates")
+        djugular.capillary.Sender(.Console, from: "Camp Redwater <office@example.com>")
+        djugular.drip.Database
+        djugular.drip.Registered(camp_jobs())
+        CampWorker
+        djugular.drip.Alongside(djugular.drip.worker_options())
+        visitors.Server
+    } {
+        if djugular.drip.manage()? { return }
+        djugular.manage()?
+    }
+}
+```
 
 | Provide | What happens |
 |---|---|
 | `djugular.drip.Database` | Jobs wait in your database (inside `djugular.hemorm.atomic`) until `runworker` runs them |
 | `djugular.drip.Immediate` | Jobs run synchronously right away, for quick local development (does not defer to transaction commit) |
+| `djugular.drip.Registered(setup)` | The jobs (`CampJob.specs()`, for startup checks), schedules, and `retain_days` (default `7`; `0` keeps finished jobs) the workers know about |
+| `djugular.drip.Alongside(djugular.drip.worker_options())` | Runs workers inside `runserver` when it's given `--with-worker`. See [single-binary supervision](deploy.md#single-binary-supervision-runserver---with-worker) |
+
+`djugular.drip.manage()` runs `runworker` and says it did, so `main` stops there. Before `runserver`, it checks your jobs and schedules, and that `--with-worker` has `Alongside` and drip's tables to work with.
 
 Start workers with:
 
@@ -162,17 +196,15 @@ blood run -- runworker [--queues mail,alerts] [--concurrency 4] [--once] [--shut
 
 On Control-C, `runworker --concurrency 2` and up waits `--shutdown-timeout` seconds (default `30`) for running jobs to finish, then stops waiting and names the jobs it left; their leases run out and another worker runs them again. With one worker, it stops after the current job.
 
-`runworker` validates your jobs and schedules with `djugular.drip.check()`, claims jobs atomically across any number of worker processes, reclaims leases from crashed workers, prunes old completed jobs (`Settings.drip_retain_days`, default `7`), and stops gracefully on Control-C. [The admin](morgue.md) lists jobs, batches, and schedules with actions to retry failed jobs, cancel waiting jobs, or trigger a schedule immediately.
+`runworker` validates your jobs and schedules with `djugular.drip.check()`, claims jobs atomically across any number of worker processes, reclaims leases from crashed workers, prunes old completed jobs (`Setup.retain_days`, default `7`), and stops gracefully on Control-C. [The admin](morgue.md) lists jobs, batches, and schedules with actions to retry failed jobs, cancel waiting jobs, or trigger a schedule immediately.
 
 ## Run jobs on a schedule
 
-Add `schedules` to your app using any `@derive(djugular.drip.Job)` struct, including jobs with arguments:
+Add `schedules` to the `Setup` you give `Registered`, using any `@derive(djugular.drip.Job)` struct, including jobs with arguments:
 
 ```blood
-pub fn app() -> djugular.App {
-    djugular.App {
-        name: "camp"
-        models: [Incident.model()]
+pub fn scheduled_jobs() -> djugular.drip.Setup {
+    djugular.drip.Setup {
         jobs: CampJob.specs()
         schedules: [
             djugular.drip.cron("head_count", "0 21 * * *", NightlyHeadCount {}, .RunOnce),
@@ -186,7 +218,7 @@ Times use standard 5-field cron (or `@hourly`, `@daily`, `@weekly`, `@monthly`) 
 
 ## Testing
 
-Use `djugular.drip.Database` with `djugular.hemorm.Memory` for transactional, deterministic tests:
+Use `djugular.drip.Database` with `djugular.hemorm.Memory` for transactional, deterministic tests. A test gets no service defaults, so provide `djugular.drip.Registered(...)` (with the schedules you want ticked) beside your worker:
 
 | Helper | What it does |
 |---|---|

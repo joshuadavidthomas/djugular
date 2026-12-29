@@ -319,9 +319,10 @@ priv fn serve_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         if inside.is_empty() { fail std.meta.Refused { field: "", reason: "`${one.path}` is a bundle, so write the services in it instead" } }
         for key in inside { asked.push(std.meta.declared_use(s, key)?) }
     }
-    let trace_svc = std.meta.declared_use(s, "djugular.vitals.Trace")?
+    // Each watched request gets its own `Telemetry`, so the server doesn't take one from `main`.
+    let telemetry = std.meta.declared_use(s, "djugular.Telemetry")?
     for def in asked {
-        let had = def.id == request.id || def.id == trace_svc.id
+        let had = def.id == request.id || def.id == telemetry.id
         for k in known { if k.id == def.id { had = true } }
         if !had { known.push(def) }
     }
@@ -334,91 +335,51 @@ priv fn serve_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let table = std.meta.local(mut b, "b")
     let add = std.meta.declared_use(s, "djugular.add_urls")?
     let register: std.meta.Expr = quote { $add(mut $table)? }
-    let should_rec = std.meta.declared_use(s, "djugular.vitals.should_record")?
-    let new_slot = std.meta.declared_use(s, "djugular.vitals.new_trace_slot")?
-    let drop_slot = std.meta.declared_use(s, "djugular.vitals.drop_trace_slot")?
-    let cfg_def = std.meta.declared_use(s, "djugular.Configuration")?
-    let no_trace = std.meta.declared_use(s, "djugular.vitals.NoTrace")?
-    let live_trace = std.meta.declared_use(s, "djugular.vitals.LiveTrace")?
-    let obs_db = std.meta.declared_use(s, "djugular.vitals.ObserveDb")?
-    let obs_tpl = std.meta.declared_use(s, "djugular.vitals.ObserveTemplates")?
-    let obs_q = std.meta.declared_use(s, "djugular.vitals.ObserveQueue")?
-    let obs_cache = std.meta.declared_use(s, "djugular.vitals.ObserveCache")?
-    let finalize_fn = std.meta.declared_use(s, "djugular.vitals.finalize_response")?
-    let drip_q = std.meta.declared_use(s, "djugular.drip.Queue")?
-    let cache_svc = std.meta.declared_use(s, "djugular.cache.Cache")?
-    let has_drip_q = false
-    let has_cache = false
-    for k in known {
-        if k.id == drip_q.id { has_drip_q = true }
-        if k.id == cache_svc.id { has_cache = true }
-    }
+    let watching_fn = std.meta.declared_use(s, "djugular.watching")?
+    let open_fn = std.meta.declared_use(s, "djugular.open_watch")?
+    let close_fn = std.meta.declared_use(s, "djugular.close_watch")?
+    let finish_fn = std.meta.declared_use(s, "djugular.finish_watch")?
+    let no_telemetry = std.meta.declared_use(s, "djugular.NoTelemetry")?
+    let watched = std.meta.declared_use(s, "djugular.Watched")?
+    let watch_db = std.meta.declared_use(s, "djugular.WatchDb")?
+    let watch_tpl = std.meta.declared_use(s, "djugular.WatchTemplates")?
+    let watch_cache = std.meta.declared_use(s, "djugular.WatchCache")?
 
     let r = std.meta.local(mut b, "req")
     let value: std.meta.Expr = quote { $read($r) }
     let layer_call: std.meta.Expr = quote { $scope_def($value) }
+    // A request nobody watches costs nothing more than the answer.
     let inner_fast: std.meta.Expr = quote { match $intercept_fn($r) { std.Option.Some { value } => value, _ => $dispatch(mut $r) } }
     let body_fast_raw: std.meta.Expr = quote { $done(move $inner_fast, $r) }
     let body_fast = std.meta.push_expr(mut b, .ProvideItems {
-        items: [.Wiring { item: std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: no_trace, type_args: [] })) }]
+        items: [.Wiring { item: std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: no_telemetry, type_args: [] })) }]
         body: body_fast_raw
     })
 
-    let slot_local = std.meta.local(mut b, "__vitals_slot")
-    let inner_traced: std.meta.Expr = quote { match $intercept_fn($r) { std.Option.Some { value } => value, _ => $dispatch(mut $r) } }
-    let body_traced: std.meta.Expr = quote { $done(move $inner_traced, $r) }
-    let live_call: std.meta.Expr = quote { $live_trace($slot_local) }
-    let obs_items: Vec<std.meta.ProvideItem> = [
+    let slot_local = std.meta.local(mut b, "__watch")
+    let inner_watched: std.meta.Expr = quote { match $intercept_fn($r) { std.Option.Some { value } => value, _ => $dispatch(mut $r) } }
+    let body_watched: std.meta.Expr = quote { $done(move $inner_watched, $r) }
+    let live_call: std.meta.Expr = quote { $watched($slot_local) }
+    let watch_items: Vec<std.meta.ProvideItem> = [
         .Wiring { item: std.meta.read_arg(live_call) }
-        .Wiring { item: std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: obs_db, type_args: [] })) }
-        .Wiring { item: std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: obs_tpl, type_args: [] })) }
+        .Wiring { item: std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: watch_db, type_args: [] })) }
+        .Wiring { item: std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: watch_tpl, type_args: [] })) }
+        .Wiring { item: std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: watch_cache, type_args: [] })) }
     ]
-    if has_drip_q {
-        obs_items.push(.Wiring { item: std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: obs_q, type_args: [] })) })
-    }
-    if has_cache {
-        obs_items.push(.Wiring { item: std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: obs_cache, type_args: [] })) })
-    }
-    let observed = std.meta.push_expr(mut b, .ProvideItems { items: obs_items, body: body_traced })
-    let slot_def = std.meta.declared_use(s, "djugular.vitals.TraceSlot")?
+    let observed = std.meta.push_expr(mut b, .ProvideItems { items: watch_items, body: body_watched })
+    let slot_def = std.meta.declared_use(s, "djugular.WatchSlot")?
     let resp_def = std.meta.declared_use(s, "http.Response")?
     let slot_ty = std.meta.push_ty(mut b, .Named { def: slot_def, args: [] })
     let resp_ty = std.meta.push_ty(mut b, .Named { def: resp_def, args: [] })
-    let resp_local = std.meta.local(mut b, "__vitals_resp")
-    let fin_call: std.meta.Expr = quote { $finalize_fn(move $resp_local, $r, $slot_local) }
-    let let_resp = std.meta.push_expr(mut b, .Let { name: "__vitals_resp", ty: resp_ty, value: observed, body: fin_call })
-    let drop_action: std.meta.Expr = quote { $drop_slot(move $slot_local) }
-    let with_defer = std.meta.push_expr(mut b, .Defer { action: drop_action, body: let_resp })
-    let slot_init: std.meta.Expr = quote { $new_slot($(cfg_def).vitals_options()) }
-    let finalized = std.meta.push_expr(mut b, .Let { name: "__vitals_slot", ty: slot_ty, value: slot_init, body: with_defer })
-    let body_vitals: std.meta.Expr = quote {
-        if $should_rec() { $finalized } else { $body_fast }
-    }
-    let cor_active = std.meta.declared_use(s, "djugular.coroner.is_active")?
-    let cor_new_slot = std.meta.declared_use(s, "djugular.coroner.new_request_scope_slot")?
-    let cor_drop_slot = std.meta.declared_use(s, "djugular.coroner.drop_scope_slot")?
-    let cor_slot_def = std.meta.declared_use(s, "djugular.coroner.ScopeSlot")?
-    let cor_live = std.meta.declared_use(s, "djugular.coroner.LiveScope")?
-    let cor_no = std.meta.declared_use(s, "djugular.coroner.NoScope")?
-    let cor_obs_db = std.meta.declared_use(s, "djugular.coroner.ObserveDb")?
-    let cor_slot_ty = std.meta.push_ty(mut b, .Named { def: cor_slot_def, args: [] })
-    let cor_slot_local = std.meta.local(mut b, "__coroner_slot")
-    let cor_live_call: std.meta.Expr = quote { $cor_live($cor_slot_local) }
-    let cor_items: Vec<std.meta.ProvideItem> = [
-        .Wiring { item: std.meta.read_arg(cor_live_call) }
-        .Wiring { item: std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: cor_obs_db, type_args: [] })) }
-    ]
-    let cor_observed = std.meta.push_expr(mut b, .ProvideItems { items: cor_items, body: body_vitals })
-    let cor_drop: std.meta.Expr = quote { $cor_drop_slot(move $cor_slot_local) }
-    let cor_with_defer = std.meta.push_expr(mut b, .Defer { action: cor_drop, body: cor_observed })
-    let cor_init: std.meta.Expr = quote { $cor_new_slot($r) }
-    let cor_active_branch = std.meta.push_expr(mut b, .Let { name: "__coroner_slot", ty: cor_slot_ty, value: cor_init, body: cor_with_defer })
-    let cor_fast_branch = std.meta.push_expr(mut b, .ProvideItems {
-        items: [.Wiring { item: std.meta.read_arg(std.meta.push_expr(mut b, .Def { target: cor_no, type_args: [] })) }]
-        body: body_vitals
-    })
+    let resp_local = std.meta.local(mut b, "__watch_resp")
+    let fin_call: std.meta.Expr = quote { $finish_fn(move $resp_local, $r, $slot_local) }
+    let let_resp = std.meta.push_expr(mut b, .Let { name: "__watch_resp", ty: resp_ty, value: observed, body: fin_call })
+    let close_action: std.meta.Expr = quote { $close_fn(move $slot_local) }
+    let with_defer = std.meta.push_expr(mut b, .Defer { action: close_action, body: let_resp })
+    let slot_init: std.meta.Expr = quote { $open_fn($r) }
+    let body_watched_all = std.meta.push_expr(mut b, .Let { name: "__watch", ty: slot_ty, value: slot_init, body: with_defer })
     let body: std.meta.Expr = quote {
-        if $cor_active() { $cor_active_branch } else { $cor_fast_branch }
+        if $watching_fn($r) { $body_watched_all } else { $body_fast }
     }
     let provided = std.meta.push_expr(mut b, .ProvideItems { items: [.Wiring { item: std.meta.read_arg(layer_call) }], body })
     let ops: Vec<std.meta.ImplFn> = [std.meta.ImplFn { name: "routes", overflow: .Default, body: register }, std.meta.ImplFn { name: "handle", overflow: .Default, body: provided }]

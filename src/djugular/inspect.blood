@@ -51,21 +51,6 @@ pub struct InspectApp {
 }
 
 @derive(std.Json, Eq, Show)
-pub struct InspectJob {
-    pub kind: str
-    pub queue: str
-    pub max_attempts: i64
-    pub timeout_secs: i64
-}
-
-@derive(std.Json, Eq, Show)
-pub struct InspectSchedule {
-    pub name: str
-    pub when: str
-    pub job_kind: str
-}
-
-@derive(std.Json, Eq, Show)
 pub struct InspectPage {
     pub component: str
     pub type_name: str
@@ -88,10 +73,8 @@ pub struct InspectMigrations {
 
 @derive(std.Json, Eq, Show)
 pub struct InspectServices {
-    pub coroner_active: bool
     pub cache_active: bool
     pub ribosome_configured: bool
-    pub vitals_enabled: bool
 }
 
 @derive(std.Json, Eq, Show)
@@ -120,8 +103,6 @@ pub struct ProjectReport {
     pub admin: Vec<InspectAdmin>
     pub pages: Vec<InspectPage>
     pub streams: Vec<InspectStream>
-    pub jobs: Vec<InspectJob>
-    pub schedules: Vec<InspectSchedule>
     pub migrations: InspectMigrations
     pub services: InspectServices
     pub settings: InspectSettings
@@ -157,7 +138,7 @@ priv fn pending_migrations() -> (Option<u64>, Option<str>) needs { Configuration
 
 /// Builds a non-sensitive structured snapshot of every registered app, model, route,
 /// admin model, Inertia page, real-time stream, job, schedule, and migration state.
-pub fn inspect_report() -> ProjectReport needs { Configuration, djugular.hemorm.Db, djugular.coroner.Store, djugular.cache.Cache, djugular.ribosome.Catalog } {
+pub fn inspect_report() -> ProjectReport needs { Configuration, djugular.hemorm.Db, djugular.cache.Cache, djugular.ribosome.Catalog } {
     let mig_apps = Configuration.migrations()
     let apps: Vec<InspectApp> = []
     let total_migrations: u64 = 0
@@ -230,16 +211,6 @@ pub fn inspect_report() -> ProjectReport needs { Configuration, djugular.hemorm.
         streams.push(InspectStream { kind: "websocket", name: s.name.clone(), path: s.path.clone() })
     }
 
-    let jobs: Vec<InspectJob> = []
-    for j in Configuration.jobs() {
-        jobs.push(InspectJob { kind: j.kind.clone(), queue: j.queue.clone(), max_attempts: j.max_attempts, timeout_secs: j.timeout_secs })
-    }
-
-    let schedules: Vec<InspectSchedule> = []
-    for s in Configuration.schedules() {
-        schedules.push(InspectSchedule { name: s.name.clone(), when: s.when.clone(), job_kind: s.pending.kind.clone() })
-    }
-
     let (pending, mig_err) = pending_migrations()
     let i18n = Configuration.i18n()
     let langs = [l.code.clone() for l in i18n.languages]
@@ -252,14 +223,10 @@ pub fn inspect_report() -> ProjectReport needs { Configuration, djugular.hemorm.
         admin
         pages
         streams
-        jobs
-        schedules
         migrations: InspectMigrations { total: total_migrations, pending, error: mig_err }
         services: InspectServices {
-            coroner_active: djugular.coroner.is_active()
             cache_active: !djugular.cache.Cache.is_disabled()
             ribosome_configured: !djugular.ribosome.Catalog.is_disabled()
-            vitals_enabled: Configuration.vitals_enabled()
         }
         settings: InspectSettings {
             debug: Configuration.debug()
@@ -290,7 +257,7 @@ pub fn format_inspect_text(r: ProjectReport) -> str {
     }
     let pend = match r.migrations.pending { .Some(n) => "$n pending", .None => match r.migrations.error { .Some(e) => "db error: $e", .None => "db unavailable" } }
     lines.push("Migrations: ${r.migrations.total} total ($pend)")
-    lines.push("Services: coroner=${if r.services.coroner_active { "active" } else { "disabled" }}, cache=${if r.services.cache_active { "active" } else { "disabled" }}, ribosome=${if r.services.ribosome_configured { "live" } else { "disabled" }}, vitals=${if r.services.vitals_enabled { "on" } else { "off" }}")
+    lines.push("Services: cache=${if r.services.cache_active { "active" } else { "disabled" }}, ribosome=${if r.services.ribosome_configured { "live" } else { "disabled" }}")
 
     lines.push("Models (${r.models.len()}):")
     for m in r.models {
@@ -320,14 +287,6 @@ pub fn format_inspect_text(r: ProjectReport) -> str {
         let names = ["${s.kind}:${s.path}" for s in r.streams]
         lines.push("Streams (${r.streams.len()}): ${std.text.join(names, ", ")}")
     }
-    if !r.jobs.is_empty() {
-        let names = ["${j.kind} (queue=${j.queue})" for j in r.jobs]
-        lines.push("Jobs (${r.jobs.len()}): ${std.text.join(names, ", ")}")
-    }
-    if !r.schedules.is_empty() {
-        let names = ["${s.name} (${s.when} -> ${s.job_kind})" for s in r.schedules]
-        lines.push("Schedules (${r.schedules.len()}): ${std.text.join(names, ", ")}")
-    }
     lines.push("Settings: debug=${r.settings.debug} https=${r.settings.https} workers=${r.settings.workers} tz=${r.settings.time_zone} languages=${std.text.join(r.settings.languages, ",")}")
     std.text.join(lines, "\n")
 }
@@ -338,7 +297,7 @@ pub fn write_stdout_line(text: str) needs { std.sys.Stdio } {
 }
 
 /// Runs `blood run -- inspect [--json]`.
-pub fn inspect_command(args: [str]) needs { Configuration, djugular.hemorm.Db, djugular.coroner.Store, djugular.cache.Cache, djugular.ribosome.Catalog, std.sys.Stdio } fails { Error } {
+pub fn inspect_command(args: [str]) needs { Configuration, djugular.hemorm.Db, djugular.cache.Cache, djugular.ribosome.Catalog, std.sys.Stdio } fails { Error } {
     let as_json = false
     for a in args {
         if a == "--json" { as_json = true }
@@ -383,7 +342,7 @@ priv fn error_text(e: Error) -> str {
 }
 
 /// Runs every framework check in one pass (collecting all findings instead of stopping at the first).
-pub fn check_report(deploy: bool) -> CheckReport needs { Website, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, djugular.ribosome.Catalog, djugular.coroner.Store, std.sys.Stdio } {
+pub fn check_report(deploy: bool) -> CheckReport needs { Website, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, djugular.ribosome.Catalog, std.sys.Stdio } {
     let findings: Vec<CheckFinding> = []
 
     if !Configuration.has_secret() {
@@ -416,19 +375,6 @@ pub fn check_report(deploy: bool) -> CheckReport needs { Website, djugular.hemor
             message: error_text(e)
             fix: "Review `Settings.account`, `Settings.two_factor`, and mounted `Accounts` routes."
         })
-    }
-
-    if Configuration.has_app("drip") {
-        let drip_res = try djugular.drip.check()
-        if drip_res is .Err(e) {
-            findings.push(CheckFinding {
-                code: "drip.config"
-                area: "drip"
-                severity: "error"
-                message: error_text(e)
-                fix: "Check `App.jobs` and `App.schedules` for duplicate kinds, invalid cron syntax, or unregistered job kinds."
-            })
-        }
     }
 
     let i18n_res = try djugular.ribosome.check()
@@ -479,15 +425,6 @@ pub fn check_report(deploy: bool) -> CheckReport needs { Website, djugular.hemor
     }
 
     if deploy {
-        if !djugular.coroner.is_active() {
-            findings.push(CheckFinding {
-                code: "coroner.disabled"
-                area: "coroner"
-                severity: "warning"
-                message: "Error tracking (`djugular.coroner`) is disabled in deploy mode."
-                fix: "Provide `djugular.coroner.Sqlite(\"coroner.db\", .{ ... })` + `djugular.coroner.Capture` (or `djugular.coroner.Sentry`) in `main`."
-            })
-        }
         for w in Configuration.deploy_issues() {
             findings.push(CheckFinding {
                 code: "deploy.security"

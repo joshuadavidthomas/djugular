@@ -279,7 +279,7 @@ fn flag_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, S
     provide { FlagSiteViews, FlagSite.App } { http.App.handle(mut req) }
 }
 
-test "HTTP require returns 404 when off, 200 when on, exposed filters internal flags, and vitals observes evaluations" {
+test "HTTP require returns 404 when off, 200 when on, and exposed filters internal flags" {
     let s = djugular.Settings {
         apps: [djugular.auth.app(), app()]
         urls: FlagSite.urls()
@@ -287,24 +287,13 @@ test "HTTP require returns 404 when off, 200 when on, exposed filters internal f
         debug: true
     }
     provide { djugular.Host } {
-        provide { djugular.hemorm.Memory, djugular.Config(s.clone()), djugular.templatelet.Memory([]), Rules(rules().on(CampFlag.NightSwimming)), flag_visitors.Server, djugular.vitals.Monitor(.{}) } {
+        provide { djugular.hemorm.Memory, djugular.Config(s.clone()), djugular.templatelet.Memory([]), Rules(rules().on(CampFlag.NightSwimming)), flag_visitors.Server } {
             let c = djugular.testing.client().from_ip("127.0.0.1")
             let ok = c.get("/lake/")
             assert ok.status == 200 && std.text.from_utf8_lossy(ok.body.as_bytes().to_vec()) == "lake open"
 
             let exp = c.get("/exposed/")
             assert exp.status == 200 && std.text.from_utf8_lossy(exp.body.as_bytes().to_vec()) == "night_swimming"
-
-            // `require` and `active_exposed` left notes in the vitals trace
-            let hist = djugular.vitals.history()
-            assert !hist.is_empty()
-            let saw_note = false
-            for rec in hist {
-                for n in rec.profile.notes {
-                    if n.category == "tourniquet" && n.detail.contains("night_swimming") { saw_note = true }
-                }
-            }
-            assert saw_note
         }
 
         provide { djugular.hemorm.Memory, djugular.Config(s), djugular.templatelet.Memory([]), AllOff, flag_visitors.Server } {
@@ -344,7 +333,7 @@ test "tourniquet on PostgreSQL: migrations and turning a flag on, off and killin
     }
 }
 
-test "is_on and active_exposed tell coroner's scope how the flags came out" {
+test "is_on and active_exposed tell the request's telemetry how the flags came out" {
     provide { djugular.Host } {
         provide {
             djugular.Config(test_settings([djugular.auth.app(), app()]))
@@ -352,13 +341,18 @@ test "is_on and active_exposed tell coroner's scope how the flags came out" {
             djugular.templatelet.Memory([])
             djugular.Request.Of(djugular.testing.get("/lake/"))
             Rules(rules().on(CampFlag.NightSwimming))
+            djugular.Recording
         } {
             assert is_on(CampFlag.NightSwimming)?
             assert active_exposed<CampFlag>()? == ["night_swimming"]
-            let seen = djugular.coroner.Scope.snapshot().flags
+            let seen = djugular.Telemetry.context().flags
             assert seen.len() == 2
-            assert seen[0] == djugular.coroner.FlagDecision { key: "night_swimming", enabled: true }
-            assert seen[1] == djugular.coroner.FlagDecision { key: "boathouse_map", enabled: false }
+            assert seen[0] == djugular.FlagDecision { key: "night_swimming", enabled: true }
+            assert seen[1] == djugular.FlagDecision { key: "boathouse_map", enabled: false }
+            // A trace gets a note for each, as `djugular.vitals` shows them.
+            let saw_note = false
+            for n in djugular.Telemetry.trace().notes { if n.category == "tourniquet" && n.detail.contains("night_swimming") { saw_note = true } }
+            assert saw_note
         }
     }
 }

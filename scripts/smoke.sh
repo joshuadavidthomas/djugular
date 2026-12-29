@@ -77,7 +77,7 @@ cd "$WORK"
 echo "2. Checking migrations, migrating, and inspecting examples/camp..."
 "$BIN" makemigrations --check || fail "makemigrations --check: models and migrations differ"
 "$BIN" migrate
-"$BIN" inspect --json | grep -q '"coroner_active":true' || fail "inspect --json: coroner not active"
+"$BIN" inspect --json | grep -q '"apps":\[' || fail "inspect --json: no apps"
 "$BIN" check --json | grep -q '"ok":true' || fail "check --json: not ok"
 "$BIN" coroner list --json | grep -q '^\[' || fail "coroner list --json: not a JSON list"
 

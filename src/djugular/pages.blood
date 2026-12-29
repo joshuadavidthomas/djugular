@@ -11,7 +11,7 @@ fn unfinished_kind(status: u16, detail: str, kind: str) -> http.Response {
 }
 
 /// The last step of every answer: errors become pages, or JSON, and what the visitor should keep is saved.
-priv fn finish(move r: http.Response, json: bool, route: Option<str>) -> http.Response needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, djugular.coroner.Scope, djugular.vitals.Trace, djugular.cache.Cache, djugular.files.Storage, djugular.ribosome.Catalog } {
+priv fn finish(move r: http.Response, json: bool, route: Option<str>) -> http.Response needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, Telemetry, Observer, djugular.cache.Cache, djugular.files.Storage, djugular.ribosome.Catalog } {
     let page = finished(move r, json, route)
     let kept = try { with_session(move page)? } catch { e => finished(unfinished_kind(500, djugular.hemorm.Error.message(e), "djugular.hemorm.Error.Session"), json, route) }
     let done = with_csrf_cookie(move kept)
@@ -35,15 +35,15 @@ priv fn take_error_kind(headers: str) -> (str, str) {
     (kind, kept)
 }
 
-priv fn build_http_context(route: Option<str>) -> djugular.coroner.EventContext needs { Request, Configuration, djugular.coroner.Scope, djugular.ribosome.Catalog } {
-    let ctx = if djugular.coroner.Scope.active() { djugular.coroner.Scope.snapshot() } else { djugular.coroner.EventContext {} }
+priv fn build_http_context(route: Option<str>) -> EventContext needs { Request, Configuration, Telemetry, djugular.ribosome.Catalog } {
+    let ctx = if Telemetry.active() { Telemetry.context() } else { EventContext {} }
     ctx.timestamp_ns = Configuration.now().ns
     if ctx.locale.is_empty() {
         ctx.locale = djugular.ribosome.locale().code
     }
     if !ctx.user.authenticated {
         if Request.visit().user is .Some(u) {
-            ctx.user = djugular.coroner.UserSummary {
+            ctx.user = UserSummary {
                 authenticated: true
                 is_staff: u.is_staff
                 is_superuser: u.is_superuser
@@ -51,18 +51,12 @@ priv fn build_http_context(route: Option<str>) -> djugular.coroner.EventContext 
         }
     }
     let inc = Request.incoming()
-    let allow: Vec<str> = ["accept", "accept-language", "content-type", "hx-request", "hx-target", "x-inertia", "x-inertia-version", "user-agent"]
-    for h in inc.headers {
-        let low = std.text.lower(h.0)
-        if allow.contains(low) && !h.1.is_empty() {
-            ctx.headers.push(djugular.coroner.KeyValue { key: low, value: h.1.clone() })
-        }
-    }
-    ctx.input_shape = djugular.coroner.extract_input_shape(route, Request.path(), inc.query, inc.post)
+    for h in safe_request_headers(inc.headers) { ctx.headers.push(h.clone()) }
+    ctx.input_shape = extract_input_shape(route, Request.path(), inc.query, inc.post)
     ctx
 }
 
-priv fn finished(move r: http.Response, json: bool, route: Option<str>) -> http.Response needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, djugular.coroner.Scope, djugular.vitals.Trace, djugular.cache.Cache, djugular.files.Storage, djugular.ribosome.Catalog } {
+priv fn finished(move r: http.Response, json: bool, route: Option<str>) -> http.Response needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, Telemetry, Observer, djugular.cache.Cache, djugular.files.Storage, djugular.ribosome.Catalog } {
     if r.content_type != UNFINISHED { return r }
     let (err_kind, clean_headers) = take_error_kind(r.headers)
     let detail = Configuration.scrub_secrets(std.text.from_utf8_lossy(r.body.as_bytes().to_vec()))
@@ -101,7 +95,7 @@ priv fn problem(status: u16, detail: str) -> http.Response needs { Configuration
 }
 
 /// The page for an error: what happened with `debug` on, and otherwise the project's own, such as `404.html`.
-priv fn error_page(status: u16, detail: str, method: str, route: Option<str>) -> http.Response needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, djugular.vitals.Trace, djugular.cache.Cache, djugular.files.Storage, djugular.ribosome.Catalog } {
+priv fn error_page(status: u16, detail: str, method: str, route: Option<str>) -> http.Response needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, Telemetry, Observer, djugular.cache.Cache, djugular.files.Storage, djugular.ribosome.Catalog } {
     let html = if Configuration.debug() { debug_page(status, detail, method, Request.path()) } else { own_page(status, route) }
     http.Response.text(status, html).with_content_type(HTML)
 }
@@ -131,7 +125,7 @@ priv fn title(status: u16) -> str {
     }
 }
 
-priv fn debug_page(status: u16, detail: str, method: str, path: str) -> str needs { Configuration, djugular.vitals.Trace } {
+priv fn debug_page(status: u16, detail: str, method: str, path: str) -> str needs { Configuration, Telemetry, Observer } {
     let b = http.HtmlBuf.new()
     b.raw("<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<title>")
     b.text("${title(status)} at $path")
@@ -158,7 +152,7 @@ priv fn debug_page(status: u16, detail: str, method: str, path: str) -> str need
         }
         b.raw("</table>\n")
     }
-    b.raw(djugular.vitals.autopsy_panels())
+    b.raw(observed_panels())
     b.raw("<p class=\"note\">You see this because <code>debug</code> is on. Turn it off before anyone else visits.</p>\n</main>\n</html>\n")
     http.SafeHtml.into_str(b.finish())
 }

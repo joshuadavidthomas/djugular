@@ -135,7 +135,7 @@ Every backend is a Blood layer, named by protocol or storage rather than locked 
 | `djugular.cache.CloudflareKv(.{ account_id, namespace_id, api_token })` | Cloudflare Workers KV REST API (`api_token` is a `djugular.Secret`). Workers KV has no bulk delete, so `Cache.clear()` fails with `djugular.Error.Broken`; invalidate by tag or `key_prefix` instead | `Cache` only | `http.Client`, `Clock`, `Coroner` |
 | `djugular.cache.Disabled` | Default no-op layer (`get` misses, `set` does nothing) | `Cache` only | none |
 
-Network and database backends support `fail_open: true` (the default on `fetch`), reporting backend outages through `Coroner` and falling back to recomputing instead of returning a 500. Each outage is a `warning` from source `cache` (`djugular.cache.Outage`, grouped by backend and operation), with the key but never the value. `Host` and `Web` provide `Coroner`; in a test without one, provide `djugular.coroner.Disabled`.
+Network and database backends support `fail_open: true` (the default on `fetch`), reporting backend outages through `Coroner` and falling back to recomputing instead of returning a 500. Each outage is a `warning` from source `cache` (`djugular.cache.Outage`, grouped by backend and operation), with the key but never the value. `Host` provides `Coroner` (`djugular.PrintCoroner`); in a test without `Host`, provide `djugular.PrintCoroner`.
 
 ## Observability in `vitals`
 

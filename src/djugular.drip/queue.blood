@@ -246,13 +246,15 @@ pub fn PendingJob.after(p: PendingJob, handle: JobHandle) -> PendingJob {
     out
 }
 
-pub fn PendingJob.enqueue(p: PendingJob) -> JobHandle needs { Queue } fails { djugular.Error } {
-    Queue.enqueue_pending(p)?
+pub fn PendingJob.enqueue(p: PendingJob) -> JobHandle needs { Queue, djugular.Telemetry } fails { djugular.Error } {
+    let h = Queue.enqueue_pending(p)?
+    if djugular.Telemetry.tracing() { djugular.Telemetry.push_job(p.kind, p.queue) }
+    h
 }
 
-/// Enqueues any `@derive(djugular.drip.Job)` struct with its default options.
-pub fn enqueue<T: Job>(value: T) -> JobHandle needs { Queue } fails { djugular.Error } {
-    Queue.enqueue_pending(job<T>(value))?
+/// Enqueues any `@derive(djugular.drip.Job)` struct with its default options. A request's trace lists it.
+pub fn enqueue<T: Job>(value: T) -> JobHandle needs { Queue, djugular.Telemetry } fails { djugular.Error } {
+    job<T>(value).enqueue()?
 }
 
 /// Builder for a linear chain of dependent jobs (`step1 -> step2 -> step3`).
@@ -283,8 +285,10 @@ pub fn ChainBuilder.then_job(c: ChainBuilder, next: PendingJob) -> ChainBuilder 
 }
 
 /// Enqueues the entire chain atomically; returns the handle of the final step.
-pub fn ChainBuilder.enqueue(c: ChainBuilder) -> JobHandle needs { Queue } fails { djugular.Error } {
-    Queue.enqueue_chain(c.steps)?
+pub fn ChainBuilder.enqueue(c: ChainBuilder) -> JobHandle needs { Queue, djugular.Telemetry } fails { djugular.Error } {
+    let h = Queue.enqueue_chain(c.steps)?
+    if djugular.Telemetry.tracing() { for st in c.steps { djugular.Telemetry.push_job(st.kind, st.queue) } }
+    h
 }
 
 /// Builder for a parallel batch of jobs followed by zero or more chained `.then(...)` callbacks.
@@ -315,8 +319,13 @@ pub fn BatchBuilder.then_job(b: BatchBuilder, next: PendingJob) -> BatchBuilder 
 }
 
 /// Enqueues the entire batch + callback DAG atomically.
-pub fn BatchBuilder.enqueue(b: BatchBuilder) -> BatchHandle needs { Queue } fails { djugular.Error } {
-    Queue.enqueue_batch(b.jobs, b.callbacks, b.on_failure)?
+pub fn BatchBuilder.enqueue(b: BatchBuilder) -> BatchHandle needs { Queue, djugular.Telemetry } fails { djugular.Error } {
+    let h = Queue.enqueue_batch(b.jobs, b.callbacks, b.on_failure)?
+    if djugular.Telemetry.tracing() {
+        for j in b.jobs { djugular.Telemetry.push_job(j.kind, j.queue) }
+        for cb in b.callbacks { djugular.Telemetry.push_job(cb.kind, cb.queue) }
+    }
+    h
 }
 
 /// Where queued jobs and workflows go. Provide `Database` in production/tests, or `Immediate` for synchronous dev execution.
@@ -340,7 +349,7 @@ pub layer NoWorker: Worker {
     }
 }
 
-/// A recurring cron task declared in `App.schedules`.
+/// A recurring cron task, listed in `djugular.drip.Registered(.{ schedules: [...] })`.
 @derive(Eq, Show)
 pub struct Scheduled {
     pub name: str
@@ -349,7 +358,7 @@ pub struct Scheduled {
     pub missed: Missed = .RunOnce
 }
 
-/// Declares a recurring cron job (supporting parameterized `@derive(djugular.drip.Job)` structs) for `App.schedules`.
+/// Declares a recurring cron job (supporting parameterized `@derive(djugular.drip.Job)` structs) for `Registered`'s `schedules`.
 pub fn cron<T: Job>(name: str, when: str, value: T, missed: Missed = .RunOnce) -> Scheduled {
     Scheduled {
         name: name.clone()

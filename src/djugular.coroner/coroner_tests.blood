@@ -35,7 +35,7 @@ priv layer CrashViews: CrashApp needs { djugular.Web } {
         tag("cabin", "redwater")
         crumb("incident", "opening incident $id")
         // What `djugular.tourniquet.is_on` records when a view checks a flag.
-        if Scope.active() { Scope.push_flag(FlagDecision { key: "night_lake", enabled: true }) }
+        if djugular.Telemetry.active() { djugular.Telemetry.push_flag(djugular.FlagDecision { key: "night_lake", enabled: true }) }
         let _ = CoronerIncident.objects().filter { i => i.id.eq(id) }.first()?
         fail djugular.Error.Broken { message: "boathouse failure for id=$id" }
     }
@@ -82,7 +82,7 @@ priv fn coroner_test_settings(canary: str) -> djugular.Settings {
 }
 
 test "HTTP 500 groups dynamic IDs, captures safe SQL, row counts, flags, input shape, and breadcrumbs" {
-    provide { djugular.Host } {
+    provide { djugular.Host, IdentityScrubber } {
         provide {
             djugular.Config(coroner_test_settings(""))
             djugular.hemorm.Memory
@@ -115,7 +115,7 @@ test "HTTP 500 groups dynamic IDs, captures safe SQL, row counts, flags, input s
                 // Value-free input shape captured!
                 assert d.input_shape.len() == 3
                 assert d.untrusted.breadcrumbs.len() == 1
-                assert d.untrusted.tags.contains(KeyValue { key: "cabin", value: "redwater" })
+                assert d.untrusted.tags.contains(djugular.KeyValue { key: "cabin", value: "redwater" })
                 assert d.untrusted.warning.contains("UNTRUSTED_REQUEST_DATA")
 
                 let repro = build_repro(d)
@@ -130,7 +130,7 @@ test "HTTP 500 groups dynamic IDs, captures safe SQL, row counts, flags, input s
 }
 
 test "DoesNotExist captures structured error_kind and 0-row fixture hint" {
-    provide { djugular.Host } {
+    provide { djugular.Host, IdentityScrubber } {
         provide {
             djugular.Config(coroner_test_settings(""))
             djugular.hemorm.Memory
@@ -157,7 +157,7 @@ test "DoesNotExist captures structured error_kind and 0-row fixture hint" {
 
 test "Secret Guard and pattern scrubbers keep secrets out of issues, events, and SQL trail" {
     let canary = "redwater-secret-canary-9876543210"
-    provide { djugular.Host } {
+    provide { djugular.Host, IdentityScrubber } {
         provide {
             djugular.Config(coroner_test_settings(canary))
             djugular.hemorm.Memory
@@ -183,20 +183,18 @@ test "Secret Guard and pattern scrubbers keep secrets out of issues, events, and
 }
 
 test "with_scope pops tags on success and retains them on error" {
-    provide { djugular.Host } {
+    provide { djugular.Host, IdentityScrubber } {
         provide {
             djugular.Config(coroner_test_settings(""))
             Memory(.{ release: "v1.0" })
         } {
-            let slot = new_scope_slot(10, 10)
-            defer drop_scope_slot(move slot)
-            provide { LiveScope(slot) } {
+            provide { djugular.Recording } {
                 let ok_val: i64 = with_scope { mut s =>
                     s.tag("temp", "gone")
                     42i64
                 }
                 assert ok_val == 42
-                assert Scope.snapshot().tags.is_empty()
+                assert djugular.Telemetry.context().tags.is_empty()
 
                 let err_res: Result<i64, djugular.Error> = try {
                     with_scope { mut s =>
@@ -207,8 +205,8 @@ test "with_scope pops tags on success and retains them on error" {
                     }?
                 }
                 assert err_res is .Err(_)
-                let snap = Scope.snapshot()
-                assert snap.tags.contains(KeyValue { key: "job", value: "headcount" })
+                let snap = djugular.Telemetry.context()
+                assert snap.tags.contains(djugular.KeyValue { key: "job", value: "headcount" })
                 assert snap.breadcrumbs.len() == 1
             }
         }
@@ -216,7 +214,7 @@ test "with_scope pops tags on success and retains them on error" {
 }
 
 test "release-ordered regression ignores delayed old-release events and reopens on strictly newer release" {
-    provide { djugular.Host } {
+    provide { djugular.Host, IdentityScrubber } {
         provide {
             djugular.Config(coroner_test_settings(""))
             Memory(.{ release: "v1.0" })
@@ -252,7 +250,7 @@ test "isolated Sqlite store persists across reopen and handles atomic ON CONFLIC
     let db_path = "$dir/coroner.db"
     let trap_dir = "$dir/traps"
 
-    provide { djugular.Host } {
+    provide { djugular.Host, IdentityScrubber } {
         let _ = try std.sys.Fs.make_dir_all(dir)
         let _ = try std.sys.Fs.remove(db_path)
         let _ = try std.sys.Fs.remove("$db_path-wal")
@@ -291,7 +289,7 @@ test "isolated Sqlite store persists across reopen and handles atomic ON CONFLIC
 test "a Sqlite store that can't be read says so instead of listing nothing or pruning nothing" {
     let dir = "/tmp/djugular-coroner-test-broken"
     let db_path = "$dir/coroner.db"
-    provide { djugular.Host } {
+    provide { djugular.Host, IdentityScrubber } {
         let _ = try std.sys.Fs.make_dir_all(dir)
         for f in [db_path.clone(), "$db_path-wal", "$db_path-shm"] { let _ = try std.sys.Fs.remove(f) }
         provide { djugular.Config(coroner_test_settings("")) } {
@@ -354,7 +352,7 @@ test "Sentry DSN parsing and scrubbed envelope formatting" {
         assert dsn.envelope_url == "https://o42.ingest.sentry.io/api/999/envelope/"
 
         let canary = "super-secret-token-for-sentry-test"
-        provide { djugular.Host } {
+        provide { djugular.Host, IdentityScrubber } {
             provide { djugular.Config(coroner_test_settings(canary)) } {
                 let ev = scrub_event(EventInput {
                     source: "http", level: .Error, culprit: "GET /camp/",
@@ -385,7 +383,7 @@ priv fn boat_report() -> djugular.Report {
 }
 
 test "Sentry can hand every report on to Capture too, and counts as error tracking on its own" {
-    provide { djugular.Host } {
+    provide { djugular.Host, IdentityScrubber } {
         // Forwarding: sent to Sentry and kept in the local store.
         provide { djugular.Config(coroner_test_settings("")), Memory(.{ release: "v1" }), Capture, http.Client.Stub(sentry_stub()) } {
             provide { Sentry(sentry_opts(true)) } {
@@ -401,11 +399,12 @@ test "Sentry can hand every report on to Capture too, and counts as error tracki
                 assert issues()?.is_empty()
             }
         }
-        // Sentry with no local store still counts as active, so `check --deploy` doesn't warn `coroner.disabled`
-        // and requests keep breadcrumbs for it.
-        assert !is_active()
-        provide { djugular.Config(coroner_test_settings("")), http.Client.Stub(sentry_stub()) } {
-            provide { Sentry(sentry_opts(false)) } { assert is_active() }
+        // Sentry with no local store still counts as active, so requests keep breadcrumbs for it.
+        provide { Disabled } {
+            assert !is_active()
+            provide { djugular.Config(coroner_test_settings("")), http.Client.Stub(sentry_stub()) } {
+                provide { Sentry(sentry_opts(false)) } { assert is_active() }
+            }
         }
     }
 }
@@ -415,7 +414,7 @@ test "non-ASCII UTF-8 errors and long multibyte titles never trap" {
     assert norm.contains("Café closed") && norm.contains("#<id>") && norm.contains("🚀")
     let long_utf8 = ""
     for _ in 0..80 { long_utf8.push("Café—é") }
-    provide { djugular.Host } {
+    provide { djugular.Host, IdentityScrubber } {
         provide {
             djugular.Config(coroner_test_settings(""))
             Memory(.{ release: "v1.0" })
@@ -470,7 +469,7 @@ priv fn repro_test(name: str, fp: str) -> str {
 }
 
 test "verify_issue executes real blood test -k across detached git worktree with candidate test transfer" {
-    provide { djugular.Host } {
+    provide { djugular.Host, IdentityScrubber } {
         let dir = "/tmp/djugular-coroner-verify-e2e"
         let bad_sha = buggy_demo_repo(dir)?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
@@ -528,7 +527,7 @@ test "scrubbing finds secrets by ASCII case so letters that change length when l
 }
 
 test "verify_issue refuses a name that picks no test or several, and a test it can't carry back alone" {
-    provide { djugular.Host } {
+    provide { djugular.Host, IdentityScrubber } {
         let dir = "/tmp/djugular-coroner-verify-refusals"
         let bad_sha = buggy_demo_repo(dir)?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
@@ -567,7 +566,7 @@ test "verify_issue refuses a name that picks no test or several, and a test it c
 }
 
 test "resolve_proven marks a fix that's only in the working tree as dirty" {
-    provide { djugular.Host } {
+    provide { djugular.Host, IdentityScrubber } {
         let dir = "/tmp/djugular-coroner-verify-dirty"
         let bad_sha = buggy_demo_repo(dir)?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
@@ -601,7 +600,7 @@ priv layer DroppingStore: Store needs { Store } {
 }
 
 test "trap slots get names of their own, and a crash slot stays until its issue is stored" {
-    provide { djugular.Host } {
+    provide { djugular.Host, IdentityScrubber } {
         let dir = "/tmp/djugular-coroner-test-slots-${std.time.wall_ns()}"
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         // Requests arming slots in the same moment still get one each.

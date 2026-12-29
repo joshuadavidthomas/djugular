@@ -7,7 +7,7 @@ namespace djugular.cache
 // - `Database` backend (`djugular.hemorm.Memory` + `djugular.cache.app()` migrations + tag invalidation + `prune_expired`)
 // - Live loopback TCP/HTTP tests for `RespStore` (`valkey://`), `Memcached` (`memcached://`), and `CloudflareKv`
 // - Template fragment caching (`{% cache %}` with vary, tags, and CSRF refusal)
-// - Hardened HTTP `page()` caching (ETag/304, HEAD, Authorization/session/Set-Cookie/CSRF bypass) + `vitals` cache_ops
+// - Hardened HTTP `page()` caching (ETag/304, HEAD, Authorization/session/Set-Cookie/CSRF bypass) + traced cache_ops
 
 @derive(Eq, Show, std.Json)
 struct CachedCard {
@@ -701,7 +701,7 @@ test "Template {% cache %} caches fragments by vary+tags and rejects csrf_input/
     }
 }
 
-// ── 8. HTTP `page()` caching + privacy guardrails + `vitals` observability ───
+// ── 8. HTTP `page()` caching + privacy guardrails + tracing ───
 
 @derive(djugular.Views)
 service CacheSite {
@@ -834,7 +834,7 @@ fn cache_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, 
     provide { CacheSiteViews, CacheSite.App } { http.App.handle(mut req) }
 }
 
-test "HTTP page() caches anonymous GET with ETag/304, bypasses Auth/session/Set-Cookie/CSRF, and records vitals" {
+test "HTTP page() caches anonymous GET with ETag/304, bypasses Auth/session/Set-Cookie/CSRF, and records the cache hit in the request's trace" {
     let clk = new_clock_box()
     defer drop_clock_box(move clk)
     let renders = std.sync.Shared.new_mutex(0i64)
@@ -853,7 +853,7 @@ test "HTTP page() caches anonymous GET with ETag/304, bypasses Auth/session/Set-
             FakeClock(clk)
             Memory(.{})
             djugular.Config(settings)
-            djugular.vitals.Monitor(.{})
+            djugular.Spy
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             RenderCounterBox(renders)
@@ -867,13 +867,15 @@ test "HTTP page() caches anonymous GET with ETag/304, bypasses Auth/session/Set-
             assert !etag.is_empty()
             assert r1.header("Vary") == .Some("Accept-Language")
 
-            // 2. Second anonymous GET hits cache (still render#1!) and vitals records hit
+            // 2. Second anonymous GET hits cache (still render#1!) and the request's trace records the hit
             let r2 = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nX-Djugular-Peer: 127.0.0.1\r\nAccept-Language: en\r\n", "")
             assert r2.status == 200u16
             assert std.text.from_utf8_lossy(r2.body.as_bytes().to_vec()) == "render#1"
-            let hist = djugular.Configuration.vitals_history()
-            assert !hist.is_empty()
-            assert hist[0].profile.cache_hits() >= 1u64
+            let traces = djugular.Spied.traces()
+            assert !traces.is_empty()
+            let hits: u64 = 0
+            for c in traces[traces.len() - 1].cache_ops { if c.op == "get" && c.hit { hits += 1 } }
+            assert hits >= 1u64
 
             // 3. Conditional If-None-Match -> 304 Not Modified with preserved ETag
             let r3 = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nX-Djugular-Peer: 127.0.0.1\r\nAccept-Language: en\r\nIf-None-Match: $etag\r\n", "")

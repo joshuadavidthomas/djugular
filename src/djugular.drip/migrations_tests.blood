@@ -1,0 +1,62 @@
+namespace djugular.drip
+
+// drip ships its migrations. A project with it has to be able to run plain `makemigrations`, and a database made before
+// the 64-bit migrations has to come up to date with its rows.
+
+fn drip_apps() -> Vec<djugular.bloodline.App> {
+    let apps: Vec<djugular.App> = [djugular.auth.app(), app()]
+    [djugular.bloodline.App { name: a.name.clone(), folder: a.folder.clone(), installed: a.installed, models: a.models.clone(), migrations: a.migrations.clone() } for a in apps]
+}
+
+fn drip_makemigrations_says(args: Vec<str>) -> str needs { std.sys.Clock } fails { sql.Error } {
+    provide { std.sys.Stdio.Capture, std.sys.Fs.Empty, djugular.hemorm.Memory } {
+        let why = try { djugular.bloodline.command("makemigrations", args, drip_apps())?; "" } catch { djugular.bloodline.Error.Stopped { message } => "! $message", e => "! ${std.text.show(e)}" }
+        let printed: Option<str> = try std.sys.Stdio.Capture.stdout_text()
+        "${(printed ?? "").trim()}$why"
+    }
+}
+
+test "plain makemigrations finds nothing to change in drip" {
+    provide { std.sys.Clock.Fixed } {
+        assert drip_makemigrations_says(["--check"])? == "Nothing has changed."
+    }
+}
+
+fn drip_migrate_says(args: Vec<str>) -> str needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+    provide { std.sys.Stdio.Capture, std.sys.Fs.Empty } {
+        let why = try { djugular.bloodline.command("migrate", args, drip_apps())?; "" } catch { djugular.bloodline.Error.Stopped { message } => "! $message", e => fail e }
+        let printed: Option<str> = try std.sys.Stdio.Capture.stdout_text()
+        "${(printed ?? "").trim()}$why"
+    }
+}
+
+fn drip_sqlite_type(table: str, column: str) -> str needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+    for r in djugular.hemorm.raw_rows("PRAGMA table_info(${djugular.hemorm.quoted(table)})", [])? { if djugular.hemorm.Column.from_val<str>(r[1])? == column { return djugular.hemorm.Column.from_val<str>(r[2])? } }
+    ""
+}
+
+test "drip migrates from its first migration, and keeps its rows" {
+    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+        let why = try { drip_upgraded()?; "" } catch { e => e.message() }
+        assert why == ""
+    }
+}
+
+fn drip_upgraded() needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+    assert drip_migrate_says(["auth"])?.ends_with("Done.")
+    assert drip_migrate_says(["drip", "0001"])?.ends_with("Done.")
+    assert drip_sqlite_type("drip_job", "priority")? == "integer"
+    for q in [
+        "INSERT INTO drip_batch (state, on_failure, total, completed, failed, created_at) VALUES ('running', 'stop', 2, 1, 0, '2026-12-23 12:00:00')"
+        "INSERT INTO drip_job (kind, queue, payload, state, priority, tries, max_tries, snoozes, timeout_secs, backoff_kind, backoff_secs, max_backoff_secs, unique_key, lock_key, batch_id, cancel_requested, progress, progress_note, scheduled_at, run_at, error, created_at) VALUES ('camp.Welcome', 'mail', '{}', 'waiting', 5, 0, 5, 0, 300, 'exponential', 15, 3600, '', '', 1, 0, 0, '', '2026-12-23 12:00:00', '2026-12-23 12:00:00', '', '2026-12-23 12:00:00')"
+    ] { let _ = djugular.hemorm.execute(q, [])? }
+    let applied = drip_migrate_says([])?
+    assert applied.contains("Applying drip.0002_bigint_counters") && applied.ends_with("Done.")
+    assert drip_sqlite_type("drip_job", "priority")? == "bigint" && drip_sqlite_type("drip_batch", "total")? == "bigint"
+    let kept = djugular.hemorm.raw_rows("SELECT (SELECT priority FROM drip_job) + (SELECT total FROM drip_batch)", [])?
+    assert djugular.hemorm.Column.from_val<i64>(kept[0][0])? == 5 + 2
+    // The indexes the models ask for came back with the table.
+    let indexes = djugular.hemorm.raw_rows("SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'drip_job' AND sql IS NOT NULL", [])?
+    assert djugular.hemorm.Column.from_val<i64>(indexes[0][0])? == 9
+    assert drip_migrate_says([])? == "Nothing to do."
+}

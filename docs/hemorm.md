@@ -427,7 +427,7 @@ Put it where you [mount the app](views.md#mount-an-app), [as here](morgue.md#lim
 Run the query, then look at the answer. `created` gives you the rows it added, with their ids:
 
 ```blood
-pub layer Alarm(): djugular.hemorm.Db needs { djugular.hemorm.Db, djugular.drip.Queue } {
+pub layer Alarm(): djugular.hemorm.Db needs { djugular.hemorm.Db, djugular.drip.Queue, djugular.Telemetry } {
     fn run(query: djugular.hemorm.Query) -> djugular.hemorm.Answer fails { djugular.hemorm.Error } {
         if !query.is_for(Incident.model()) || query.kind != .Insert { return djugular.hemorm.Db.run(query)? }
         djugular.hemorm.atomic(|| {
