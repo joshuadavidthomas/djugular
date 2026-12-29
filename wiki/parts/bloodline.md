@@ -4,14 +4,14 @@ Migrations, as Josh named and described it ([source](../sources/2026-12-23-josh-
 
 ## In the framework today
 
-Built, and [the docs](../../docs/bloodline.md) describe it. It's in [src/bloodline/](../../src/bloodline).
+Built, and [the docs](../../docs/bloodline.md) describe it. It's in [src/djugular.bloodline/](../../src/djugular.bloodline).
 
-- **It compares tables, not operations.** [schema.blood](../../src/bloodline/schema.blood) works out the tables before and after an operation and writes the SQL between them, so undoing is the same code with the two swapped.
+- **It compares tables, not operations.** [schema.blood](../../src/djugular.bloodline/schema.blood) works out the tables before and after an operation and writes the SQL between them, so undoing is the same code with the two swapped.
 - **It shares hemorm's table code,** so migrations and `hemorm.create_tables` make the same tables. Indexes and keys have names of their own, so a later migration knows what to rename or drop.
 - **All the changes go in one list first,** in an order that works for every app, and the list is cut into migrations. An app gets a second one only when two apps would need each other.
 - **SQLite remakes a table** for most changes, as Django does. Unlike Django, it turns foreign keys off only for a migration that does that, so a `DELETE` in a `RunSql` cascades. Afterwards it looks for keys that point nowhere.
 - **The main test** takes a set of models through seven versions and back, on SQLite and PostgreSQL. After each step the tables have to match ones made fresh from the models, and the rows have to still be there.
-- **Checked against Django 6.1.4:** [31 saved autodetector scenarios](../../src/bloodline/cases/README.md) run in `blood test` (`src/bloodline/django_cases_tests.blood`), comparing autodetected operations and cross-app dependencies against Django 6.1.4 and executing every scenario forward and back to `zero` on SQLite. Five scenarios intentionally emit equivalent or simpler operation sequences (cycle-breaker choice on circular FKs, deleting child before parent directly, in-place `RenameField` constraint updates, and skipping non-schema default-only edits) while reaching the exact same schema.
+- **Checked against Django 6.1.4:** [31 saved autodetector scenarios](../../src/djugular.bloodline/cases/README.md) run in `blood test` (`src/djugular.bloodline/django_cases_tests.blood`), comparing autodetected operations and cross-app dependencies against Django 6.1.4 and executing every scenario forward and back to `zero` on SQLite. Five scenarios intentionally emit equivalent or simpler operation sequences (cycle-breaker choice on circular FKs, deleting child before parent directly, in-place `RenameField` constraint updates, and skipping non-schema default-only edits) while reaching the exact same schema.
 - **An app that's for others to install says so,** with `installed: true`, and `makemigrations` in their projects stops instead of writing for it. djugular's own users app does.
 
 - **Migration lock:** `migrate` and `migrate_all` take an exclusive lock (`pg_advisory_xact_lock` per migration inside its transaction on PostgreSQL so pooled connections can never strand a session lock; atomic `CREATE TABLE "djugular_migration_lock"` / `DROP TABLE IF EXISTS` on SQLite so no lock table remains in `sqlite_schema`, with `migrate --force-unlock` to clear a stale SQLite lock after a crash).

@@ -43,7 +43,7 @@ Proposed, and followed so far: say terrible things in the voice of camp paperwor
 
 ## License
 
-djugular is MIT. Anything copied or adapted from Django, such as a template saved from its tests, stays under Django's BSD 3-Clause License, which asks for its copyright notice to be kept ([license](raw/2026-12-02-django-6.1.4.md#license)). That's what [LICENSE-django](../LICENSE-django) is for. Josh agreed to it on 2026-12-23. A file copied from Django should say so at the top. [The cases from MiniJinja](../src/templatelet/cases/README.md) are Apache-2.0, and keep [their own license](../src/templatelet/cases/LICENSE-minijinja).
+djugular is MIT. Anything copied or adapted from Django, such as a template saved from its tests, stays under Django's BSD 3-Clause License, which asks for its copyright notice to be kept ([license](raw/2026-12-02-django-6.1.4.md#license)). That's what [LICENSE-django](../LICENSE-django) is for. Josh agreed to it on 2026-12-23. A file copied from Django should say so at the top. [The cases from MiniJinja](../src/djugular.templatelet/cases/README.md) are Apache-2.0, and keep [their own license](../src/djugular.templatelet/cases/LICENSE-minijinja).
 
 ## Parts
 

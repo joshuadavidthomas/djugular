@@ -4,9 +4,9 @@ Josh named it ([source](../sources/2026-12-23-josh-porting-django.md)). Everythi
 
 ## In the framework today
 
-Built, and [the docs](../../docs/hemorm.md) describe it. It's in [src/hemorm/](../../src/hemorm), and the same tests run on SQLite and on PostgreSQL.
+Built, and [the docs](../../docs/hemorm.md) describe it. It's in [src/djugular.hemorm/](../../src/djugular.hemorm), and the same tests run on SQLite and on PostgreSQL.
 
-- **A query is data until the last moment.** `Query` holds conditions, joins and changes, and [sql.blood](../../src/hemorm/sql.blood) turns it into SQL for either database. A layer's `only` is kept as a rule for one table, and the writer applies it wherever that table comes up: the rows, `has`, `any`, `select_related`, `prefetch_related` and counts. It isn't applied inside another rule.
+- **A query is data until the last moment.** `Query` holds conditions, joins and changes, and [sql.blood](../../src/djugular.hemorm/sql.blood) turns it into SQL for either database. A layer's `only` is kept as a rule for one table, and the writer applies it wherever that table comes up: the rows, `has`, `any`, `select_related`, `prefetch_related` and counts. It isn't applied inside another rule.
 - **It runs on Blood's `sql` package,** which has the connections: one that writes and several that read for SQLite, and a pool for PostgreSQL. [How, and what it cost](#moving-to-bloods-sql).
 - **A transaction belongs to the task that started it.** One layer in `main` serves every task, and looks up whose transaction is whose with `std.tasks.job_id()`. On a computer so old that every task's number is 0, `atomic` is an error.
 - **A field knows two types:** what it's compared with, and what a row holds, which is an `Option` if it can be empty. So `values_list` and `written` give an `Option` for those, `set` takes one, and `is_null` compiles only for them.
@@ -14,7 +14,7 @@ Built, and [the docs](../../docs/hemorm.md) describe it. It's in [src/hemorm/](.
 - **A time that sets itself** has the row's own value until the query runs, so a layer can read a new row whose time is required.
 - **A row in a template is more than a map.** It prints as its `display`, equals another row by table and id, and leaves out fields marked `secret`, such as a password's hash. templatelet has a kind of value for it.
 - **Deleting is the database's job,** through `ON DELETE`. Django finds the rows itself. It's faster, but a layer doesn't see what goes along.
-- **Checked against Django 6.1.4:** [135 saved query cases](../../src/hemorm/cases/README.md) run in `blood test` (`src/hemorm/django_cases_tests.blood`), covering lookups, LIKE wildcards, `exclude` with `NULL`s, 1-hop and 2-hop FK filters/excludes, M2M filters/excludes, slicing, sliced aggregates, `values_list`, `with_count`, and `F()` updates. 133 match Django verbatim; 2 (`contains` and `startswith` on SQLite) intentionally stay case-sensitive via `INSTR`/`SUBSTR` to match PostgreSQL instead of SQLite's case-insensitive `LIKE`.
+- **Checked against Django 6.1.4:** [135 saved query cases](../../src/djugular.hemorm/cases/README.md) run in `blood test` (`src/djugular.hemorm/django_cases_tests.blood`), covering lookups, LIKE wildcards, `exclude` with `NULL`s, 1-hop and 2-hop FK filters/excludes, M2M filters/excludes, slicing, sliced aggregates, `values_list`, `with_count`, and `F()` updates. 133 match Django verbatim; 2 (`contains` and `startswith` on SQLite) intentionally stay case-sensitive via `INSTR`/`SUBSTR` to match PostgreSQL instead of SQLite's case-insensitive `LIKE`.
 - **Speed,** on an M-series Mac in a release build: about 8 µs to insert a row in memory, 60 µs in a file, 12 µs to get one by its id from a file, and 0.3 ms for 1,000 rows with their authors. Moving to `sql` added a few microseconds to each query.
 
 Not built: dates without times, decimals, JSON and UUIDs, more than one set of `unique_together`, and lookups across two foreign keys in `select_related`.

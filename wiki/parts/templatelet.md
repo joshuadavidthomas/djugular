@@ -4,7 +4,7 @@ Josh named it and agreed to build it first ([source](../sources/2026-12-23-josh-
 
 ## In the framework today
 
-Built, and [the docs](../../docs/templatelet.md) describe it, including `vite_asset`, `{% cache %}` (with automatic language isolation), `{% trans %}` / `{% pluralize %}`, and `_()` / `gettext` / `ngettext` / `pgettext` / `npgettext`. It's in [src/templatelet/](../../src/templatelet), and [512 saved cases](../testing-against-django.md#in-the-framework-today) check it.
+Built, and [the docs](../../docs/templatelet.md) describe it, including `vite_asset`, `{% cache %}` (with automatic language isolation), `{% trans %}` / `{% pluralize %}`, and `_()` / `gettext` / `ngettext` / `pgettext` / `npgettext`. It's in [src/djugular.templatelet/](../../src/djugular.templatelet), and [512 saved cases](../testing-against-django.md#in-the-framework-today) check it.
 
 - **All of Jinja's tags, tests, filters and functions,** including `{% trans %}` and `{% cache %}`, apart from what MiniJinja leaves out. `random`, `cycler`, `joiner` and `lipsum` are built in too, though MiniJinja keeps them in a separate package, `minijinja-contrib`. Its `randrange`, `now` and date filters aren't Jinja's, so they're left out. MiniJinja's `bool`, `chain`, `lines`, `split` and `zip` are there too, and 12 filters from Django.
 - **Templates are read once** and shared between renders, unless `debug` is on.
