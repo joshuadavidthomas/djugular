@@ -16,7 +16,7 @@ fn boathouse() -> djugular.storage.Bucket needs { djugular.Host } fails { djugul
         name: "redwater-backups"
         location: "us-east-1"
         key: djugular.env.get("S3_KEY")?
-        secret: djugular.env.get("S3_SECRET")?
+        secret_key: .Some(djugular.env.Secret.new(djugular.env.get("S3_SECRET")?))
         private: true
     }
 }

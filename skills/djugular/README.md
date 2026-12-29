@@ -19,10 +19,6 @@ Provenance and design notes for `skills/djugular/SKILL.md`. Agents don't load th
 - **Machine-readable CLI first:** `inspect --json` and `check --json` before reading files.
 - **Memory rule up front in Verify:** one `blood test <package>` at a time on 16 GB machines; never bare `blood test` at the workspace root.
 
-## Known Docs Drift
-
-- `docs/project.md` lists `dumpdata`, `loaddata` and `flush`, but `djugular.manage()` doesn't run them at `610521c`. The skill leaves them out.
-
 ## Activation Test Plan
 
 Should trigger:

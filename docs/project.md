@@ -142,7 +142,6 @@ What [the admin](morgue.md#add-a-model) shows of it goes in `main`, in `djugular
 | `collectstatic` | Export hashed and compressed static files to `static_root` for nginx, Caddy or a bucket. See [static files](#static-files) |
 | `build` | Regenerate TypeScript types, run `vite build` (and `--ssr` if enabled), and export static files. Run by `djugular.vite.manage()` |
 | `backups`, `transfusion` | See [backups](bloodbank.md) (`restore` works as an alias for `transfusion`). Run by `djugular.bloodbank.manage()` |
-| `dumpdata`, `loaddata`, `flush` | Save rows as JSON, load them, or delete them all |
 | `runworker` | Runs [background tasks](drip.md), and queues the ones on a schedule. Run by `djugular.drip.manage()` |
 | `tourniquet` | Controls [feature flags](tourniquet.md) (`status [--json]`, `sync`, `kill`, `unkill`, `on`, `off`, `percent`, `staff`). Run by `djugular.tourniquet.manage(specs)` |
 | `coroner` | Lists and shows [errors](coroner.md), writes a test to reproduce one, and marks it fixed once the test proves it (`list`, `show`, `repro`, `verify`, `resolve`, `reopen`, `prune`, `test-event`). Run by `djugular.coroner.manage()` |
