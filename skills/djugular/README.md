@@ -6,8 +6,8 @@ Maintainer context and provenance for `skills/djugular/SKILL.md`. This file is n
 
 | Source | Trust | Contribution |
 |--------|-------|--------------|
-| `docs/*.md` (28 pages, 198 compiled examples verified by `src/stubs/check.blood`) | Primary | Canonical public API, signatures, CLI commands, and settings |
-| `src/djugular/*.blood` & `src/camp/*.blood` | Primary | Verified wiring patterns, `Configuration`, `inspect`, `check`, and `--json` flags |
+| `docs/*.md` (29 pages, 208 compiled examples verified by `tools/doctest/check.blood`) | Primary | Canonical public API, signatures, CLI commands, and settings |
+| `src/djugular/*.blood` & `examples/camp/*.blood` | Primary | Verified wiring patterns, `Configuration`, `inspect`, `check`, and `--json` flags |
 | 20+ blind A/B agent evaluations on Blood 0.0.21 (`files`, `tourniquet`, `specimens`, `social`, `2fa`, `auth-pack1`, `auth-pack2`, `ribosome`, `deploy`) | Empirical | Real failure modes: pure traits rejecting `needs`, `moved_read_param` on borrowed `str`, `ambiguous_provider` alongside `djugular.Host`, `default` layers absent in `test` blocks, enum variant inference on generics, and `sql.sqlite.Open` ordering |
 
 ## Design Decisions

@@ -1,0 +1,11 @@
+# Doc example checker (`tools/doctest/`)
+
+Checks that every Blood example in the README and `docs/` compiles against the real djugular packages:
+
+```sh
+blood run tools/doctest/check.blood
+```
+
+It copies the real packages (`templatelet`, `hemorm`, `intake`, `bloodline`, `djugular`) into `tools/doctest/build/`, wraps each page's code blocks (filling in shared Camp Redwater sample models from [fill_in.blood](fill_in.blood)), runs `blood check` on all of them, and runs the helper tests in `tools/doctest/tests/`.
+
+All framework parts are now built against the real packages; `tools/doctest/djugular/djugular.blood` only holds the tiny `djugular.ask` doc-example helper.

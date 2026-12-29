@@ -170,7 +170,7 @@ Josh agreed to start here ([source](sources/2026-12-23-josh-port-shape.md)). The
 - [x] Pin Blood's version. It's 0.0.21, in the lock file and the README.
 - [x] Start the tests with [39 saved cases](testing-against-django.md#after-the-move-to-jinja). Josh [agreed to these](sources/2026-12-23-josh-no-python.md), and to no Python in the project.
 - [x] Save cases [from Django's own template tests](testing-against-django.md#how-much-can-be-saved), by [running Django outside the project](testing-against-django.md#how-it-works).
-- [x] As each real package is built, check the docs' examples against it and delete [its stub](../src/stubs/README.md). All feature stubs and `src/stubs/djugular/project.blood` are deleted; all 27 doc pages compile directly against the real packages.
+- [x] As each real package is built, check the docs' examples against it and delete [its stub](../tools/doctest/README.md). All feature stubs and `src/stubs/djugular/project.blood` are deleted; all 29 doc pages compile directly against the real packages.
 - [x] Lexer and parser: text, `{{ }}`, `{% %}`, `{# #}`, and syntax errors with a line number.
 - [x] The [value type](parts/templatelet.md#what-blood-changes), variable lookups, autoescaping and the first few filters.
 - [x] `if`, `for`, `with` and `comment`.
@@ -196,7 +196,7 @@ Josh agreed to build enough HTTP for this before the ORM ([source](sources/2026-
 - [x] `djugular.Views`, the request, `render`, and pages for errors.
 - [x] `Settings`, `manage()` and `runserver`.
 - [x] Django's standard middleware, as far as it goes without a database, and static files with `debug` on.
-- [x] [An example site](../src/camp) that runs.
+- [x] [An example site](../examples/camp) that runs.
 - [x] CSRF.
 - [x] `collectstatic`, and static files with `debug` off.
 
@@ -209,7 +209,7 @@ Josh put it before Inertia ([source](sources/2026-12-23-josh-http-next.md)):
 - [x] PostgreSQL.
 - [x] `before_save` that can refuse, and `created` and `saved` for layers.
 - [x] `get_object_or_404`, `paginate`, and models in templates.
-- [x] Move [the example site](../src/camp) onto a database.
+- [x] Move [the example site](../examples/camp) onto a database.
 - [x] `hemorm.Date`, `hemorm.Decimal`, `hemorm.Json`, and `hemorm.Uuid` columns (with SQLite/PostgreSQL DDL, `bloodline` autodetection, `intake` validation, `FromText`, `Sample`, and `templatelet.Context`).
 - [x] Check it against [Django's own results](testing-against-django.md).
 
@@ -221,7 +221,7 @@ Josh put it next ([source](sources/2026-12-23-josh-bloodline-next.md)):
 - [x] Their SQL, for SQLite and PostgreSQL.
 - [x] `makemigrations`, with its questions, `--merge` and `--empty`.
 - [x] `migrate`, forward and back, `showmigrations` and `sqlmigrate`.
-- [x] [The example site](../src/camp) has migrations, one of them for data.
+- [x] [The example site](../examples/camp) has migrations, one of them for data.
 - [x] Check its autodetector and SQLite migrations against [Django's own results](testing-against-django.md).
 - [x] A lock, so two servers can't migrate at once (`pg_advisory_xact_lock` per migration on PostgreSQL, atomic `djugular_migration_lock` table on SQLite, plus `--force-unlock` for SQLite).
 
@@ -233,7 +233,7 @@ Josh put it next ([source](sources/2026-12-23-josh-intake-next.md)):
 - [x] Forms for a model, with `unique`, and menus of rows.
 - [x] CSRF, and a test client that can send forms.
 - [x] Compare it with [Django's own results](testing-against-django.md#in-the-framework-today).
-- [x] [The example site](../src/camp) has a form.
+- [x] [The example site](../examples/camp) has a form.
 - [x] Format-agnostic [`intake.Schema`](../docs/api.md#formats) (shipped in Pass 1 under [Next: APIs](#next-apis)).
 
 ## Then: users and sessions
@@ -245,7 +245,7 @@ Josh put them next ([source](sources/2026-12-23-josh-users-next.md)):
 - [x] Pages to log in, log out and change a password.
 - [x] `createsuperuser`, `changepassword` and `clearsessions`.
 - [x] `as_user` and `client.login`, for tests.
-- [x] [The example site](../src/camp) has logins.
+- [x] [The example site](../examples/camp) has logins.
 - [x] Resetting a password and confirming an address, with [mail](parts/mail.md).
 - [x] Social login (OAuth2 / OIDC providers, account linking, `SocialHook`, and `FakeSocial`).
 - [x] A second step (TOTP authenticator apps, passkeys, and recovery codes).
@@ -262,8 +262,8 @@ All README v1 features are built and every doc page compiles directly against th
 - [x] **4. Post-sprint hardening (Rounds 1 & 2, [2026-12-28 audit](sources/2026-12-28-peanut-gallery-audit.md)):** eliminated UTF-8 byte-slicing/offset traps across the entire framework (including unauthenticated `Authorization: €€€`, `Accept-Language: es;q=0.12é`, NDJSON >4096B, `İ` ASCII lowercasing, `.po`, TypeScript, and Vite chunked SSR); hardened auth & IP boundaries (exact `X-Djugular-Peer` stripping on Server/Lambda/Edge, `Bucket` redacted `Show`, scoped PAT refusal, passkey-signup `link_verified_email` takeover guard, last-passkey lockout guard, recovery-code acknowledgment, social refresh-token preservation, transactional last-superuser delete); fixed local/S3 storage data-loss & conditional-write bugs, multipart parser, `files` `HEAD`/ETag promotion, and `cache.page()` (`X-Inertia`, `private`/`no-store`, raw bytes/headers) + atomic SQL DB cache; wired real 300ms `SIGTERM` `/readyz == 503` drain window, `drip` lock-key SQL exclusion + lease tokens + atomic terminal propagation, `coroner verify --exact` + unique non-destructive trap slots, `tourniquet` column-specific updates, and `ribosome` `.po` read safety; fixed Dockerfile stage order (`export` before `runtime`), `/root/.blood/bin` PATH, VPS step order, loopback `verify` retries, `specimens.attach`, JSON Feed 1.1 / sitemap limits, `vite` manifest retry & CSS links, `inspect`/`check` live service & migration status, `SKILL.md`/`llms.txt` bootstrap, and isolated hostile-probe `scripts/smoke.sh`.
 - [x] **5. Round 3 & 4 correctness + claim-vs-reality hardening:** fixed nested SQLite migration cascade-delete guard, SQLite `Decimal` `TEXT` precision, plain `makemigrations` across all built-in apps (`drip` `0002`/`0003`, `cache` `0002` `BIGINT`), `bloodbank` fail-on-gap/unique staging/exclusive multipart/`--at --if-missing` + strict S3 XML, pool-safe `pg_advisory_xact_lock`, and `hemorm.test_postgres()` with `HEMORM_REQUIRE_POSTGRES=1`; fixed `serve_on` `UseUninit` WebSocket build regression, Inertia v3 `<script data-page="app">` + SSR `/render` + `rescue: true`, real keyset `cursor_paginate`, compile-time `@derive(hemorm.Model, intake.Schema)` refusal, `cache.Database.clear()` + CSP nonce rewriting, unified fail-closed `djugular.client_ip`, and WebSocket auth/`401` + fragmented frames; fixed `morgue` >500 M2M safe reconciliation, real admin file uploads, and self-delete FK safety; fixed `drip` `.RunAll` cursor batching, bounded heartbeats, `claims` counter stale-lease guard, `JobScope` Coroner breadcrumbs, `--shutdown-timeout`, and cron UTF-8; fixed `auth` `select_for_update` lockout guards, 2FA failure counter, and password-reset `max_email_requests_per_hour`; wired cache outages to Coroner, `Sentry` forwarding, honest `coroner` store errors, `files` transient pending preservation + strict multipart closing delimiter; fixed VPS literal env loader + asset uploads, Cloud Run probes, Lambda stdin secrets + SSM parameter names, Compose `/data/app.db`, Vite Node builder stage, `Settings.media_url`, `Manifest.entry`, `ToolAvailable.hint`, removed dead `explain_slow`, made KV `clear()` fail loudly, added DB-backed WebSocket to `src/camp` + `scripts/smoke.sh`, and added `.github/workflows/ci.yml` with PostgreSQL 16 + sequential package tests.
 - [ ] **Architecture cleanup & live cloud verification:** consolidate the 5-way service list in `project.blood`, split `Configuration`, unify `vitals`+`coroner` SQL observation, run CI green on GitHub with real PostgreSQL, and build/deploy one real Linux container image end-to-end.
-- [ ] **Runnable Markdown doctests (and potential standalone Blood package):** upgrade `src/stubs/check.blood` beyond `blood check` with Rust-style fence modifiers (`blood,run`, `blood,build` to catch BIR `UseUninit` regressions, and `blood,compile_fail` to verify negative claims like `intake.Schema` refusing models), with the option to spin out a reusable Blood Markdown doctest package once proven on djugular's docs (unless Blood adds native `blood test --doc` first).
-- [ ] **Dogfood `src/camp` & `startproject`:** exercise the full built stack (morgue, drip, vitals, cache, files, tourniquet, auth/passkeys, ribosome, feeds, deploy) in Camp Redwater and add a project generator.
+- [ ] **Runnable Markdown doctests (and potential standalone Blood package):** upgrade `tools/doctest/check.blood` beyond `blood check` with Rust-style fence modifiers (`blood,run`, `blood,build` to catch BIR `UseUninit` regressions, and `blood,compile_fail` to verify negative claims like `intake.Schema` refusing models), with the option to spin out a reusable Blood Markdown doctest package once proven on djugular's docs (unless Blood adds native `blood test --doc` first).
+- [ ] **Dogfood `examples/camp` & `startproject`:** exercise the full built stack (morgue, drip, vitals, cache, files, tourniquet, auth/passkeys, ribosome, feeds, deploy) in Camp Redwater and add a project generator.
 - [ ] **History (`forensics`) & Search (`bloodhound`):** row revision history/audit trail and unified SQLite FTS5 / PostgreSQL full-text search (building blocks toward a CMS).
 - [ ] **Remaining [Next packages](packages.md#next) & [a CMS](packages.md#a-cms):** image thumbnails, tags/trees, `pulse` live partials, payments, and eventually a Wagtail-style CMS.
 

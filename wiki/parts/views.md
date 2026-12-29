@@ -4,7 +4,7 @@ URLs, the request, middleware and sessions: Django's `urls`, `http`, `views`, `m
 
 ## In the framework today
 
-Enough to serve a page, in [src/djugular/](../../src/djugular). [src/camp/](../../src/camp) is a site that uses all of it.
+Enough to serve a page, in [src/djugular/](../../src/djugular). [examples/camp/](../../examples/camp) is a site that uses all of it.
 
 - **[Views](../../docs/views.md):** the request, `render`, `redirect`, `json`, errors, mounts, names such as `camp:detail`, and htmx.
 - **[Around the views](../../docs/middleware.md):** allowed hosts, static files with `debug` on or off, the missing slash, CSRF, error pages and three security headers, then the project's own rules in `visitors`.

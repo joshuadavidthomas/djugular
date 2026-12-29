@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Live end-to-end smoke gate for the example site (src/camp): build, check migrations, migrate, boot,
+# Live end-to-end smoke gate for the example site (examples/camp): build, check migrations, migrate, boot,
 # probe (HTTP, hostile headers, and a database-backed WebSocket), and shut down. Run from the repository
 # root: `scripts/smoke.sh` (set SMOKE_PORT to change the port). It only ever stops the one server it
 # started, by PID.
@@ -59,22 +59,22 @@ expect_answer_and_alive() {
     echo "   $what -> HTTP $got (server alive)"
 }
 
-echo "1. Building src/camp..."
-(cd "$ROOT" && blood build src/camp -o "$BIN")
+echo "1. Building examples/camp..."
+(cd "$ROOT" && blood build examples/camp -o "$BIN")
 
-# The camp settings use paths relative to the repo root (src/camp/...). Mirror that layout in $WORK
+# The camp settings use paths relative to the repo root (examples/camp/...). Mirror that layout in $WORK
 # with a copy (static serving refuses symlinks) of the real templates/static/sources, so the
 # databases are created in $WORK and the checkout is never touched.
-mkdir -p "$WORK/src/camp"
-for entry in "$ROOT"/src/camp/*; do
+mkdir -p "$WORK/examples/camp"
+for entry in "$ROOT"/examples/camp/*; do
     case "$(basename "$entry")" in
         *.db|*.db-*|staticfiles) continue ;;
     esac
-    cp -R "$entry" "$WORK/src/camp/"
+    cp -R "$entry" "$WORK/examples/camp/"
 done
 cd "$WORK"
 
-echo "2. Checking migrations, migrating, and inspecting src/camp..."
+echo "2. Checking migrations, migrating, and inspecting examples/camp..."
 "$BIN" makemigrations --check || fail "makemigrations --check: models and migrations differ"
 "$BIN" migrate
 "$BIN" inspect --json | grep -q '"coroner_active":true' || fail "inspect --json: coroner not active"

@@ -12,7 +12,7 @@ test "index lists explained incidents" {
         provide {
             djugular.Config(settings(true))
             hemorm.Memory
-            templatelet.Dir("src/camp/templates")
+            templatelet.Dir("examples/camp/templates")
             djugular.capillary.Memory
             visitors.Server
         } {

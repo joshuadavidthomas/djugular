@@ -1,6 +1,6 @@
 # Project
 
-A djugular project is a Blood program. Its `main` says what to use, and hands over to `djugular.manage()` (see [src/camp/main.blood](../src/camp/main.blood) for a runnable example):
+A djugular project is a Blood program. Its `main` says what to use, and hands over to `djugular.manage()` (see [examples/camp/main.blood](../examples/camp/main.blood) for a runnable example):
 
 ```blood
 @derive(djugular.Env)
