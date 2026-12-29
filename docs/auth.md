@@ -6,7 +6,7 @@
 ## Set it up
 
 1. `djugular.auth` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.auth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
-2. Add `djugular.auth.app()` to `apps` in your settings. It has the tables for users, groups, permissions and sessions, the login pages' plain templates, and `passkeys.js`.
+2. Add `djugular.auth.app()` to `apps` in your settings. It has the tables for users, groups, permissions and sessions, and the login pages' plain templates.
 3. Provide its layers in `main`, and let `djugular.auth.manage()` answer its commands, as below.
 4. Run `blood run -- migrate`, then `blood run -- createsuperuser`.
 5. [Mount](views.md#mount-an-app) `djugular.auth.Accounts` at `/accounts`, for [the login pages](#login-pages). They send mail, so [set that up](capillary.md#set-it-up) too.
@@ -35,18 +35,18 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-`djugular.auth.Defaults` is no [social login](#log-in-with-another-site), the default [hooks](#provision-profiles-and-enforce-custom-rules), no [Bearer tokens](api.md#turn-it-on), and the default [settings](#settings). Swap any of the first four for your own: list `djugular.auth.NoSocial`, `DefaultSocialHook`, `DefaultAccountHook`, `NoBearerTokens` and `DefaultConfig` one by one, and replace the one you want. Views that mount `Accounts` (and [the admin](morgue.md), which needs `djugular.morgue.Registry` as well) need those services too, so write them next to `djugular.Web`:
+`djugular.auth.Defaults` is no [other sites to log in with](#log-in-with-another-site), no [second step](#ask-for-a-second-step), the default [account hook](#sign-up-passwordless-email-lockout-and-account-lifecycle), no [Bearer tokens](api.md#turn-it-on), and the default [settings](#settings): `NoSignInProviders`, `NoSecondStep`, `DefaultAccountHook`, `NoBearerTokens` and `DefaultConfig`. [`djugular.auth.social.Enabled`](social.md) and [`djugular.auth.mfa.Enabled`](mfa.md) go on top of the first two in the same `provide`, as `Configured` does on the last. To swap the others, list them one by one and replace the one you want. Views that mount `Accounts` (and [the admin](morgue.md), which needs `djugular.morgue.Registry` as well) need those services too, so write them next to `djugular.Web`:
 
 ```blood
 @derive(djugular.Serve)
-fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
+fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
     provide { Urls, Site.App } { http.App.handle(mut req) }
 }
 ```
 
 `djugular.auth.Middleware` runs on every request, after CSRF. It reads Bearer tokens, enforces [impersonation](#view-the-site-as-another-user-staff-impersonation), adds its banner, and gives templates `user` and `impersonation`. `runserver` and `check` refuse to start without it. `djugular.auth.Letters` writes the mail the account pages leave for [capillary](capillary.md), such as password resets and security alerts.
 
-`djugular.auth.manage()` answers `migrate` (and then makes [permissions](#permissions) for new models), `createsuperuser`, `changepassword`, `reset2fa` and `unlock`, and checks the account settings before `runserver` and `check`.
+`djugular.auth.manage()` answers `migrate` (and then makes [permissions](#permissions) for new models), `createsuperuser`, `changepassword` and `unlock`, and checks the account settings before `runserver` and `check`. [`djugular.auth.mfa.manage()`](mfa.md#set-it-up) answers `reset2fa`.
 
 ## Settings
 
@@ -57,8 +57,7 @@ Auth's settings are its own, not `djugular.Settings`. `djugular.auth.Defaults` h
 | `login_url`, `login_redirect_url` | `/accounts/login/`, `/` | Where people are sent to log in, and where they go afterwards. See [login pages](#login-pages) |
 | `password_reset_timeout` | `3600` | How long a link to [reset a password](#forgotten-passwords) works. An hour, in seconds |
 | `confirm_email` | `false` | Nobody can log in before they've [confirmed their address](#confirm-an-email-address) |
-| `admin_second_step` | `false` | Staff need a [second step](#ask-for-a-second-step) for the admin |
-| `two_factor` | `TwoFactorOptions {}` | Authenticator apps, passkeys, and how many wrong codes count. See [a second step](#ask-for-a-second-step) |
+| `admin_second_step` | `false` | Staff need a [second step](#ask-for-a-second-step) for the admin, from [`djugular.auth.mfa`](mfa.md) |
 | `account` | `AccountOptions {}` | Signup, email login, lockout, impersonation and security alerts. See [account lifecycle](#sign-up-passwordless-email-lockout-and-account-lifecycle) |
 
 Anything that asks who's logged in reads them, so its `needs` names `djugular.auth.Config` next to `djugular.Web`, as `visitors` above does. A test provides `djugular.auth.Defaults`, and `Configured` beside it to change them.
@@ -95,21 +94,18 @@ Mount `djugular.auth.Accounts` at `/accounts`, as [the tutorial](tutorial.md#put
 
 | Template | Gets |
 |---|---|
-| `registration/login.html` | `form`, `next`, `can_reset`, `allow_signup`, `allow_magic_link`, `allow_passkey_login`, and `providers`: configured social providers (`name`, `label`, `start_url`) |
-| `registration/signup.html` | `form`, `next`, `allow_password_signup`, `allow_passkey_signup`, and `providers` |
+| `registration/login.html` | `form`, `next`, `can_reset`, `allow_signup`, `allow_magic_link`, `allow_passkey_login`, `passkey_begin_url`, and `providers`: [other sites](#log-in-with-another-site) to log in with (`name`, `label`, `start_url`) |
+| `registration/signup.html` | `form`, `next`, `allow_password_signup`, `allow_passkey_signup`, `passkey_signup_begin_url`, and `providers` |
 | `registration/magic_login.html` | `form`, `sent`, and `mode` |
 | `registration/magic_verify.html` | `form`, `has_link_token`, `account_label`, and `next` |
-| `registration/connections.html` | `accounts`, `connectable`, `has_password`, and `can_disconnect` |
-| `registration/two_factor.html` | `totp_devices`, `passkeys` (with synced badge, `last_used_at`, and rename URL), `recovery_remaining`, and `setup_url` |
-| `registration/two_factor_setup.html` | `otpauth_uri`, `qr_svg`, `secret_display`, `form`, and `recovery_codes` (shown once after confirmation) |
-| `registration/two_factor_verify.html` | `form`, `next`, `has_totp`, `has_passkey`, and `passkey_begin_url` |
-| `registration/two_factor_reauth.html` | `form`, `next`, `has_second_step`, `has_password`, `has_passkey`, `can_email_reauth`, and `passkey_begin_url` |
+| `registration/reauth.html` | `form`, `next`, `has_password`, `can_email_reauth`, and `reauth_email_url`. See [prove it again](#ask-for-a-second-step) |
 | `registration/sessions.html` | `sessions` (`SessionInfo`: `id`, `is_current`, `device`, `ip_address`, `created_at`, `last_seen_at`, `revoke_url`) |
 | `registration/tokens.html` | `tokens` (`TokenInfo`), `scopes`, `created_token` (shown once), `default_lifetime_days`, and `max_lifetime_days`. The page is there with [`djugular.api.Tokens`](api.md#turn-it-on) provided and `enabled` on in [`djugular.api.TokenOptions`](api.md#scoped-personal-access-tokens) |
 | `registration/email_change.html` | `form` and `current_email` |
 | `registration/delete_account.html` | `form` and `username` |
 | `registration/logged_out.html` | |
-| `registration/password_change_form.html` | `form` (or a set-password form without `old_password` for social-only accounts) |
+| `registration/password_change_form.html` | `form` |
+| `registration/password_set_form.html` | `form`, for somebody without a password yet (such as one who [logs in with another site](#log-in-with-another-site)), with no `old_password` |
 | `registration/password_change_done.html` | |
 | `registration/password_reset_form.html` | `form` |
 | `registration/password_reset_done.html` | |
@@ -169,85 +165,7 @@ Django keeps these in `registration/`, next to the pages. Here all mail is in `e
 
 ## Log in with another site
 
-Provide `djugular.auth.SocialProviders([...])` in `main` (alongside `http.Client`), and the login page on `djugular.auth.Accounts` or `Logins` gets a button for each provider:
-
-```blood
-fn camp_providers(github_id: str, github_secret: djugular.env.Secret, sso_id: str, sso_secret: djugular.env.Secret) -> Vec<djugular.auth.Provider> {
-    [
-        djugular.auth.Provider.github(github_id, github_secret)
-            .with_label("Continue with GitHub")
-        djugular.auth.Provider.oidc("headquarters", "https://sso.campredwater.org", sso_id, sso_secret)
-            .with_label("Camp HQ")
-            .allowed_domains(["campredwater.org"])
-    ]
-}
-```
-
-Built-in presets all take a [`djugular.env.Secret`](env.md#djugularsecret) so Secret Guard keeps client secrets out of responses and logs:
-
-| Preset | Protocol and notes |
-|---|---|
-| `Provider.github(id, secret)` | OAuth2 using numeric user IDs and primary verified emails from `/user/emails` |
-| `Provider.google(id, secret)` | OpenID Connect (`https://accounts.google.com`) |
-| `Provider.gitlab(id, secret)` and `gitlab_at(issuer, id, secret)` | OpenID Connect |
-| `Provider.microsoft(tenant, id, secret)` | OpenID Connect with an explicit tenant (`"common"`, `"organizations"`, or a tenant ID; emails aren't treated as verified unless you opt in) |
-| `Provider.apple(service_id, team_id, key_id, private_key)` | OpenID Connect with ES256 client-secret JWTs and a `POST -> 303 -> GET` `form_post` handoff so `SameSite=Lax` sessions survive |
-| `Provider.oidc(name, issuer, id, secret)` | Any OpenID Connect provider with lazy `/.well-known/openid-configuration` discovery and JWKS verification (`RS256`/`RS384`/`RS512`, `PS256`, `ES256`/`ES384`, `EdDSA`) |
-
-Register `/accounts/social/{provider}/callback/` as the callback URL with your provider (for example, `https://camp.example.com/accounts/social/github/callback/`). Set `site_url` when running behind a proxy so callback URLs never trust an arbitrary `Host` header.
-
-### Policy and account matching
-
-Every provider starts fail-closed. A new `(provider, issuer, provider_uid)` creates an active `User` with an unusable password (`!user.has_usable_password()`). If the email already belongs to an existing `User`, djugular refuses to auto-link and asks the user to sign in the old way first and connect the provider on `/accounts/connections/`. Unverified emails never claim an account: `User.email` and `confirmed_email` are only set from a provider-verified address.
-
-On `/accounts/connections/`, users see their linked `SocialAccount` rows and cannot disconnect their last remaining login method until they set a password (on `/accounts/password_change/`, which skips the old-password prompt for passwordless accounts) or connect another provider. Login starts with a CSRF-protected `POST /accounts/social/{provider}/` using PKCE (`S256`), a single-use session-bound `state` (10-minute TTL, up to 5 open tabs, consumed before exchanging the code), OIDC `nonce`, `iss`/`aud`/`azp`/`exp`/`iat` checks, and local-only `next` validation.
-
-Per-provider builder options:
-
-| Option | What it does |
-|---|---|
-| `.with_label("...")` | Button label on the login and connections pages |
-| `.add_scopes([...])` / `.with_scopes([...])` | Append to or replace default scopes (OIDC always keeps `"openid"`) |
-| `.allow_signup(false)` | Reject unknown accounts (existing or pre-provisioned users only) |
-| `.allowed_domains(["campredwater.org"])` | Case-insensitive domain match for signup, login, and linking (needs a verified email unless `.trust_unverified_email(true)` is set) |
-| `.link_verified_email(true)` | Opt-in for trusted corporate SSO issuers to link pre-provisioned users on first verified sign-in. It links an account only if its email is confirmed, or if it has never been used: no password, passkey, authenticator, recovery codes, or past sign-in |
-| `.store_tokens(true)` | Off by default; encrypts `access_token` and `refresh_token` at rest with AES-256-GCM (HKDF-SHA256 from `secret_key`, versioned, AAD bound to `provider + issuer + uid`), decrypted via `djugular.auth.social_access_token(account)?`. A later sign-in that comes back without a `refresh_token` keeps the stored one, and a sign-in fails rather than storing tokens it couldn't encrypt |
-
-### Provision profiles and enforce custom rules
-
-Provide a `djugular.auth.SocialHook` layer to create app profiles, read provider claims (`identity.claims: std.json.Value`), sync roles, or reject sign-ins with `djugular.Error.PermissionDenied`. All three hooks run inside `djugular.hemorm.atomic` before the session is rotated, so a failure rolls back the `User` and `SocialAccount`:
-
-```blood
-pub layer CampSocialHook: djugular.auth.SocialHook needs { djugular.hemorm.Db } {
-    fn on_signup(user: djugular.auth.User, _account: djugular.auth.SocialAccount, _identity: djugular.auth.SocialIdentity) fails { djugular.Error, djugular.hemorm.Error } {
-        let _ = user
-    }
-    fn on_connect(_user: djugular.auth.User, _account: djugular.auth.SocialAccount, _identity: djugular.auth.SocialIdentity) fails { djugular.Error, djugular.hemorm.Error } {}
-    fn on_login(_user: djugular.auth.User, _account: djugular.auth.SocialAccount, _identity: djugular.auth.SocialIdentity) fails { djugular.Error, djugular.hemorm.Error } {}
-}
-```
-
-### Test social login offline
-
-Swap `SocialProviders` for `djugular.auth.FakeSocial(providers, exchanges)` in tests to run the full HTTP routes, CSRF, state, single-use authorization codes, PKCE `S256` verification, domain and signup policies, account matching, lockout guard, and `SocialHook` without network access:
-
-```blood
-fn fake_github() -> djugular.auth.FakeExchange {
-    djugular.auth.FakeExchange {
-        provider: "github"
-        code: "gh-code-1"
-        identity: djugular.auth.SocialIdentity {
-            provider: "github"
-            issuer: "https://github.com"
-            uid: "101"
-            email: "robin@example.com"
-            email_verified: true
-            name: "Robin"
-            username: "robin"
-        }
-    }
-}
-```
+[`djugular.auth.social`](social.md) lets people log in with GitHub, Google, GitLab, Microsoft, Apple, or any OpenID Connect provider. It's a package of its own: provide `djugular.auth.social.Enabled` beside `djugular.auth.Defaults`, and the login and signup pages get a button for each provider. Auth asks it through `djugular.auth.SignInProviders`, whose `offered()` gives the buttons and `usable(user)` how many linked accounts somebody could still log in with.
 
 ## Confirm an email address
 
@@ -287,20 +205,20 @@ The mails are `email/confirm_email` and `email/email_changed`, each with a `.txt
 
 ## Ask for a second step
 
-People can add an authenticator app (TOTP) or a passkey (WebAuthn) from `/accounts/two_factor/`, and get ten single-use recovery codes to print once their first device is confirmed. To insist on a second step for one view:
+With [`djugular.auth.mfa`](mfa.md), people can add an authenticator app (TOTP) or a passkey (WebAuthn) from `/accounts/two_factor/`, and get ten single-use recovery codes to print once their first device is confirmed. To insist on a second step for one view:
 
 ```blood
-fn personnel_files() -> djugular.auth.User needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+fn personnel_files() -> djugular.auth.User needs { djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.auth.second_step_required()?
 }
 ```
 
-Somebody who hasn't set up a second step is sent to `/accounts/two_factor/setup/?next=...`; somebody who has one but hasn't verified in this session is sent to `/accounts/two_factor/verify/?next=...`; API requests using `Authorization: Bearer` fail closed with `403 PermissionDenied`.
+Somebody who hasn't set up a second step is sent to set one up (`/accounts/two_factor/setup/?next=...`); somebody who has one but hasn't taken it in this session is sent to take it (`/accounts/two_factor/verify/?next=...`); API requests using `Authorization: Bearer` fail closed with `403 PermissionDenied`.
 
-For sensitive actions that need recent confirmation, use `fresh_auth_required(max_age_secs)` or combine both checks in one `AuthPolicy`:
+For sensitive actions that need recent confirmation, use `fresh_auth_required(max_age_secs)` or combine both checks in one `AuthPolicy`. Both need `djugular.auth.SecondStep`, which `djugular.auth.Defaults` has:
 
 ```blood
-fn shred_personnel_files() -> djugular.auth.User needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+fn shred_personnel_files() -> djugular.auth.User needs { djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.auth.auth_required(djugular.auth.AuthPolicy {
         second_step: true
         max_age_secs: .Some(300)
@@ -308,40 +226,17 @@ fn shred_personnel_files() -> djugular.auth.User needs { djugular.Web, djugular.
 }
 ```
 
-Set `admin_second_step: true` in auth's [settings](#settings) to require `second_step_required()` across [morgue](morgue.md), and configure WebAuthn / rate limits in `two_factor`. Provide them with `djugular.auth.Configured(two_factor_options())`:
+Set `admin_second_step: true` in auth's [settings](#settings) to require `second_step_required()` across [morgue](morgue.md): `djugular.auth.Configured(.{ admin_second_step: true })`.
 
-```blood
-fn two_factor_options() -> djugular.auth.Options {
-    djugular.auth.Options {
-        admin_second_step: true
-        two_factor: djugular.auth.TwoFactorOptions {
-            issuer: "Camp Redwater"
-            rp_id: "localhost"
-            origins: ["http://localhost:8000"]
-        }
-    }
-}
-```
+`djugular.auth.SecondStep` is what says where those pages are, and whether somebody has a second step: [`djugular.auth.mfa.Enabled`](mfa.md), with authenticator apps, passkeys and recovery codes. Without it (`djugular.auth.Defaults` has `NoSecondStep`), nobody has one, and `second_step_required()` is a 403.
 
-How the factors work:
+When somebody without a second step must prove who they are again, `fresh_auth_required` sends them to `/accounts/reauth/`, for their password, or a 6-digit code mailed to them (`POST /accounts/reauth/email/`) if they have no password. Somebody with one goes to [their second step's page](mfa.md#pages) instead.
 
-When a user with `user.has_second_step()` signs in with a password or [another site](#log-in-with-another-site), djugular rotates the session into a short-lived pending state (`user()` stays `.None`) and sends them to `/accounts/two_factor/verify/`. Finishing the second step re-checks `is_active` and the password hash, rotates the session key, and records `_auth_2fa_at` and `_auth_fresh_at`. Only wrong codes count against `two_factor.max_verify_attempts` (per `verify_window_secs`) and `max_daily_attempts`; a right one is given back, so somebody who signs in often is never locked out.
-
-Authenticator apps (`TotpDevice`) use RFC 6238 HMAC-SHA1 (6 digits, 30s step, ±1 skew), atomic replay prevention (`last_used_step`), per-user short and daily rate limits (5 per 5 minutes and 25 per 24 hours), AES-256-GCM + HKDF encryption at rest (with `Settings.secret_key_fallbacks` rotation), and an offline pure-Blood inline SVG QR code.
-
-Passkeys (`Passkey`) implement WebAuthn Level 2 registration and assertion (`ES256`, `EdDSA`, `RS256`, purpose-bound single-use challenges, `origin`, `rpIdHash`, `UP`/`UV`, and atomic `sign_count` clone detection supporting synced `0/0` passkeys) with a CSP-safe static script (`/static/auth/passkeys.js`). When `allow_passkey_login: true` (the default), `/accounts/login/` and `/admin/login/` support browser Conditional UI (`autocomplete="username webauthn"` using stateless HMAC-signed challenges so anonymous page loads never write DB sessions or break multiple open tabs) and a "Sign in with a passkey" button that satisfies `second_step_required()`. Users can rename passkeys (`POST /accounts/two_factor/passkey/rename/{id}/`) and see synced/device-bound badges and `last_used_at` on `/accounts/two_factor/`.
-
-Recovery codes (`RecoveryCode`) are ten 80-bit Crockford Base32 codes (`XXXX-XXXX-XXXX-XXXX`, normalizing `O -> 0` and `I`/`L -> 1`), stored as keyed HMAC-SHA256 and spent atomically. Deleting a user's last confirmed 2FA device wipes all remaining recovery codes in the same transaction. Somebody without a usable password, a linked provider, or email login can't remove their only passkey, since it's their only way in. `passkeys.js` shows the recovery codes from a new passkey and waits for "I have saved these codes" before moving on. Enrolling, adding, deleting, or regenerating factors requires fresh authentication (and fresh 2FA if a device already exists) and invalidates the user's other sessions. `TotpDevice` and `Passkey` are read-only in `morgue`'s `djugular.morgue.auth_admins()`; to rescue a locked-out user (or sole superuser), run `blood run -- reset2fa <username>`.
-
-### Test two-factor auth offline
-
-- `djugular.auth.totp_code_at(secret_b32, unix_secs)? -> str` generates deterministic RFC 6238 TOTP codes.
-- `djugular.auth.FakeAuthenticator.new(rp_id, origin)` acts as an offline P-256 WebAuthn authenticator (`create(options_json)`, `get(options_json)`, with configurable `uv`, `origin`, `sign_count`, and `counts`).
-- `djugular.auth.login_client(mut client, user)?` logs in without 2FA verified (so `second_step_required()` redirects); `djugular.auth.login_2fa_client(mut client, user)?` logs in with 2FA and fresh auth verified.
+Every login ends with `djugular.auth.begin_login(user, next)`: the login page's, a [magic link's](#sign-up-passwordless-email-lockout-and-account-lifecycle), [another site's](#log-in-with-another-site), and the admin's. Somebody with a second step isn't logged in yet: the session waits for it, and they're sent to take it. To write a second step of your own, `djugular.auth.pending_login(max_age_secs)?`, `finish_login(user, method)?` and `second_step_passed(method)?` are what `djugular.auth.mfa` uses.
 
 ## Sign up, passwordless email, lockout, and account lifecycle
 
-Configure self-service signup, passkey-first signup, passwordless magic links and 6-digit email codes, brute-force lockout, and account lifecycle through `account` in auth's [settings](#settings):
+Configure self-service signup, passwordless magic links and 6-digit email codes, brute-force lockout, and account lifecycle through `account` in auth's [settings](#settings):
 
 ```blood
 fn account_options() -> djugular.auth.Options {
@@ -363,9 +258,9 @@ fn account_options() -> djugular.auth.Options {
 }
 ```
 
-Self-service signup lives at `/accounts/signup/`. `SignupMode` is `.Closed` (default), `.Password`, `.Passkey`, or `.PasswordAndPasskey`. Passkey signup (`POST /accounts/signup/passkey/begin/` -> `/finish/`) generates a random 16-byte WebAuthn `user_handle`, writes no rows if the visitor cancels, and on `/finish/` atomically creates the passwordless `User`, `Passkey`, and ten single-use recovery codes.
+Self-service signup lives at `/accounts/signup/`. `SignupMode` is `.Closed` (default), `.Password`, `.Passkey`, or `.PasswordAndPasskey`. The passkey modes need [`djugular.auth.mfa`](mfa.md#how-the-factors-work), which makes the account and its passkey; `check()` stops `runserver` without it.
 
-Magic links and 6-digit email codes live at `/accounts/magic/`. `EmailLoginMode` is `.Disabled` (default), `.LinkOnly`, `.CodeOnly`, or `.LinkAndCode`. Only a single active account whose `confirmed_email` matches gets mail; unknown, unconfirmed, or shared addresses see the same "Check your email" page. Opening the link (`GET /accounts/magic/verify/?token=...`) redirects to a clean URL and shows the account name on a CSRF-protected `POST` confirmation button so email scanners never consume it and login CSRF is blocked. The 6-digit code is stored as a keyed HMAC-SHA256 bound to the requesting browser (up to 5 attempts). Completing email login always goes through `begin_login`, so users with 2FA still pass their second step. Passwordless users without 2FA can also reauthenticate via email code on `/accounts/two_factor/reauth/`.
+Magic links and 6-digit email codes live at `/accounts/magic/`. `EmailLoginMode` is `.Disabled` (default), `.LinkOnly`, `.CodeOnly`, or `.LinkAndCode`. Only a single active account whose `confirmed_email` matches gets mail; unknown, unconfirmed, or shared addresses see the same "Check your email" page. Opening the link (`GET /accounts/magic/verify/?token=...`) redirects to a clean URL and shows the account name on a CSRF-protected `POST` confirmation button so email scanners never consume it and login CSRF is blocked. The 6-digit code is stored as a keyed HMAC-SHA256 bound to the requesting browser (up to 5 attempts). Completing email login always goes through `begin_login`, so users with 2FA still pass their second step. Passwordless users without a second step can also [reauthenticate](#ask-for-a-second-step) with an email code on `/accounts/reauth/`.
 
 Database brute-force lockout (`account.lockout`) is on by default for password login, `/admin/login/`, password reset, signup, and magic-link requests, with progressive per-account cooldowns (counting unknown usernames the same way and never blocking passkeys). Set `trust_proxy_headers: true` in `djugular.Settings` behind a reverse proxy (or use `client.from_ip(...)` in tests) to add per-IP flood caps. Inspect or clear lockouts with `djugular.auth.is_locked_out(username, ip)?`, `djugular.auth.unlock_user(username)?`, `djugular.auth.unlock_ip(ip)?`, `morgue`'s superuser-only `AuthLockout` view, or `blood run -- unlock --user <name> | --ip <ip> | --all`.
 

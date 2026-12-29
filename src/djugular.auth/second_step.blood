@@ -1,0 +1,291 @@
+namespace djugular.auth
+
+// How sure auth is of who's asking: whether they took a second step, and how recently they proved who they are. Auth
+// keeps both in the session and asks [[SecondStep]] about the rest. `djugular.auth.mfa` keeps the authenticator apps,
+// passkeys and recovery codes, and the pages that check them.
+
+priv const SESS_2FA_AT: str = "_auth_2fa_at"
+priv const SESS_2FA_METHOD: str = "_auth_2fa_method"
+priv const SESS_FRESH_AT: str = "_auth_fresh_at"
+priv const SESS_PENDING_2FA: str = "_auth_2fa_pending"
+
+/// Where a second step's pages are, for the pages that send people to them.
+pub struct SecondStepPages {
+    /// Where somebody sets one up.
+    pub setup: str
+    /// Where somebody takes theirs, to finish logging in.
+    pub verify: str
+    /// Where somebody takes theirs again, before something that needs a recent one.
+    pub reauth: str
+    /// What "Sign in with a passkey" on the login pages asks, or `""` while passkey login is off.
+    pub passkey_begin: str = ""
+    pub passkey_finish: str = ""
+    /// What `/accounts/signup/` asks to sign somebody up with a passkey.
+    pub passkey_signup_begin: str = ""
+    pub passkey_signup_finish: str = ""
+}
+
+/// What gives people a second step to take when they log in: `djugular.auth.mfa.Enabled`. [[Defaults]] and [[Web]]
+/// have [[NoSecondStep]], which gives none.
+pub service SecondStep default NoSecondStep {
+    /// Where its pages are, or `None` when nothing gives a second step.
+    fn pages() -> Option<SecondStepPages>
+    /// Whether `user` has one set up, such as an authenticator app or a passkey.
+    fn enrolled(user: User) -> bool fails { djugular.hemorm.Error }
+}
+
+/// No second step: nobody has one, and a view that insists on one is a 403.
+pub layer NoSecondStep: SecondStep {
+    fn pages() -> Option<SecondStepPages> { .None }
+    fn enrolled(_user: User) -> bool fails { djugular.hemorm.Error } { false }
+}
+
+/// What [[auth_required]] insists on.
+pub struct AuthPolicy {
+    /// That they took their second step in this session. Somebody without one is sent to set one up.
+    pub second_step: bool = false
+    /// That they proved who they are (with their second step, if they have one) at most this many seconds ago.
+    pub max_age_secs: Option<u64> = .None
+}
+
+// ── Guards ──────────────────────────────────────────────────────────────────
+
+/// Whether whoever's logged in took their second step in this session. `false` for a stranger, and for a request with
+/// an `Authorization: Bearer` token.
+pub fn is_second_step_verified() -> bool needs { djugular.Web, SecondStep, Config } fails { djugular.hemorm.Error } {
+    if is_bearer_request() { return false }
+    let .Some(u) = user()? else { return false }
+    if !u.has_second_step()? { return false }
+    session_i64(SESS_2FA_AT)? is .Some(_)
+}
+
+/// Whether whoever's logged in proved who they are at most `max_age_secs` ago: with their second step if they have
+/// one, or by logging in or [reauthenticating](#reauthenticate) if not.
+pub fn is_fresh_auth(max_age_secs: u64) -> bool needs { djugular.Web, SecondStep, Config } fails { djugular.hemorm.Error } {
+    if is_bearer_request() { return false }
+    let .Some(u) = user()? else { return false }
+    let at = if u.has_second_step()? { session_i64(SESS_2FA_AT)? } else { session_i64(SESS_FRESH_AT)? }
+    match at {
+        .Some(ts) => now_secs() - ts <= max_age_secs.to_i64()
+        .None => false
+    }
+}
+
+/// Whoever's logged in, once they've taken their second step in this session. A stranger is sent to log in, somebody
+/// without one to set one up, and somebody who hasn't taken it to take it. A request with an `Authorization: Bearer`
+/// token, or with no [[SecondStep]] provided, is a 403.
+pub fn second_step_required() -> User needs { djugular.Web, SecondStep, Config } fails { djugular.Error, djugular.hemorm.Error } {
+    auth_required(AuthPolicy { second_step: true })?
+}
+
+/// Whoever's logged in, if they proved who they are at most `max_age_secs` ago. If not, they're sent to do it again,
+/// and come back afterwards.
+pub fn fresh_auth_required(max_age_secs: u64) -> User needs { djugular.Web, SecondStep, Config } fails { djugular.Error, djugular.hemorm.Error } {
+    auth_required(AuthPolicy { max_age_secs: .Some(max_age_secs) })?
+}
+
+/// Whoever's logged in, if they meet `policy`. Bearer tokens and impersonations never do.
+pub fn auth_required(policy: AuthPolicy) -> User needs { djugular.Web, SecondStep, Config } fails { djugular.Error, djugular.hemorm.Error } {
+    let strict = policy.second_step || policy.max_age_secs.is_some()
+    if is_bearer_request() {
+        let _ = user()? ?? fail djugular.Error.Unauthorized
+        if strict { fail djugular.Error.PermissionDenied }
+    }
+    if strict && is_impersonating()? { fail djugular.Error.PermissionDenied }
+    let u = login_required()?
+    let has_2fa = u.has_second_step()?
+
+    if policy.second_step {
+        let .Some(pages) = SecondStep.pages() else { fail djugular.Error.PermissionDenied }
+        if !has_2fa { fail djugular.Error.Answered { response: redirect_with_next(pages.setup) } }
+        let .Some(at_2fa) = session_i64(SESS_2FA_AT)? else {
+            fail djugular.Error.Answered { response: redirect_with_next(pages.verify) }
+        }
+        if policy.max_age_secs is .Some(max_age) && now_secs() - at_2fa > max_age.to_i64() {
+            fail djugular.Error.Answered { response: redirect_with_next(pages.reauth) }
+        }
+        return u
+    }
+
+    if policy.max_age_secs is .Some(max_age) {
+        let at = if has_2fa { session_i64(SESS_2FA_AT)? } else { session_i64(SESS_FRESH_AT)? }
+        if at is .Some(ts) && now_secs() - ts <= max_age.to_i64() { return u }
+        fail djugular.Error.Answered { response: redirect_with_next(reauth_url(has_2fa)) }
+    }
+    u
+}
+
+/// Where somebody proves who they are again: their second step's page if they have one, or auth's own.
+priv fn reauth_url(has_2fa: bool) -> str needs { SecondStep, Config } {
+    if has_2fa && SecondStep.pages() is .Some(pages) { return pages.reauth }
+    "${accounts_root()}/reauth/"
+}
+
+/// True for queries of auth's own tables (and those of `djugular.auth.mfa` and `djugular.auth.social`, which start
+/// `auth_` too), `api_apitoken`, and the database's list of tables. A row-level `djugular.hemorm.Db` layer lets these
+/// through, so that people can log in before it knows who they are.
+pub fn is_auth_query(q: djugular.hemorm.Query) -> bool {
+    q.table.is_empty() || q.table.starts_with("auth_") || q.table == "api_apitoken"
+}
+
+// ── Logging in with a second step ───────────────────────────────────────────
+
+@derive(std.Json)
+priv struct PendingTwoFactor {
+    pub user_id: i64
+    pub session_hash: str
+    pub next: str
+    pub started_at: i64
+}
+
+/// A login that's waiting for its second step: whose, and where they go afterwards.
+pub struct PendingLogin {
+    pub user: User
+    pub next: str
+}
+
+/// How every login ends: the login page's, another site's, an email link's, and the admin's. Somebody with a second
+/// step isn't logged in yet: the session is flushed (so [[user]] is `None`), keeps who's waiting, and they're sent to
+/// [[SecondStep]]'s `verify` page. Everybody else is logged in and sent to `next`, or to `login_redirect_url`.
+pub fn begin_login(u: User, next: str, status: u16 = 302) -> http.Response needs { djugular.Web, SecondStep, Config } fails { djugular.hemorm.Error } {
+    let dest = own_address(.Some(next.clone()))
+    let target = if dest.is_empty() { Config.options().login_redirect_url } else { dest }
+    if SecondStep.pages() is .Some(pages) && SecondStep.enrolled(u)? {
+        djugular.session.flush()?
+        djugular.session.set(SESS_PENDING_2FA, std.json.encode(PendingTwoFactor { user_id: u.id, session_hash: session_hash(u), next: target, started_at: now_secs() }))?
+        let v = djugular.Request.visit()
+        v.renew = true
+        remember_user(mut v, .None)
+        djugular.Request.keep(v)
+        let _ = djugular.Request.csrf(djugular.Configuration.new_secret())
+        return private(http.Response.status(status).with_header("Location", pages.verify))
+    }
+    login(u)?
+    private(http.Response.status(status).with_header("Location", target))
+}
+
+/// The login in this session that's waiting for its second step, if it began at most `max_age_secs` ago and its user
+/// can still log in, with the same password. One that can't go on is forgotten.
+pub fn pending_login(max_age_secs: u64) -> Option<PendingLogin> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+    let raw = djugular.session.get(SESS_PENDING_2FA)? ?? return .None
+    let parsed: Option<PendingTwoFactor> = try std.json.decode<PendingTwoFactor>(raw)
+    let .Some(p) = parsed else {
+        djugular.session.delete(SESS_PENDING_2FA)?
+        return .None
+    }
+    let ttl = if max_age_secs == 0 { 300 } else { max_age_secs.to_i64() }
+    let found: Option<User> = if now_secs() - p.started_at > ttl { .None } else { User.objects().filter { x => x.id.eq(p.user_id).and(x.is_active.eq(true)) }.first()? }
+    // A password changed since makes the waiting login no good.
+    let .Some(u) = found.filter { x => std.crypto.ct_eq(p.session_hash, session_hash(x)) } else {
+        djugular.session.delete(SESS_PENDING_2FA)?
+        return .None
+    }
+    .Some(PendingLogin { user: u, next: p.next })
+}
+
+/// Finishes a login that was waiting, once its second step passed: logs `u` in with a new session key, and notes
+/// `method` (such as `"totp"` or `"passkey"`) as the step they just took.
+pub fn finish_login(u: User, method: str) needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+    djugular.session.delete(SESS_PENDING_2FA)?
+    login(u)?
+    second_step_passed(method)?
+}
+
+/// Notes that whoever's logged in just took their second step, `method`: it counts for [[second_step_required]], and
+/// as a fresh one for [[fresh_auth_required]].
+pub fn second_step_passed(method: str) needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+    let at = "${now_secs()}"
+    djugular.session.set(SESS_2FA_AT, at)?
+    djugular.session.set(SESS_2FA_METHOD, method)?
+    djugular.session.set(SESS_FRESH_AT, at)?
+}
+
+/// Forgets that this session took a second step, once its user has none left.
+pub fn forget_second_step() needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+    djugular.session.delete(SESS_2FA_AT)?
+    djugular.session.delete(SESS_2FA_METHOD)?
+}
+
+// ── Other sessions ──────────────────────────────────────────────────────────
+
+@derive(std.Json)
+struct SessionEntry { name: str, value: str }
+
+/// Whether a session's `data` is `user_id`'s, or a login of theirs that's waiting for its second step.
+priv fn session_belongs_to(data: str, user_id: i64) -> bool {
+    let parsed: Option<Vec<SessionEntry>> = try std.json.decode<Vec<SessionEntry>>(data)
+    let entries = parsed ?? return false
+    let uid_str = "$user_id"
+    for e in entries {
+        if e.name == USER && e.value == uid_str { return true }
+        if e.name == SESS_PENDING_2FA {
+            let p: Option<PendingTwoFactor> = try std.json.decode<PendingTwoFactor>(e.value)
+            if p is .Some(pf) && pf.user_id == user_id { return true }
+        }
+    }
+    false
+}
+
+/// Ends every session of `u`'s but `keep` (a hashed key, or `""` for none): the ones that know their user, and the
+/// ones from before that, or waiting for a second step, that only say so inside. Gives back how many.
+priv fn end_sessions(u: User, keep: str) -> u64 needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+    if !djugular.hemorm.table_names()?.contains("auth_session") { return 0 }
+    let count: u64 = 0
+    if keep.is_empty() {
+        count += djugular.Session.objects().filter { s => s.user_id.eq(u.id) }.delete()?
+    } else {
+        count += djugular.Session.objects().filter { s => s.user_id.eq(u.id).and(s.key.eq(keep).not()) }.delete()?
+    }
+    let orphans = djugular.Session.objects().filter { s => s.user_id.is_null() }.all()?
+    for s in orphans {
+        if s.key != keep && session_belongs_to(s.data, u.id) { count += djugular.Session.objects().filter { row => row.id.eq(s.id) }.delete()? }
+    }
+    count
+}
+
+/// Ends every other session of `u`'s, as when their factors change. Gives back how many.
+fn revoke_other_sessions_count(u: User) -> u64 needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+    let current_cookie = djugular.Request.cookie("sessionid") ?? ""
+    end_sessions(u, if current_cookie.is_empty() { "" } else { djugular.hashed_key(current_cookie) })?
+}
+
+/// Ends every session of `u`'s but this one, as when they add or remove a second step.
+pub fn revoke_other_sessions(u: User) needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+    let _ = revoke_other_sessions_count(u)?
+}
+
+/// Ends every session of `u`'s, this one too, as `djugular.auth.mfa.reset_two_factor` does. Gives back how many.
+pub fn revoke_all_sessions(u: User) -> u64 needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } { end_sessions(u, "")? }
+
+// ── Shared helpers ──────────────────────────────────────────────────────────
+
+priv fn now_secs() -> i64 needs { djugular.Configuration } { djugular.Configuration.now().ns / 1_000_000_000 }
+
+priv fn is_bearer_request() -> bool needs { djugular.Request } {
+    djugular.bearer_from_header(djugular.Request.header("Authorization")).is_some()
+}
+
+priv fn session_i64(key: str) -> Option<i64> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+    let raw = djugular.session.get(key)? ?? return .None
+    try std.num.parse_i64(raw)
+}
+
+/// Where auth's pages are mounted, from `login_url`: `/accounts` for `/accounts/login/`. `djugular.auth.mfa` and
+/// `djugular.auth.social` are mounted beneath it.
+pub fn accounts_root() -> str needs { Config } {
+    let lu = Config.options().login_url
+    if lu.ends_with("/login/") && lu.len() > 7 { return lu[0..lu.len() - 7].clone() }
+    "/accounts"
+}
+
+/// Sends them to `dest_base`, and back here afterwards.
+priv fn redirect_with_next(dest_base: str) -> http.Response needs { djugular.Request } {
+    let r = djugular.Request.incoming()
+    let here = djugular.escaped_path(r.path)
+    if !r.query.is_empty() { here = "$here?${djugular.encoded(r.query)}" }
+    let target = "$dest_base?next=${djugular.escaped_path(here)}"
+    if djugular.Request.header("X-Inertia") == .Some("true") {
+        return http.Response.status(409).with_header("X-Inertia-Location", target).with_header("Vary", "X-Inertia")
+    }
+    djugular.redirect(target)
+}

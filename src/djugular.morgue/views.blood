@@ -49,7 +49,7 @@ pub service Admin {
 
 /// Provides the admin views. Needs `djugular.Web` and somewhere to keep uploads, `djugular.files.Storage` (no mailer
 /// required). A site with no `.Image` or `.File` fields can give it `djugular.files.Disabled`.
-pub layer AdminViews: Admin needs { Registry, djugular.Web, djugular.files.Storage, djugular.auth.AccountHook, djugular.auth.Config } {
+pub layer AdminViews: Admin needs { Registry, djugular.Web, djugular.files.Storage, djugular.auth.AccountHook, djugular.auth.SecondStep, djugular.auth.Config } {
     fn index() -> http.Response fails { djugular.Error, djugular.hemorm.Error } { index_page()? }
     fn login() -> http.Response fails { djugular.Error, djugular.hemorm.Error } { login_get()? }
     fn log_in() -> http.Response fails { djugular.Error, djugular.hemorm.Error } { login_post()? }
@@ -110,7 +110,7 @@ fn safe_next(next: str, fallback: str) -> str {
 
 /// Ensures an active staff member is logged in via a real browser session (never Bearer token or impersonation,
 /// and 2FA-verified when `admin_second_step: true`), or redirects to `<admin>/login/?next=...`.
-fn require_staff() -> djugular.auth.User needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+fn require_staff() -> djugular.auth.User needs { djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     if djugular.bearer_from_header(djugular.Request.header("Authorization")).is_some() {
         fail djugular.Error.PermissionDenied
     }
@@ -176,13 +176,15 @@ struct AdminPlainCtx { admin_root: str, title: str }
 @derive(djugular.templatelet.Context)
 struct AdminPasswordCtx { admin_root: str, title: str, form: djugular.intake.Bound<djugular.auth.PasswordForm> }
 
-priv fn accounts_mount_base() -> str needs { djugular.Configuration, djugular.auth.Config } {
-    let lu = djugular.auth.Config.options().login_url
-    if lu.ends_with("/login/") && lu.len() > 7 { return lu[0..lu.len() - 7].clone() }
-    "/accounts"
+/// The passkey sign-in URLs `djugular.auth.SecondStep` offers, or `("", "")` when it offers none.
+priv fn passkey_urls() -> (str, str) needs { djugular.auth.SecondStep } {
+    match djugular.auth.SecondStep.pages() {
+        .Some(p) => (p.passkey_begin, p.passkey_finish)
+        .None => ("", "")
+    }
 }
 
-priv fn login_get() -> http.Response needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn login_get() -> http.Response needs { djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let root = admin_root()
     let next = safe_next(djugular.Request.get("next") ?? "", "$root/")
     let not_staff = ""
@@ -190,31 +192,25 @@ priv fn login_get() -> http.Response needs { djugular.Web, djugular.auth.Config 
         if u.is_active && u.is_staff { return djugular.redirect(next) }
         not_staff = "You are authenticated as ${u.username}, but are not authorized to access this page. Would you like to login to a different account?"
     }
-    let acc_base = accounts_mount_base()
-    let allow_pk = djugular.auth.Config.options().two_factor.allow_passkey_login
+    let (pk_begin, pk_finish) = passkey_urls()
     djugular.render("admin/login.html", AdminLoginCtx {
         admin_root: root, title: "Log in", form: djugular.auth.LoginForm.blank(), next, not_staff_message: not_staff,
-        allow_passkey_login: allow_pk,
-        passkey_begin_url: "$acc_base/two_factor/passkey/verify/begin/",
-        passkey_finish_url: "$acc_base/two_factor/passkey/verify/finish/"
+        allow_passkey_login: !pk_begin.is_empty(), passkey_begin_url: pk_begin, passkey_finish_url: pk_finish
     })?
 }
 
-priv fn login_post() -> http.Response needs { djugular.Web , djugular.auth.AccountHook, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn login_post() -> http.Response needs { djugular.Web, djugular.auth.AccountHook, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let root = admin_root()
     let post = djugular.Request.post()
     let next = safe_next(post_last(post, "next") ?? djugular.Request.get("next") ?? "", "$root/")
     let form = djugular.auth.LoginForm.bind(post.clone())
-    let acc_base = accounts_mount_base()
-    let allow_pk = djugular.auth.Config.options().two_factor.allow_passkey_login
+    let (pk_begin, pk_finish) = passkey_urls()
     let typed_user = post_last(post, "username") ?? ""
     if djugular.auth.check_lockout("login", typed_user)? is .Some(wait) {
         form.add_error("", "Too many failed login attempts. Please wait and try again.")
         let r = djugular.render("admin/login.html", AdminLoginCtx {
             admin_root: root, title: "Log in", form, next, not_staff_message: "",
-            allow_passkey_login: allow_pk,
-            passkey_begin_url: "$acc_base/two_factor/passkey/verify/begin/",
-            passkey_finish_url: "$acc_base/two_factor/passkey/verify/finish/"
+            allow_passkey_login: !pk_begin.is_empty(), passkey_begin_url: pk_begin, passkey_finish_url: pk_finish
         })?
         return http.Response.bytes(429, r.body.as_bytes().to_vec()).with_content_type("text/html; charset=utf-8").with_header("Retry-After", "$wait")
     }
@@ -229,9 +225,7 @@ priv fn login_post() -> http.Response needs { djugular.Web , djugular.auth.Accou
                     form.add_error("", "Too many failed login attempts. Please wait and try again.")
                     let r = djugular.render("admin/login.html", AdminLoginCtx {
                         admin_root: root, title: "Log in", form, next, not_staff_message: "",
-                        allow_passkey_login: allow_pk,
-                        passkey_begin_url: "$acc_base/two_factor/passkey/verify/begin/",
-                        passkey_finish_url: "$acc_base/two_factor/passkey/verify/finish/"
+                        allow_passkey_login: !pk_begin.is_empty(), passkey_begin_url: pk_begin, passkey_finish_url: pk_finish
                     })?
                     return http.Response.bytes(429, r.body.as_bytes().to_vec()).with_content_type("text/html; charset=utf-8").with_header("Retry-After", "$wait")
                 }
@@ -241,9 +235,7 @@ priv fn login_post() -> http.Response needs { djugular.Web , djugular.auth.Accou
     }
     djugular.render("admin/login.html", AdminLoginCtx {
         admin_root: root, title: "Log in", form, next, not_staff_message: "",
-        allow_passkey_login: allow_pk,
-        passkey_begin_url: "$acc_base/two_factor/passkey/verify/begin/",
-        passkey_finish_url: "$acc_base/two_factor/passkey/verify/finish/"
+        allow_passkey_login: !pk_begin.is_empty(), passkey_begin_url: pk_begin, passkey_finish_url: pk_finish
     })?
 }
 
@@ -252,12 +244,12 @@ priv fn logout_post() -> http.Response needs { djugular.Web } fails { djugular.E
     djugular.render("admin/logged_out.html", AdminPlainCtx { admin_root: admin_root(), title: "Logged out" })?
 }
 
-priv fn self_password_get() -> http.Response needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn self_password_get() -> http.Response needs { djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let _ = require_staff()?
     djugular.render("admin/password_change_form.html", AdminPasswordCtx { admin_root: admin_root(), title: "Password change", form: djugular.auth.PasswordForm.blank() })?
 }
 
-priv fn self_password_post() -> http.Response needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn self_password_post() -> http.Response needs { djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let u = require_staff()?
     let form = djugular.auth.PasswordForm.bind(djugular.Request.post())
     if form.clean() is .Some(data) {
@@ -278,7 +270,7 @@ priv fn self_password_post() -> http.Response needs { djugular.Web, djugular.aut
     djugular.render("admin/password_change_form.html", AdminPasswordCtx { admin_root: admin_root(), title: "Password change", form })?
 }
 
-priv fn self_password_done() -> http.Response needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn self_password_done() -> http.Response needs { djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let _ = require_staff()?
     djugular.render("admin/password_change_done.html", AdminPlainCtx { admin_root: admin_root(), title: "Password change successful" })?
 }
@@ -325,7 +317,7 @@ priv fn visible_apps(u: djugular.auth.User, only_app: str) -> Vec<IndexAppItem> 
     out
 }
 
-priv fn index_page() -> http.Response needs { Registry, djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn index_page() -> http.Response needs { Registry, djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let u = require_staff()?
     let root = admin_root()
     let apps = visible_apps(u, "")?
@@ -348,7 +340,7 @@ priv fn index_page() -> http.Response needs { Registry, djugular.Web, djugular.a
     djugular.render("admin/index.html", AdminIndexCtx { admin_root: root, title: "Site administration", apps, recent })?
 }
 
-priv fn app_index_page(app_name: str) -> http.Response needs { Registry, djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn app_index_page(app_name: str) -> http.Response needs { Registry, djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let u = require_staff()?
     let apps = visible_apps(u, app_name)?
     if apps.is_empty() { fail djugular.Error.NotFound }
@@ -364,7 +356,7 @@ struct HistoryRow { time: str, username: str, message: str }
 @derive(djugular.templatelet.Context)
 struct HistoryCtx { admin_root: str, title: str, app_url: str, app_label: str, list_url: str, model_plural: str, object_url: str, object_repr: str, entries: Vec<HistoryRow> }
 
-priv fn history_page(app_name: str, slug: str, id: i64) -> http.Response needs { Registry, djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn history_page(app_name: str, slug: str, id: i64) -> http.Response needs { Registry, djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let u = require_staff()?
     let e = find_entry(app_name, slug) ?? fail djugular.Error.NotFound
     if !can_view(u, e.app, e.slug)? { fail djugular.Error.PermissionDenied }
@@ -407,7 +399,7 @@ struct AutoItem { id: i64, text: str }
 @derive(std.Json)
 struct AutoResp { results: Vec<AutoItem> }
 
-priv fn autocomplete_json() -> http.Response needs { Registry, djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn autocomplete_json() -> http.Response needs { Registry, djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let u = require_staff()?
     let app_name = djugular.Request.get("app") ?? ""
     let slug = djugular.Request.get("model") ?? ""
@@ -433,7 +425,7 @@ priv fn autocomplete_json() -> http.Response needs { Registry, djugular.Web, dju
 
 // ── Staff Impersonation from morgue ─────────────────────────────────────────
 
-priv fn impersonate_post(app_name: str, slug: str, id: i64) -> http.Response needs { djugular.Web , djugular.auth.AccountHook, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn impersonate_post(app_name: str, slug: str, id: i64) -> http.Response needs { djugular.Web, djugular.auth.AccountHook, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let _ = require_staff()?
     if app_name != "auth" || slug != "user" { fail djugular.Error.NotFound }
     let .Some(target) = djugular.auth.User.objects().filter { u => u.id.eq(id) }.first()? else {

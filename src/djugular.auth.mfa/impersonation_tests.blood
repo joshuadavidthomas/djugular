@@ -1,4 +1,4 @@
-namespace djugular.morgue
+namespace djugular.auth.mfa
 
 // End-to-end tests for Auth Pack #2:
 // - `@derive(djugular.api.Scopes)` compile-time checked unit enum scopes
@@ -112,6 +112,8 @@ layer Pack2AppViews: Pack2App needs { djugular.Web, djugular.auth.Config } {
 
 @derive(djugular.Views)
 service Pack2Site {
+    @http.mount(path: "/accounts/two_factor")
+    fn two_factor(mut r: http.At<TwoFactor.Routes>) -> http.Response
     @http.mount(path: "/accounts")
     fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response
     @http.mount(path: "/admin")
@@ -122,7 +124,8 @@ service Pack2Site {
     fn camp(mut r: http.At<Pack2App.Routes>) -> http.Response
 }
 
-layer Pack2Urls: Pack2Site needs { djugular.morgue.Registry, djugular.Web, djugular.capillary.Mailer, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config } {
+layer Pack2Urls: Pack2Site needs { djugular.morgue.Registry, djugular.Web, djugular.capillary.Mailer, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, Config } {
+    fn two_factor(mut r: http.At<TwoFactor.Routes>) -> http.Response { provide { TwoFactorViews } { TwoFactor.handle(mut r) } }
     fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response { provide { djugular.auth.AccountsViews } { djugular.auth.Accounts.handle(mut r) } }
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response { provide { djugular.files.Disabled, djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) } }
     fn api(mut r: http.At<Pack2Api.Routes>) -> http.Response { provide { Pack2ApiViews } { Pack2Api.handle(mut r) } }
@@ -133,17 +136,18 @@ layer Pack2Urls: Pack2Site needs { djugular.morgue.Registry, djugular.Web, djugu
 fn pack2_admins() -> Vec<djugular.morgue.ModelAdmin> {
     let all = djugular.morgue.auth_admins()
     all.append_cloned(djugular.morgue.api_admins())
+    all.append_cloned(admins())
     all
 }
 
 @derive(djugular.Serve)
-fn pack2_visitors(mut req: http.Request) -> http.Response needs { djugular.morgue.Registry, djugular.Web, djugular.capillary.Mailer, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config } {
+fn pack2_visitors(mut req: http.Request) -> http.Response needs { djugular.morgue.Registry, djugular.Web, djugular.capillary.Mailer, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, Config } {
     provide { Pack2Urls, Pack2Site.App } { http.App.handle(mut req) }
 }
 
 fn pack2_settings() -> djugular.Settings {
     djugular.Settings {
-        apps: [djugular.auth.app(), djugular.api.app(), djugular.morgue.app(), djugular.capillary.app()]
+        apps: [djugular.auth.app(), app(), djugular.api.app(), djugular.morgue.app(), djugular.capillary.app()]
         urls: Pack2Site.urls()
         secret_key: "pack2-test-secret-key-at-least-fifty-characters-long-1234567890"
         debug: true
@@ -219,7 +223,7 @@ fn resp_header(r: http.Response, want: str) -> str {
 }
 
 fn enroll_totp(u: djugular.auth.User) needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
-    let _ = djugular.auth.TotpDevice.create(djugular.auth.TotpDevice {
+    let _ = TotpDevice.create(TotpDevice {
         user: u.key()
         name: "Test Authenticator"
         encrypted_secret: "dummy-encrypted"
@@ -248,6 +252,8 @@ test "scoped PATs: self-service UI, fail-closed scopes, rotation, expiry, alerts
         provide {
             djugular.Config(pack2_settings())
             djugular.auth.Configured(pack2_options())
+            Configured(test_mfa())
+            Enabled
             djugular.api.Configured(pack2_tokens())
             djugular.hemorm.Memory
             djugular.templatelet.Memory(pack2_templates())
@@ -267,7 +273,7 @@ test "scoped PATs: self-service UI, fail-closed scopes, rotation, expiry, alerts
 
             // 1. Self-service /accounts/tokens/ UI creates a read-only scoped PAT & shows raw secret once
             let c = djugular.testing.client()
-            djugular.auth.login_2fa_client(mut c, alice)?
+            login_2fa_client(mut c, alice)?
             let list_page = c.get("/accounts/tokens/")
             assert list_page.status == 200 && said(list_page).contains("incidents:read") && said(list_page).contains("incidents:write")
 
@@ -366,6 +372,8 @@ test "staff impersonation: TicketHook, read-only default, auto-banner, sensitive
         provide {
             djugular.Config(pack2_settings())
             djugular.auth.Configured(pack2_options())
+            Configured(test_mfa())
+            Enabled
             djugular.api.Configured(pack2_tokens())
             djugular.hemorm.Memory
             djugular.templatelet.Memory(pack2_templates())
@@ -386,7 +394,7 @@ test "staff impersonation: TicketHook, read-only default, auto-banner, sensitive
             let camper = djugular.auth.create_user("camper", "camper@camp.example", "paddle boat 3")?
 
             let c = djugular.testing.client()
-            djugular.auth.login_2fa_client(mut c, boss)?
+            login_2fa_client(mut c, boss)?
 
             // User change form in morgue shows "View site as user" card for camper, not for boss (self/superuser)
             let camper_form = said(c.get("/admin/auth/user/${camper.id}/change/"))
@@ -463,6 +471,8 @@ test "impersonation security invariants: non-superuser guards, allow_writes, mid
         provide {
             djugular.Config(pack2_settings())
             djugular.auth.Configured(pack2_options(true, false, false))
+            Configured(test_mfa())
+            Enabled
             djugular.api.Configured(pack2_tokens())
             djugular.hemorm.Memory
             djugular.templatelet.Memory(pack2_templates())
@@ -497,7 +507,7 @@ test "impersonation security invariants: non-superuser guards, allow_writes, mid
             let ordinary = djugular.auth.create_user("ordinary", "ord@camp.example", "lake house 9")?
 
             let c = djugular.testing.client()
-            djugular.auth.login_2fa_client(mut c, support)?
+            login_2fa_client(mut c, support)?
 
             // Non-superuser CANNOT impersonate another staff user or a user with permissions they lack!
             assert c.post("/admin/auth/user/${other_staff.id}/impersonate/", []).status == 403
@@ -525,7 +535,7 @@ test "impersonation security invariants: non-superuser guards, allow_writes, mid
             // reset_two_factor revokes all PATs for that user
             let pat = djugular.api.create_pat(ordinary, "Watch", [Pack2Scope.IncidentsRead])?
             assert bearer_get("/api/read/", pat).status == 200
-            let _ = djugular.auth.reset_two_factor(ordinary)?
+            let _ = reset_two_factor(ordinary)?
             assert bearer_get("/api/read/", pat).status == 401
         }
     }

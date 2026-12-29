@@ -25,7 +25,7 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
         // Optional: djugular.capillary.Sender(way, from: "Camp <office@example.com>"), djugular.capillary.Draining  // mail; Draining sends send_later's queue in runserver
         // ...with djugular.capillary.ErrorReports(["admin@example.com"]) (500 letters) or djugular.capillary.NoErrorReports, which Draining needs
         // ...and djugular.auth.Letters (with auth) or djugular.capillary.NoLetters: Draining asks its LetterBuilder for account mail
-        // Optional: djugular.auth.Defaults, djugular.auth.Middleware  // users and sessions; Defaults = NoSocial, DefaultSocialHook, DefaultAccountHook, NoBearerTokens, DefaultConfig
+        // Optional: djugular.auth.Defaults, djugular.auth.Middleware  // users and sessions; Defaults = NoSignInProviders, NoSecondStep, DefaultAccountHook, NoBearerTokens, DefaultConfig
         // ...and djugular.auth.Configured(.{ login_redirect_url: "/camp/" })  // auth's settings (djugular.auth.Options), on top of Defaults
         // Optional: djugular.tourniquet.Database
         // Optional: djugular.cache.Memory(.{}), djugular.cache.Fragments  // Fragments: {% cache %} in templates
@@ -55,7 +55,8 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
         // Optional: if djugular.drip.manage()? { return }                 // runworker + runserver job checks
         // Optional: if djugular.ribosome.manage()? { return }             // makemessages, compilemessages + runserver/check i18n checks
         // Optional: if djugular.api.manage()? { return }                  // typescript + runserver/check: djugular.api.check_tokens() (TokenOptions add up, enabled needs Tokens)
-        // Optional: if djugular.auth.manage()? { return }                 // createsuperuser, changepassword, reset2fa, unlock; migrate + permissions; runserver/check needs auth.Middleware
+        // Optional: if djugular.auth.mfa.manage()? { return }             // reset2fa; runserver/check need auth.mfa.app()
+        // Optional: if djugular.auth.manage()? { return }                 // createsuperuser, changepassword, unlock; migrate + permissions; runserver/check needs auth.Middleware
         djugular.manage()?
     }
 }
@@ -65,7 +66,7 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
 
 - `djugular.Host`: machine services (`std.sys.Host`) plus default no-op layers (`NoShared`, `PrintCoroner`, `NoBackground`, `http.SseHub.None`, `NoStreams`, `NoExtras`, `NoObserver`, `JobTelemetry`, `NoTranslator`, `NoMiddleware`, `health.Healthy`). `djugular.auth`, `djugular.storage`, `djugular.files`, `djugular.morgue`, `djugular.capillary`, `djugular.coroner`, `djugular.vitals`, `djugular.drip`, `djugular.cache`, `djugular.ribosome`, `djugular.vite`, `djugular.inertia`, `djugular.pulse`, and `djugular.api` are packages of their own; add each one you use to `deps`, and a test that uses them provides their services itself (tests get no service defaults).
 - `djugular.Workers`: 8-worker concurrency pool (`std.tasks.PoolTasks`).
-- `djugular.Web`: request-scoped bundle needed by views (`Request`, `djugular.hemorm.Db`, `djugular.templatelet.Templates`, `Configuration`, `Shared`, `djugular.telemetry.Telemetry`, `Observer`, `Translator`, `Middleware`, `Readiness`). It has nothing from `djugular.auth`: a function that mounts `djugular.auth.Accounts` or `Logins` (and the `@derive(djugular.Serve)` function) also lists `djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens`, and `djugular.morgue.AdminViews` needs `djugular.auth.AccountHook` and `djugular.morgue.Registry`. The Serve derive only expands `djugular.Web` and `djugular.Workers`, so write those services out rather than a bundle. `djugular.Translator` picks each request's language and translates templates (`NoTranslator`: English, untranslated; `djugular.ribosome.Compiled`/`Memory(..)` are translators), so `ribosome.locale()`, `say`, and `gettext` need only `djugular.Web`. `djugular.telemetry.Telemetry` is what the request records (breadcrumbs, tags, SQL trail, trace) for observers such as `coroner.Capture` and `vitals.Monitor`; it lives in the `djugular.telemetry` package, so code that names it adds that `Dep`. Optional packages' services aren't in it: a view that checks flags lists `djugular.tourniquet.Switches` in `needs` too, a view that queues jobs lists `djugular.drip.Queue`, a view that caches lists `djugular.cache.Cache`, a view that saves or links uploads (and `djugular.morgue.AdminViews`) needs `djugular.files.Storage`, and so does the `@derive(djugular.Serve)` function. Provide `djugular.cache.WatchCache` inside that function (next to `Urls, Site.App`) so vitals sees cache operations; it needs each request's own `Telemetry`.
+- `djugular.Web`: request-scoped bundle needed by views (`Request`, `djugular.hemorm.Db`, `djugular.templatelet.Templates`, `Configuration`, `Shared`, `djugular.telemetry.Telemetry`, `Observer`, `Translator`, `Middleware`, `Readiness`). It has nothing from `djugular.auth`: a function that mounts `djugular.auth.Accounts` or `Logins` (and the `@derive(djugular.Serve)` function) also lists `djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens`, and `djugular.morgue.AdminViews` needs `djugular.auth.AccountHook` and `djugular.morgue.Registry`. The Serve derive only expands `djugular.Web` and `djugular.Workers`, so write those services out rather than a bundle. `djugular.Translator` picks each request's language and translates templates (`NoTranslator`: English, untranslated; `djugular.ribosome.Compiled`/`Memory(..)` are translators), so `ribosome.locale()`, `say`, and `gettext` need only `djugular.Web`. `djugular.telemetry.Telemetry` is what the request records (breadcrumbs, tags, SQL trail, trace) for observers such as `coroner.Capture` and `vitals.Monitor`; it lives in the `djugular.telemetry` package, so code that names it adds that `Dep`. Optional packages' services aren't in it: a view that checks flags lists `djugular.tourniquet.Switches` in `needs` too, a view that queues jobs lists `djugular.drip.Queue`, a view that caches lists `djugular.cache.Cache`, a view that saves or links uploads (and `djugular.morgue.AdminViews`) needs `djugular.files.Storage`, and so does the `@derive(djugular.Serve)` function. Provide `djugular.cache.WatchCache` inside that function (next to `Urls, Site.App`) so vitals sees cache operations; it needs each request's own `Telemetry`.
 
 Mount app services into a root `Site` service and wrap with `@derive(djugular.Serve)`:
 
@@ -80,7 +81,7 @@ pub service Site {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-layer Urls: Site needs { djugular.Web, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
+layer Urls: Site needs { djugular.Web, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
     fn camp(mut r: http.At<Incidents.Routes>) -> http.Response {
         provide { IncidentViews } { Incidents.handle(mut r) }
     }
@@ -93,7 +94,7 @@ layer Urls: Site needs { djugular.Web, djugular.auth.Social, djugular.auth.Socia
 }
 
 @derive(djugular.Serve)
-fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
+fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
     provide { Urls, Site.App } { http.App.handle(mut req) }
 }
 ```

@@ -284,7 +284,7 @@ pub service Site {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-layer Urls: Site needs { djugular.Web, djugular.morgue.Registry, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
+layer Urls: Site needs { djugular.Web, djugular.morgue.Registry, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
     fn camp(mut r: http.At<Incidents.Routes>) -> http.Response {
         provide { IncidentViews } { Incidents.handle(mut r) }
     }
@@ -314,7 +314,7 @@ Every request goes through one function, which passes it on to those URLs:
 
 ```blood
 @derive(djugular.Serve)
-fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.morgue.Registry, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
+fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.morgue.Registry, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
     provide { Urls, Site.App } { http.App.handle(mut req) }
 }
 ```

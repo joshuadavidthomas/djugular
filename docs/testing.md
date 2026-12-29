@@ -57,7 +57,7 @@ test "strangers are sent to log in" {
 }
 ```
 
-`client.post(path, [("title", "Lights under the lake")])` sends a form, with a CSRF token. `djugular.auth.login_client(mut client, user)?` skips the login page, and `djugular.auth.login_2fa_client(mut client, user)?` the second step too. `client.keep(name, value)` gives the client a cookie. With `debug` off (the default in `Settings`), `Config` indexes `static_dirs` on first static access so tests exercise hashed static URLs without starting `runserver`. With `debug` on, templates calling `static(...)` check `static_dirs` on disk.
+`client.post(path, [("title", "Lights under the lake")])` sends a form, with a CSRF token. `djugular.auth.login_client(mut client, user)?` skips the login page, and `djugular.auth.mfa.login_2fa_client(mut client, user)?` the second step too. `client.keep(name, value)` gives the client a cookie. With `debug` off (the default in `Settings`), `Config` indexes `static_dirs` on first static access so tests exercise hashed static URLs without starting `runserver`. With `debug` on, templates calling `static(...)` check `static_dirs` on disk.
 
 For a React, Vue or Svelte page, [`djugular.inertia.read_page`](inertia.md#test-it) reads its props.
 

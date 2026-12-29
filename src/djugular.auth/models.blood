@@ -42,71 +42,6 @@ pub struct Permission {
     @djugular.hemorm.Model(max_length: 255) pub name: str
 }
 
-/// A linked external OAuth2 / OpenID Connect identity for a `User`.
-/// Uniqueness includes `issuer` so repointing a provider name at a different issuer never matches old subject IDs.
-@derive(djugular.hemorm.Model)
-@djugular.hemorm.Model(display: "provider", ordering: "provider,id", unique_together: "provider,issuer,provider_uid")
-pub struct SocialAccount {
-    pub id: i64 = 0
-    @djugular.hemorm.Model(on_delete: .Cascade) pub user: djugular.hemorm.ForeignKey<User>
-    @djugular.hemorm.Model(max_length: 64) pub provider: str
-    @djugular.hemorm.Model(max_length: 255) pub issuer: str
-    @djugular.hemorm.Model(max_length: 255) pub provider_uid: str
-    @djugular.hemorm.Model(max_length: 254, blank: true) pub email: str = ""
-    pub email_verified: bool = false
-    @djugular.hemorm.Model(max_length: 255, blank: true) pub display_name: str = ""
-    /// Optional AEAD-encrypted OAuth tokens (only populated when the provider sets `.store_tokens(true)`).
-    @djugular.hemorm.Model(secret: true, blank: true, editable: false) pub encrypted_tokens: str = ""
-    pub connected_at: std.time.Timestamp
-}
-
-/// An RFC 6238 TOTP authenticator app enrolled for a `User`.
-/// Secret is encrypted at rest with AES-256-GCM + HKDF (with `secret_key_fallbacks` rotation support).
-@derive(djugular.hemorm.Model)
-@djugular.hemorm.Model(display: "name", ordering: "id")
-pub struct TotpDevice {
-    pub id: i64 = 0
-    @djugular.hemorm.Model(on_delete: .Cascade) pub user: djugular.hemorm.ForeignKey<User>
-    @djugular.hemorm.Model(max_length: 100) pub name: str = "Authenticator"
-    @djugular.hemorm.Model(secret: true, editable: false) pub encrypted_secret: str
-    pub confirmed: bool = false
-    /// Highest accepted 30-second time step (`-1` before first use) to prevent code replay.
-    pub last_used_step: i64 = -1
-    pub created_at: std.time.Timestamp
-}
-
-/// A WebAuthn Level 2 passkey / hardware security key enrolled for a `User`.
-@derive(djugular.hemorm.Model)
-@djugular.hemorm.Model(display: "name", ordering: "id")
-pub struct Passkey {
-    pub id: i64 = 0
-    @djugular.hemorm.Model(on_delete: .Cascade) pub user: djugular.hemorm.ForeignKey<User>
-    @djugular.hemorm.Model(max_length: 100) pub name: str = "Passkey"
-    @djugular.hemorm.Model(max_length: 512, unique: true) pub credential_id: str
-    /// Random WebAuthn `user.id` handle (base64url) generated before account creation for passkey-first signup.
-    @djugular.hemorm.Model(max_length: 128, index: true, blank: true, editable: false) pub user_handle: str = ""
-    /// Base64url-encoded COSE_Key bytes.
-    @djugular.hemorm.Model(editable: false) pub public_key_cose: str
-    /// COSE algorithm identifier (`-7` ES256, `-8` EdDSA, `-257` RS256).
-    pub alg: i64 = -7
-    pub sign_count: i64 = 0
-    pub backup_eligible: bool = false
-    pub backup_state: bool = false
-    @djugular.hemorm.Model(max_length: 255, blank: true) pub transports: str = ""
-    pub created_at: std.time.Timestamp
-    pub last_used_at: Option<std.time.Timestamp> = .None
-}
-
-/// One single-use 80-bit Crockford Base32 recovery code (stored as keyed HMAC-SHA256).
-@derive(djugular.hemorm.Model)
-@djugular.hemorm.Model(ordering: "id")
-pub struct RecoveryCode {
-    pub id: i64 = 0
-    @djugular.hemorm.Model(on_delete: .Cascade) pub user: djugular.hemorm.ForeignKey<User>
-    @djugular.hemorm.Model(max_length: 128, index: true, secret: true, editable: false) pub code_hash: str
-    pub used_at: Option<std.time.Timestamp> = .None
-}
-
 /// One passwordless email login or email reauthentication challenge (link token + browser-bound 6-digit HMAC OTP).
 @derive(djugular.hemorm.Model)
 @djugular.hemorm.Model(ordering: "-created_at")
@@ -156,15 +91,15 @@ pub struct ImpersonationLog {
     pub ended_at: Option<std.time.Timestamp> = .None
 }
 
-/// List this in your settings' `apps`, for users, sessions, social accounts, two-factor devices, and account security.
+/// List this in your settings' `apps`, for users, groups, permissions, sessions, email challenges, lockouts and
+/// impersonations, and the account pages' plain templates.
 pub fn app() -> djugular.App {
     djugular.App {
         name: "auth"
-        models: [Permission.model(), Group.model(), User.model(), djugular.Session.model(), SocialAccount.model(), TotpDevice.model(), Passkey.model(), RecoveryCode.model(), EmailChallenge.model(), AuthLockout.model(), ImpersonationLog.model()]
+        models: [Permission.model(), Group.model(), User.model(), djugular.Session.model(), EmailChallenge.model(), AuthLockout.model(), ImpersonationLog.model()]
         migrations: djugular.auth.migrations.all()
         installed: true
         templates: shipped_templates()
-        static_assets: static_files()
     }
 }
 
@@ -181,14 +116,8 @@ pub fn User.full_name(u: User) -> str { "${u.first_name} ${u.last_name}".trim() 
 /// Whether this user has a usable local password hash (false for social-only accounts).
 pub fn User.has_usable_password(u: User) -> bool { !u.password.is_empty() && u.password.starts_with("argon2$") }
 
-/// Whether this user has at least one confirmed TOTP device or registered passkey.
-pub fn User.has_second_step(u: User) -> bool needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
-    if !djugular.hemorm.table_names()?.contains("auth_totpdevice") { return false }
-    let has_totp = TotpDevice.objects().filter { d => d.user.eq(u.key()).and(d.confirmed.eq(true)) }.exists()?
-    if has_totp { return true }
-    if !djugular.hemorm.table_names()?.contains("auth_passkey") { return false }
-    Passkey.objects().filter { p => p.user.eq(u.key()) }.exists()?
-}
+/// Whether this user has a second step set up, as [[SecondStep]] says: always `false` without one.
+pub fn User.has_second_step(u: User) -> bool needs { SecondStep } fails { djugular.hemorm.Error } { SecondStep.enrolled(u)? }
 
 /// Whether somebody may do something, such as `camp.change_incident`.
 pub fn User.has_perm(u: User, permission: str) -> bool needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {

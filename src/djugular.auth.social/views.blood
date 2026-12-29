@@ -1,22 +1,13 @@
-namespace djugular.auth
+namespace djugular.auth.social
 
-// Social Login (OAuth2 / OIDC) views, session state machine, Apple POST->303->GET handoff,
-// account-matching rules, username allocation, atomic lockout guard, and passwordless SetPasswordForm.
+// Logging in with another site (OAuth2 / OIDC): the flow kept in the session, Apple's POST->303->GET handoff, which
+// account an identity matches, usernames for new accounts, and the page of linked accounts.
 
 priv const SOCIAL_FLOWS_KEY: str = "_social_oauth_flows"
 priv const SOCIAL_HANDOFF_PREFIX: str = "social_handoff:"
 priv const SOCIAL_FLOW_TTL_SECS: i64 = 600
 priv const SOCIAL_HANDOFF_TTL_SECS: i64 = 60
 priv const MAX_CONCURRENT_FLOWS: u64 = 5
-
-@derive(djugular.intake.Form)
-pub struct SetPasswordForm {
-    @djugular.intake.Form(widget: .Password, label: "New password") new_password1: str
-    @djugular.intake.Form(widget: .Password, label: "New password again") new_password2: str
-}
-
-@derive(djugular.templatelet.Context)
-struct SetPasswordPage { form: djugular.intake.Bound<SetPasswordForm> }
 
 @derive(djugular.templatelet.Context)
 struct ConnectedAccountItem {
@@ -63,25 +54,17 @@ priv struct HandoffPayload {
 
 // ── Public helper for templates ─────────────────────────────────────────────
 
-priv fn configured_provider_infos(mount_prefix: str) -> Vec<ProviderInfo> needs { Social } {
+priv fn configured_provider_infos(mount_prefix: str) -> Vec<ProviderInfo> needs { Providers } {
     let base = trim_trailing_slash(mount_prefix)
     [
         ProviderInfo {
             name: p.name.clone()
             label: p.label.clone()
             start_url: "$base/social/${p.name}/"
-            connect_url: "$base/connections/connect/${p.name}/"
+            connect_url: "$base/social/${p.name}/connect/"
         }
-        for p in Social.providers()
+        for p in Providers.providers()
     ]
-}
-
-priv fn mount_root_from_path(suffix: str) -> str needs { djugular.Request } {
-    let path = djugular.Request.path()
-    if path.ends_with(suffix) && path.len() > suffix.len() {
-        return path[0..path.len() - suffix.len()].clone()
-    }
-    "/accounts"
 }
 
 priv fn callback_uri_for(mount_prefix: str, provider_name: str) -> str needs { djugular.Request, djugular.Configuration } {
@@ -94,22 +77,22 @@ priv fn callback_uri_for(mount_prefix: str, provider_name: str) -> str needs { d
     "${trim_trailing_slash(base)}${trim_trailing_slash(mount_prefix)}/social/$provider_name/callback/"
 }
 
-// ── Initiation (`POST /accounts/social/{provider}/` & `/accounts/connections/{provider}/connect/`) ──
+// ── Starting (`POST /accounts/social/{provider}/` and `/accounts/social/{provider}/connect/`) ──
 
-priv fn social_start_view(provider_name: str, mode: str) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn social_start_view(provider_name: str, mode: str) -> http.Response needs { djugular.auth.Web, Providers, Hook } fails { djugular.Error, djugular.hemorm.Error } {
     let want = std.text.lower(provider_name.trim())
-    let .Some(policy) = Social.provider(want) else { fail djugular.Error.NotFound }
+    let .Some(policy) = Providers.provider(want) else { fail djugular.Error.NotFound }
 
     let initiating_user_id: i64 = 0
     let mount_prefix = if mode == "connect" {
-        let u = login_required()?
+        let u = djugular.auth.login_required()?
         initiating_user_id = u.id
-        mount_root_from_path("/connections/connect/$provider_name/")
+        djugular.auth.accounts_root()
     } else {
-        mount_root_from_path("/social/$provider_name/")
+        djugular.auth.accounts_root()
     }
 
-    let next = own_address(djugular.last_of(djugular.Request.post(), "next"))
+    let next = djugular.auth.own_address(djugular.last_of(djugular.Request.post(), "next"))
     let redirect_uri = callback_uri_for(mount_prefix, policy.name)
     let st = djugular.Configuration.new_secret()
     let verifier = new_pkce_verifier()
@@ -117,10 +100,10 @@ priv fn social_start_view(provider_name: str, mode: str) -> http.Response needs 
     let nonce = if policy.kind == .GitHub { "" } else { djugular.Configuration.new_secret() }
     let now_secs = djugular.Configuration.now().ns / 1_000_000_000
 
-    let auth_url = try { Social.authorize_url(policy.name, redirect_uri, st, challenge, nonce)? } catch {
+    let auth_url = try { Providers.authorize_url(policy.name, redirect_uri, st, challenge, nonce)? } catch {
         e => {
             djugular.messages.error("Could not start ${policy.label} sign-in: ${social_error_message(e)}")?
-            let fallback = if mode == "connect" { "$mount_prefix/connections/" } else { Config.options().login_url }
+            let fallback = if mode == "connect" { "$mount_prefix/social/" } else { djugular.auth.Config.options().login_url }
             return djugular.redirect(fallback)
         }
     }
@@ -142,9 +125,9 @@ priv fn social_start_view(provider_name: str, mode: str) -> http.Response needs 
 
 // ── Apple `form_post` handoff (`POST /accounts/social/{provider}/callback/`) ──
 
-priv fn social_callback_post_view(provider_name: str) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn social_callback_post_view(provider_name: str) -> http.Response needs { djugular.auth.Web, Providers, Hook } fails { djugular.Error, djugular.hemorm.Error } {
     let want = std.text.lower(provider_name.trim())
-    let .Some(policy) = Social.provider(want) else { fail djugular.Error.NotFound }
+    let .Some(policy) = Providers.provider(want) else { fail djugular.Error.NotFound }
     let post = djugular.Request.post()
     let code = djugular.last_of(post, "code") ?? ""
     let st = djugular.last_of(post, "state") ?? ""
@@ -170,7 +153,7 @@ priv fn social_callback_post_view(provider_name: str) -> http.Response needs { d
         expires_at: until
     })?
 
-    let mount_prefix = mount_root_from_path("/social/$provider_name/callback/")
+    let mount_prefix = djugular.auth.accounts_root()
     let target = "$mount_prefix/social/${policy.name}/callback/?handoff=${djugular.escaped_path(token)}"
     private(http.Response.status(303).with_header("Location", target))
 }
@@ -190,10 +173,10 @@ priv fn consume_handoff(provider_name: str, token: str) -> Option<(str, str, str
 
 // ── Callback (`GET /accounts/social/{provider}/callback/`) ──────────────────
 
-priv fn social_callback_get_view(provider_name: str) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn social_callback_get_view(provider_name: str) -> http.Response needs { djugular.auth.Web, Providers, Hook } fails { djugular.Error, djugular.hemorm.Error } {
     let want = std.text.lower(provider_name.trim())
-    let .Some(policy) = Social.provider(want) else { fail djugular.Error.NotFound }
-    let mount_prefix = mount_root_from_path("/social/$provider_name/callback/")
+    let .Some(policy) = Providers.provider(want) else { fail djugular.Error.NotFound }
+    let mount_prefix = djugular.auth.accounts_root()
     let now_secs = djugular.Configuration.now().ns / 1_000_000_000
 
     let code = djugular.Request.get("code") ?? ""
@@ -218,7 +201,7 @@ priv fn social_callback_get_view(provider_name: str) -> http.Response needs { dj
         return private(http.Response.text(400, "Invalid or expired OAuth state."))
     }
 
-    let fail_redirect = if flow.mode == "connect" { "$mount_prefix/connections/" } else { Config.options().login_url }
+    let fail_redirect = if flow.mode == "connect" { "$mount_prefix/social/" } else { djugular.auth.Config.options().login_url }
 
     if !err.is_empty() {
         let msg = if err == "access_denied" { "${policy.label} sign-in was cancelled." }
@@ -231,7 +214,7 @@ priv fn social_callback_get_view(provider_name: str) -> http.Response needs { dj
         return private(http.Response.text(400, "Missing authorization code."))
     }
 
-    let grant = try { Social.exchange(policy.name, code, flow.redirect_uri, flow.verifier, flow.nonce)? } catch {
+    let grant = try { Providers.exchange(policy.name, code, flow.redirect_uri, flow.verifier, flow.nonce)? } catch {
         e => {
             djugular.messages.error("${policy.label} sign-in failed: ${social_error_message(e)}")?
             return private(djugular.redirect(fail_redirect))
@@ -252,7 +235,7 @@ priv fn social_callback_get_view(provider_name: str) -> http.Response needs { dj
 
     // Enforce `allowed_domains` consistently on signup, login, AND linking!
     let effective_verified = identity.email_verified || (policy.trust_unverified_email && !identity.email.trim().is_empty())
-    let norm_email = tidy_email(identity.email)
+    let norm_email = djugular.auth.tidy_email(identity.email)
     if !policy.allowed_domains.is_empty() {
         if !domain_allowed(policy, norm_email, effective_verified, identity.claims) {
             djugular.messages.error("Your ${policy.label} account is not in an allowed domain.")?
@@ -275,13 +258,13 @@ priv fn social_callback_get_view(provider_name: str) -> http.Response needs { dj
 
     // ── Mode = Link (`connect`) ─────────────────────────────────────────────
     if flow.mode == "connect" {
-        let .Some(current_u) = user()? else {
+        let .Some(current_u) = djugular.auth.user()? else {
             djugular.messages.error("Log in first to connect a ${policy.label} account.")?
-            return private(djugular.redirect(Config.options().login_url))
+            return private(djugular.redirect(djugular.auth.Config.options().login_url))
         }
         if current_u.id != flow.user_id {
             djugular.messages.error("Your signed-in account changed during ${policy.label} linking. Please try again.")?
-            return private(djugular.redirect("$mount_prefix/connections/"))
+            return private(djugular.redirect("$mount_prefix/social/"))
         }
 
         let link_res: str = try {
@@ -298,7 +281,7 @@ priv fn social_callback_get_view(provider_name: str) -> http.Response needs { dj
                         acc.display_name = identity.name.clone()
                         if policy.store_tokens { acc.encrypted_tokens = reseal_social_tokens(acc.clone(), grant.access_token.clone(), grant.refresh_token.clone(), exp_at)? }
                         acc.save()?
-                        SocialHook.on_connect(current_u.clone(), acc.clone(), identity.clone())?
+                        Hook.on_connect(current_u.clone(), acc.clone(), identity.clone())?
                         "ok"
                     }
                     .None => {
@@ -313,7 +296,7 @@ priv fn social_callback_get_view(provider_name: str) -> http.Response needs { dj
                             encrypted_tokens: enc_tokens.clone()
                             connected_at: djugular.Configuration.now()
                         })?
-                        SocialHook.on_connect(current_u.clone(), created.clone(), identity.clone())?
+                        Hook.on_connect(current_u.clone(), created.clone(), identity.clone())?
                         "ok"
                     }
                 }
@@ -321,27 +304,27 @@ priv fn social_callback_get_view(provider_name: str) -> http.Response needs { dj
         } catch {
             djugular.Error.PermissionDenied => {
                 djugular.messages.error("Could not link ${policy.label} account.")?
-                return private(djugular.redirect("$mount_prefix/connections/"))
+                return private(djugular.redirect("$mount_prefix/social/"))
             }
             djugular.Error.Broken { message } => {
                 djugular.messages.error(if message.is_empty() { "Could not link ${policy.label} account." } else { message })?
-                return private(djugular.redirect("$mount_prefix/connections/"))
+                return private(djugular.redirect("$mount_prefix/social/"))
             }
             djugular.Error.BadRequest => {
                 djugular.messages.error("Could not link ${policy.label} account.")?
-                return private(djugular.redirect("$mount_prefix/connections/"))
+                return private(djugular.redirect("$mount_prefix/social/"))
             }
             djugular.Error.Unauthorized => {
                 djugular.messages.error("Could not link ${policy.label} account.")?
-                return private(djugular.redirect("$mount_prefix/connections/"))
+                return private(djugular.redirect("$mount_prefix/social/"))
             }
             djugular.Error.NotFound => {
                 djugular.messages.error("Could not link ${policy.label} account.")?
-                return private(djugular.redirect("$mount_prefix/connections/"))
+                return private(djugular.redirect("$mount_prefix/social/"))
             }
             djugular.Error.Validation { .. } => {
                 djugular.messages.error("Could not link ${policy.label} account.")?
-                return private(djugular.redirect("$mount_prefix/connections/"))
+                return private(djugular.redirect("$mount_prefix/social/"))
             }
             djugular.Error.Answered { response } => return response.clone()
             e => fail e
@@ -351,7 +334,7 @@ priv fn social_callback_get_view(provider_name: str) -> http.Response needs { dj
         } else {
             djugular.messages.success("Connected your ${policy.label} account.")?
         }
-        return private(djugular.redirect("$mount_prefix/connections/"))
+        return private(djugular.redirect("$mount_prefix/social/"))
     }
 
     // ── Mode = Login ────────────────────────────────────────────────────────
@@ -359,7 +342,7 @@ priv fn social_callback_get_view(provider_name: str) -> http.Response needs { dj
         djugular.hemorm.atomic(|| {
             // 1. Existing `(provider, issuer, provider_uid)`
             if find_social_account(identity.provider, identity.issuer, identity.uid)? is .Some(acc) {
-                let .Some(owner) = User.objects().filter { u => u.id.eq(acc.user.id) }.first()? else {
+                let .Some(owner) = djugular.auth.User.objects().filter { u => u.id.eq(acc.user.id) }.first()? else {
                     return LoginOutcome.Refused { message: "That account is no longer active." }
                 }
                 if !owner.is_active {
@@ -370,7 +353,7 @@ priv fn social_callback_get_view(provider_name: str) -> http.Response needs { dj
                 acc.display_name = identity.name.clone()
                 if policy.store_tokens { acc.encrypted_tokens = reseal_social_tokens(acc.clone(), grant.access_token.clone(), grant.refresh_token.clone(), exp_at)? }
                 acc.save()?
-                SocialHook.on_login(owner.clone(), acc.clone(), identity.clone())?
+                Hook.on_login(owner.clone(), acc.clone(), identity.clone())?
                 return LoginOutcome.SignedIn { user_id: owner.id }
             }
 
@@ -399,8 +382,8 @@ priv fn social_callback_get_view(provider_name: str) -> http.Response needs { dj
                             encrypted_tokens: enc_tokens.clone()
                             connected_at: djugular.Configuration.now()
                         })?
-                        SocialHook.on_connect(owner.clone(), linked.clone(), identity.clone())?
-                        SocialHook.on_login(owner.clone(), linked.clone(), identity.clone())?
+                        Hook.on_connect(owner.clone(), linked.clone(), identity.clone())?
+                        Hook.on_login(owner.clone(), linked.clone(), identity.clone())?
                         return LoginOutcome.SignedIn { user_id: owner.id }
                     }
                     // Anti-takeover refusal: only reveal account existence when the provider verified the email.
@@ -433,34 +416,34 @@ priv fn social_callback_get_view(provider_name: str) -> http.Response needs { dj
                 encrypted_tokens: enc_tokens.clone()
                 connected_at: djugular.Configuration.now()
             })?
-            SocialHook.on_signup(created_user.clone(), created_acc.clone(), identity.clone())?
-            SocialHook.on_login(created_user.clone(), created_acc.clone(), identity.clone())?
+            Hook.on_signup(created_user.clone(), created_acc.clone(), identity.clone())?
+            Hook.on_login(created_user.clone(), created_acc.clone(), identity.clone())?
             LoginOutcome.SignedIn { user_id: created_user.id }
         })?
     } catch {
         djugular.Error.PermissionDenied => {
             djugular.messages.error("${policy.label} sign-in was refused.")?
-            return private(djugular.redirect(Config.options().login_url))
+            return private(djugular.redirect(djugular.auth.Config.options().login_url))
         }
         djugular.Error.Broken { message } => {
             djugular.messages.error(if message.is_empty() { "${policy.label} sign-in was refused." } else { message })?
-            return private(djugular.redirect(Config.options().login_url))
+            return private(djugular.redirect(djugular.auth.Config.options().login_url))
         }
         djugular.Error.BadRequest => {
             djugular.messages.error("${policy.label} sign-in was refused.")?
-            return private(djugular.redirect(Config.options().login_url))
+            return private(djugular.redirect(djugular.auth.Config.options().login_url))
         }
         djugular.Error.Unauthorized => {
             djugular.messages.error("${policy.label} sign-in was refused.")?
-            return private(djugular.redirect(Config.options().login_url))
+            return private(djugular.redirect(djugular.auth.Config.options().login_url))
         }
         djugular.Error.NotFound => {
             djugular.messages.error("${policy.label} sign-in was refused.")?
-            return private(djugular.redirect(Config.options().login_url))
+            return private(djugular.redirect(djugular.auth.Config.options().login_url))
         }
         djugular.Error.Validation { .. } => {
             djugular.messages.error("${policy.label} sign-in was refused.")?
-            return private(djugular.redirect(Config.options().login_url))
+            return private(djugular.redirect(djugular.auth.Config.options().login_url))
         }
         djugular.Error.Answered { response } => return response.clone()
         e => fail e
@@ -469,16 +452,16 @@ priv fn social_callback_get_view(provider_name: str) -> http.Response needs { dj
     match outcome {
         .SignedIn { user_id } => {
             // Reload user after commit so any edits made inside `on_signup` / `on_login` are reflected in the session.
-            let .Some(fresh) = User.objects().filter { u => u.id.eq(user_id) }.first()? else {
+            let .Some(fresh) = djugular.auth.User.objects().filter { u => u.id.eq(user_id) }.first()? else {
                 djugular.messages.error("Account could not be loaded after sign-in.")?
-                return private(djugular.redirect(Config.options().login_url))
+                return private(djugular.redirect(djugular.auth.Config.options().login_url))
             }
-            let dest = if !flow.next.is_empty() { flow.next } else { Config.options().login_redirect_url }
-            begin_login(fresh, dest, 303)?
+            let dest = if !flow.next.is_empty() { flow.next } else { djugular.auth.Config.options().login_redirect_url }
+            djugular.auth.begin_login(fresh, dest, 303)?
         }
         .Refused { message } => {
             djugular.messages.error(message)?
-            private(djugular.redirect(Config.options().login_url))
+            private(djugular.redirect(djugular.auth.Config.options().login_url))
         }
     }
 }
@@ -488,12 +471,12 @@ priv enum LoginOutcome {
     Refused { message: str }
 }
 
-// ── Connections management (`/accounts/connections/` + disconnect) ──────────
+// ── Linked accounts (`/accounts/social/`, and disconnecting one) ────────────
 
-priv fn connections_page_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
-    let u = login_required()?
-    let mount_prefix = mount_root_from_path("/connections/")
-    let configured = Social.providers()
+priv fn connections_page_view() -> http.Response needs { djugular.auth.Web, Providers, Hook } fails { djugular.Error, djugular.hemorm.Error } {
+    let u = djugular.auth.login_required()?
+    let mount_prefix = djugular.auth.accounts_root()
+    let configured = Providers.providers()
     let rows = SocialAccount.objects().filter { a => a.user.eq(u.key()) }.all()?
     let active_configured_count = count_usable_social_accounts(rows, configured)
     let has_pw = u.has_usable_password()
@@ -513,7 +496,7 @@ priv fn connections_page_view() -> http.Response needs { djugular.auth.Web } fai
             email: row.email.clone()
             display_name: row.display_name.clone()
             configured: is_cfg
-            disconnect_url: "$mount_prefix/connections/disconnect/${row.id}/"
+            disconnect_url: "$mount_prefix/social/${row.provider}/disconnect/${row.id}/"
         })
     }
 
@@ -527,15 +510,15 @@ priv fn connections_page_view() -> http.Response needs { djugular.auth.Web } fai
     })?
 }
 
-priv fn disconnect_social_view(account_id: i64) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
-    let u = login_required()?
-    let mount_prefix = mount_root_from_path("/connections/disconnect/$account_id/")
-    let configured = Social.providers()
+priv fn disconnect_social_view(account_id: i64) -> http.Response needs { djugular.auth.Web, Providers, Hook } fails { djugular.Error, djugular.hemorm.Error } {
+    let u = djugular.auth.login_required()?
+    let mount_prefix = djugular.auth.accounts_root()
+    let configured = Providers.providers()
 
     // Atomic check + delete prevents concurrent disconnect requests from locking the user out.
     let result = djugular.hemorm.atomic(|| {
         // Lock the user row first, so a concurrent disconnect or passkey delete on PostgreSQL waits and then sees this one.
-        let .Some(fresh_u) = User.objects().filter { x => x.id.eq(u.id) }.select_for_update().first()? else { return "missing" }
+        let .Some(fresh_u) = djugular.auth.User.objects().filter { x => x.id.eq(u.id) }.select_for_update().first()? else { return "missing" }
         let rows = SocialAccount.objects().filter { a => a.user.eq(fresh_u.key()) }.all()?
         let target: Option<SocialAccount> = .None
         for r in rows { if r.id == account_id { target = .Some(r.clone()); break } }
@@ -562,15 +545,15 @@ priv fn disconnect_social_view(account_id: i64) -> http.Response needs { djugula
     } else {
         djugular.messages.error("Connected account not found.")?
     }
-    djugular.redirect("$mount_prefix/connections/")
+    djugular.redirect("$mount_prefix/social/")
 }
 
 /// An account an admin created with no way in yet: no password, no passkey, authenticator or
 /// recovery codes, and no sign-in ever.
-priv fn never_used_provisioned(u: User) -> bool needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
-    if u.has_usable_password() || u.last_login.is_some() || u.has_second_step()? { return false }
-    if !djugular.hemorm.table_names()?.contains("auth_recoverycode") { return true }
-    !RecoveryCode.objects().filter { c => c.user.eq(u.key()) }.exists()?
+/// An account somebody else made for them (with no password, no login yet, and no second step), which an identity may
+/// claim by its verified email.
+priv fn never_used_provisioned(u: djugular.auth.User) -> bool needs { djugular.auth.SecondStep } fails { djugular.hemorm.Error } {
+    !(u.has_usable_password() || u.last_login.is_some() || u.has_second_step()?)
 }
 
 priv fn is_provider_configured(configured: Vec<ProviderPolicy>, name: str) -> bool {
@@ -584,33 +567,9 @@ priv fn count_usable_social_accounts(rows: Vec<SocialAccount>, configured: Vec<P
     n
 }
 
-// ── Passwordless first-password support on `/accounts/password_change/` ─────
-
-priv fn set_first_password_page() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
-    djugular.render("registration/password_set_form.html", SetPasswordPage { form: SetPasswordForm.blank() })?
-}
-
-priv fn handle_set_first_password(mut u: User) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
-    let form = SetPasswordForm.bind(djugular.Request.post())
-    if form.clean() is .Some(data) {
-        if data.new_password1 != data.new_password2 {
-            form.add_error("new_password2", "The two password fields didn’t match.")
-        } else {
-            for p in password_problems(data.new_password1, u) { form.add_error("new_password2", p) }
-        }
-        if form.errors().is_empty() {
-            u.set_password(data.new_password1)?
-            u.save()?
-            login(u)?
-            return djugular.redirect("${djugular.Request.path()}done/")
-        }
-    }
-    djugular.render("registration/password_set_form.html", SetPasswordPage { form })?
-}
-
 // ── Pending flow session helpers ────────────────────────────────────────────
 
-priv fn load_pending_flows(now_secs: i64) -> Vec<PendingFlow> needs { djugular.auth.Web } fails { djugular.hemorm.Error } {
+priv fn load_pending_flows(now_secs: i64) -> Vec<PendingFlow> needs { djugular.auth.Web, Providers, Hook } fails { djugular.hemorm.Error } {
     let raw = djugular.session.get(SOCIAL_FLOWS_KEY)? ?? ""
     if raw.is_empty() { return [] }
     let parsed: Option<Vec<PendingFlow>> = try std.json.decode<Vec<PendingFlow>>(raw)
@@ -618,7 +577,7 @@ priv fn load_pending_flows(now_secs: i64) -> Vec<PendingFlow> needs { djugular.a
     [f.clone() for f in items if f.expires_at >= now_secs]
 }
 
-priv fn store_pending_flows(flows: Vec<PendingFlow>) needs { djugular.auth.Web } fails { djugular.hemorm.Error } {
+priv fn store_pending_flows(flows: Vec<PendingFlow>) needs { djugular.auth.Web, Providers, Hook } fails { djugular.hemorm.Error } {
     if flows.is_empty() {
         djugular.session.delete(SOCIAL_FLOWS_KEY)?
         return
@@ -626,7 +585,7 @@ priv fn store_pending_flows(flows: Vec<PendingFlow>) needs { djugular.auth.Web }
     djugular.session.set(SOCIAL_FLOWS_KEY, std.json.encode(flows))?
 }
 
-priv fn save_pending_flow(move flow: PendingFlow, now_secs: i64) needs { djugular.auth.Web } fails { djugular.hemorm.Error } {
+priv fn save_pending_flow(move flow: PendingFlow, now_secs: i64) needs { djugular.auth.Web, Providers, Hook } fails { djugular.hemorm.Error } {
     let flows = load_pending_flows(now_secs)?
     flows.push(move flow)
     while flows.len() > MAX_CONCURRENT_FLOWS {
@@ -635,7 +594,7 @@ priv fn save_pending_flow(move flow: PendingFlow, now_secs: i64) needs { djugula
     store_pending_flows(flows)?
 }
 
-priv fn take_pending_flow(st: str, provider_name: str, now_secs: i64) -> Option<PendingFlow> needs { djugular.auth.Web } fails { djugular.hemorm.Error } {
+priv fn take_pending_flow(st: str, provider_name: str, now_secs: i64) -> Option<PendingFlow> needs { djugular.auth.Web, Providers, Hook } fails { djugular.hemorm.Error } {
     if st.is_empty() { return .None }
     let flows = load_pending_flows(now_secs)?
     let found: Option<PendingFlow> = .None
@@ -659,10 +618,10 @@ priv fn find_social_account(provider: str, issuer: str, uid: str) -> Option<Soci
         .first()?
 }
 
-priv fn users_with_email(email: str) -> Vec<User> needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+priv fn users_with_email(email: str) -> Vec<djugular.auth.User> needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
     let want = std.text.lower(email.trim())
     if want.is_empty() { return [] }
-    let all = User.objects().all()?
+    let all = djugular.auth.User.objects().all()?
     [u.clone() for u in all if std.text.lower(u.email.trim()) == want]
 }
 
@@ -686,7 +645,7 @@ priv fn create_unique_social_user(
     last_name: str,
     email: str,
     confirmed_email: str,
-) -> User needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+) -> djugular.auth.User needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
     let seed = if !identity.username.is_empty() { identity.username.clone() }
         else if !email.is_empty() {
             let at = email.rfind("@") ?? email.len()
@@ -701,9 +660,9 @@ priv fn create_unique_social_user(
             let stem = if base.len() > max_base { base[0..max_base].clone() } else { base.clone() }
             "$stem$suffix"
         }
-        let existing = User.objects().filter { u => u.username.eq(candidate) }.first()?
+        let existing = djugular.auth.User.objects().filter { u => u.username.eq(candidate) }.first()?
         if existing.is_some() { continue }
-        let created: Result<User, djugular.hemorm.Error> = try User.create(User {
+        let created: Result<djugular.auth.User, djugular.hemorm.Error> = try djugular.auth.User.create(djugular.auth.User {
             username: candidate
             first_name: first_name.clone()
             last_name: last_name.clone()
@@ -746,13 +705,9 @@ priv fn split_full_name(name: str) -> (str, str) {
     if t.is_empty() { return ("", "") }
     let found: Option<u64> = try t.find(" ")
     match found {
-        .Some(sp) => (truncate_str(t[0..sp].trim(), 150), truncate_str(t[sp + 1..t.len()].trim(), 150))
-        .None => (truncate_str(t, 150), "")
+        .Some(sp) => (djugular.truncate_utf8(t[0..sp].trim(), 150), djugular.truncate_utf8(t[sp + 1..t.len()].trim(), 150))
+        .None => (djugular.truncate_utf8(t, 150), "")
     }
-}
-
-priv fn truncate_str(s: str, max_len: u64) -> str {
-    djugular.truncate_utf8(s, max_len)
 }
 
 priv fn extract_apple_name(user_json: str) -> str {
@@ -782,3 +737,5 @@ priv fn hook_error_message(e: djugular.Error, fallback: str) -> str {
         _ => fallback.clone()
     }
 }
+
+priv fn private(move r: http.Response) -> http.Response { r.with_header("Cache-Control", "no-store") }

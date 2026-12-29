@@ -33,8 +33,8 @@ test "index lists explained incidents" {
 }
 ```
 
-- Use `djugular.auth.login_client(mut client, user)?` (no 2FA) or `djugular.auth.login_2fa_client(mut client, user)?` (with 2FA + fresh auth verified). For a view called directly, `djugular.auth.as_user(djugular.testing.post(..), user)` logs the request in.
-- `djugular.auth.Middleware` wraps `djugular.Host`'s `NoMiddleware`, so it can sit in the same `provide` as `djugular.Host`. Without `Host`, provide `djugular.NoMiddleware` beneath it. Tests that mount `Accounts`, `Logins` or the admin need `djugular.auth.Defaults` (or its four layers) somewhere above.
+- Use `djugular.auth.login_client(mut client, user)?` (no 2FA) or `djugular.auth.mfa.login_2fa_client(mut client, user)?` (with 2FA + fresh auth verified). For a view called directly, `djugular.auth.as_user(djugular.testing.post(..), user)` logs the request in.
+- `djugular.auth.Middleware` wraps `djugular.Host`'s `NoMiddleware`, so it can sit in the same `provide` as `djugular.Host`. Without `Host`, provide `djugular.NoMiddleware` beneath it. Tests that mount `Accounts`, `Logins` or the admin need `djugular.auth.Defaults` (or its five layers) somewhere above.
 - `create_tables()` and `run_migrations()` don't make permissions; call `djugular.auth.sync_permissions()?` when a test grants them. `djugular.capillary.deliver_mail()` needs a `LetterBuilder`: `djugular.auth.Letters` or `djugular.capillary.NoLetters`.
 - Use `djugular.testing.inertia_client()` and `djugular.inertia.read_page(res)?` (from the `djugular.inertia` package) for Inertia pages.
 
@@ -69,8 +69,8 @@ The toolbar and `history()` only record visitors in `internal_ips`, and a test c
 | Templates | `djugular.templatelet.Memory([("path.html", "...")])` |
 | Email | `djugular.capillary.Memory` |
 | Bearer tokens / PATs | `djugular.api.Tokens`, `djugular.api.Configured(..)` (or `DefaultConfig`) and `djugular.auth.Middleware` before `visitors.Server`, in place of `Defaults`' `NoBearerTokens` (which lets no token in), then `djugular.api.create_token(user, name)?` or `create_pat(..)?` |
-| Social login | `djugular.auth.FakeSocial(providers, exchanges)` |
-| WebAuthn / TOTP | `djugular.auth.FakeAuthenticator.new(rp_id, origin)`, `djugular.auth.totp_code_at(secret_b32, unix_secs)?` |
+| Social login | `djugular.auth.social.Fake(providers, exchanges)` |
+| WebAuthn / TOTP | `djugular.auth.mfa.FakeAuthenticator.new(rp_id, origin)`, `djugular.auth.mfa.totp_code_at(secret_b32, unix_secs)?` |
 | Env & secrets | `djugular.env.Sources.empty()` + `djugular.env.read_from<T>(sources)?` |
 | Feature flags | `djugular.tourniquet.Rules(rules)`, `AllOn` / `AllOff`, or `Disabled` (`Switches` isn't in `djugular.Host`) |
 | Background jobs | `djugular.drip.Database` + `djugular.drip.Registered(...)` + `enqueued_of<J>()`, `inspect`, `run_next`, `drain`, `advance_secs`, `Ctx.fake()` |
@@ -115,10 +115,10 @@ blood run -- makemigrations [app]
 blood run -- migrate [app] [name]
 blood run -- showmigrations [app]
 blood run -- sqlmigrate app name
-blood run -- createsuperuser                      # this and the next three via djugular.auth.manage()
+blood run -- createsuperuser                      # this and the next two via djugular.auth.manage()
 blood run -- changepassword <username>
-blood run -- reset2fa <username>
 blood run -- unlock --user <name> | --ip <ip> | --all
+blood run -- reset2fa <username>                  # djugular.auth.mfa.manage()
 blood run -- clearsessions
 blood run -- sendtestemail <address>                # via djugular.capillary.manage()
 blood run -- collectstatic [--clear] [--dry-run]

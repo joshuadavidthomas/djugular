@@ -4,7 +4,7 @@ An arteries included web framework written in [Blood](https://blood-lang.org).
 
 ## Layout
 
-Framework packages live in `src/` (`djugular` and its `djugular.templatelet`, `djugular.hemorm`, `djugular.bloodline`, `djugular.intake`, `djugular.feeds`, `djugular.specimens`, `djugular.lambda`, `djugular.edge`, `djugular.deploy` siblings), listed in `workspace.blood`. Runnable example apps live in `examples/` (`examples/camp`), and developer tooling lives in `tools/` (`tools/doctest`). Keep Blood source out of the top level, and run `blood` from the top level (add `export PATH="$HOME/.blood:$PATH"` if `blood` is not on `PATH`).
+Framework packages live in `src/` (`djugular` and its `djugular.templatelet`, `djugular.hemorm`, `djugular.bloodline`, `djugular.intake`, `djugular.auth`, `djugular.auth.social`, `djugular.auth.mfa`, `djugular.feeds`, `djugular.specimens`, `djugular.lambda`, `djugular.edge`, `djugular.deploy` siblings), listed in `workspace.blood`. Runnable example apps live in `examples/` (`examples/camp`), and developer tooling lives in `tools/` (`tools/doctest`). Keep Blood source out of the top level, and run `blood` from the top level (add `export PATH="$HOME/.blood:$PATH"` if `blood` is not on `PATH`).
 
 ## Docs first
 

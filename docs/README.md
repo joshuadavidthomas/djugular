@@ -28,6 +28,8 @@ New here? Start with [the tutorial](tutorial.md), and bring a flashlight. The ex
 
 - [Middleware](middleware.md), with CSRF and security headers
 - [Users, sessions and permissions](auth.md)
+- [Log in with another site](social.md), with auth.social
+- [Two-factor auth and passkeys](mfa.md), with auth.mfa
 - [The admin](morgue.md), with morgue
 
 **When you need them**

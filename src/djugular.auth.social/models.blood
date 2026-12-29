@@ -1,0 +1,62 @@
+namespace djugular.auth.social
+
+// The linked accounts, the app that makes their table, and [[Enabled]], which tells `djugular.auth` about them.
+
+/// An account at another site (OAuth2 / OpenID Connect) linked to a `User`. Its `issuer` is part of what's unique, so
+/// pointing a provider's name at another issuer never matches the old accounts.
+@derive(djugular.hemorm.Model)
+@djugular.hemorm.Model(table: "auth_social_socialaccount", display: "provider", ordering: "provider,id", unique_together: "provider,issuer,provider_uid")
+pub struct SocialAccount {
+    pub id: i64 = 0
+    @djugular.hemorm.Model(on_delete: .Cascade) pub user: djugular.hemorm.ForeignKey<djugular.auth.User>
+    @djugular.hemorm.Model(max_length: 64) pub provider: str
+    @djugular.hemorm.Model(max_length: 255) pub issuer: str
+    @djugular.hemorm.Model(max_length: 255) pub provider_uid: str
+    @djugular.hemorm.Model(max_length: 254, blank: true) pub email: str = ""
+    pub email_verified: bool = false
+    @djugular.hemorm.Model(max_length: 255, blank: true) pub display_name: str = ""
+    /// The provider's OAuth tokens, sealed, when it's `.store_tokens(true)`.
+    @djugular.hemorm.Model(secret: true, blank: true, editable: false) pub encrypted_tokens: str = ""
+    pub connected_at: std.time.Timestamp
+}
+
+/// List this in your settings' `apps`, after `djugular.auth.app()`, for the linked accounts and their page's plain
+/// template.
+pub fn app() -> djugular.App {
+    djugular.App {
+        name: "auth_social"
+        models: [SocialAccount.model()]
+        migrations: djugular.auth.social.migrations.all()
+        installed: true
+        templates: plain_pages()
+    }
+}
+
+/// Puts [[Providers]]' sites on the login and signup pages. Provide it in `main` beside `djugular.auth.Defaults`,
+/// whose `NoSignInProviders` it goes on top of, with [[Live]] and [[DefaultHook]] (or your own), and mount
+/// [[Social]] at `/accounts/social`.
+pub layer Enabled: djugular.auth.SignInProviders needs { djugular.auth.SignInProviders, Providers, djugular.hemorm.Db, djugular.auth.Config } {
+    fn offered() -> Vec<djugular.auth.SignInProvider> {
+        let base = "${djugular.auth.accounts_root()}/social"
+        [djugular.auth.SignInProvider { name: p.name.clone(), label: p.label.clone(), start_url: "$base/${p.name}/" } for p in Providers.providers()]
+    }
+    fn usable(user: djugular.auth.User) -> u64 fails { djugular.hemorm.Error } {
+        if !djugular.hemorm.table_names()?.contains("auth_social_socialaccount") { return 0 }
+        let rows = SocialAccount.objects().filter { a => a.user.eq(user.key()) }.all()?
+        count_usable_social_accounts(rows, Providers.providers())
+    }
+}
+
+/// How the admin shows linked accounts.
+pub fn admins() -> Vec<djugular.morgue.ModelAdmin> {
+    let s = SocialAccount.fields()
+    [
+        djugular.morgue.ModelAdmin {
+            model: SocialAccount.model()
+            list_display: [s.user.name(), s.provider.name(), s.email.name(), s.email_verified.name(), s.connected_at.name()]
+            list_filter: [s.provider.name(), s.email_verified.name()]
+            search_fields: [s.provider.name(), s.provider_uid.name(), s.email.name(), s.display_name.name()]
+            readonly_fields: [s.connected_at.name()]
+        }
+    ]
+}

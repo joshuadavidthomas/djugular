@@ -23,7 +23,7 @@ pub service Backroom {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-pub layer BackroomUrls: Backroom needs { djugular.Web, djugular.morgue.Registry, djugular.auth.AccountHook, djugular.auth.Config } {
+pub layer BackroomUrls: Backroom needs { djugular.Web, djugular.morgue.Registry, djugular.auth.AccountHook, djugular.auth.SecondStep, djugular.auth.Config } {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
         provide { djugular.files.Disabled, djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
     }
@@ -48,7 +48,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-The admin has its own login, logout and password-change pages at `/admin/login/`, `/admin/logout/` and `/admin/password_change/`. `AdminViews` needs only `djugular.Web`, `djugular.morgue.Registry`, `djugular.files.Storage`, `djugular.auth.AccountHook` and `djugular.auth.Config` (which [`djugular.auth.Defaults`](auth.md#set-it-up) provides; `admin_second_step` and `login_redirect_url` in [auth's settings](auth.md#settings) apply here too), so a site without mail or public login pages can still have an admin.
+The admin has its own login, logout and password-change pages at `/admin/login/`, `/admin/logout/` and `/admin/password_change/`. `AdminViews` needs only `djugular.Web`, `djugular.morgue.Registry`, `djugular.files.Storage`, `djugular.auth.AccountHook`, `djugular.auth.SecondStep` and `djugular.auth.Config` (which [`djugular.auth.Defaults`](auth.md#set-it-up) provides; `admin_second_step` and `login_redirect_url` in [auth's settings](auth.md#settings) apply here too, and the login page offers passkeys when [`djugular.auth.mfa.Enabled`](mfa.md) is the `SecondStep`), so a site without mail or public login pages can still have an admin.
 
 Only active users with `is_staff` can log in. Each sees only the apps and models their [permissions](auth.md#permissions) allow: someone with only `view` can open a model and its rows read-only, with no Save, Add or Delete buttons.
 
@@ -56,9 +56,10 @@ Only active users with `is_staff` can log in. Each sees only the apps and models
 
 Nothing, until you list it. The packages that have models ship admins for them, ready to go in the list you give `Registered`:
 
-- `djugular.morgue.auth_admins()` shows `User` (searchable by `username` and `email`), `Group` (searchable by `name`), read-only two-factor devices (`TotpDevice`, `Passkey`), and superuser-only `AuthLockout` and `ImpersonationLog` views. Adding a user checks the password with `password_problems` and stores a hash; editing never shows the hash and links to a separate "Change password" page that logs out their other sessions. Only superusers can grant or change `is_superuser`, `is_staff`, `groups`, `user.permissions` or `Group.permissions`, or touch a superuser account; those guards stay on even if you replace `User`'s or `Group`'s `ModelAdmin`.
+- `djugular.morgue.auth_admins()` shows `User` (searchable by `username` and `email`), `Group` (searchable by `name`), and superuser-only `AuthLockout` and `ImpersonationLog` views. Adding a user checks the password with `password_problems` and stores a hash; editing never shows the hash and links to a separate "Change password" page that logs out their other sessions. Only superusers can grant or change `is_superuser`, `is_staff`, `groups`, `user.permissions` or `Group.permissions`, or touch a superuser account; those guards stay on even if you replace `User`'s or `Group`'s `ModelAdmin`.
 - `djugular.morgue.capillary_admins()` shows waiting mail (`Waiting`) as read-only with **Try sending again** (for `"gave up"` rows) and **Delete selected**.
 - `djugular.morgue.api_admins()` shows read-only API tokens, with bulk revoke.
+- `djugular.auth.social.admins()` shows linked social accounts (`SocialAccount`), and `djugular.auth.mfa.admins()` read-only two-factor devices (`TotpDevice`, `Passkey`). Those two packages describe their own admins, as drip and tourniquet do.
 - `djugular.drip.admins()` shows background jobs, batches and schedules, and `djugular.tourniquet.admins()` feature flags, with bulk kill and unkill. Those two packages describe their own admins, so they depend on morgue; morgue builds on auth, capillary and api, so it describes theirs.
 
 Each model's app still needs to be in `settings.apps`. To replace a built-in model's admin with your own, list your `ModelAdmin` for it later in the list. The later one wins, while the model keeps its app's URL and permissions.
@@ -249,7 +250,7 @@ pub service Office {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-pub layer OfficeUrls: Office needs { djugular.Web, djugular.morgue.Registry, djugular.files.Storage, djugular.auth.AccountHook, djugular.auth.Config } {
+pub layer OfficeUrls: Office needs { djugular.Web, djugular.morgue.Registry, djugular.files.Storage, djugular.auth.AccountHook, djugular.auth.SecondStep, djugular.auth.Config } {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
         provide { OwnSightings(), djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
     }

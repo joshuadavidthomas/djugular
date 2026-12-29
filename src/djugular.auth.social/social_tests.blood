@@ -1,30 +1,74 @@
-namespace djugular.auth
+namespace djugular.auth.social
+
+// ── A site with logins from elsewhere ───────────────────────────────────────
+
+fn said(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes().to_vec()) }
+fn to(r: http.Response) -> str { r.header("Location") ?? "" }
+
+const HOME: str = "{% if user.is_authenticated %}Hello, {{ user }}{% else %}Who's there?{% endif %}{% if messages %}{% for m in messages %} [{{ m.tags }}: {{ m }}]{% endfor %}{% endif %}"
+
+@derive(djugular.Views)
+service Camp {
+    @http.get(path: "/")
+    fn home() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
+}
+
+layer CampViews: Camp needs { djugular.Web } {
+    fn home() -> http.Response fails { djugular.Error, djugular.hemorm.Error } { djugular.render("home.html", djugular.templatelet.Value.Map { entries: [] })? }
+}
+
+@derive(djugular.Views)
+service Grounds {
+    @http.mount(path: "/accounts/social")
+    fn social(mut r: http.At<Social.Routes>) -> http.Response
+    @http.mount(path: "/accounts")
+    fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response
+    @http.mount(path: "/")
+    fn camp(mut r: http.At<Camp.Routes>) -> http.Response
+}
+
+layer GroundsUrls: Grounds needs { djugular.Web, djugular.capillary.Mailer, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, Providers, Hook } {
+    fn social(mut r: http.At<Social.Routes>) -> http.Response { provide { SocialViews } { Social.handle(mut r) } }
+    fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response { provide { djugular.auth.AccountsViews } { djugular.auth.Accounts.handle(mut r) } }
+    fn camp(mut r: http.At<Camp.Routes>) -> http.Response { provide { CampViews } { Camp.handle(mut r) } }
+}
+
+/// A second step for the users called `names`, as `djugular.auth.mfa.Enabled` gives one to somebody with a passkey.
+layer SecondStepFor(names: Vec<str>): djugular.auth.SecondStep {
+    fn pages() -> Option<djugular.auth.SecondStepPages> {
+        .Some(djugular.auth.SecondStepPages { setup: "/accounts/two_factor/setup/", verify: "/accounts/two_factor/verify/", reauth: "/accounts/two_factor/reauth/" })
+    }
+    fn enrolled(user: djugular.auth.User) -> bool fails { djugular.hemorm.Error } { names.contains(user.username) }
+}
+
+@derive(djugular.Serve)
+fn on_the_grounds(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.capillary.Mailer, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, Providers, Hook } { provide { GroundsUrls, Grounds.App } { http.App.handle(mut req) } }
 
 @derive(djugular.hemorm.Model)
 @djugular.hemorm.Model(table: "social_test_profiles")
 pub struct SocialProfile {
     pub id: i64 = 0
-    @djugular.hemorm.Model(on_delete: .Cascade, unique: true) pub user: djugular.hemorm.ForeignKey<User>
+    @djugular.hemorm.Model(on_delete: .Cascade, unique: true) pub user: djugular.hemorm.ForeignKey<djugular.auth.User>
     @djugular.hemorm.Model(max_length: 80, blank: true) pub cabin: str = ""
     pub connects: i64 = 0
     pub logins: i64 = 0
 }
 
-layer CampSocialHook: SocialHook needs { djugular.hemorm.Db } {
-    fn on_signup(u: User, _account: SocialAccount, identity: SocialIdentity) fails { djugular.Error, djugular.hemorm.Error } {
+layer CampSocialHook: Hook needs { djugular.hemorm.Db } {
+    fn on_signup(u: djugular.auth.User, _account: SocialAccount, identity: SocialIdentity) fails { djugular.Error, djugular.hemorm.Error } {
         let cabin = if identity.provider == "headquarters" {
             json_str_field(identity.claims, "cabin") ?? ""
         } else { "" }
         let _ = SocialProfile.create(SocialProfile { user: u.key(), cabin })?
     }
-    fn on_connect(u: User, _account: SocialAccount, _identity: SocialIdentity) fails { djugular.Error, djugular.hemorm.Error } {
+    fn on_connect(u: djugular.auth.User, _account: SocialAccount, _identity: SocialIdentity) fails { djugular.Error, djugular.hemorm.Error } {
         let existing = SocialProfile.objects().filter { p => p.user.eq(u.key()) }.first()?
         match existing {
             .Some(p) => { p.connects += 1; p.save()? }
             .None => { let _ = SocialProfile.create(SocialProfile { user: u.key(), connects: 1 })? }
         }
     }
-    fn on_login(u: User, _account: SocialAccount, _identity: SocialIdentity) fails { djugular.Error, djugular.hemorm.Error } {
+    fn on_login(u: djugular.auth.User, _account: SocialAccount, _identity: SocialIdentity) fails { djugular.Error, djugular.hemorm.Error } {
         let existing = SocialProfile.objects().filter { p => p.user.eq(u.key()) }.first()?
         if existing is .Some(p) {
             p.logins += 1
@@ -33,19 +77,19 @@ layer CampSocialHook: SocialHook needs { djugular.hemorm.Db } {
     }
 }
 
-layer FailingSignupHook: SocialHook needs { djugular.hemorm.Db } {
-    fn on_signup(u: User, _account: SocialAccount, _identity: SocialIdentity) fails { djugular.Error, djugular.hemorm.Error } {
+layer FailingSignupHook: Hook needs { djugular.hemorm.Db } {
+    fn on_signup(u: djugular.auth.User, _account: SocialAccount, _identity: SocialIdentity) fails { djugular.Error, djugular.hemorm.Error } {
         let _ = SocialProfile.create(SocialProfile { user: u.key(), cabin: "Doomed" })?
         fail djugular.Error.PermissionDenied
     }
-    fn on_connect(_u: User, _account: SocialAccount, _identity: SocialIdentity) fails { djugular.Error, djugular.hemorm.Error } {}
-    fn on_login(_u: User, _account: SocialAccount, _identity: SocialIdentity) fails { djugular.Error, djugular.hemorm.Error } {}
+    fn on_connect(_u: djugular.auth.User, _account: SocialAccount, _identity: SocialIdentity) fails { djugular.Error, djugular.hemorm.Error } {}
+    fn on_login(_u: djugular.auth.User, _account: SocialAccount, _identity: SocialIdentity) fails { djugular.Error, djugular.hemorm.Error } {}
 }
 
 fn social_test_settings() -> djugular.Settings {
     let extra = djugular.App { name: "socialtest", models: [SocialProfile.model()] }
     djugular.Settings {
-        apps: [app(), extra]
+        apps: [djugular.auth.app(), app(), extra]
         urls: Grounds.urls()
         secret_key: "social-test-secret-key-at-least-fifty-characters-long-12345"
         allowed_hosts: ["localhost"]
@@ -53,7 +97,7 @@ fn social_test_settings() -> djugular.Settings {
     }
 }
 
-fn social_test_options() -> Options { Options { login_redirect_url: "/cabin/dock/" } }
+fn social_test_options() -> djugular.auth.Options { djugular.auth.Options { login_redirect_url: "/cabin/dock/" } }
 
 fn camp_test_providers() -> Vec<Provider> {
     [
@@ -169,14 +213,15 @@ test "new GitHub and OIDC signup, SocialHook claims, unverified email guard, dom
         }
     ]
 
-    provide { djugular.Host, Defaults } {
+    provide { djugular.Host, djugular.auth.Defaults, DefaultHook } {
         provide {
             djugular.Config(social_test_settings())
-            Configured(social_test_options())
+            djugular.auth.Configured(social_test_options())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([("home.html", HOME)])
             djugular.capillary.Memory
-            FakeSocial(camp_test_providers(), exchanges)
+            Fake(camp_test_providers(), exchanges)
+            Enabled
             CampSocialHook
             djugular.NoMiddleware
             djugular.auth.Middleware
@@ -198,7 +243,7 @@ test "new GitHub and OIDC signup, SocialHook claims, unverified email guard, dom
         assert r1.status == 303 && to(r1) == "/cabin/lake/"
         assert said(c1.get("/")).contains("Hello, alice")
 
-        let alice = User.objects().filter { u => u.username.eq("alice") }.get()?
+        let alice = djugular.auth.User.objects().filter { u => u.username.eq("alice") }.get()?
         assert !alice.has_usable_password() && alice.password.is_empty()
         assert alice.email == "alice@example.com" && alice.confirmed_email == "alice@example.com"
         assert alice.first_name == "Alice" && alice.last_name == "Cooper"
@@ -221,7 +266,7 @@ test "new GitHub and OIDC signup, SocialHook claims, unverified email guard, dom
         let st2 = start_social(mut c2, "/accounts/social/github/", "//evil.com")
         let r2 = c2.get("/accounts/social/github/callback/?code=gh-unverified&state=$st2")
         assert r2.status == 303 && to(r2) == "/cabin/dock/"
-        let u2 = User.objects().filter { u => u.username.eq("alice_2") }.get()?
+        let u2 = djugular.auth.User.objects().filter { u => u.username.eq("alice_2") }.get()?
         assert u2.email == "" && u2.confirmed_email == ""
         let u2_acc = SocialAccount.objects().filter { a => a.user.eq(u2.key()) }.get()?
         assert u2_acc.email == "unverified@example.com" && !u2_acc.email_verified
@@ -231,7 +276,7 @@ test "new GitHub and OIDC signup, SocialHook claims, unverified email guard, dom
         let st3 = start_social(mut c3, "/accounts/social/headquarters/", "")
         let r3 = c3.get("/accounts/social/headquarters/callback/?code=hq-ash&state=$st3")
         assert r3.status == 303
-        let ash = User.objects().filter { u => u.username.eq("ash") }.get()?
+        let ash = djugular.auth.User.objects().filter { u => u.username.eq("ash") }.get()?
         assert SocialProfile.objects().filter { p => p.user.eq(ash.key()) }.get()?.cabin == "Heron"
         let ash_acc = SocialAccount.objects().filter { a => a.user.eq(ash.key()) }.get()?
         assert ash_acc.encrypted_tokens == "" && social_access_token(ash_acc)? is .None
@@ -241,13 +286,13 @@ test "new GitHub and OIDC signup, SocialHook claims, unverified email guard, dom
         let st4 = start_social(mut c4, "/accounts/social/headquarters/", "")
         let r4 = c4.get("/accounts/social/headquarters/callback/?code=hq-outsider&state=$st4")
         assert r4.status == 302 && to(r4) == "/accounts/login/"
-        assert User.objects().filter { u => u.username.eq("jason") }.count()? == 0
+        assert djugular.auth.User.objects().filter { u => u.username.eq("jason") }.count()? == 0
 
         let c5 = djugular.testing.client()
         let st5 = start_social(mut c5, "/accounts/social/headquarters/", "")
         let r5 = c5.get("/accounts/social/headquarters/callback/?code=hq-unverified-domain&state=$st5")
         assert r5.status == 302 && to(r5) == "/accounts/login/"
-        assert User.objects().filter { u => u.username.eq("spoof") }.count()? == 0
+        assert djugular.auth.User.objects().filter { u => u.username.eq("spoof") }.count()? == 0
         }
     }
 }
@@ -269,14 +314,15 @@ test "email-collision anti-takeover, explicit linking, and link-mode conflict re
         FakeExchange { provider: "github", code: "c-return", identity: robin_id.clone() }
     ]
 
-    provide { djugular.Host, Defaults } {
+    provide { djugular.Host, djugular.auth.Defaults, DefaultHook } {
         provide {
             djugular.Config(social_test_settings())
-            Configured(social_test_options())
+            djugular.auth.Configured(social_test_options())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([("home.html", HOME)])
             djugular.capillary.Memory
-            FakeSocial(camp_test_providers(), exchanges)
+            Fake(camp_test_providers(), exchanges)
+            Enabled
             CampSocialHook
             djugular.NoMiddleware
             djugular.auth.Middleware
@@ -284,8 +330,8 @@ test "email-collision anti-takeover, explicit linking, and link-mode conflict re
             on_the_grounds.Server
         } {
         djugular.testing.create_tables()?
-        let robin = create_user("robin", "Robin@Example.com", "correct horse")?
-        let bob = create_user("bob", "bob@example.com", "battery staple")?
+        let robin = djugular.auth.create_user("robin", "Robin@Example.com", "correct horse")?
+        let bob = djugular.auth.create_user("bob", "bob@example.com", "battery staple")?
 
         // 1. Existing password user's email never auto-links
         let c = djugular.testing.client()
@@ -295,21 +341,21 @@ test "email-collision anti-takeover, explicit linking, and link-mode conflict re
         assert SocialAccount.objects().count()? == 0
         assert said(c.get("/")).contains("Who's there?")
 
-        // 2. Robin logs in with password, connects GitHub from /accounts/connections/
-        login_client(mut c, robin.clone())?
-        assert c.get("/accounts/connections/").status == 200
-        let st2 = start_social(mut c, "/accounts/connections/connect/github/", "")
+        // 2. Robin logs in with password, connects GitHub from /accounts/social/
+        djugular.auth.login_client(mut c, robin.clone())?
+        assert c.get("/accounts/social/").status == 200
+        let st2 = start_social(mut c, "/accounts/social/github/connect/", "")
         let r2 = c.get("/accounts/social/github/callback/?code=c-link&state=$st2")
-        assert r2.status == 302 && to(r2) == "/accounts/connections/"
+        assert r2.status == 302 && to(r2) == "/accounts/social/"
         assert SocialAccount.objects().filter { a => a.user.eq(robin.key()) }.count()? == 1
         assert SocialProfile.objects().filter { p => p.user.eq(robin.key()) }.get()?.connects == 1
 
         // 3. CRITICAL: Bob tries to link Robin's GitHub UID -> refused, stays logged in as Bob!
         let cb = djugular.testing.client()
-        login_client(mut cb, bob.clone())?
-        let st_steal = start_social(mut cb, "/accounts/connections/connect/github/", "")
+        djugular.auth.login_client(mut cb, bob.clone())?
+        let st_steal = start_social(mut cb, "/accounts/social/github/connect/", "")
         let r_steal = cb.get("/accounts/social/github/callback/?code=c-steal&state=$st_steal")
-        assert r_steal.status == 302 && to(r_steal) == "/accounts/connections/"
+        assert r_steal.status == 302 && to(r_steal) == "/accounts/social/"
         assert said(cb.get("/")).contains("Hello, bob")
         assert SocialAccount.objects().filter { a => a.user.eq(bob.key()) }.count()? == 0
 
@@ -320,7 +366,7 @@ test "email-collision anti-takeover, explicit linking, and link-mode conflict re
         let r3 = c.get("/accounts/social/github/callback/?code=c-return&state=$st3")
         assert r3.status == 303 && to(r3) == "/cabin/boathouse/"
         assert said(c.get("/")).contains("Hello, robin")
-        assert User.objects().count()? == 2
+        assert djugular.auth.User.objects().count()? == 2
         }
     }
 }
@@ -359,14 +405,15 @@ test "pre-provisioned SSO with allow_signup(false) and link_verified_email(true)
         }
     ]
 
-    provide { djugular.Host, Defaults } {
+    provide { djugular.Host, djugular.auth.Defaults, DefaultHook } {
         provide {
             djugular.Config(social_test_settings())
-            Configured(social_test_options())
+            djugular.auth.Configured(social_test_options())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([("home.html", HOME)])
             djugular.capillary.Memory
-            FakeSocial([sso], exchanges)
+            Fake([sso], exchanges)
+            Enabled
             djugular.NoMiddleware
             djugular.auth.Middleware
             djugular.auth.Letters
@@ -374,14 +421,14 @@ test "pre-provisioned SSO with allow_signup(false) and link_verified_email(true)
         } {
         djugular.testing.create_tables()?
         // Admin pre-provisions passwordless user
-        let pre = User.create(User { username: "pre_staff", email: "pre@campredwater.org", password: "", is_active: true })?
+        let pre = djugular.auth.User.create(djugular.auth.User { username: "pre_staff", email: "pre@campredwater.org", password: "", is_active: true })?
 
         // Stranger rejected by allow_signup(false)
         let c1 = djugular.testing.client()
         let st1 = start_social(mut c1, "/accounts/social/headquarters/", "")
         let r1 = c1.get("/accounts/social/headquarters/callback/?code=c-unknown&state=$st1")
         assert r1.status == 302 && to(r1) == "/accounts/login/"
-        assert User.objects().count()? == 1
+        assert djugular.auth.User.objects().count()? == 1
 
         // Pre-provisioned user linked and signed in cleanly
         let c2 = djugular.testing.client()
@@ -389,12 +436,12 @@ test "pre-provisioned SSO with allow_signup(false) and link_verified_email(true)
         let r2 = c2.get("/accounts/social/headquarters/callback/?code=c-pre&state=$st2")
         assert r2.status == 303
         assert said(c2.get("/")).contains("Hello, pre_staff")
-        let reloaded = User.objects().filter { u => u.id.eq(pre.id) }.get()?
+        let reloaded = djugular.auth.User.objects().filter { u => u.id.eq(pre.id) }.get()?
         assert reloaded.confirmed_email == "pre@campredwater.org"
         assert SocialAccount.objects().filter { a => a.user.eq(pre.key()) }.count()? == 1
 
         // Anti-pre-hijack: an unconfirmed account WITH a usable password MUST NOT be auto-linked!
-        let planted = create_user("attacker_pre", "victim@campredwater.org", "attacker-pw-12345")?
+        let planted = djugular.auth.create_user("attacker_pre", "victim@campredwater.org", "attacker-pw-12345")?
         planted.confirmed_email = ""
         planted.save()?
         }
@@ -423,14 +470,15 @@ test "anti-pre-hijack refuses link_verified_email on unconfirmed passworded acco
             }
         }
     ]
-    provide { djugular.Host, Defaults } {
+    provide { djugular.Host, djugular.auth.Defaults, DefaultHook } {
         provide {
             djugular.Config(social_test_settings())
-            Configured(social_test_options())
+            djugular.auth.Configured(social_test_options())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([("home.html", HOME)])
             djugular.capillary.Memory
-            FakeSocial([sso], exchanges)
+            Fake([sso], exchanges)
+            Enabled
             djugular.NoMiddleware
             djugular.auth.Middleware
             djugular.auth.Letters
@@ -438,7 +486,7 @@ test "anti-pre-hijack refuses link_verified_email on unconfirmed passworded acco
         } {
             djugular.testing.create_tables()?
             // Attacker pre-registers victim's email with a password without confirming email
-            let planted = create_user("planted", "victim@campredwater.org", "attacker-secret-pw")?
+            let planted = djugular.auth.create_user("planted", "victim@campredwater.org", "attacker-secret-pw")?
             planted.confirmed_email = ""
             planted.save()?
 
@@ -448,7 +496,7 @@ test "anti-pre-hijack refuses link_verified_email on unconfirmed passworded acco
             assert r.status == 302 && to(r) == "/accounts/login/"
             assert SocialAccount.objects().count()? == 0
             // Also verify UTF-8-safe truncation directly on multibyte strings > 150 bytes
-            let cut = truncate_str(exchanges[0].identity.name, 150)
+            let cut = djugular.truncate_utf8(exchanges[0].identity.name, 150)
             assert cut.len() <= 150 && cut.starts_with("René—")
         }
     }
@@ -468,14 +516,15 @@ test "self-lockout guard and passwordless SetPasswordForm on /accounts/password_
         }
     ]
 
-    provide { djugular.Host, Defaults } {
+    provide { djugular.Host, djugular.auth.Defaults, DefaultHook } {
         provide {
             djugular.Config(social_test_settings())
-            Configured(social_test_options())
+            djugular.auth.Configured(social_test_options())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([("home.html", HOME)])
             djugular.capillary.Memory
-            FakeSocial(camp_test_providers(), exchanges)
+            Fake(camp_test_providers(), exchanges)
+            Enabled
             djugular.NoMiddleware
             djugular.auth.Middleware
             djugular.auth.Letters
@@ -488,19 +537,19 @@ test "self-lockout guard and passwordless SetPasswordForm on /accounts/password_
 
         let gh = SocialAccount.objects().filter { a => a.provider.eq("github") }.get()?
         // Refused: only way in
-        let _ = c.post("/accounts/connections/disconnect/${gh.id}/", [])
+        let _ = c.post("/accounts/social/${gh.provider}/disconnect/${gh.id}/", [])
         assert SocialAccount.objects().count()? == 1
 
         // Link a second provider -> disconnecting GitHub succeeds!
-        let st2 = start_social(mut c, "/accounts/connections/connect/headquarters/", "")
+        let st2 = start_social(mut c, "/accounts/social/headquarters/connect/", "")
         let _ = c.get("/accounts/social/headquarters/callback/?code=c-hq&state=$st2")
         assert SocialAccount.objects().count()? == 2
-        let _ = c.post("/accounts/connections/disconnect/${gh.id}/", [])
+        let _ = c.post("/accounts/social/${gh.provider}/disconnect/${gh.id}/", [])
         assert SocialAccount.objects().count()? == 1
 
         // Last remaining provider blocked again
         let hq = SocialAccount.objects().filter { a => a.provider.eq("headquarters") }.get()?
-        let _ = c.post("/accounts/connections/disconnect/${hq.id}/", [])
+        let _ = c.post("/accounts/social/${hq.provider}/disconnect/${hq.id}/", [])
         assert SocialAccount.objects().count()? == 1
 
         // Social-only user sets first password without needing old_password
@@ -508,11 +557,11 @@ test "self-lockout guard and passwordless SetPasswordForm on /accounts/password_
         assert set_html.contains("Set a password") && !set_html.contains("old_password")
         let set_res = c.post("/accounts/password_change/", [("new_password1", "archery-1980-camp"), ("new_password2", "archery-1980-camp")])
         assert set_res.status == 302 && to(set_res).ends_with("done/")
-        let solo = User.objects().filter { u => u.username.eq("solo") }.get()?
+        let solo = djugular.auth.User.objects().filter { u => u.username.eq("solo") }.get()?
         assert solo.has_usable_password() && solo.check_password("archery-1980-camp")
 
         // Now disconnecting final provider succeeds!
-        let _ = c.post("/accounts/connections/disconnect/${hq.id}/", [])
+        let _ = c.post("/accounts/social/${hq.provider}/disconnect/${hq.id}/", [])
         assert SocialAccount.objects().count()? == 0
         }
     }
@@ -527,14 +576,15 @@ test "OAuth security: state mismatch, Login CSRF, cross-provider, replay, single
         }
     ]
 
-    provide { djugular.Host, Defaults } {
+    provide { djugular.Host, djugular.auth.Defaults, DefaultHook } {
         provide {
             djugular.Config(social_test_settings())
-            Configured(social_test_options())
+            djugular.auth.Configured(social_test_options())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([("home.html", HOME)])
             djugular.capillary.Memory
-            FakeSocial(camp_test_providers(), exchanges)
+            Fake(camp_test_providers(), exchanges)
+            Enabled
             djugular.NoMiddleware
             djugular.auth.Middleware
             djugular.auth.Letters
@@ -553,7 +603,7 @@ test "OAuth security: state mismatch, Login CSRF, cross-provider, replay, single
 
         // 3. Cross-provider: GitHub state submitted to Headquarters callback -> 400
         assert attacker.get("/accounts/social/headquarters/callback/?code=one-shot-code&state=$st").status == 400
-        assert User.objects().count()? == 0
+        assert djugular.auth.User.objects().count()? == 0
 
         // 4. Provider cancellation (`access_denied`) redirects cleanly to login
         let st_cancel = start_social(mut attacker, "/accounts/social/github/", "")
@@ -585,14 +635,15 @@ test "SocialHook failure rolls back User, SocialAccount, and hook writes atomica
         }
     ]
 
-    provide { djugular.Host, Defaults } {
+    provide { djugular.Host, djugular.auth.Defaults, DefaultHook } {
         provide {
             djugular.Config(social_test_settings())
-            Configured(social_test_options())
+            djugular.auth.Configured(social_test_options())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([("home.html", HOME)])
             djugular.capillary.Memory
-            FakeSocial(camp_test_providers(), exchanges)
+            Fake(camp_test_providers(), exchanges)
+            Enabled
             FailingSignupHook
             djugular.NoMiddleware
             djugular.auth.Middleware
@@ -604,7 +655,7 @@ test "SocialHook failure rolls back User, SocialAccount, and hook writes atomica
         let st = start_social(mut c, "/accounts/social/github/", "")
         let r = c.get("/accounts/social/github/callback/?code=c-fail&state=$st")
         assert r.status == 302 && to(r) == "/accounts/login/"
-        assert User.objects().count()? == 0
+        assert djugular.auth.User.objects().count()? == 0
         assert SocialAccount.objects().count()? == 0
         assert SocialProfile.objects().count()? == 0
         }
@@ -628,14 +679,15 @@ test "Apple form_post POST -> 303 -> GET handoff preserves SameSite=Lax session 
         }
     ]
 
-    provide { djugular.Host, Defaults } {
+    provide { djugular.Host, djugular.auth.Defaults, DefaultHook } {
         provide {
             djugular.Config(social_test_settings())
-            Configured(social_test_options())
+            djugular.auth.Configured(social_test_options())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([("home.html", HOME)])
             djugular.capillary.Memory
-            FakeSocial(camp_test_providers(), exchanges)
+            Fake(camp_test_providers(), exchanges)
+            Enabled
             djugular.NoMiddleware
             djugular.auth.Middleware
             djugular.auth.Letters
@@ -659,7 +711,7 @@ test "Apple form_post POST -> 303 -> GET handoff preserves SameSite=Lax session 
         // Browser follows top-level 303 GET WITH its original SameSite=Lax session cookie!
         let done = browser.get(handoff_url)
         assert done.status == 303 && to(done) == "/cabin/lake/"
-        let pam = User.objects().filter { u => u.email.eq("pamela@example.com") }.get()?
+        let pam = djugular.auth.User.objects().filter { u => u.email.eq("pamela@example.com") }.get()?
         assert pam.first_name == "Pamela" && pam.last_name == "Voorhees"
 
         // Replaying the single-use handoff token is rejected (400)
@@ -759,7 +811,7 @@ test "OIDC verify_id_token validates ES256 and EdDSA signatures and rejects alg=
     assert ed_ok.subject == "u-42"
 }
 
-test "SocialProviders executes real OIDC discovery, JWKS verification, userinfo sub check, and GitHub /user/emails over stub http.Client" {
+test "Live executes real OIDC discovery, JWKS verification, userinfo sub check, and GitHub /user/emails over stub http.Client" {
     provide { std.sys.Host } {
         let (d, _, jwks_json) = make_es256_key()
         let now: i64 = std.time.wall_ns() / 1_000_000_000
@@ -789,20 +841,20 @@ test "SocialProviders executes real OIDC discovery, JWKS verification, userinfo 
 
         provide {
             http.Client.Stub(move stub_cfg)
-            SocialProviders(camp_test_providers())
+            Live(camp_test_providers())
         } {
             // 1. OIDC lazy discovery + authorize_url + token exchange + JWKS ES256 + userinfo enrichment
-            let url = Social.authorize_url("headquarters", "https://camp.example.com/accounts/social/headquarters/callback/", "st1", "chal1", "nonce-xyz")?
+            let url = Providers.authorize_url("headquarters", "https://camp.example.com/accounts/social/headquarters/callback/", "st1", "chal1", "nonce-xyz")?
             assert url.starts_with("https://sso.campredwater.org/oauth/authorize?")
             assert url.contains("code_challenge_method=S256") && url.contains("nonce=nonce-xyz")
 
-            let grant = Social.exchange("headquarters", "code-1", "https://camp.example.com/accounts/social/headquarters/callback/", "verif-1", "nonce-xyz")?
+            let grant = Providers.exchange("headquarters", "code-1", "https://camp.example.com/accounts/social/headquarters/callback/", "verif-1", "nonce-xyz")?
             assert grant.identity.uid == "real-sub-9"
             assert grant.identity.email == "ranger@campredwater.org" && grant.identity.email_verified
             assert json_str_field(grant.identity.claims, "cabin") == .Some("Pine")
 
             // 2. GitHub numeric ID + primary verified email from /user/emails
-            let gh_grant = Social.exchange("github", "code-gh", "https://camp.example.com/accounts/social/github/callback/", "verif-gh", "")?
+            let gh_grant = Providers.exchange("github", "code-gh", "https://camp.example.com/accounts/social/github/callback/", "verif-gh", "")?
             assert gh_grant.identity.uid == "998877"
             assert gh_grant.identity.username == "octocamper"
             assert gh_grant.identity.email == "octo@example.com" && gh_grant.identity.email_verified
@@ -827,14 +879,16 @@ test "link_verified_email never adopts a passwordless account that claimed someb
             identity: SocialIdentity { provider: "headquarters", issuer: "https://sso.campredwater.org", uid: "hq-victim2", email: "victim2@campredwater.org", email_verified: true, username: "victim2" }
         }
     ]
-    provide { djugular.Host, Defaults } {
+    provide { djugular.Host, djugular.auth.Defaults, DefaultHook } {
         provide {
             djugular.Config(social_test_settings())
-            Configured(social_test_options())
+            djugular.auth.Configured(social_test_options())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([("home.html", HOME)])
             djugular.capillary.Memory
-            FakeSocial([sso], exchanges)
+            Fake([sso], exchanges)
+            Enabled
+            SecondStepFor(["holder"])
             djugular.NoMiddleware
             djugular.auth.Middleware
             djugular.auth.Letters
@@ -844,11 +898,11 @@ test "link_verified_email never adopts a passwordless account that claimed someb
         let now = djugular.Configuration.now()
         // An attacker signed up with a passkey under the victim's unconfirmed address, signed in,
         // and then removed the passkey (which also removes its recovery codes): no password, no factor.
-        let squatter = User.create(User { username: "squatter", email: "victim@campredwater.org", password: "", is_active: true, last_login: .Some(now) })?
+        let squatter = djugular.auth.User.create(djugular.auth.User { username: "squatter", email: "victim@campredwater.org", password: "", is_active: true, last_login: .Some(now) })?
         assert !squatter.has_usable_password() && !squatter.has_second_step()? && !squatter.has_confirmed_email()
         // Another still holds its passkey and has never signed in (`confirm_email` kept it out).
-        let holder = User.create(User { username: "holder", email: "victim2@campredwater.org", password: "", is_active: true })?
-        let _ = Passkey.create(Passkey { user: holder.key(), credential_id: "cred-holder", public_key_cose: "cose", created_at: now })?
+        let holder = djugular.auth.User.create(djugular.auth.User { username: "holder", email: "victim2@campredwater.org", password: "", is_active: true })?
+        assert holder.has_second_step()?
 
         let c = djugular.testing.client()
         let st = start_social(mut c, "/accounts/social/headquarters/", "")
@@ -862,8 +916,8 @@ test "link_verified_email never adopts a passwordless account that claimed someb
         assert r2.status == 302 && to(r2) == "/accounts/login/"
 
         assert SocialAccount.objects().count()? == 0
-        assert User.objects().filter { u => u.id.eq(squatter.id) }.get()?.confirmed_email.is_empty()
-        assert User.objects().filter { u => u.id.eq(holder.id) }.get()?.confirmed_email.is_empty()
+        assert djugular.auth.User.objects().filter { u => u.id.eq(squatter.id) }.get()?.confirmed_email.is_empty()
+        assert djugular.auth.User.objects().filter { u => u.id.eq(holder.id) }.get()?.confirmed_email.is_empty()
         }
     }
 }
@@ -888,14 +942,15 @@ test "a later sign-in without refresh_token keeps the stored one, and one withou
         }
         FakeExchange { provider: "github", code: "c-bare", identity: identity.clone() }
     ]
-    provide { djugular.Host, Defaults } {
+    provide { djugular.Host, djugular.auth.Defaults, DefaultHook } {
         provide {
             djugular.Config(social_test_settings())
-            Configured(social_test_options())
+            djugular.auth.Configured(social_test_options())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([("home.html", HOME)])
             djugular.capillary.Memory
-            FakeSocial(camp_test_providers(), exchanges)
+            Fake(camp_test_providers(), exchanges)
+            Enabled
             djugular.NoMiddleware
             djugular.auth.Middleware
             djugular.auth.Letters
@@ -911,6 +966,46 @@ test "a later sign-in without refresh_token keeps the stored one, and one withou
         let acc = SocialAccount.objects().filter { a => a.provider_uid.eq("777") }.get()?
         assert (social_access_token(acc.clone())?.map { move s => s.expose() }) == .Some("gho_second")
         assert (social_refresh_token(acc.clone())?.map { move s => s.expose() }) == .Some("ghr_keep_me")
+        }
+    }
+}
+
+test "a login from another site waits for the second step, like any other" {
+    let gh = Provider.github("gh-id", djugular.env.Secret.new("gh-secret"))
+    let exchanges: Vec<FakeExchange> = [
+        FakeExchange {
+            provider: "github"
+            code: "gh-ripley"
+            identity: SocialIdentity { provider: "github", issuer: "https://github.com", uid: "r-79", email: "ripley@camp.example", email_verified: true, username: "ripley" }
+        }
+    ]
+    provide { djugular.Host, djugular.auth.Defaults, DefaultHook } {
+        provide {
+            djugular.Config(social_test_settings())
+            djugular.auth.Configured(social_test_options())
+            djugular.hemorm.Memory
+            djugular.templatelet.Memory([("home.html", HOME)])
+            djugular.capillary.Memory
+            Fake([gh], exchanges)
+            Enabled
+            SecondStepFor(["ripley"])
+            djugular.NoMiddleware
+            djugular.auth.Middleware
+            djugular.auth.Letters
+            on_the_grounds.Server
+        } {
+        djugular.testing.create_tables()?
+        let ripley = djugular.auth.create_user("ripley", "ripley@camp.example", "correct horse")?
+        let _ = SocialAccount.create(SocialAccount {
+            user: ripley.key(), provider: "github", issuer: "https://github.com",
+            provider_uid: "r-79", email: "ripley@camp.example", email_verified: true,
+            connected_at: djugular.Configuration.now()
+        })?
+        let c = djugular.testing.client()
+        let st = start_social(mut c, "/accounts/social/github/", "/cabin/lake/")
+        let r = c.get("/accounts/social/github/callback/?code=gh-ripley&state=$st")
+        assert r.status == 303 && to(r) == "/accounts/two_factor/verify/"
+        assert said(c.get("/")).contains("Who's there?")
         }
     }
 }

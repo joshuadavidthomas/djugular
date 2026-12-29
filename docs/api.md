@@ -16,8 +16,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         sql.sqlite.Open("camp.db", readers: 4)
         djugular.hemorm.Sql
         djugular.templatelet.Dir("templates")
-        djugular.auth.NoSocial
-        djugular.auth.DefaultSocialHook
+        djugular.auth.NoSignInProviders
+        djugular.auth.NoSecondStep
         djugular.auth.DefaultAccountHook
         djugular.auth.DefaultConfig
         djugular.api.Configured(token_options())
@@ -39,7 +39,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 | `djugular.api.Configured(options)` or `djugular.api.DefaultConfig` | The [token settings](#scoped-expiring-personal-access-tokens-pats) `Tokens` reads. `DefaultConfig` leaves `/accounts/tokens/` off |
 | `djugular.api.Docs` | Serves [`/openapi.json`](#describe-it-and-generate-clients), and `/docs/` while `debug` is on. It's a `djugular.Observer`, so it answers before CSRF and your views |
 
-`djugular.api.manage()` runs `typescript` and says it did, so `main` stops there. Before `runserver` and `check`, `djugular.api.check_tokens()` stops it if the token settings don't add up: `enabled` on without `djugular.api.app()` or `Tokens`, a scope key that's invalid or listed twice, or a `default_lifetime_days` longer than `max_lifetime_days`. [`djugular.auth.Middleware`](auth.md#set-it-up) is what reads the token on each request. `Tokens` takes the place of `NoBearerTokens`, so list [`djugular.auth.Defaults`](auth.md#set-it-up)' other four (`NoSocial`, `DefaultSocialHook`, `DefaultAccountHook` and `DefaultConfig`) instead of the bundle. In a test, provide `djugular.api.Tokens` and its settings before `visitors.Server` too, for requests with a token to get in.
+`djugular.api.manage()` runs `typescript` and says it did, so `main` stops there. Before `runserver` and `check`, `djugular.api.check_tokens()` stops it if the token settings don't add up: `enabled` on without `djugular.api.app()` or `Tokens`, a scope key that's invalid or listed twice, or a `default_lifetime_days` longer than `max_lifetime_days`. [`djugular.auth.Middleware`](auth.md#set-it-up) is what reads the token on each request. `Tokens` takes the place of `NoBearerTokens`, so list [`djugular.auth.Defaults`](auth.md#set-it-up)' other four (`NoSignInProviders`, `NoSecondStep`, `DefaultAccountHook` and `DefaultConfig`) instead of the bundle. In a test, provide `djugular.api.Tokens` and its settings before `visitors.Server` too, for requests with a token to get in.
 
 ## Write one
 

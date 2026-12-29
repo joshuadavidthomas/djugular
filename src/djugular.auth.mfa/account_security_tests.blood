@@ -1,4 +1,4 @@
-namespace djugular.morgue
+namespace djugular.auth.mfa
 
 // End-to-end tests for Auth Pack #1:
 // - Passkey-first signup (zero orphan users on cancel, random user_handle, 10 recovery codes), AccountHook invite codes,
@@ -14,25 +14,38 @@ fn to(r: http.Response) -> str { r.header("Location") ?? "" }
 
 @derive(djugular.Views)
 service SecSite {
+    @http.mount(path: "/accounts/two_factor")
+    fn two_factor(mut r: http.At<TwoFactor.Routes>) -> http.Response
     @http.mount(path: "/accounts")
     fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response
     @http.mount(path: "/admin")
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-layer SecUrls: SecSite needs { djugular.morgue.Registry, djugular.Web, djugular.capillary.Mailer, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config } {
+layer SecUrls: SecSite needs { djugular.morgue.Registry, djugular.Web, djugular.capillary.Mailer, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, Config } {
+    fn two_factor(mut r: http.At<TwoFactor.Routes>) -> http.Response { provide { TwoFactorViews } { TwoFactor.handle(mut r) } }
     fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response { provide { djugular.auth.AccountsViews } { djugular.auth.Accounts.handle(mut r) } }
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response { provide { djugular.files.Disabled, djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) } }
 }
 
 @derive(djugular.Serve)
-fn sec_visitors(mut req: http.Request) -> http.Response needs { djugular.morgue.Registry, djugular.Web, djugular.capillary.Mailer, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config } {
+fn sec_visitors(mut req: http.Request) -> http.Response needs { djugular.morgue.Registry, djugular.Web, djugular.capillary.Mailer, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, Config } {
     provide { SecUrls, SecSite.App } { http.App.handle(mut req) }
+}
+
+fn test_mfa() -> Options {
+    Options { issuer: "Camp Redwater", rp_id: "localhost", origins: ["http://localhost:8000"], allow_passkey_login: true }
+}
+
+fn test_admins() -> Vec<djugular.morgue.ModelAdmin> {
+    let all = djugular.morgue.auth_admins()
+    for a in admins() { all.push(a.clone()) }
+    all
 }
 
 fn sec_settings() -> djugular.Settings {
     djugular.Settings {
-        apps: [djugular.auth.app(), djugular.morgue.app(), djugular.capillary.app()]
+        apps: [djugular.auth.app(), app(), djugular.morgue.app(), djugular.capillary.app()]
         urls: SecSite.urls()
         secret_key: "sec-test-secret-key-at-least-fifty-characters-long-1234567890"
         debug: true
@@ -44,12 +57,6 @@ fn sec_settings() -> djugular.Settings {
 fn sec_options(signup: djugular.auth.SignupMode = .PasswordAndPasskey, email_login: djugular.auth.EmailLoginMode = .LinkAndCode, max_attempts: u64 = 5, ip_limit: u64 = 25) -> djugular.auth.Options {
     djugular.auth.Options {
         login_redirect_url: "/accounts/sessions/"
-        two_factor: djugular.auth.TwoFactorOptions {
-            issuer: "Camp Redwater"
-            rp_id: "localhost"
-            origins: ["http://localhost:8000"]
-            allow_passkey_login: true
-        }
         account: djugular.auth.AccountOptions {
             signup
             email_login
@@ -130,6 +137,8 @@ test "passkey-first signup, zero orphans on cancel, InviteHook, rename, stateles
         provide {
             djugular.Config(sec_settings())
             djugular.auth.Configured(sec_options())
+            Configured(test_mfa())
+            Enabled
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.capillary.Memory
@@ -137,34 +146,34 @@ test "passkey-first signup, zero orphans on cancel, InviteHook, rename, stateles
             djugular.NoMiddleware
             djugular.auth.Middleware
             djugular.auth.Letters
-            djugular.morgue.Registered(djugular.morgue.auth_admins())
+            djugular.morgue.Registered(test_admins())
             sec_visitors.Server
         } {
             djugular.testing.create_tables()?
-            let key = djugular.auth.FakeAuthenticator.new("localhost", "http://localhost:8000")
+            let key = FakeAuthenticator.new("localhost", "http://localhost:8000")
             let c = djugular.testing.client()
 
             // 1. InviteHook rejects signup without valid invite_code (both password and passkey)
-            let bad_pk = c.post_json("/accounts/signup/passkey/begin/", "{\"username\":\"robin\",\"email\":\"robin@camp.example\",\"invite_code\":\"WRONG\"}")
+            let bad_pk = c.post_json("/accounts/two_factor/passkey/signup/begin/", "{\"username\":\"robin\",\"email\":\"robin@camp.example\",\"invite_code\":\"WRONG\"}")
             assert bad_pk.status == 400 && said(bad_pk).contains("invite code")
             let bad_pw = c.post("/accounts/signup/", [("username", "robin"), ("email", "robin@camp.example"), ("password1", "lake house 9"), ("password2", "lake house 9"), ("invite_code", "WRONG")])
             assert bad_pw.status == 200 && said(bad_pw).contains("invite code")
             assert djugular.auth.User.objects().count()? == 0
 
             // 2. Cancelled passkey signup leaves ZERO orphan users or passkeys!
-            let cancel_begin = c.post_json("/accounts/signup/passkey/begin/", "{\"username\":\"robin\",\"email\":\"robin@camp.example\",\"invite_code\":\"REDWATER\"}")
+            let cancel_begin = c.post_json("/accounts/two_factor/passkey/signup/begin/", "{\"username\":\"robin\",\"email\":\"robin@camp.example\",\"invite_code\":\"REDWATER\"}")
             assert cancel_begin.status == 200
-            assert djugular.auth.User.objects().count()? == 0 && djugular.auth.Passkey.objects().count()? == 0
+            assert djugular.auth.User.objects().count()? == 0 && Passkey.objects().count()? == 0
 
             // 3. Complete passkey-first signup -> creates passwordless User + Passkey (with random user_handle) + 10 recovery codes!
-            let opts = said(c.post_json("/accounts/signup/passkey/begin/", "{\"username\":\"robin\",\"email\":\"robin@camp.example\",\"invite_code\":\"REDWATER\"}"))
+            let opts = said(c.post_json("/accounts/two_factor/passkey/signup/begin/", "{\"username\":\"robin\",\"email\":\"robin@camp.example\",\"invite_code\":\"REDWATER\"}"))
             let reg_payload = key.create(opts, "Camp MacBook")
-            let fin = c.post_json("/accounts/signup/passkey/finish/", reg_payload)
+            let fin = c.post_json("/accounts/two_factor/passkey/signup/finish/", reg_payload)
             assert fin.status == 200 && said(fin).contains("\"ok\":true")
-            assert djugular.auth.User.objects().count()? == 1 && djugular.auth.Passkey.objects().count()? == 1 && djugular.auth.RecoveryCode.objects().count()? == 10
+            assert djugular.auth.User.objects().count()? == 1 && Passkey.objects().count()? == 1 && RecoveryCode.objects().count()? == 10
             let robin = djugular.auth.User.objects().filter { u => u.username.eq("robin") }.get()?
             assert !robin.has_usable_password() && robin.has_second_step()?
-            let pk = djugular.auth.Passkey.objects().filter { p => p.user.eq(robin.key()) }.get()?
+            let pk = Passkey.objects().filter { p => p.user.eq(robin.key()) }.get()?
             assert !pk.user_handle.is_empty() && pk.name == "Camp MacBook"
 
             // 4. Rename passkey & verify overview shows renamed passkey + badge + last_used_at
@@ -203,13 +212,15 @@ test "magic links and browser-bound 6-digit email OTP: scanner GET safety, 2FA p
         provide {
             djugular.Config(sec_settings())
             djugular.auth.Configured(sec_options())
+            Configured(test_mfa())
+            Enabled
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.capillary.Memory
             djugular.NoMiddleware
             djugular.auth.Middleware
             djugular.auth.Letters
-            djugular.morgue.Registered(djugular.morgue.auth_admins())
+            djugular.morgue.Registered(test_admins())
             sec_visitors.Server
         } {
             djugular.testing.create_tables()?
@@ -272,18 +283,18 @@ test "magic links and browser-bound 6-digit email OTP: scanner GET safety, 2FA p
             assert ok_code.status == 302 && c2.get("/accounts/sessions/").status == 200
 
             // Email reauth for passwordless user without 2FA (`june` has no password and no 2FA!)
-            let send_re = c2.post("/accounts/two_factor/reauth/email/", [("next", "/accounts/delete/")])
+            let send_re = c2.post("/accounts/reauth/email/", [("next", "/accounts/delete/")])
             assert send_re.status == 302
             let sent3 = djugular.capillary.outbox()
             let re_code = sec_extract_code(sent3[sent3.len() - 1].body)
             assert re_code.len() == 6
-            let re_ok = c2.post("/accounts/two_factor/reauth/", [("code", re_code), ("next", "/accounts/delete/")])
+            let re_ok = c2.post("/accounts/reauth/", [("code", re_code), ("next", "/accounts/delete/")])
             assert re_ok.status == 303 && to(re_ok) == "/accounts/delete/"
 
             // 2FA preservation: user with TOTP signing in via magic link STILL gets prompted for 2FA!
-            let secret = djugular.auth.totp_generate_secret()
-            let enc = djugular.auth.encrypt_totp_secret(june.id, "Phone", secret)?
-            let _ = djugular.auth.TotpDevice.create(djugular.auth.TotpDevice { user: june.key(), name: "Phone", encrypted_secret: enc, confirmed: true, last_used_step: -1, created_at: djugular.Configuration.now() })?
+            let secret = totp_generate_secret()
+            let enc = encrypt_totp_secret(june.id, "Phone", secret)?
+            let _ = TotpDevice.create(TotpDevice { user: june.key(), name: "Phone", encrypted_secret: enc, confirmed: true, last_used_step: -1, created_at: djugular.Configuration.now() })?
             let c3 = djugular.testing.client()
             let _ = c3.post("/accounts/magic/", [("email", "june@camp.example")])
             let sent4 = djugular.capillary.outbox()
@@ -300,13 +311,15 @@ test "progressive brute-force lockout, passkey immunity, IP flood cap, and unloc
         provide {
             djugular.Config(sec_settings())
             djugular.auth.Configured(sec_options(.Closed, .Disabled, 3, 6))
+            Configured(test_mfa())
+            Enabled
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.capillary.Memory
             djugular.NoMiddleware
             djugular.auth.Middleware
             djugular.auth.Letters
-            djugular.morgue.Registered(djugular.morgue.auth_admins())
+            djugular.morgue.Registered(test_admins())
             sec_visitors.Server
         } {
             djugular.testing.create_tables()?
@@ -315,7 +328,7 @@ test "progressive brute-force lockout, passkey immunity, IP flood cap, and unloc
             ripley.save()?
 
             // Register a passkey for ripley so we can verify passkeys are NEVER blocked by password lockout!
-            let key = djugular.auth.FakeAuthenticator.new("localhost", "http://localhost:8000")
+            let key = FakeAuthenticator.new("localhost", "http://localhost:8000")
             let setup_c = djugular.testing.client()
             djugular.auth.login_client(mut setup_c, ripley.clone())?
             let reg_opts = said(setup_c.post_json("/accounts/two_factor/passkey/register/begin/", "{}"))
@@ -366,13 +379,15 @@ test "active sessions UI, projected SessionInfo, revoke one and revoke others, a
         provide {
             djugular.Config(sec_settings())
             djugular.auth.Configured(sec_options())
+            Configured(test_mfa())
+            Enabled
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.capillary.Memory
             djugular.NoMiddleware
             djugular.auth.Middleware
             djugular.auth.Letters
-            djugular.morgue.Registered(djugular.morgue.auth_admins())
+            djugular.morgue.Registered(test_admins())
             sec_visitors.Server
         } {
             djugular.testing.create_tables()?
@@ -425,13 +440,15 @@ test "verified email change, duplicate rejection, last-superuser protection, acc
         provide {
             djugular.Config(sec_settings())
             djugular.auth.Configured(sec_options())
+            Configured(test_mfa())
+            Enabled
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.capillary.Memory
             djugular.NoMiddleware
             djugular.auth.Middleware
             djugular.auth.Letters
-            djugular.morgue.Registered(djugular.morgue.auth_admins())
+            djugular.morgue.Registered(test_admins())
             sec_visitors.Server
         } {
             djugular.testing.create_tables()?
@@ -485,8 +502,7 @@ test "verified email change, duplicate rejection, last-superuser protection, acc
             // 5. Startup `check()` passes for valid settings, fails for `.Passkey` signup with `allow_passkey_login: false`
             djugular.auth.check()?
             let bad = sec_options(.Passkey, .Disabled)
-            bad.two_factor.allow_passkey_login = false
-            provide { djugular.auth.Configured(bad) } {
+            provide { Configured(Options { allow_passkey_login: false }), Enabled, djugular.auth.Configured(bad) } {
                 let res: Result<(), djugular.Error> = try djugular.auth.check()
                 assert res is .Err(_)
             }
@@ -499,6 +515,8 @@ test "the last-superuser check runs again inside the delete, so a concurrent del
         provide {
             djugular.Config(sec_settings())
             djugular.auth.Configured(sec_options())
+            Configured(test_mfa())
+            Enabled
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.capillary.Memory
@@ -506,7 +524,7 @@ test "the last-superuser check runs again inside the delete, so a concurrent del
             djugular.NoMiddleware
             djugular.auth.Middleware
             djugular.auth.Letters
-            djugular.morgue.Registered(djugular.morgue.auth_admins())
+            djugular.morgue.Registered(test_admins())
             sec_visitors.Server
         } {
             djugular.testing.create_tables()?

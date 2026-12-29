@@ -1,0 +1,61 @@
+namespace djugular.auth.social
+
+/// Logging in with another site, and the page of linked accounts. Mount it at `/accounts/social` with
+/// [[SocialViews]], beside `djugular.auth.Accounts` at `/accounts`.
+@derive(djugular.Views)
+pub service Social {
+    /// The linked accounts, and the sites somebody could link.
+    @http.get(path: "/")
+    fn connections() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
+    @http.post(path: "/{provider}/")
+    fn start(provider: str) -> http.Response fails { djugular.Error, djugular.hemorm.Error }
+    @http.get(path: "/{provider}/callback/")
+    fn callback(provider: str) -> http.Response fails { djugular.Error, djugular.hemorm.Error }
+    @http.post(path: "/{provider}/callback/")
+    fn callback_post(provider: str) -> http.Response fails { djugular.Error, djugular.hemorm.Error }
+    @http.post(path: "/{provider}/connect/")
+    fn connect(provider: str) -> http.Response fails { djugular.Error, djugular.hemorm.Error }
+    @http.post(path: "/{provider}/disconnect/{id}/")
+    fn disconnect(provider: str, id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error }
+}
+
+/// [[Social]]'s views.
+pub layer SocialViews: Social needs { djugular.auth.Web, Providers, Hook } {
+    fn connections() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
+        if signed_in_elsewhere()? { fail djugular.Error.PermissionDenied }
+        connections_page_view()?
+    }
+    fn start(provider: str) -> http.Response fails { djugular.Error, djugular.hemorm.Error } { social_start_view(provider, "login")? }
+    fn callback(provider: str) -> http.Response fails { djugular.Error, djugular.hemorm.Error } { social_callback_get_view(provider)? }
+    fn callback_post(provider: str) -> http.Response fails { djugular.Error, djugular.hemorm.Error } { social_callback_post_view(provider)? }
+    fn connect(provider: str) -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
+        if signed_in_elsewhere()? { fail djugular.Error.PermissionDenied }
+        social_start_view(provider, "connect")?
+    }
+    fn disconnect(_provider: str, id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
+        if signed_in_elsewhere()? { fail djugular.Error.PermissionDenied }
+        disconnect_social_view(id)?
+    }
+}
+
+/// A request with an `Authorization: Bearer` token, or from staff impersonating somebody, never changes linked
+/// accounts.
+priv fn signed_in_elsewhere() -> bool needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration, djugular.auth.Config } fails { djugular.hemorm.Error } {
+    djugular.bearer_from_header(djugular.Request.header("Authorization")).is_some() || djugular.auth.is_impersonating()?
+}
+
+// ── The plain page, until a project has its own ─────────────────────────────
+
+priv const START: str = "<!doctype html>
+<html lang=\"en\">
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<style>:root{color-scheme:light dark}body{max-width:24rem;margin:4rem auto;padding:0 1rem;font:16px/1.5 system-ui,sans-serif}label{display:block;margin-top:1rem;font-weight:600}input{box-sizing:border-box;width:100%;padding:.5rem;font:inherit}button{margin-top:1.5rem;padding:.5rem 1rem;font:inherit}.errorlist{padding:0;list-style:none;color:#b91c1c}</style>
+"
+
+/// The linked-accounts page that a project gets without writing it.
+priv fn plain_pages() -> Vec<(str, str)> {
+    [
+        ("registration/connections.html", "$START<title>Connected accounts</title>\n<h1>Connected accounts</h1>\n{% for message in messages %}<p class=\"{{ message.tags }}\">{{ message }}</p>\n{% endfor %}{% if accounts %}<ul>\n{% for acc in accounts %}<li><strong>{{ acc.label }}</strong>{% if acc.email %} ({{ acc.email }}){% endif %}{% if can_disconnect %} <form method=\"post\" action=\"{{ acc.disconnect_url }}\" style=\"display:inline\">{{ csrf_input }}<button>Disconnect</button></form>{% endif %}</li>\n{% endfor %}</ul>\n{% else %}<p>No connected accounts yet.</p>\n{% endif %}{% if not has_password %}<p>You don't have a password yet. <a href=\"{{ password_url }}\">Set a password</a> before disconnecting your last sign-in provider.</p>\n{% endif %}{% if connectable %}<h2>Connect a provider</h2>\n{% for p in connectable %}<form method=\"post\" action=\"{{ p.connect_url }}\">{{ csrf_input }}<button>Connect {{ p.label }}</button></form>\n{% endfor %}{% endif %}</html>\n")
+    ]
+}

@@ -132,7 +132,8 @@ What [the admin](morgue.md#add-a-model) shows of it goes in `main`, in `djugular
 |---|---|
 | `runserver` | Serves the site to your own computer, on port 8000 unless you say. `runserver 0.0.0.0:8000` lets others in |
 | `makemigrations`, `migrate`, `showmigrations`, `sqlmigrate` | See [migrations](bloodline.md) |
-| `createsuperuser`, `changepassword`, `reset2fa`, `unlock` | See [users](auth.md). Run by `djugular.auth.manage()`, which also makes permissions after `migrate` |
+| `createsuperuser`, `changepassword`, `unlock` | See [users](auth.md). Run by `djugular.auth.manage()`, which also makes permissions after `migrate` |
+| `reset2fa` | See [two-factor auth](mfa.md#how-the-factors-work). Run by `djugular.auth.mfa.manage()` |
 | `check [--deploy] [--json]` | Looks for startup mistakes, and for production security issues with `--deploy` (`--json` writes structured findings to stdout) |
 | `inspect [--json]` | Lists every app, model, migration status, mounted route, and admin model, and the pages, streams, and sockets other packages register (`--json` for scripts and agents) |
 | `collectstatic` | Export hashed and compressed static files to `static_root` for nginx, Caddy or a bucket. See [static files](#static-files) |

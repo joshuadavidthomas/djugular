@@ -1,6 +1,6 @@
 namespace djugular.auth
 
-// Account security, passkey-first signup, passwordless email login (magic link + 6-digit OTP),
+// Account security, self-service signup, passwordless email login (magic link + 6-digit OTP),
 // brute-force lockout, indexed active sessions, security alert emails, verified email change,
 // fresh-auth account deletion, and `AccountHook`.
 
@@ -48,11 +48,11 @@ pub struct SessionInfo {
 }
 
 /// Extension hook for signup validation/provisioning, deletion guards, and post-commit audit events.
-/// Follows the same pattern as `SocialHook`, with a zero-`needs` no-op default on `djugular.Host` and `djugular.Web`.
+/// Like `djugular.auth.social.Hook`, it has a zero-`needs` no-op default on `djugular.Host` and `djugular.Web`.
 pub service AccountHook default DefaultAccountHook {
     /// Return `.Some((field_name, error_message))` to reject a signup (use `""` for a form-level error).
     fn before_signup(req: SignupRequest) -> Option<(str, str)> fails { djugular.hemorm.Error }
-    /// Runs inside the SAME `djugular.hemorm.atomic` transaction right after `User` (and optional `Passkey`) is created.
+    /// Runs inside the SAME `djugular.hemorm.atomic` transaction right after the `User` is created.
     fn after_signup(user: User, req: SignupRequest) fails { djugular.Error, djugular.hemorm.Error }
     /// Return `.Some(reason)` to deny staff impersonation (default allows; e.g. check tenant or support ticket ID).
     fn before_impersonate(_actor: User, _target: User, _reason: str) -> Option<str> fails { djugular.hemorm.Error } { .None }
@@ -72,10 +72,8 @@ pub layer DefaultAccountHook: AccountHook {
 
 // ── Constants & Forms ───────────────────────────────────────────────────────
 
-priv const SESS_PASSKEY_SIGNUP: str = "_auth_pk_signup"
 priv const SESS_MAGIC_TOKEN: str = "_auth_magic_tok"
 priv const MAGIC_COOKIE: str = "djugular_magic"
-priv const PASSKEY_SIGNUP_TTL_SECS: i64 = 300
 priv const MAX_EMAIL_OTP_ATTEMPTS: i64 = 5
 
 @derive(djugular.intake.Form)
@@ -114,7 +112,7 @@ struct SignupPage {
     allow_passkey_signup: bool
     passkey_signup_begin_url: str
     passkey_signup_finish_url: str
-    providers: Vec<ProviderInfo>
+    providers: Vec<SignInProvider>
 }
 
 @derive(djugular.templatelet.Context)
@@ -153,20 +151,6 @@ struct DeleteAccountPage {
     username: str
 }
 
-@derive(std.Json)
-priv struct ExtraField { pub key: str, pub val: str }
-
-@derive(std.Json)
-priv struct PendingPasskeySignup {
-    pub challenge: str
-    pub user_handle: str
-    pub username: str
-    pub email: str
-    pub extra: Vec<ExtraField>
-    pub next: str
-    pub expires_at: i64
-}
-
 @derive(djugular.templatelet.Context)
 struct MagicMailCtx {
     user: djugular.templatelet.Value
@@ -185,14 +169,22 @@ struct SecurityAlertMailCtx {
 // ── Startup validation ──────────────────────────────────────────────────────
 
 /// Checks [[Options]] for consistency at startup (called from `manage()` on `runserver`).
-pub fn check() needs { djugular.Configuration, Config } fails { djugular.Error } {
-    let acc = Config.options().account
+pub fn check() needs { djugular.Configuration, SecondStep, Config } fails { djugular.Error } {
+    let opts = Config.options()
+    let acc = opts.account
     let has_magic_route = has_url_named("magic_login")
     if acc.email_login != .Disabled && !has_magic_route {
         fail djugular.Error.Broken { message: "`djugular.auth.Options.account.email_login` is enabled, but `djugular.auth.Accounts` is not mounted (magic links require `Accounts` + `Mailer`, not `Logins`)." }
     }
-    if acc.signup == .Passkey && !Config.options().two_factor.allow_passkey_login {
-        fail djugular.Error.Broken { message: "`djugular.auth.Options.account.signup` is `.Passkey`, but `two_factor.allow_passkey_login` is `false`, so new passkey users could not sign in. Set `two_factor.allow_passkey_login: true`." }
+    let pages = SecondStep.pages()
+    if (acc.signup == .Passkey || acc.signup == .PasswordAndPasskey) && pages.is_none() {
+        fail djugular.Error.Broken { message: "`djugular.auth.Options.account.signup` lets people sign up with a passkey, but nothing gives passkeys. Provide `djugular.auth.mfa.Enabled` in `main`." }
+    }
+    if acc.signup == .Passkey && pages is .Some(p) && p.passkey_begin.is_empty() {
+        fail djugular.Error.Broken { message: "`djugular.auth.Options.account.signup` is `.Passkey`, but `djugular.auth.mfa.Options.allow_passkey_login` is `false`, so new passkey users could not sign in. Set `allow_passkey_login: true`." }
+    }
+    if opts.admin_second_step && pages.is_none() {
+        fail djugular.Error.Broken { message: "`djugular.auth.Options.admin_second_step` is on, but nothing gives a second step, so nobody could open the admin. Provide `djugular.auth.mfa.Enabled` in `main`." }
     }
     if acc.impersonation.enabled && acc.impersonation.max_duration_secs == 0 {
         fail djugular.Error.Broken { message: "`djugular.auth.Options.account.impersonation.max_duration_secs` must be greater than 0 when impersonation is enabled." }
@@ -379,14 +371,14 @@ pub fn unlock_all_lockouts() -> u64 needs { djugular.hemorm.Db } fails { djugula
 
 // ── Security Alert Emails & Events ──────────────────────────────────────────
 
-/// Emits `event` to `AccountHook.on_event` (post-commit, non-fatal).
-fn emit_auth_event(event: AuthEvent) needs { AccountHook } {
+/// Tells [[AccountHook]]'s `on_event` about `event`, after the transaction commits. A hook that fails changes nothing.
+pub fn emit_auth_event(event: AuthEvent) needs { AccountHook } {
     AccountHook.on_event(event)
 }
 
-/// Sends a post-commit, non-fatal `capillary` security alert email (when `security_alerts: true`)
-/// and notifies `AccountHook.on_event`. Never fails or rolls back the caller.
-fn notify_security_alert(user: User, action: str, detail: str, event: AuthEvent) needs { djugular.templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer, AccountHook, Config } {
+/// Tells `AccountHook.on_event` about `event`, and mails `user` a security alert about it, `action` and `detail`, after
+/// the transaction (when `security_alerts` is on). It never fails, and never rolls anything back.
+pub fn notify_security_alert(user: User, action: str, detail: str, event: AuthEvent) needs { djugular.templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer, AccountHook, Config } {
     AccountHook.on_event(event)
     if !Config.options().account.security_alerts { return }
     let to = user.email.trim()
@@ -526,9 +518,19 @@ priv fn signup_allows_password() -> bool needs { djugular.Configuration, Config 
     m == .Password || m == .PasswordAndPasskey
 }
 
-priv fn signup_allows_passkey() -> bool needs { djugular.Configuration, Config } {
+/// Whether `/accounts/signup/` offers a passkey: the settings say so, and something gives passkeys.
+priv fn signup_allows_passkey() -> bool needs { SecondStep, Config } {
     let m = Config.options().account.signup
-    m == .Passkey || m == .PasswordAndPasskey
+    (m == .Passkey || m == .PasswordAndPasskey) && SecondStep.pages().is_some()
+}
+
+/// The signup page, with the ways in that are on.
+priv fn signup_context(form: djugular.intake.Bound<SignupForm>, next: str) -> SignupPage needs { djugular.Configuration, SecondStep, SignInProviders, Config } {
+    let (begin, finish) = match SecondStep.pages() { .Some(p) => (p.passkey_signup_begin.clone(), p.passkey_signup_finish.clone()), .None => ("", "") }
+    SignupPage {
+        form: form.clone(), next: next.clone(), allow_password_signup: signup_allows_password(), allow_passkey_signup: signup_allows_passkey(),
+        passkey_signup_begin_url: begin, passkey_signup_finish_url: finish, providers: SignInProviders.offered()
+    }
 }
 
 /// Strips password fields and CSRF token from POST pairs before handing `extra` to `AccountHook`.
@@ -549,36 +551,19 @@ priv fn signup_get_view() -> http.Response needs { djugular.auth.Web } fails { d
     let allow_pk = signup_allows_passkey()
     if !allow_pw && !allow_pk { fail djugular.Error.NotFound }
     if user()?.is_some() { return private(djugular.redirect(Config.options().login_redirect_url)) }
-    let base = mount_root_from_path("/signup/")
-    let next = own_address(djugular.Request.get("next"))
-    private(djugular.render("registration/signup.html", SignupPage {
-        form: SignupForm.blank()
-        next
-        allow_password_signup: allow_pw
-        allow_passkey_signup: allow_pk
-        passkey_signup_begin_url: "$base/signup/passkey/begin/"
-        passkey_signup_finish_url: "$base/signup/passkey/finish/"
-        providers: configured_provider_infos(base)
-    })?)
+    private(djugular.render("registration/signup.html", signup_context(SignupForm.blank(), own_address(djugular.Request.get("next"))))?)
 }
 
 priv fn signup_post_view(with_mail: bool) -> http.Response needs { djugular.auth.Web, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
-    let allow_pw = signup_allows_password()
-    let allow_pk = signup_allows_passkey()
-    if !allow_pw { fail djugular.Error.NotFound }
+    if !signup_allows_password() { fail djugular.Error.NotFound }
     if user()?.is_some() { return private(djugular.redirect(Config.options().login_redirect_url)) }
-    let base = mount_root_from_path("/signup/")
     let post = djugular.Request.post()
     let next = next_page()
     let form = SignupForm.bind(post.clone())
 
     if check_lockout("signup", djugular.last_of(post, "username") ?? "")? is .Some(wait) {
         form.add_error("", "Too many signup attempts. Try again later.")
-        let r = djugular.render("registration/signup.html", SignupPage {
-            form, next, allow_password_signup: allow_pw, allow_passkey_signup: allow_pk,
-            passkey_signup_begin_url: "$base/signup/passkey/begin/", passkey_signup_finish_url: "$base/signup/passkey/finish/",
-            providers: configured_provider_infos(base)
-        })?
+        let r = djugular.render("registration/signup.html", signup_context(form, next))?
         return private(http.Response.bytes(429, r.body.as_bytes().to_vec()).with_content_type("text/html; charset=utf-8").with_header("Retry-After", "$wait"))
     }
 
@@ -662,11 +647,7 @@ priv fn signup_post_view(with_mail: bool) -> http.Response needs { djugular.auth
         }
     }
 
-    private(djugular.render("registration/signup.html", SignupPage {
-        form, next, allow_password_signup: allow_pw, allow_passkey_signup: allow_pk,
-        passkey_signup_begin_url: "$base/signup/passkey/begin/", passkey_signup_finish_url: "$base/signup/passkey/finish/",
-        providers: configured_provider_infos(base)
-    })?)
+    private(djugular.render("registration/signup.html", signup_context(form, next))?)
 }
 
 /// No-mail signup handler for `Logins` (only works when `confirm_email: false`).
@@ -676,201 +657,6 @@ priv fn signup_post_nomail_view() -> http.Response needs { djugular.auth.Web } f
     }
     provide { djugular.capillary.Memory } {
         signup_post_view(false)?
-    }
-}
-
-priv fn json_extra_pairs(doc: std.json.Value) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    if doc is .Object { keys, values } {
-        for i in 0..keys.len() {
-            let k = keys[i].clone()
-            let low = std.text.lower(k)
-            if low == "username" || low == "email" || low == "name" || low == "next" || low == "csrfmiddlewaretoken" || low.contains("password") {
-                continue
-            }
-            if values[i] is .Str { value } { out.push((k, value.clone())) }
-        }
-    }
-    out
-}
-
-priv fn passkey_signup_begin_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
-    if !signup_allows_passkey() { return json_err(404, "Passkey sign-up is disabled.") }
-    if user()?.is_some() { return json_err(400, "Already signed in.") }
-    let raw_body = djugular.Request.raw_body()
-    let parsed: Option<std.json.Value> = try std.json.Value.parse(raw_body)
-    let .Some(doc) = parsed else { return json_err(400, "Invalid JSON payload.") }
-    let uname = (json_str_field(doc, "username") ?? "").trim()
-    let email = tidy_email(json_str_field(doc, "email") ?? "")
-    let next = own_address(json_str_field(doc, "next"))
-
-    if check_lockout("signup", "$uname")?.is_some() {
-        return json_err(429, "Too many sign-up attempts. Please try again later.")
-    }
-    if !is_username("$uname") {
-        return json_err(400, "Usernames may only contain letters, digits, and @/./+/-/_ (up to 150 characters).")
-    }
-    if !email.is_empty() && (!djugular.intake.is_email(email) || email.len() > 254) {
-        return json_err(400, "Enter a valid email address.")
-    }
-    if Config.options().confirm_email && email.is_empty() {
-        return json_err(400, "An email address is required.")
-    }
-    let extra = json_extra_pairs(doc)
-    let req_hook = SignupRequest { username: "$uname", email: email.clone(), method: "passkey", extra: extra.clone() }
-    if AccountHook.before_signup(req_hook)? is .Some((_, msg)) {
-        let _ = record_auth_failure("signup", "$uname")?
-        return json_err(400, msg)
-    }
-    let name_taken = User.objects().filter { u => u.username.eq("$uname") }.exists()?
-    if name_taken { return json_err(400, "That username is already taken.") }
-    if !email.is_empty() {
-        let mail_taken = User.objects().filter { u => u.confirmed_email.iexact(email) }.exists()?
-        if mail_taken { return json_err(400, "An account with that email address already exists.") }
-    }
-
-    // Generate a random 16-byte WebAuthn user_handle BEFORE any User row is created (zero orphan users on cancel!).
-    let handle_hash = std.crypto.sha256("wa-handle:${djugular.Configuration.new_secret()}:${djugular.Configuration.now().ns}:$uname")
-    let handle_16: Vec<u8> = [handle_hash[i] for i in 0..16]
-    let user_handle = b64url_encode(handle_16)
-    let challenge = b64url_encode(std.crypto.sha256("wa-pk-signup:${djugular.Configuration.new_secret()}:${djugular.Configuration.now().ns}"))
-    let now_secs = djugular.Configuration.now().ns / 1_000_000_000
-
-    djugular.session.set(SESS_PASSKEY_SIGNUP, std.json.encode(PendingPasskeySignup {
-        challenge: challenge.clone()
-        user_handle: user_handle.clone()
-        username: "$uname"
-        email: email.clone()
-        extra: [ExtraField { key: p.0.clone(), val: p.1.clone() } for p in extra]
-        next
-        expires_at: now_secs + PASSKEY_SIGNUP_TTL_SECS
-    }))?
-
-    let rp_id = two_factor_rp_id()
-    let opts = Config.options().two_factor
-    let rp_name = if !opts.rp_name.trim().is_empty() { opts.rp_name.trim() } else { two_factor_issuer() }
-
-    json_ok_body(std.json.encode(RegOptionsResp {
-        challenge
-        rp: RegRp { id: rp_id, name: rp_name }
-        user: RegUser { id: user_handle, name: "$uname", displayName: "$uname" }
-        pubKeyCredParams: [
-            RegAlgParam { r#type: "public-key", alg: COSE_ALG_ES256 }
-            RegAlgParam { r#type: "public-key", alg: COSE_ALG_EDDSA }
-            RegAlgParam { r#type: "public-key", alg: COSE_ALG_RS256 }
-        ]
-        excludeCredentials: []
-        authenticatorSelection: RegAuthSel { residentKey: "required", userVerification: "required" }
-        attestation: "none"
-        timeout: 60_000
-    }))
-}
-
-priv fn passkey_signup_finish_view(with_mail: bool) -> http.Response needs { djugular.auth.Web, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
-    if !signup_allows_passkey() { return json_err(404, "Passkey sign-up is disabled.") }
-    let raw_pending = djugular.session.get(SESS_PASSKEY_SIGNUP)? ?? ""
-    // Single-use: always delete before verification
-    djugular.session.delete(SESS_PASSKEY_SIGNUP)?
-    if raw_pending.is_empty() { return json_err(400, "Missing or expired passkey sign-up challenge.") }
-    let parsed_pending: Option<PendingPasskeySignup> = try std.json.decode<PendingPasskeySignup>(raw_pending)
-    let .Some(pending) = parsed_pending else { return json_err(400, "Invalid passkey sign-up challenge.") }
-    let now_secs = djugular.Configuration.now().ns / 1_000_000_000
-    if now_secs > pending.expires_at { return json_err(400, "Passkey sign-up challenge expired.") }
-
-    let raw_body = djugular.Request.raw_body()
-    let parsed_body: Option<std.json.Value> = try std.json.Value.parse(raw_body)
-    let .Some(doc) = parsed_body else { return json_err(400, "Invalid JSON payload.") }
-    let cd_b64 = json_str_field(doc, "clientDataJSON") ?? ""
-    let att_b64 = json_str_field(doc, "attestationObject") ?? ""
-    let name_raw = (json_str_field(doc, "name") ?? "").trim()
-    let label = if name_raw.is_empty() { "Passkey" } else { truncate_str("$name_raw", 100) }
-
-    let verified = try {
-        webauthn_verify_registration(cd_b64, att_b64, pending.challenge, two_factor_rp_id(), two_factor_origins())?
-    } catch {
-        e => return json_err(400, webauthn_err_msg(e))
-    }
-
-    let dup_cred = Passkey.objects().filter { p => p.credential_id.eq(verified.credential_id) }.exists()?
-    if dup_cred { return json_err(400, "This passkey is already registered.") }
-
-    let req_hook = SignupRequest {
-        username: pending.username.clone()
-        email: pending.email.clone()
-        method: "passkey"
-        extra: [(f.key.clone(), f.val.clone()) for f in pending.extra]
-    }
-    let now = djugular.Configuration.now()
-    let pk_err = ""
-    let created: Option<(User, Passkey, Vec<str>)> = try {
-        let res = djugular.hemorm.atomic(|| {
-            let name_exists = User.objects().filter { u => u.username.eq(pending.username) }.exists()?
-            if name_exists {
-                fail djugular.Error.Broken { message: "That username is already taken." }
-            }
-            if !pending.email.is_empty() {
-                let mail_exists = User.objects().filter { u => u.confirmed_email.iexact(pending.email) }.exists()?
-                if mail_exists {
-                    fail djugular.Error.Broken { message: "An account with that email address already exists." }
-                }
-            }
-            let u = User.create(User {
-                username: pending.username.clone()
-                email: pending.email.clone()
-                password: ""
-                is_active: true
-            })?
-            let pk = Passkey.create(Passkey {
-                user: u.key()
-                name: label
-                credential_id: verified.credential_id
-                user_handle: pending.user_handle.clone()
-                public_key_cose: verified.public_key_cose
-                alg: verified.alg
-                sign_count: verified.sign_count
-                backup_eligible: verified.backup_eligible
-                backup_state: verified.backup_state
-                created_at: now
-            })?
-            // Always generate 10 recovery codes so passwordless passkey users aren't locked out if they lose their device!
-            let codes = replace_recovery_codes(u.clone())?
-            AccountHook.after_signup(u.clone(), req_hook.clone())?
-            (u, pk, codes)
-        })?
-        .Some(res)
-    } catch {
-        djugular.Error.Broken { message } => { pk_err = message; .None }
-        djugular.Error.PermissionDenied => { pk_err = "Sign-up was declined."; .None }
-        _ => { pk_err = "Could not complete passkey sign-up."; .None }
-    }
-
-    match created {
-        .None => json_err(400, pk_err)
-        .Some((u, pk, codes)) => {
-            clear_auth_failures("signup", pending.username)?
-            emit_auth_event(.SignedUp { user_id: u.id, method: "passkey" })
-            if with_mail && Config.options().confirm_email && !u.email.is_empty() {
-                send_confirmation(u)?
-                return json_ok_body(std.json.encode(PasskeyRegResult {
-                    ok: true
-                    id: pk.id
-                    recovery_codes: codes
-                    redirect: Config.options().login_url
-                }))
-            }
-            complete_2fa_login(u, "passkey")?
-            let dest = if pending.next.is_empty() { Config.options().login_redirect_url } else { pending.next }
-            json_ok_body(std.json.encode(PasskeyRegResult { ok: true, id: pk.id, recovery_codes: codes, redirect: dest }))
-        }
-    }
-}
-
-priv fn passkey_signup_finish_nomail_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
-    if Config.options().confirm_email {
-        return json_err(400, "Signup with `confirm_email: true` requires `djugular.auth.Accounts`.")
-    }
-    provide { djugular.capillary.Memory } {
-        passkey_signup_finish_view(false)?
     }
 }
 
@@ -948,7 +734,7 @@ priv fn issue_email_challenge(email: str, next: str, purpose: str, browser_secre
     let _ = EmailChallenge.objects().filter { c => c.id.eq(ch_id) }.update { c => [c.code_hash.set(code_h)] }?
 
     let site = djugular.Configuration.site_url()
-    let base = accounts_base()
+    let base = accounts_root()
     let link = if purpose == "login" && (acc.email_login == .LinkOnly || acc.email_login == .LinkAndCode) {
         "$site$base/magic/verify/?token=$raw_token"
     } else {
@@ -1156,7 +942,7 @@ priv fn magic_verify_post_view() -> http.Response needs { djugular.auth.Web } fa
 /// Sends a 6-digit email reauth code for logged-in passwordless users without 2FA.
 priv fn reauth_email_send_view() -> http.Response needs { djugular.auth.Web, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
     let u = login_required()?
-    let base = mount_root_from_path("/two_factor/reauth/email/")
+    let base = mount_root_from_path("/reauth/email/")
     let next = next_page()
     let browser_secret = djugular.Configuration.new_secret()
     if u.has_confirmed_email() {
@@ -1164,7 +950,7 @@ priv fn reauth_email_send_view() -> http.Response needs { djugular.auth.Web, dju
     }
     djugular.messages.info("We sent a 6-digit confirmation code to your email address.")?
     let secure = if djugular.Configuration.https() { "; Secure" } else { "" }
-    let dest = if next.is_empty() { "$base/two_factor/reauth/" } else { "$base/two_factor/reauth/?next=${djugular.escaped_path(next)}" }
+    let dest = if next.is_empty() { "$base/reauth/" } else { "$base/reauth/?next=${djugular.escaped_path(next)}" }
     private(djugular.redirect(dest).with_added_header("Set-Cookie", "$MAGIC_COOKIE=$browser_secret; Max-Age=900; Path=/; HttpOnly; SameSite=Lax$secure"))
 }
 

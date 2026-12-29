@@ -1,0 +1,122 @@
+namespace djugular.auth.mfa
+
+// The second step's models, the app that makes their tables, and [[Enabled]], which tells `djugular.auth` about them.
+
+/// An RFC 6238 authenticator app set up by a `User`. Its secret is sealed with AES-256-GCM, under a key derived from
+/// `secret_key` (and the `secret_key_fallbacks` while it rotates).
+@derive(djugular.hemorm.Model)
+@djugular.hemorm.Model(table: "auth_mfa_totpdevice", display: "name", ordering: "id")
+pub struct TotpDevice {
+    pub id: i64 = 0
+    @djugular.hemorm.Model(on_delete: .Cascade) pub user: djugular.hemorm.ForeignKey<djugular.auth.User>
+    @djugular.hemorm.Model(max_length: 100) pub name: str = "Authenticator"
+    @djugular.hemorm.Model(secret: true, editable: false) pub encrypted_secret: str
+    pub confirmed: bool = false
+    /// The last 30-second step a code was taken for (`-1` before the first), so a code works once.
+    pub last_used_step: i64 = -1
+    pub created_at: std.time.Timestamp
+}
+
+/// A WebAuthn passkey or security key of a `User`'s.
+@derive(djugular.hemorm.Model)
+@djugular.hemorm.Model(table: "auth_mfa_passkey", display: "name", ordering: "id")
+pub struct Passkey {
+    pub id: i64 = 0
+    @djugular.hemorm.Model(on_delete: .Cascade) pub user: djugular.hemorm.ForeignKey<djugular.auth.User>
+    @djugular.hemorm.Model(max_length: 100) pub name: str = "Passkey"
+    @djugular.hemorm.Model(max_length: 512, unique: true) pub credential_id: str
+    /// The random WebAuthn `user.id` (base64url) a passkey signup made before there was a `User`.
+    @djugular.hemorm.Model(max_length: 128, index: true, blank: true, editable: false) pub user_handle: str = ""
+    /// The COSE_Key, base64url.
+    @djugular.hemorm.Model(editable: false) pub public_key_cose: str
+    /// The COSE algorithm (`-7` ES256, `-8` EdDSA, `-257` RS256).
+    pub alg: i64 = -7
+    pub sign_count: i64 = 0
+    pub backup_eligible: bool = false
+    pub backup_state: bool = false
+    @djugular.hemorm.Model(max_length: 255, blank: true) pub transports: str = ""
+    pub created_at: std.time.Timestamp
+    pub last_used_at: Option<std.time.Timestamp> = .None
+}
+
+/// One single-use 80-bit Crockford Base32 recovery code, kept as a keyed HMAC-SHA256.
+@derive(djugular.hemorm.Model)
+@djugular.hemorm.Model(table: "auth_mfa_recoverycode", ordering: "id")
+pub struct RecoveryCode {
+    pub id: i64 = 0
+    @djugular.hemorm.Model(on_delete: .Cascade) pub user: djugular.hemorm.ForeignKey<djugular.auth.User>
+    @djugular.hemorm.Model(max_length: 128, index: true, secret: true, editable: false) pub code_hash: str
+    pub used_at: Option<std.time.Timestamp> = .None
+}
+
+/// List this in your settings' `apps`, after `djugular.auth.app()`, for the authenticator apps, passkeys and recovery
+/// codes, their pages' plain templates, and `/static/auth/passkeys.js`.
+pub fn app() -> djugular.App {
+    djugular.App {
+        name: "auth_mfa"
+        models: [TotpDevice.model(), Passkey.model(), RecoveryCode.model()]
+        migrations: djugular.auth.mfa.migrations.all()
+        installed: true
+        templates: plain_pages()
+        static_assets: static_files()
+    }
+}
+
+/// Gives people a second step: an authenticator app, a passkey, or a recovery code. Provide it in `main` beside
+/// `djugular.auth.Defaults`, whose `NoSecondStep` it goes on top of, and mount [[TwoFactor]] at
+/// `/accounts/two_factor`.
+pub layer Enabled: djugular.auth.SecondStep needs { djugular.auth.SecondStep, djugular.hemorm.Db, djugular.auth.Config, Config } {
+    fn pages() -> Option<djugular.auth.SecondStepPages> {
+        let root = "${djugular.auth.accounts_root()}/two_factor"
+        let login = Config.options().allow_passkey_login
+        .Some(djugular.auth.SecondStepPages {
+            setup: "$root/setup/"
+            verify: "$root/verify/"
+            reauth: "$root/reauth/"
+            passkey_begin: if login { "$root/passkey/verify/begin/" } else { "" }
+            passkey_finish: if login { "$root/passkey/verify/finish/" } else { "" }
+            passkey_signup_begin: "$root/passkey/signup/begin/"
+            passkey_signup_finish: "$root/passkey/signup/finish/"
+        })
+    }
+    fn enrolled(user: djugular.auth.User) -> bool fails { djugular.hemorm.Error } { has_factor(user)? }
+}
+
+/// Whether `u` has a confirmed authenticator app or a passkey.
+priv fn has_factor(u: djugular.auth.User) -> bool needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+    let tables = djugular.hemorm.table_names()?
+    if tables.contains("auth_mfa_totpdevice") {
+        let has_totp = TotpDevice.objects().filter { d => d.user.eq(u.key()).and(d.confirmed.eq(true)) }.exists()?
+        if has_totp { return true }
+    }
+    if !tables.contains("auth_mfa_passkey") { return false }
+    Passkey.objects().filter { p => p.user.eq(u.key()) }.exists()?
+}
+
+/// How the admin shows authenticator apps and passkeys: read-only, so staff can't read secrets or get past somebody
+/// else's second step. `reset2fa <username>` is the way back in for somebody who lost theirs.
+pub fn admins() -> Vec<djugular.morgue.ModelAdmin> {
+    let t = TotpDevice.fields()
+    let p = Passkey.fields()
+    [
+        djugular.morgue.ModelAdmin {
+            model: TotpDevice.model()
+            list_display: [t.user.name(), t.name.name(), t.confirmed.name(), t.created_at.name()]
+            list_filter: [t.confirmed.name()]
+            search_fields: [t.name.name()]
+            readonly_fields: [t.user.name(), t.name.name(), t.confirmed.name(), t.last_used_step.name(), t.created_at.name()]
+            can_add: false
+            can_change: false
+            can_delete: false
+        }
+        djugular.morgue.ModelAdmin {
+            model: Passkey.model()
+            list_display: [p.user.name(), p.name.name(), p.alg.name(), p.sign_count.name(), p.last_used_at.name()]
+            search_fields: [p.name.name(), p.credential_id.name()]
+            readonly_fields: [p.user.name(), p.name.name(), p.credential_id.name(), p.alg.name(), p.sign_count.name(), p.backup_eligible.name(), p.backup_state.name(), p.created_at.name(), p.last_used_at.name()]
+            can_add: false
+            can_change: false
+            can_delete: false
+        }
+    ]
+}

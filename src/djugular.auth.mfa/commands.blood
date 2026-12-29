@@ -1,0 +1,44 @@
+namespace djugular.auth.mfa
+
+/// Runs `reset2fa <username>`, and says it did. Before `runserver` and `check`, it checks that `djugular.auth.mfa.app()`
+/// is in `Settings.apps`. Call it in `main` before `djugular.manage()`: `if djugular.auth.mfa.manage()? { return }`.
+pub fn manage() -> bool needs { djugular.auth.BearerTokens, djugular.hemorm.Db, djugular.Configuration, std.sys.Env, std.sys.Stdio } fails { djugular.Error } {
+    let .Some(name) = std.sys.Env.arg(0) else { return false }
+    if name == "runserver" || name == "check" {
+        if !djugular.Configuration.has_app("auth_mfa") {
+            fail djugular.Error.Broken { message: "`main` provides `djugular.auth.mfa.Enabled`, but `djugular.auth.mfa.app()` is not in `Settings.apps`, so there are no tables for its devices." }
+        }
+        return false
+    }
+    if name != "reset2fa" { return false }
+    let words: Vec<str> = []
+    let i: u64 = 1
+    while std.sys.Env.arg(i) is .Some(a) { words.push(a); i += 1 }
+    if words.len() != 1 { fail djugular.Error.Broken { message: "reset2fa takes a username, such as `reset2fa robin`" } }
+    let who = words[0].clone()
+    try {
+        let .Some(u) = djugular.auth.User.objects().filter { u => u.username.eq(who) }.first()? else {
+            fail djugular.Error.Broken { message: "nobody is called $who" }
+        }
+        reset_two_factor(u)?
+    } catch {
+        djugular.hemorm.Error.DatabaseError { message } => fail djugular.Error.Broken { message: "$message. Is `djugular.auth.mfa.app()` in your settings' `apps`, and have you run `migrate`?" }
+        djugular.Error.Broken { message } => fail djugular.Error.Broken { message }
+        _ => fail djugular.Error.Broken { message: "reset2fa didn't work" }
+    }
+    std.sys.Stdio.eprintln("Removed all two-factor devices, passkeys, recovery codes, and active sessions for $who.")
+    true
+}
+
+/// Removes `u`'s authenticator apps, passkeys, recovery codes, sessions and API tokens, for somebody who lost their
+/// second step.
+pub fn reset_two_factor(u: djugular.auth.User) needs { djugular.hemorm.Db, djugular.auth.BearerTokens } fails { djugular.hemorm.Error } {
+    djugular.hemorm.atomic(|| {
+        let tables = djugular.hemorm.table_names()?
+        if tables.contains("auth_mfa_totpdevice") { let _ = TotpDevice.objects().filter { d => d.user.eq(u.key()) }.delete()? }
+        if tables.contains("auth_mfa_passkey") { let _ = Passkey.objects().filter { p => p.user.eq(u.key()) }.delete()? }
+        if tables.contains("auth_mfa_recoverycode") { let _ = RecoveryCode.objects().filter { c => c.user.eq(u.key()) }.delete()? }
+        let _ = djugular.auth.revoke_all_sessions(u.clone())?
+        let _ = djugular.auth.BearerTokens.revoke_all(u.clone())?
+    })?
+}
