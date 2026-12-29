@@ -82,7 +82,10 @@ test "builtin platforms cover all 8 Tier 1-4 targets and validate topologies" {
             assert plan.files[0].content.contains("curl -fsS")
             assert !plan.files[0].content.contains("/dev/tcp")
             assert plan.files[0].content.contains("FROM scratch AS export")
-            assert plan.files[0].content.contains("build --collectstatic")
+            // Vite builds in its own Node stage; nothing in the image runs `blood run -- build` or `collectstatic`.
+            assert plan.files[0].content.contains("FROM node:22-bookworm-slim AS frontend")
+            assert plan.files[0].content.contains("COPY --from=frontend /app/static/build /app/static/build")
+            assert !plan.files[0].content.contains("collectstatic")
             assert plan.files[0].content.contains("compilemessages")
             assert plan.files[2].content.contains("camp-redwater_data:/data")
         }
@@ -102,7 +105,9 @@ test "builtin platforms cover all 8 Tier 1-4 targets and validate topologies" {
         if fly is .Ok(plan) {
             assert plan.files[2].path == "fly.toml"
             assert plan.files[2].content.contains("primary_region = \"iad\"")
-            assert plan.files[2].content.contains("release_command = \"/usr/local/bin/camp-redwater migrate\"")
+            // SQLite migrates on the Machine that mounts the volume, never in a volume-less release Machine.
+            assert !plan.files[2].content.contains("release_command")
+            assert plan.files[2].content.contains("app = \"sh -c '/usr/local/bin/camp-redwater migrate && exec /usr/local/bin/camp-redwater runserver 0.0.0.0:8080 --with-worker'\"")
             assert plan.files[2].content.contains("destination = \"/data\"")
         }
 
@@ -428,7 +433,20 @@ test "lambda and cloud-run enforce serverless database/worker rules and generate
             assert plan.files[0].content.contains("/out/bootstrap")
             assert plan.files[1].path == "template.yaml"
             assert plan.files[1].content.contains("Runtime: provided.al2023")
-            assert plan.files[1].content.contains("resolve:ssm-secure:/camp-redwater/SECRET_KEY")
+            // CloudFormation can't resolve `ssm-secure` in Lambda env vars: pass parameter names and read access.
+            assert !plan.files[1].content.contains("ssm-secure")
+            assert plan.files[1].content.contains("SECRET_KEY_SSM_PARAMETER: /camp-redwater/SECRET_KEY")
+            assert plan.files[1].content.contains("SSMParameterReadPolicy:")
+            assert plan.files[1].content.contains("ParameterName: camp-redwater/*")
+            assert std.text.join(plan.warnings, "\n").contains("SSM")
+            // The SecureString value goes over stdin end to end, never into `aws`'s arguments.
+            for st in plan.steps {
+                if st is .PushSecret { args, .. } {
+                    assert args[1].contains("--value file:///dev/stdin")
+                    assert args[1].contains("printf '%s' \"$$val\" | aws ssm put-parameter")
+                    assert !args[1].contains("--value \"$$val\"")
+                }
+            }
         }
 
         // Cloud Run refuses unbacked SQLite, caps maxScale=1 for backed SQLite, accepts Postgres
@@ -443,8 +461,14 @@ test "lambda and cloud-run enforce serverless database/worker rules and generate
         if cr_sql is .Ok(plan) {
             assert plan.files[2].path == "service.yaml"
             assert plan.files[2].content.contains("maxScale: \"1\"")
-            assert plan.files[2].content.contains("path: /healthz")
-            assert plan.files[2].content.contains("path: /readyz")
+            // Startup waits on /readyz; liveness uses /healthz so a database blip never restarts the container.
+            let svc = plan.files[2].content
+            let startup_at = svc.find("startupProbe:") ?? 999999
+            let live_at = svc.find("livenessProbe:") ?? 999999
+            assert startup_at < live_at
+            assert svc[startup_at..live_at].contains("path: /readyz")
+            assert svc[live_at..svc.len()].contains("path: /healthz")
+            assert !svc[live_at..svc.len()].contains("/readyz")
         }
 
         let cr_pg_m = camp_test_manifest()
@@ -618,7 +642,11 @@ test "vps pushes secrets before migrating with the service env, then restarts an
             assert last_secret < mig_at && mig_at < restart_at && restart_at < ver_at
             assert ver_at == st.len() - 1
             if st[mig_at] is .Migrate { args, .. } {
-                assert args[1] == "cd /srv/camp-redwater && set -a && { [ ! -f /etc/camp-redwater.env ] || . /etc/camp-redwater.env; } && set +a && /srv/camp-redwater/camp-redwater migrate"
+                // The env file is read literally (like systemd), never sourced as shell code.
+                assert args[1].starts_with("sudo install -d -o deploy -m 0750 /data && cd /srv/camp-redwater && if [ -f /etc/camp-redwater.env ]; then while IFS= read -r line")
+                assert args[1].ends_with("done < /etc/camp-redwater.env; fi && /srv/camp-redwater/camp-redwater migrate")
+                assert !args[1].contains(". /etc/camp-redwater.env")
+                assert !args[1].contains("set -a")
             }
             // The env file stays private (umask 077) but readable by the service/deploy user.
             if st[last_secret] is .PushSecret { args, .. } {
@@ -676,5 +704,227 @@ test "file modes format as octal, reconcile on drift, and chmod failures surface
             _ => assert false
         }
         let _: Option<()> = try std.sys.Fs.remove_tree(tmp)
+    }
+}
+
+test "vps reads /etc/<app>.env literally, like systemd EnvironmentFile, without running it as shell" {
+    let tmp = "/tmp/djugular_deploy_envfile_test"
+    provide { std.sys.Host } {
+        let _: Option<()> = try std.sys.Fs.remove_tree(tmp)
+        std.sys.Fs.make_dir_all(tmp)?
+        let env_path = "$tmp/app.env"
+        std.sys.write_text(env_path, std.text.join([
+            "# comment"
+            ""
+            "SECRET_KEY=a&b$$HOME;echo PWNED"
+            "QUOTED=\"dq $$(echo PWNED) v\""
+            "SINGLE='sq `echo PWNED`'"
+            "  INDENTED=yes"
+            "bad-name=x"
+            "NOEQUALS"
+            "TAIL=no-newline"
+        ], "\n"))?
+        let script = "${env_file_export_sh(env_path)} && printf '[%s]\\n' \"$$SECRET_KEY\" \"$$QUOTED\" \"$$SINGLE\" \"$$INDENTED\" \"$$TAIL\""
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, script)
+        let out = std.sys.Process.run_status(cmd)?
+        assert out.status is .Code { code: 0 }
+        assert out.stdout == "[a&b$$HOME;echo PWNED]\n[dq $$(echo PWNED) v]\n[sq `echo PWNED`]\n[yes]\n[no-newline]\n"
+        // Nothing in the file ran: `PWNED` only ever appears inside the literal values.
+        assert !out.stdout.contains("\nPWNED")
+        assert !out.stdout.starts_with("PWNED")
+
+        // A missing env file exports nothing and still succeeds (like `EnvironmentFile=-`).
+        let missing = std.sys.command("sh")
+        std.sys.arg(mut missing, "-c")
+        std.sys.arg(mut missing, "${env_file_export_sh("$tmp/absent.env")} && echo ok")
+        let out2 = std.sys.Process.run_status(missing)?
+        assert out2.stdout == "ok\n"
+        let _: Option<()> = try std.sys.Fs.remove_tree(tmp)
+    }
+}
+
+test "vps unit tolerates a missing env file and uploads templates and static files" {
+    provide { Builtins } {
+        let snap = ProbeSnapshot { git_clean: true, tools: [("ssh", true), ("rsync", true), ("docker", true)] }
+        let m = camp_test_manifest()
+        m.env_schema = .None
+        let res = dry_run("vps", m, snap)
+        assert res is .Ok(_)
+        if res is .Ok(plan) {
+            assert plan.files[0].content.contains("EnvironmentFile=-/etc/camp-redwater.env")
+            let upload_at = step_index(plan.steps) { s => s is .Run { label, .. } && label.contains("templates") }
+            let mig_at = step_index(plan.steps) { s => s is .Migrate { .. } }
+            assert upload_at < mig_at
+            if plan.steps[upload_at] is .Run { program, args, .. } {
+                assert program == "sh"
+                assert args[1].contains("'src/camp/templates' 'src/camp/static' 'src/camp/staticfiles'")
+                assert args[1].contains("rsync -azR \"$$@\" 'deploy@camp.example.com:/srv/camp-redwater/'")
+            }
+        }
+        let custom = camp_test_manifest()
+        custom.options = [("upload_dirs", "web/templates, web/assets")]
+        if dry_run("vps", custom, snap) is .Ok(plan) {
+            let at = step_index(plan.steps) { s => s is .Run { label, .. } && label.contains("templates") }
+            assert plan.steps[at] is .Run { args, .. } && args[1].contains("for d in 'web/templates' 'web/assets';")
+        } else { assert false }
+        // Only existing folders are uploaded, so a project without `staticfiles/` doesn't fail rsync.
+        assert vps_assets_upload_sh(["templates", "../escape", "/abs"], "h:/srv/a/") == "set --; for d in 'templates'; do [ -e \"$$d\" ] && set -- \"$$@\" \"$$d\"; done; if [ $$# -gt 0 ]; then rsync -azR \"$$@\" 'h:/srv/a/'; fi"
+        assert vps_assets_upload_sh([], "h:/srv/a/") == "true"
+    }
+}
+
+test "deploy env push refuses targets with nothing to push instead of reporting success" {
+    provide { Builtins } {
+        let snap = ProbeSnapshot { git_clean: true, tools: [("docker", true), ("kamal", true), ("flyctl", true)] }
+        let m = camp_test_manifest()
+        if dry_run("docker", m, snap) is .Ok(plan) {
+            assert env_push_problem("docker", plan) is .Some(msg) && msg.contains(".env")
+        } else { assert false }
+        if dry_run("kamal", m, snap) is .Ok(plan) {
+            assert env_push_problem("kamal", plan) is .Some(msg) && msg.contains(".kamal/secrets")
+        } else { assert false }
+        if dry_run("fly", m, snap) is .Ok(plan) {
+            assert env_push_problem("fly", plan) is .None
+        } else { assert false }
+        let no_secrets = m.clone()
+        no_secrets.env_schema = .None
+        if dry_run("fly", no_secrets, snap) is .Ok(plan) {
+            assert env_push_problem("fly", plan) is .Some(msg) && msg.contains("env_schema")
+        } else { assert false }
+    }
+}
+
+test "container targets keep SQLite inside the /data volume" {
+    provide { Builtins } {
+        let snap = ProbeSnapshot { git_clean: true, tools: [("docker", true)] }
+        // The default Manifest database lives on the volume.
+        let plain = Manifest { app: "camp", domain: .Some("camp.example.com") }
+        assert plain.db == DbTopology.Sqlite { path: "/data/app.db", backups: true }
+        if dry_run("docker", plain, snap) is .Ok(plan) {
+            assert plan.files[2].content.contains("      - camp_data:/data")
+            assert plan.files[0].content.contains("RUN mkdir -p /data && chown app:app /data")
+        } else { assert false }
+        // A relative path would land in the container's throwaway layer, so it's refused with a fix.
+        let rel = plain.clone()
+        rel.db = .Sqlite { path: "app.db", backups: true }
+        for t in ["docker", "fly", "kamal", "cloudflare-containers", "cloud-run"] {
+            match dry_run(t, rel, snap) {
+                .Err(.ValidationFailed { problems }) => assert std.text.join(problems, " ").contains("/data/app.db")
+                _ => assert false
+            }
+        }
+        // VPS runs from /srv/<app>, where a relative path is fine.
+        assert dry_run("vps", rel, snap) is .Ok(_)
+    }
+}
+
+test "Manifest.entry picks the compiled entry and build-time commands get placeholder env" {
+    provide { Builtins } {
+        let snap = ProbeSnapshot { git_clean: true, tools: [("docker", true), ("sam", true), ("aws", true), ("wrangler", true), ("wasm-ld", true)] }
+        let m = camp_test_manifest()
+        if dry_run("docker", m, snap) is .Ok(plan) {
+            let df = plan.files[0].content
+            assert df.contains("RUN blood build src/camp --release -o /out/camp-redwater")
+            // compilemessages boots the built binary, so required variables get validated placeholders.
+            assert df.contains("RUN mkdir -p /data && env SECRET_KEY='djugular-build-placeholderxxxxxx' BACKUP_TOKEN='https://build.invalid/xxxxxxxxxx' /out/camp-redwater compilemessages")
+            assert !df.contains("DOMAIN=")
+        } else { assert false }
+        let custom = m.clone()
+        custom.entry = "camp.container_main"
+        if dry_run("docker", custom, snap) is .Ok(plan) {
+            assert plan.files[0].content.contains("RUN blood build camp.container_main --release -o /out/camp-redwater")
+        } else { assert false }
+        let lam = m.clone()
+        lam.entry = "camp.lambda_main"
+        lam.db = .Postgres
+        lam.with_worker = false
+        if dry_run("lambda", lam, snap) is .Ok(plan) {
+            assert plan.files[0].content.contains("RUN blood build camp.lambda_main --release -o /out/bootstrap")
+        } else { assert false }
+        let edge = m.clone()
+        edge.entry = "camp.edge_main"
+        edge.db = .D1 { binding: "DB" }
+        edge.with_worker = false
+        edge.assets = .Embedded
+        if dry_run("cloudflare-workers", edge, snap) is .Ok(plan) {
+            assert plan.files[2].content.contains("blood build camp.edge_main --target wasm32-unknown-unknown")
+        } else { assert false }
+        // A bare function name can't be resolved without its namespace.
+        let bare = m.clone()
+        bare.entry = "lambda_main"
+        match dry_run("docker", bare, snap) {
+            .Err(.ValidationFailed { problems }) => assert problems[0].contains("camp.lambda_main")
+            _ => assert false
+        }
+    }
+}
+
+test "deploy doctor shows the install hint for each missing tool" {
+    provide { Builtins } {
+        let m = camp_test_manifest()
+        let probes = Platforms.probes("fly", m) ?? []
+        let snap = ProbeSnapshot { tools: [("flyctl", false)] }
+        let hints = missing_tool_hints(probes, snap)
+        assert hints == ["flyctl: Install Fly CLI (`brew install flyctl`)."]
+        assert missing_tool_hints(probes, ProbeSnapshot { tools: [("flyctl", true)] }).is_empty()
+        assert missing_tool_hints([.ToolAvailable { program: "hcloud" }], ProbeSnapshot {}) == ["hcloud: not found on PATH"]
+        if dry_run("fly", m, snap) is .Ok(plan) {
+            let (ok, body) = doctor_report_json("fly", plan, hints)
+            assert !ok
+            assert body.contains("\"hints\":[\"flyctl: Install Fly CLI")
+        } else { assert false }
+    }
+}
+
+test "cloudflare-containers forwards Worker secrets into the container env" {
+    provide { Builtins } {
+        let snap = ProbeSnapshot { git_clean: true, tools: [("wrangler", true), ("docker", true)] }
+        let res = dry_run("cloudflare-containers", camp_test_manifest(), snap)
+        if res is .Ok(plan) {
+            let ts = plan.files[3].content
+            assert ts.contains("export class AppContainer extends Container<Env> {")
+            assert ts.contains("  SECRET_KEY: string;")
+            assert ts.contains("this.envVars = { SECRET_KEY: env.SECRET_KEY, BACKUP_TOKEN: env.BACKUP_TOKEN };")
+        } else { assert false }
+    }
+}
+
+test "fly keeps release_command migrations for an external database" {
+    provide { Builtins } {
+        let snap = ProbeSnapshot { git_clean: true, tools: [("flyctl", true)] }
+        let m = camp_test_manifest()
+        m.db = .Postgres
+        if dry_run("fly", m, snap) is .Ok(plan) {
+            let toml = plan.files[2].content
+            assert toml.contains("release_command = \"/usr/local/bin/camp-redwater migrate\"")
+            assert !toml.contains("[processes]")
+            assert !toml.contains("[[mounts]]")
+        } else { assert false }
+        // With SQLite, the http service is bound to the `app` process group before its checks table.
+        if dry_run("fly", camp_test_manifest(), snap) is .Ok(plan) {
+            let toml = plan.files[2].content
+            assert (toml.find("  processes = [\"app\"]") ?? 999999) < (toml.find("[[http_service.checks]]") ?? 0)
+        } else { assert false }
+    }
+}
+
+test "Turso and NeonHttp plans warn that they're placeholders without a driver" {
+    provide { Builtins } {
+        let snap = ProbeSnapshot { git_clean: true, tools: [("docker", true)] }
+        let m = camp_test_manifest()
+        m.db = .Turso
+        if dry_run("docker", m, snap) is .Ok(plan) {
+            assert std.text.join(plan.warnings, "\n").contains("no Turso/libSQL driver")
+        } else { assert false }
+        m.db = .NeonHttp
+        if dry_run("docker", m, snap) is .Ok(plan) {
+            assert std.text.join(plan.warnings, "\n").contains("no Neon HTTP driver")
+        } else { assert false }
+        m.db = .Postgres
+        if dry_run("docker", m, snap) is .Ok(plan) {
+            assert !std.text.join(plan.warnings, "\n").contains("placeholder")
+        } else { assert false }
     }
 }

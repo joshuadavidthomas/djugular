@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Live end-to-end smoke gate for the example site (src/camp): build, migrate, boot, probe, and
-# shut down. Run from the repository root: `scripts/smoke.sh` (set SMOKE_PORT to change the port).
+# Live end-to-end smoke gate for the example site (src/camp): build, check migrations, migrate, boot,
+# probe (HTTP, hostile headers, and a database-backed WebSocket), and shut down. Run from the repository
+# root: `scripts/smoke.sh` (set SMOKE_PORT to change the port). It only ever stops the one server it
+# started, by PID.
 set -euo pipefail
 
 export PATH="$HOME/.blood:$PATH"
@@ -72,7 +74,8 @@ for entry in "$ROOT"/src/camp/*; do
 done
 cd "$WORK"
 
-echo "2. Migrating and inspecting src/camp..."
+echo "2. Checking migrations, migrating, and inspecting src/camp..."
+"$BIN" makemigrations --check || fail "makemigrations --check: models and migrations differ"
 "$BIN" migrate
 "$BIN" inspect --json | grep -q '"coroner_active":true' || fail "inspect --json: coroner not active"
 "$BIN" check --json | grep -q '"ok":true' || fail "check --json: not ok"
@@ -102,7 +105,24 @@ expect_status 200 "$BASE/camp/?q=Caf%C3%A9-%C3%A9"
 # Spoofed X-Djugular-Peer must be stripped cleanly by server.blood
 expect_status 200 -H "X-Djugular-Peer: 6.6.6.6" "$BASE/accounts/login/"
 
-echo "5. Hostile header probes that previously crashed the server..."
+echo "5. Opening the database-backed WebSocket (guards the manage() + socket build)..."
+# curl doesn't speak WebSocket frames here: it sees `101`, keeps reading until --max-time, and saves the
+# first frame. The Welcome frame carries an incident count read from the database.
+WS_OUT="$WORK/ws.out"
+ws_code="$(curl -s --http1.1 --max-time 3 -o "$WS_OUT" -w '%{http_code}' \
+    -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+    -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$BASE/ws/incidents/" || true)"
+[[ "$ws_code" == "101" ]] || fail "WebSocket upgrade: expected HTTP 101, got $ws_code"
+# The frame starts with non-UTF-8 header bytes, so match bytes (LC_ALL=C), not characters.
+if ! LC_ALL=C grep -aq '"type":"Welcome","incidents":' "$WS_OUT"; then
+    od -c "$WS_OUT" | head -n 5 >&2 || true
+    fail "WebSocket: no Welcome frame with an incident count"
+fi
+# A plain GET on the socket path is refused with a real HTTP answer.
+expect_status 400 "$BASE/ws/incidents/"
+kill -0 "$SERVER_PID" 2>/dev/null || fail "server died after the WebSocket probe"
+
+echo "6. Hostile header probes that previously crashed the server..."
 # Non-ASCII bytes in Authorization (UTF-8 byte-slicing trap in auth parsing)
 expect_answer_and_alive "Authorization: €€€" -H "Authorization: €€€" "$BASE/camp/"
 expect_answer_and_alive "Authorization: Bearer €€€" -H "Authorization: Bearer €€€" "$BASE/accounts/login/"
@@ -111,7 +131,7 @@ expect_answer_and_alive "Accept-Language: es;q=0.12é" -H "Accept-Language: es;q
 # Server must still be healthy after every hostile probe
 expect_status 200 "$BASE/healthz"
 
-echo "6. Sending SIGTERM and verifying graceful exit within ${SHUTDOWN_TIMEOUT_SECS}s..."
+echo "7. Sending SIGTERM and verifying graceful exit within ${SHUTDOWN_TIMEOUT_SECS}s..."
 kill -TERM "$SERVER_PID"
 deadline=$((SECONDS + SHUTDOWN_TIMEOUT_SECS))
 while kill -0 "$SERVER_PID" 2>/dev/null; do

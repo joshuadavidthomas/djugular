@@ -143,7 +143,7 @@ For a single store, provide one of:
 
 | Provide | Kept in |
 |---|---|
-| `djugular.files.Dir("media")` | Local folder (`/media/` served in `debug` mode; signed private URLs at `/__files/signed/...`) |
+| `djugular.files.Dir("media")` | Local folder (public files linked and, in `debug` mode, served under `Settings.media_url`; signed private URLs at `/__files/signed/...`) |
 | `djugular.files.S3(bucket)` | Amazon S3, Cloudflare R2, MinIO, Tigris, Backblaze B2, or any S3-compatible store |
 | `djugular.files.Memory` | In-memory store for [tests](testing.md) |
 | `djugular.files.FromStore(.{})` | Wraps an ambient `djugular.storage.ObjectStore` layer |
@@ -182,11 +182,11 @@ fn wire_prod(k: str, s: djugular.Secret) -> Vec<(str, djugular.files.StoreConfig
 }
 ```
 
-Public URLs percent-encode each part of the key, so `camp photos/bear #1.png` is served at `/media/camp%20photos/bear%20%231.png`. A `HEAD` request gets the same headers as `GET` (`Content-Type`, `Content-Disposition`, `Cache-Control`, `X-Content-Type-Options`), without the body.
+Local and in-memory stores link public files under `Settings.media_url` (`/media/` unless you set it), so with `media_url: "/uploads/"` a file is at `/uploads/...`. A `.Dir { url_prefix: "/evidence/" }` store (or `DirWith(dir, .{ url_prefix })`) uses its own prefix instead. Public URLs percent-encode each part of the key, so `camp photos/bear #1.png` is served at `/media/camp%20photos/bear%20%231.png`. A `HEAD` request gets the same headers as `GET` (`Content-Type`, `Content-Disposition`, `Cache-Control`, `X-Content-Type-Options`), without the body.
 
 Uploads are read with RFC 7578's rules. A quoted `filename="a;b.png"` keeps its `;`, a part with only `filename*=UTF-8''...` (RFC 5987) is still a file, and only a whole delimiter line ends a part, so file bytes that happen to start like the boundary are kept. A body without its closing `--boundary--` is refused rather than saved half-finished, and so is one with anything but spaces, tabs, and a line break after it (`--abc--other`).
 
-Writing a `visibility: .Private` policy to a bucket with `private: false` fails with an error, and writing while `djugular.files.Disabled` (the default on `Host`) is active fails instead of silently dropping files. `/media/*` (in `debug` mode) and `/__files/signed/*` always set `X-Content-Type-Options: nosniff` and force `Content-Disposition: attachment` on anything outside safe raster images (`jpeg`, `png`, `webp`, `gif`, `avif`), so uploaded HTML, SVG, or PDF files never run inline on your origin.
+Writing a `visibility: .Private` policy to a bucket with `private: false` fails with an error, and writing while `djugular.files.Disabled` (the default on `Host`) is active fails instead of silently dropping files. Public files under `media_url` (in `debug` mode) and `/__files/signed/*` always set `X-Content-Type-Options: nosniff` and force `Content-Disposition: attachment` on anything outside safe raster images (`jpeg`, `png`, `webp`, `gif`, `avif`), so uploaded HTML, SVG, or PDF files never run inline on your origin.
 
 ## Shared `djugular.storage` service
 

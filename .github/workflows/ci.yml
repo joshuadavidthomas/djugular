@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.21"
+  # PostgreSQL tests run against the service below, and fail instead of skipping if it isn't reachable.
+  HEMORM_TEST_POSTGRES: postgres://camp:camp@localhost:5432/camp
+  HEMORM_REQUIRE_POSTGRES: "1"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: camp
+          POSTGRES_PASSWORD: camp
+          POSTGRES_DB: camp
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U camp -d camp"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the C toolchain Blood links with
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION="$BLOOD_VERSION" sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.blood" >> "$GITHUB_PATH"
+
+      - name: Check the Blood version
+        run: blood --version | grep -F "blood $BLOOD_VERSION"
+
+      # One package (or djugular folder/file) at a time: a whole-workspace `blood test` needs far more
+      # memory than a runner has.
+      - name: Test packages one at a time
+        run: |
+          set -euo pipefail
+          targets=(src/templatelet/ src/hemorm/ src/bloodline/ src/intake/)
+          for d in src/djugular/*/; do
+            if grep -qs '^test "' "$d"*.blood; then targets+=("$d"); fi
+          done
+          for f in src/djugular/*.blood; do
+            if grep -qs '^test "' "$f"; then targets+=("$f"); fi
+          done
+          targets+=(src/camp/)
+          for t in "${targets[@]}"; do
+            echo "::group::blood test $t"
+            blood test "$t"
+            echo "::endgroup::"
+          done
+
+      - name: Check that every docs example compiles
+        run: blood run src/stubs/check.blood
+
+      - name: Check the example site (camp)
+        run: blood run src/camp -- check --json
+
+      - name: Live smoke test (build, migrate, boot, probe, SIGTERM)
+        run: bash scripts/smoke.sh
+
+      - name: Lint the wiki
+        run: |
+          npx --yes @sentry/dotagents --project install || echo "dotagents install failed; the wiki lint will be skipped"
+          if [ -f .agents/skills/llm-wiki/scripts/lint.py ]; then
+            python3 .agents/skills/llm-wiki/scripts/lint.py wiki
+          else
+            echo "llm-wiki skill isn't installed; skipping the wiki lint"
+          fi

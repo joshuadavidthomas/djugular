@@ -296,7 +296,7 @@ See [Middleware](middleware.md#let-other-sites-in) for CORS details.
 
 ## Streaming and WebSockets
 
-Ordinary views run on djugular's 8-worker pool, which is built for short request/response work. Long-lived streams and sockets run off the worker pool on Blood's `http.SseHub`, `http.Outcome.Pull`, and `http.Outcome.Upgrade` / `http.Duplex`, so thousands of open tabs won't stall the site or hold database readers idle.
+Ordinary views run on djugular's 8-worker pool, which is built for short request/response work. Server-Sent Events run off that pool on Blood's `http.SseHub`, so open `EventSource` tabs don't hold a worker. WebSockets run on a separate fixed pool of 16 tasks, one per open connection, so at most 16 are served at once ([details](pulse.md#wire-it-up)). NDJSON exports are built in full before the response is sent, not flushed row by row ([details](pulse.md#stream-rows-as-ndjson)).
 
 - **[pulse](pulse.md)**, real-time and streaming: typed Server-Sent Events (`Topic<T>`), NDJSON streams (`StreamWriter<T>`), and WebSockets (`@derive(djugular.pulse.Socket)`), with typed clients from `blood run -- typescript`.
 

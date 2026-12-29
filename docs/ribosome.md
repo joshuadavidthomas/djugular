@@ -142,7 +142,7 @@ blood run -- makemessages --all --check
 blood run -- compilemessages --check
 ```
 
-`makemessages` extracts strings from `Settings.i18n.messages`, parsed `.html` template ASTs, and model `label`/`help_text` metadata instead of regex-scanning `.blood` files. `runserver` runs `djugular.ribosome.check()` at startup to catch misconfigured languages, conflicting singular/plural keys across enums, and missing production `.mo` files for non-default languages.
+`makemessages` extracts strings from `Settings.i18n.messages`, parsed `.html` template ASTs, and model `label`/`help_text` metadata instead of regex-scanning `.blood` files. Model labels and help text land in the `.po` files for translators, but `intake` forms and `morgue` don't look them up at runtime yet, so they still show the source text. `runserver` runs `djugular.ribosome.check()` at startup to catch misconfigured languages, conflicting singular/plural keys across enums, and missing production `.mo` files for non-default languages.
 
 ## Testing
 

@@ -79,16 +79,24 @@ pub layer Builtins: Platforms {
     }
 
     fn plan(target: str, manifest: Manifest, snapshot: ProbeSnapshot) -> Option<Result<DeployPlan, Vec<str>>> {
-        match target {
-            "vps" => .Some(plan_vps(manifest, snapshot))
-            "docker" => .Some(plan_docker(manifest, snapshot))
-            "fly" => .Some(plan_fly(manifest, snapshot))
-            "kamal" => .Some(plan_kamal(manifest, snapshot))
-            "cloudflare-containers" => .Some(plan_cf_containers(manifest, snapshot))
-            "lambda" => .Some(plan_lambda(manifest, snapshot))
-            "cloud-run" => .Some(plan_cloud_run(manifest, snapshot))
-            "cloudflare-workers" => .Some(plan_cf_workers(manifest, snapshot))
-            _ => .None
+        let res = match target {
+            "vps" => plan_vps(manifest, snapshot)
+            "docker" => plan_docker(manifest, snapshot)
+            "fly" => plan_fly(manifest, snapshot)
+            "kamal" => plan_kamal(manifest, snapshot)
+            "cloudflare-containers" => plan_cf_containers(manifest, snapshot)
+            "lambda" => plan_lambda(manifest, snapshot)
+            "cloud-run" => plan_cloud_run(manifest, snapshot)
+            "cloudflare-workers" => plan_cf_workers(manifest, snapshot)
+            _ => return .None
+        }
+        match res {
+            .Ok(plan) => {
+                let out = plan.clone()
+                if placeholder_db_warning(manifest.db) is .Some(w) { out.warnings.push(w.clone()) }
+                .Some(.Ok(out))
+            }
+            .Err(problems) => .Some(.Err(problems.clone()))
         }
     }
 }
@@ -107,7 +115,7 @@ priv fn validate_app_slug(app: str) -> Option<str> {
 
 priv fn reject_edge_only_db(target: str, db: DbTopology) -> Option<str> {
     match db {
-        .D1 { .. } => .Some("`$target` runs a Linux binary and cannot bind directly to Cloudflare D1; use `.Sqlite` or `.Postgres` (or `.Turso` / `.NeonHttp`).")
+        .D1 { .. } => .Some("`$target` runs a Linux binary and cannot bind directly to Cloudflare D1; use `.Sqlite` or `.Postgres`.")
         _ => .None
     }
 }
@@ -129,32 +137,146 @@ priv fn dockerignore_content() -> str {
     ], "\n")
 }
 
-priv fn dockerfile_content(m: Manifest) -> str {
-    let app = m.app.clone()
-    let pkg = m.package_dir.clone()
-    let port = m.port
-    let build_target = if pkg == "." || pkg.is_empty() { "." } else { pkg.clone() }
-    let extra_builds: Vec<str> = []
-    if m.with_vite {
-        extra_builds.push("RUN blood run $build_target -- build --collectstatic")
-    } else {
-        extra_builds.push("RUN blood run $build_target -- collectstatic")
+/// The `blood build` entry for this manifest: `package_dir` for the default `main`, otherwise `Manifest.entry`
+/// itself (a qualified function such as `camp.lambda_main`, or a `.blood` file).
+priv fn build_entry(m: Manifest) -> str {
+    let e = m.entry.trim()
+    if e.is_empty() || e == "main" {
+        return if m.package_dir.is_empty() || m.package_dir == "." { "." } else { m.package_dir.clone() }
     }
-    if m.with_ribosome {
-        extra_builds.push("RUN blood run $build_target -- compilemessages")
+    e
+}
+
+priv fn validate_entry(entry: str) -> Option<str> {
+    let e = entry.trim()
+    if e.is_empty() || e == "main" { return .None }
+    if !e.contains(".") && !e.contains("/") {
+        return .Some("`Manifest.entry` (`$e`) must be `\"main\"` or a qualified entry such as `\"camp.$e\"` (or a `.blood` file path).")
     }
-    let worker_flag = if m.with_worker { "\", \"--with-worker" } else { "" }
+    for i in 0..e.len() {
+        let b = e.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '/' && b != '_' && b != '-' {
+            return .Some("`Manifest.entry` (`$e`) may only contain ASCII letters, digits, `.`, `/`, `_`, and `-`.")
+        }
+    }
+    .None
+}
+
+/// `.Turso` and `.NeonHttp` are placeholders: Blood has no SQL driver for either yet.
+priv fn placeholder_db_warning(db: DbTopology) -> Option<str> {
+    match db {
+        .Turso => .Some("`.Turso` is a placeholder topology: Blood has no Turso/libSQL driver yet, so the site can't open it. Use `.Sqlite` or `.Postgres`.")
+        .NeonHttp => .Some("`.NeonHttp` is a placeholder topology: Blood has no Neon HTTP driver yet, so the site can't open it. Use `.Postgres` (Neon also speaks the PostgreSQL wire protocol).")
+        _ => .None
+    }
+}
+
+/// Problems shared by every built-in target: the app slug and the build entry.
+priv fn manifest_problems(m: Manifest) -> Vec<str> {
+    let out: Vec<str> = []
+    if validate_app_slug(m.app) is .Some(e) { out.push(e) }
+    if validate_entry(m.entry) is .Some(e) { out.push(e) }
+    out
+}
+
+/// Container targets keep SQLite on the `/data` volume, so a relative path (which would land in the image's
+/// throwaway writable layer under `/srv/<app>`) is refused.
+priv fn reject_relative_sqlite(target: str, db: DbTopology) -> Option<str> {
+    match db {
+        .Sqlite { path, .. } if !path.starts_with("/") => .Some("`$target` keeps SQLite on a mounted volume, but `.Sqlite { path: \"$path\" }` is relative, so the database would live in the container's throwaway layer. Use an absolute path on the volume, such as `/data/$path`, and open the same path in `main`.")
+        _ => .None
+    }
+}
+
+priv fn repeat_char(c: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out = "$out$c" }
+    out
+}
+
+/// A value that passes the field's declared checks, for build-time commands only (never a real secret).
+priv fn placeholder_value(f: djugular.EnvFieldSpec) -> str {
+    if !f.enum_values.is_empty() { return f.enum_values[0].clone() }
+    if f.ty_name == "boolean" { return "false" }
+    if f.ty_name == "i64" || f.ty_name == "u64" || f.ty_name == "f64" {
+        if f.kind == .Port { return "8080" }
+        let n: i64 = if f.has_min { f.min } else if f.has_max && f.max < 0 { f.max } else { 0 }
+        return "$n"
+    }
+    let base = match f.kind {
+        .Url => "https://build.invalid/"
+        .Email => "build@build.invalid"
+        .Port => "8080"
+        .Host => "build.invalid"
+        .Any => "djugular-build-placeholder"
+    }
+    let want: u64 = if f.min_length > 32 { f.min_length } else { 32 }
+    let v = if f.kind == .Url || f.kind == .Any {
+        if base.len() < want { "$base${repeat_char("x", want - base.len())}" } else { base }
+    } else { base }
+    if f.max_length > 0 && v.len() > f.max_length { v[0..f.max_length].clone() } else { v }
+}
+
+/// `env NAME='placeholder' ... ` for every variable `read_env` would demand at build time (no default, not
+/// optional, no `dev_default`), so build-time management commands boot without runtime secrets.
+/// Placeholders only satisfy validation; they are never real values and never reach the runtime image.
+priv fn build_env_prefix(m: Manifest) -> str {
+    let .Some(schema) = m.env_schema else { return "" }
+    let parts: Vec<str> = []
+    for f in schema.fields {
+        if f.has_default || f.is_optional || !f.dev_default.is_empty() { continue }
+        let v = placeholder_value(f)
+        if v.contains("'") { continue }
+        parts.push("${f.var_name}='$v'")
+    }
+    if parts.is_empty() { return "" }
+    "env ${std.text.join(parts, " ")} "
+}
+
+priv fn sqlite_data_dirs(m: Manifest) -> str {
     let data_dir = match m.db {
         .Sqlite { path, .. } => parent_dir(path)
         _ => "/data"
     }
-    let data_dirs = if data_dir == "/data" { "/data" } else { "/data $data_dir" }
+    if data_dir == "/data" { "/data" } else { "/data $data_dir" }
+}
+
+/// Where the Vite build writes its manifest and bundles (`djugular.vite.Assets.out_dir`), relative to the project.
+priv fn vite_out_dir(m: Manifest) -> str {
+    option_value(m, "vite_out_dir") ?? "static/build"
+}
+
+priv fn dockerfile_content(m: Manifest) -> str {
+    let app = m.app.clone()
+    let port = m.port
+    let entry = build_entry(m)
+    let worker_flag = if m.with_worker { "\", \"--with-worker" } else { "" }
+    let data_dirs = sqlite_data_dirs(m)
     let lines: Vec<str> = []
-    for l in blood_builder_lines("FROM debian:bookworm-slim AS builder", "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl clang lld && rm -rf /var/lib/apt/lists/*") {
-        lines.push(l.clone())
+    if m.with_vite {
+        // The frontend is built with Node in its own stage, so the Blood builder needs no Node or Bun.
+        let out_dir = vite_out_dir(m)
+        lines.push("FROM node:22-bookworm-slim AS frontend")
+        lines.push("WORKDIR /app")
+        lines.push("COPY . .")
+        lines.push("RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi && npx vite build")
+        lines.push("")
+        for l in blood_builder_lines("FROM debian:bookworm-slim AS builder", "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl clang lld && rm -rf /var/lib/apt/lists/*") {
+            lines.push(l.clone())
+        }
+        lines.push("COPY --from=frontend /app/$out_dir /app/$out_dir")
+    } else {
+        for l in blood_builder_lines("FROM debian:bookworm-slim AS builder", "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl clang lld && rm -rf /var/lib/apt/lists/*") {
+            lines.push(l.clone())
+        }
     }
-    lines.push("RUN blood build $build_target --release -o /out/$app")
-    for eb in extra_builds { lines.push(eb.clone()) }
+    lines.push("RUN blood build $entry --release -o /out/$app")
+    // djugular hashes and serves `static_dirs` itself at boot, so the image doesn't run `collectstatic`.
+    // `compilemessages` runs the built binary with placeholder values for required variables, so a
+    // `read_env` in `main` doesn't fail for want of runtime secrets during `docker build`.
+    if m.with_ribosome {
+        lines.push("RUN mkdir -p $data_dirs && ${build_env_prefix(m)}/out/$app compilemessages")
+    }
     // `export` comes before `runtime` so an untargeted `docker build .` (Docker, Compose, Fly, Kamal,
     // Cloud Run, Cloudflare Containers) builds the runnable image, while VPS uses `--target export`.
     lines.push("")
@@ -196,7 +318,7 @@ priv fn blood_builder_lines(from_line: str, packages_line: str) -> Vec<str> {
 
 priv fn plan_vps(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str>> {
     let errors: Vec<str> = []
-    if validate_app_slug(m.app) is .Some(e) { errors.push(e) }
+    for e in manifest_problems(m) { errors.push(e.clone()) }
     if reject_edge_only_db("vps", m.db) is .Some(e) { errors.push(e) }
     let domain = match m.domain {
         .Some(d) if !d.trim().is_empty() => d.trim()
@@ -232,7 +354,8 @@ priv fn plan_vps(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str
         "Type=simple"
         "User=$ssh_user"
         "WorkingDirectory=/srv/$app"
-        "EnvironmentFile=/etc/$app.env"
+        // `-`: a fresh VPS without secrets (no `env_schema`) still starts.
+        "EnvironmentFile=-/etc/$app.env"
     ]
     if !sqlite_note.is_empty() && m.db is .Sqlite { backups: true, .. } {
         unit_lines.push("ExecStartPre=/srv/$app/$app transfusion $sqlite_note --if-missing")
@@ -271,6 +394,11 @@ priv fn plan_vps(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str
             program: "rsync"
             args: ["-az", ".djugular/out/$app", "deploy/$app.service", "deploy/Caddyfile", "$remote:/srv/$app/"]
         }
+        .Run {
+            label: "Upload templates, static files, and translations"
+            program: "sh"
+            args: ["-c", vps_assets_upload_sh(vps_asset_dirs(m), "$remote:/srv/$app/")]
+        }
     ]
     for s in secrets {
         steps.push(.PushSecret {
@@ -281,11 +409,16 @@ priv fn plan_vps(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str
             stdin_format: .KeyValue
         })
     }
+    // An absolute SQLite path (the default `/data/app.db`) needs its folder to exist and belong to the service user.
+    let data_dir_prep = match m.db {
+        .Sqlite { path, .. } if path.starts_with("/") => "sudo install -d -o $ssh_user -m 0750 ${parent_dir(path)} && cd /srv/$app && "
+        _ => "cd /srv/$app && "
+    }
     // Same environment and working directory as the systemd unit (`EnvironmentFile`, `WorkingDirectory`).
     steps.push(.Migrate {
         label: "Run database migrations on VPS"
         program: "ssh"
-        args: [remote.clone(), "cd /srv/$app && set -a && { [ ! -f /etc/$app.env ] || . /etc/$app.env; } && set +a && /srv/$app/$app migrate"]
+        args: [remote.clone(), "$data_dir_prep${env_file_export_sh("/etc/$app.env")} && /srv/$app/$app migrate"]
     })
     steps.push(.Run {
         label: "Install systemd unit, reload Caddy, and restart service"
@@ -322,12 +455,60 @@ priv fn plan_vps(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str
     })
 }
 
+/// POSIX `sh` that exports each `NAME=value` line of `path` literally, the way systemd's `EnvironmentFile=` reads
+/// it, instead of sourcing it as shell code: no `$` expansion, command substitution, `;`, or `&`. Blank lines and
+/// `#`/`;` comments are skipped, names must be shell identifiers, and one matching pair of outer quotes is
+/// removed. A missing file exports nothing (like `EnvironmentFile=-`).
+priv fn env_file_export_sh(path: str) -> str {
+    std.text.join([
+        "if [ -f $path ]; then while IFS= read -r line || [ -n \"$$line\" ]; do"
+        "line=$${line#\"$${line%%[![:space:]]*}\"};"
+        "case $$line in ''|'#'*|';'*) continue ;; *=*) ;; *) continue ;; esac;"
+        "k=$${line%%=*}; v=$${line#*=};"
+        "case $$k in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac;"
+        "case $$v in \\\"*\\\") v=$${v#\\\"}; v=$${v%\\\"} ;; \\'*\\') v=$${v#\\'}; v=$${v%\\'} ;; esac;"
+        "export \"$$k=$$v\";"
+        "done < $path; fi"
+    ], " ")
+}
+
+/// Folders the site reads at runtime relative to its working directory (`/srv/<app>` on a VPS).
+/// Override with `--set upload_dirs=src/camp/templates,src/camp/static`.
+priv fn vps_asset_dirs(m: Manifest) -> Vec<str> {
+    if option_value(m, "upload_dirs") is .Some(raw) {
+        let out: Vec<str> = []
+        for part in raw.split(",") {
+            let t = part.trim()
+            if !t.is_empty() { out.push(t) }
+        }
+        return out
+    }
+    let pkg = m.package_dir.trim()
+    if pkg.is_empty() || pkg == "." {
+        return ["templates", "static", "staticfiles", "locale"]
+    }
+    ["$pkg/templates", "$pkg/static", "$pkg/staticfiles", "$pkg/locale", "locale"]
+}
+
+/// Uploads whichever of `dirs` exist, keeping their relative paths (`rsync -R`), so `templates/` and collected
+/// static files sit where `Settings` expects them under the service's working directory.
+priv fn vps_assets_upload_sh(dirs: Vec<str>, dest: str) -> str {
+    let quoted: Vec<str> = []
+    for d in dirs {
+        if d.contains("'") || d.starts_with("/") || d.contains("..") { continue }
+        quoted.push("'$d'")
+    }
+    if quoted.is_empty() { return "true" }
+    "set --; for d in ${std.text.join(quoted, " ")}; do [ -e \"$$d\" ] && set -- \"$$@\" \"$$d\"; done; if [ $$# -gt 0 ]; then rsync -azR \"$$@\" '$dest'; fi"
+}
+
 // ---- Tier 2: Docker & docker-compose ----
 
 priv fn plan_docker(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str>> {
     let errors: Vec<str> = []
-    if validate_app_slug(m.app) is .Some(e) { errors.push(e) }
+    for e in manifest_problems(m) { errors.push(e.clone()) }
     if reject_edge_only_db("docker", m.db) is .Some(e) { errors.push(e) }
+    if reject_relative_sqlite("docker", m.db) is .Some(e) { errors.push(e) }
     if !errors.is_empty() { return .Err(errors) }
 
     let app = m.app.clone()
@@ -409,8 +590,9 @@ priv fn plan_docker(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<
 
 priv fn plan_fly(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str>> {
     let errors: Vec<str> = []
-    if validate_app_slug(m.app) is .Some(e) { errors.push(e) }
+    for e in manifest_problems(m) { errors.push(e.clone()) }
     if reject_edge_only_db("fly", m.db) is .Some(e) { errors.push(e) }
+    if reject_relative_sqlite("fly", m.db) is .Some(e) { errors.push(e) }
     if !errors.is_empty() { return .Err(errors) }
 
     let app = m.app.clone()
@@ -418,6 +600,7 @@ priv fn plan_fly(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str
     let port = m.port
     let warnings: Vec<str> = []
 
+    let is_sqlite = m.db is .Sqlite { .. }
     let fly_lines: Vec<str> = [
         "app = \"$app\""
         "primary_region = \"$loc\""
@@ -425,8 +608,18 @@ priv fn plan_fly(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str
         "[build]"
         "  dockerfile = \"Dockerfile\""
         ""
-        "[deploy]"
-        "  release_command = \"/usr/local/bin/$app migrate\""
+    ]
+    if is_sqlite {
+        // Fly runs `release_command` in a temporary Machine without volumes, so migrating SQLite there would
+        // write a throwaway file. Migrate on the Machine that mounts the volume, just before `runserver`.
+        let worker_flag = if m.with_worker { " --with-worker" } else { "" }
+        fly_lines.push("[processes]")
+        fly_lines.push("  app = \"sh -c '/usr/local/bin/$app migrate && exec /usr/local/bin/$app runserver 0.0.0.0:$port$worker_flag'\"")
+    } else {
+        fly_lines.push("[deploy]")
+        fly_lines.push("  release_command = \"/usr/local/bin/$app migrate\"")
+    }
+    for l in [
         ""
         "[http_service]"
         "  internal_port = $port"
@@ -434,6 +627,9 @@ priv fn plan_fly(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str
         "  auto_stop_machines = \"off\""
         "  auto_start_machines = true"
         "  min_machines_running = 1"
+    ] { fly_lines.push(l.clone()) }
+    if is_sqlite { fly_lines.push("  processes = [\"app\"]") }
+    for l in [
         ""
         "  [[http_service.checks]]"
         "    grace_period = \"10s\""
@@ -441,7 +637,7 @@ priv fn plan_fly(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str
         "    method = \"GET\""
         "    timeout = \"3s\""
         "    path = \"${m.health_ready_path}\""
-    ]
+    ] { fly_lines.push(l.clone()) }
     match m.db {
         .Sqlite { path, backups } => {
             let dir = parent_dir(path)
@@ -509,8 +705,9 @@ priv fn plan_fly(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str
 
 priv fn plan_kamal(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str>> {
     let errors: Vec<str> = []
-    if validate_app_slug(m.app) is .Some(e) { errors.push(e) }
+    for e in manifest_problems(m) { errors.push(e.clone()) }
     if reject_edge_only_db("kamal", m.db) is .Some(e) { errors.push(e) }
+    if reject_relative_sqlite("kamal", m.db) is .Some(e) { errors.push(e) }
     let domain = match m.domain {
         .Some(d) if !d.trim().is_empty() => d.trim()
         _ => { errors.push("`kamal` requires `Manifest.domain` (or `--domain example.com`) for kamal-proxy TLS."); "" }
@@ -600,7 +797,8 @@ priv fn plan_kamal(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<s
 
 priv fn plan_cf_containers(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str>> {
     let errors: Vec<str> = []
-    if validate_app_slug(m.app) is .Some(e) { errors.push(e) }
+    for e in manifest_problems(m) { errors.push(e.clone()) }
+    if reject_relative_sqlite("cloudflare-containers", m.db) is .Some(e) { errors.push(e) }
     if !errors.is_empty() { return .Err(errors) }
 
     let app = m.app.clone()
@@ -608,7 +806,7 @@ priv fn plan_cf_containers(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPla
     let warnings: Vec<str> = []
     match m.db {
         .Sqlite { backups: false, .. } => {
-            warnings.push("Cloudflare Container disks are ephemeral across restarts — enable `bloodbank` backups to R2 (or use Postgres/Turso/NeonHttp).")
+            warnings.push("Cloudflare Container disks are ephemeral across restarts — enable `bloodbank` backups to R2 (or use Postgres).")
         }
         .Sqlite { backups: true, .. } => {
             warnings.push("Ensure `djugular.bloodbank.restore_if_missing` (or `Backups` before `sql.sqlite.Open`) points to an R2 bucket so cold container restarts recover state.")
@@ -646,24 +844,42 @@ priv fn plan_cf_containers(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPla
         ""
     ], "\n")
 
-    let worker_ts = std.text.join([
+    let secrets = secret_names_from_manifest(m)
+    // Worker secrets live on the Worker, not in the container: forward each one as a container env var.
+    let env_fields: Vec<str> = ["  APP_CONTAINER: DurableObjectNamespace<AppContainer>;"]
+    for s in secrets { env_fields.push("  $s: string;") }
+    let forwards: Vec<str> = []
+    for s in secrets { forwards.push("$s: env.$s") }
+    let ts_lines: Vec<str> = [
         "import { Container, getContainer } from \"@cloudflare/containers\";"
         ""
-        "export class AppContainer extends Container {"
+        "interface Env {"
+    ]
+    for l in env_fields { ts_lines.push(l.clone()) }
+    for l in [
+        "}"
+        ""
+        "export class AppContainer extends Container<Env> {"
         "  defaultPort = $port;"
         "  sleepAfter = \"10m\";"
+        ""
+        "  constructor(ctx: DurableObjectState, env: Env) {"
+        "    super(ctx, env);"
+        "    // Worker secrets are not visible inside the container unless forwarded here."
+        "    this.envVars = { ${std.text.join(forwards, ", ")} };"
+        "  }"
         "}"
         ""
         "export default {"
-        "  async fetch(request: Request, env: { APP_CONTAINER: DurableObjectNamespace<AppContainer> }): Promise<Response> {"
+        "  async fetch(request: Request, env: Env): Promise<Response> {"
         "    const container = getContainer(env.APP_CONTAINER, \"primary\");"
         "    return container.fetch(request);"
         "  },"
         "};"
         ""
-    ], "\n")
+    ] { ts_lines.push(l.clone()) }
+    let worker_ts = std.text.join(ts_lines, "\n")
 
-    let secrets = secret_names_from_manifest(m)
     let steps: Vec<DeployStep> = []
     for s in secrets {
         steps.push(.PushSecret {
@@ -726,10 +942,10 @@ priv fn parent_dir(path: str) -> str {
 
 priv fn plan_lambda(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str>> {
     let errors: Vec<str> = []
-    if validate_app_slug(m.app) is .Some(e) { errors.push(e) }
+    for e in manifest_problems(m) { errors.push(e.clone()) }
     match m.db {
-        .Sqlite { .. } => errors.push("`lambda` has ephemeral disk and concurrent invocations, so native `.Sqlite` is refused. Use `.Postgres`, `.Turso`, or `.NeonHttp`.")
-        .D1 { .. } => errors.push("`lambda` cannot bind directly to Cloudflare D1; use `.Postgres`, `.Turso`, or `.NeonHttp`.")
+        .Sqlite { .. } => errors.push("`lambda` has ephemeral disk and concurrent invocations, so native `.Sqlite` is refused. Use `.Postgres`.")
+        .D1 { .. } => errors.push("`lambda` cannot bind directly to Cloudflare D1; use `.Postgres`.")
         _ => ()
     }
     if m.with_worker {
@@ -738,7 +954,7 @@ priv fn plan_lambda(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<
     if !errors.is_empty() { return .Err(errors) }
 
     let app = m.app.clone()
-    let pkg = if m.package_dir.is_empty() || m.package_dir == "." { "." } else { m.package_dir.clone() }
+    let pkg = build_entry(m)
     let loc = m.location ?? "us-east-1"
     let memory_mb = option_value(m, "memory_mb") ?? "512"
     let timeout_secs = option_value(m, "timeout_secs") ?? "30"
@@ -755,6 +971,9 @@ priv fn plan_lambda(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<
         "Run database migrations in CI or a dedicated release step before `sam deploy` — never run migrations on Lambda cold start."
         "Lambda does not support persistent SSE/WebSockets (`djugular.pulse`) or local disk uploads (`djugular.files.Dir`); use S3/R2 for uploads."
     ]
+    if !secret_names_from_manifest(m).is_empty() {
+        warnings.push("`template.yaml` passes each secret's SSM parameter name (`<NAME>_SSM_PARAMETER`) and read access, not its value: CloudFormation can't resolve `ssm-secure` in Lambda environment variables, and `djugular.lambda` doesn't fetch SSM yet, so read the parameters at startup (for example with the AWS Parameters and Secrets Lambda Extension) before `read_env`.")
+    }
     if m.assets == .Disk {
         warnings.push("Consider `assets: .Embedded` with `blood run -- deploy embed` so templates and static assets ship inside the `bootstrap` binary.")
     }
@@ -803,10 +1022,15 @@ priv fn plan_lambda(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<
         "            Method: ANY"
     ]
     if !secrets.is_empty() {
+        // CloudFormation can't resolve `ssm-secure` references in Lambda environment variables, so the function
+        // gets each SecureString's parameter name plus read access, and reads the value itself at startup.
+        sam_lines.push("      Policies:")
+        sam_lines.push("        - SSMParameterReadPolicy:")
+        sam_lines.push("            ParameterName: $app/*")
         sam_lines.push("      Environment:")
         sam_lines.push("        Variables:")
         for s in secrets {
-            sam_lines.push("          $s: !Sub '{{resolve:ssm-secure:/$app/$s}}'")
+            sam_lines.push("          ${s}_SSM_PARAMETER: /$app/$s")
         }
     }
     sam_lines.push("")
@@ -828,7 +1052,9 @@ priv fn plan_lambda(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<
             label: "Store secret $s in AWS SSM Parameter Store"
             var_name: s.clone()
             program: "sh"
-            args: ["-c", "val=$(cat); aws ssm put-parameter --region $loc --name '/$app/$s' --type SecureString --overwrite --value \"$$val\""]
+            // The value travels on stdin to `aws` too (`file:///dev/stdin`), never in any process's arguments;
+            // `printf` is a shell builtin, and `$(cat)` drops the payload's trailing newline.
+            args: ["-c", "val=$$(cat); printf '%s' \"$$val\" | aws ssm put-parameter --region $loc --name '/$app/$s' --type SecureString --overwrite --value file:///dev/stdin"]
             stdin_format: .RawValue
         })
     }
@@ -875,12 +1101,13 @@ priv fn plan_lambda(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<
 
 priv fn plan_cloud_run(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str>> {
     let errors: Vec<str> = []
-    if validate_app_slug(m.app) is .Some(e) { errors.push(e) }
+    for e in manifest_problems(m) { errors.push(e.clone()) }
     if reject_edge_only_db("cloud-run", m.db) is .Some(e) { errors.push(e) }
+    if reject_relative_sqlite("cloud-run", m.db) is .Some(e) { errors.push(e) }
     let warnings: Vec<str> = []
     match m.db {
         .Sqlite { backups: false, .. } => {
-            errors.push("`cloud-run` disks are ephemeral; `.Sqlite` requires `backups: true` (with `bloodbank` to S3/GCS) or an external database (`.Postgres`, `.Turso`, `.NeonHttp`).")
+            errors.push("`cloud-run` disks are ephemeral; `.Sqlite` requires `backups: true` (with `bloodbank` to S3/GCS) or `.Postgres`.")
         }
         .Sqlite { backups: true, .. } => {
             warnings.push("Cloud Run with SQLite must be capped at `max_instances: 1` (single writer) and call `bloodbank.restore_if_missing` before opening SQLite.")
@@ -914,13 +1141,15 @@ priv fn plan_cloud_run(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, V
         "        - image: $image"
         "          ports:"
         "            - containerPort: $port"
+        // Startup waits for readiness (database reachable); liveness only asks whether the process answers, so a
+        // database blip never gets a healthy container restarted.
         "          startupProbe:"
         "            httpGet:"
-        "              path: ${m.health_live_path}"
+        "              path: ${m.health_ready_path}"
         "              port: $port"
         "          livenessProbe:"
         "            httpGet:"
-        "              path: ${m.health_ready_path}"
+        "              path: ${m.health_live_path}"
         "              port: $port"
     ]
     if !secrets.is_empty() {
@@ -993,10 +1222,10 @@ priv fn plan_cloud_run(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, V
 
 priv fn plan_cf_workers(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str>> {
     let errors: Vec<str> = []
-    if validate_app_slug(m.app) is .Some(e) { errors.push(e) }
+    for e in manifest_problems(m) { errors.push(e.clone()) }
     match m.db {
-        .Sqlite { .. } => errors.push("`cloudflare-workers` isolates have no POSIX filesystem for native `.Sqlite`. Use `.D1 { binding: \"DB\" }`, `.Turso`, `.NeonHttp`, or deploy with `cloudflare-containers`.")
-        .Postgres => errors.push("`cloudflare-workers` cannot open raw TCP PostgreSQL pools from Wasm without Hyperdrive; use `.D1 { binding: \"DB\" }`, `.NeonHttp`, `.Turso`, or `cloudflare-containers`.")
+        .Sqlite { .. } => errors.push("`cloudflare-workers` isolates have no POSIX filesystem for native `.Sqlite`. Use `.D1 { binding: \"DB\" }`, or deploy with `cloudflare-containers`.")
+        .Postgres => errors.push("`cloudflare-workers` cannot open raw TCP PostgreSQL pools from Wasm without Hyperdrive; use `.D1 { binding: \"DB\" }` or `cloudflare-containers`.")
         _ => ()
     }
     if m.with_worker {
@@ -1008,7 +1237,7 @@ priv fn plan_cf_workers(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, 
     if !errors.is_empty() { return .Err(errors) }
 
     let app = m.app.clone()
-    let pkg = if m.package_dir.is_empty() || m.package_dir == "." { "." } else { m.package_dir.clone() }
+    let pkg = build_entry(m)
     let kv_binding = option_value(m, "kv_binding")
     let r2_binding = option_value(m, "r2_binding")
     let warnings: Vec<str> = [

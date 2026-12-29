@@ -694,3 +694,73 @@ test "HEAD keeps every GET header but no body, and public URLs are percent-encod
         }
     }
 }
+
+test "Settings.media_url decides where public files are linked and served" {
+    let settings = djugular.Settings {
+        apps: []
+        urls: FilesTestSite.urls()
+        secret_key: "files-media-url-secret-0123456789abcdef"
+        debug: true
+        allowed_hosts: ["localhost"]
+        media_url: "/uploads"
+    }
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(settings.clone())
+            hemorm.Memory
+            templatelet.Memory([])
+            Stores([
+                ("public", .Memory { private: false })
+                ("custom", .Memory { private: false })
+            ])
+            files_visitors.Server
+        } {
+            Storage.put("public", "camp photos/bear.png", png_bytes(), "image/png", true, false)?
+            let pub_u = url("camp photos/bear.png", "public")?
+            assert pub_u == "/uploads/camp%20photos/bear.png"
+            let got = djugular.testing.visit(.Get, pub_u, "Host: localhost\r\n", "")
+            assert got.status == 200u16 && got.body.as_bytes().to_vec() == png_bytes()
+            // The old hardcoded prefix no longer serves anything.
+            let old = djugular.testing.visit(.Get, "/media/camp%20photos/bear.png", "Host: localhost\r\n", "")
+            assert old.status != 200u16
+        }
+        provide {
+            djugular.Config(settings.clone())
+            hemorm.Memory
+            templatelet.Memory([])
+            Memory
+            files_visitors.Server
+        } {
+            Storage.put("default", "lake.png", png_bytes(), "image/png", true, false)?
+            assert url("lake.png")? == "/uploads/lake.png"
+            let got = djugular.testing.visit(.Get, "/uploads/lake.png", "Host: localhost\r\n", "")
+            assert got.status == 200u16
+        }
+        // An explicit `url_prefix` still wins over `media_url`.
+        let dir = "/tmp/djugular_files_media_url_test"
+        let _: Option<()> = try std.sys.Fs.remove_tree(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        provide {
+            djugular.Config(settings.clone())
+            hemorm.Memory
+            templatelet.Memory([])
+            DirWith(dir, DirOptions { url_prefix: "/evidence/" })
+            files_visitors.Server
+        } {
+            Storage.put("default", "lake.png", png_bytes(), "image/png", true, false)?
+            assert url("lake.png")? == "/evidence/lake.png"
+            assert djugular.testing.visit(.Get, "/evidence/lake.png", "Host: localhost\r\n", "").status == 200u16
+        }
+        provide {
+            djugular.Config(settings.clone())
+            hemorm.Memory
+            templatelet.Memory([])
+            Dir(dir)
+            files_visitors.Server
+        } {
+            assert url("lake.png")? == "/uploads/lake.png"
+            assert djugular.testing.visit(.Get, "/uploads/lake.png", "Host: localhost\r\n", "").status == 200u16
+        }
+        let _: Option<()> = try std.sys.Fs.remove_tree(dir)
+    }
+}

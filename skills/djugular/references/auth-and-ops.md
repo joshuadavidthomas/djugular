@@ -23,8 +23,8 @@ Open when configuring authentication, `morgue` admin, `env` secrets, `capillary`
 
 ## Caching (`djugular.cache`) and Uploads (`djugular.files`)
 
-- **Cache:** derive `djugular.cache.Key` (`template`, `ttl`, `version`, `tags`), read/coalesce misses with `djugular.cache.fetch(key, || { ... })?`, invalidate after commit with `invalidate_tags(key)?`, and cache public views with `djugular.cache.page(...)`. Atomic `add`/`incr` require `djugular.cache.Counters` (provided by `Memory`, `Database`, `RespStore`, `Memcached`, NOT `CloudflareKv` or `Disabled`).
-- **Files:** derive `djugular.files.Policy` (`folder`, `max_bytes`, `allow`, `visibility`, `naming`, `store`). Validate in memory (`check<P>`), stage writes (`let s = djugular.files.stage(); defer s.cleanup(); ...; s.commit()`), and resolve URLs via `url_for<P>(key)?`. Large files use `begin_upload<P>` + `finish_upload<P>`. Provide `Dir`, `S3`, `Stores`, `FromStore`, or `Memory`.
+- **Cache:** derive `djugular.cache.Key` (`template`, `ttl`, `version`, `tags`), read/coalesce misses with `djugular.cache.fetch(key, || { ... })?`, invalidate after commit with `invalidate_tags(key)?`, and cache public views with `djugular.cache.page(...)`. Atomic `add`/`incr` require `djugular.cache.Counters` (provided by `Memory`, `Database`, `RespStore`, `Memcached`, NOT `CloudflareKv` or `Disabled`). `CloudflareKv` and `edge.Kv` `clear()` fail (Workers KV has no bulk delete).
+- **Files:** derive `djugular.files.Policy` (`folder`, `max_bytes`, `allow`, `visibility`, `naming`, `store`). Validate in memory (`check<P>`), stage writes (`let s = djugular.files.stage(); defer s.cleanup(); ...; s.commit()`), and resolve URLs via `url_for<P>(key)?`. Large files use `begin_upload<P>` + `finish_upload<P>`. Provide `Dir`, `S3`, `Stores`, `FromStore`, or `Memory`. Local and in-memory public URLs live under `Settings.media_url` (default `/media/`) unless a store sets its own `url_prefix`.
 
 ## Feature Flags (`djugular.tourniquet`)
 
@@ -40,7 +40,9 @@ Open when configuring authentication, `morgue` admin, `env` secrets, `capillary`
 ## Deployment (`djugular.deploy`, `djugular.lambda`, `djugular.edge`)
 
 - Build a `djugular.deploy.Manifest` (setting `env_schema: .Some(CampEnv.schema())`), call `if djugular.deploy.manage(manifest)? { return }` before `read_env()`, and call `check_manifest(manifest)` after `Config`.
-- Built-in targets: `vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`, and `cloudflare-workers` (experimental scaffolding; use `cloudflare-containers` for live Cloudflare deployments). Custom plugins are layers wrapping `djugular.deploy.Platforms`.
+- Built-in targets: `vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`, and `cloudflare-workers`. All are experimental scaffolding, tested offline but not yet verified in live cloud deployments; review generated files and `deploy up --dry-run` first. Custom plugins are layers wrapping `djugular.deploy.Platforms`.
+- `Manifest.entry`: `"main"` builds `package_dir`; any other entry must be qualified (`"camp.lambda_main"`). Default SQLite path is `/data/app.db`; container targets refuse relative SQLite paths. `.Turso`/`.NeonHttp` are placeholders with no Blood driver.
+- `deploy env push docker|kamal` fails on purpose: Compose reads `.env`, Kamal reads `.kamal/secrets`. Lambda gets SSM parameter names (`<NAME>_SSM_PARAMETER`), not values; read them at startup. `deploy doctor` prints install hints for missing CLIs.
 - Single-binary supervision: `blood run -- runserver 0.0.0.0:8080 --with-worker` drains HTTP -> `drip`/`capillary` -> `bloodbank` in order on `SIGTERM`.
 - Health endpoints: exact-match `/healthz` and `/readyz` run before `allowed_hosts`/CSRF/auth; wrap `djugular.health.Readiness` for custom checks.
 - Edge Wasm (`cloudflare-workers`): use `djugular.edge.Clock`, `Random`, `Console`, `std.sys.MemFs()`, `djugular.edge.D1`, `Kv`, `R2`, and `handle_fetch(req_json)` (zero SQLite or POSIX imports).

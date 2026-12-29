@@ -2,6 +2,9 @@
 
 `djugular.deploy` gets a site from a local checkout to a live server without hand-writing boilerplate or locking into one host. It follows the [`django-simple-deploy`](https://django-simple-deploy.readthedocs.io/) plugin model: every target (`vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`, `cloudflare-workers`, or your own layer) declares read-only probes and returns a `DeployPlan`, while one engine handles git checks, 3-way SHA-256 file reconciliation, stdin-only secret delivery, log redaction, and health checks.
 
+> [!WARNING]
+> **Experimental scaffolding.** Every built-in target generates configs and runs provider CLIs, and the plans are covered by offline tests, but none has been verified end to end in a live cloud deployment yet. Read what `deploy init` writes (and `deploy up --dry-run`) before pointing it at production. See [current limitations](#current-limitations).
+
 ## Describe your deployment (`Manifest`)
 
 Describe how your project deploys as plain Blood data and hook `djugular.deploy.manage(manifest)` into `main` right beside `djugular.manage_env<E>()`:
@@ -44,19 +47,19 @@ pub fn deploy_main() needs { djugular.Host, djugular.Workers } fails { djugular.
 |---|---|---|
 | `app` | required | Short slug for containers, systemd units, and provider apps (e.g. `"camp-redwater"`). |
 | `package_dir` | `"."` | Blood package folder inside the workspace (e.g. `"src/camp"`). |
-| `entry` | `"main"` | Blood entry function to compile. |
+| `entry` | `"main"` | What `blood build` compiles: `"main"` builds `package_dir`'s `main`; set a qualified function such as `"camp.lambda_main"` (or a `.blood` file) to build another entry. A bare name like `"lambda_main"` is refused, since the namespace is unknown. |
 | `domain` | `.None` | Public hostname (overridable via `--domain`). |
 | `location` | `.None` | Provider region or datacenter code, e.g. `"iad"`, `"ord"`, `"nbg1"` (overridable via `--location`). |
 | `port` | `8080` | Internal HTTP port the binary listens on in production. |
-| `db` | `.Sqlite { path: "app.db", backups: true }` | Database topology: `.Sqlite { path, backups }`, `.Postgres`, `.D1 { binding }`, `.Turso`, or `.NeonHttp`. |
+| `db` | `.Sqlite { path: "/data/app.db", backups: true }` | Database topology: `.Sqlite { path, backups }`, `.Postgres`, `.D1 { binding }`, `.Turso`, or `.NeonHttp` (the last two are placeholders: Blood has no SQL driver for them yet). Container targets keep SQLite on a `/data` volume and refuse a relative path; open the same path in `main`. |
 | `assets` | `.Disk` | Static/template delivery: `.Disk`, `.Embedded`, or `.Cdn`. |
 | `with_worker` | `false` | Run the `drip` background worker (via `runserver --with-worker` or a separate worker process). |
-| `with_vite` | `false` | Run `blood run -- build` for Vite/Inertia frontend assets before packaging. |
-| `with_ribosome` | `false` | Run `blood run -- compilemessages` before packaging. |
+| `with_vite` | `false` | Build Vite/Inertia frontend assets with `npx vite build` in a Node stage of the `Dockerfile` and copy the output (`--set vite_out_dir=...`, default `static/build`) into the image. Commit what `blood run -- typescript` generates; the image doesn't regenerate it. |
+| `with_ribosome` | `false` | Run the built binary's `compilemessages` while building the image. |
 | `health_live_path` | `"/healthz"` | Exact liveness probe path. |
 | `health_ready_path` | `"/readyz"` | Exact readiness probe path. |
 | `env_schema` | `.None` | Pass `Some(MyEnv.schema())` so plugins know every required secret and public variable without reading live values. |
-| `options` | `[]` | Plugin-specific `(key, value)` pairs (also settable on the CLI via `--set key=value`). |
+| `options` | `[]` | Plugin-specific `(key, value)` pairs (also settable on the CLI via `--set key=value`), such as `vite_out_dir`, `upload_dirs` (`vps`), `ssh_user`, `registry_user`, `gcp_project`, or `arch` (`lambda`). |
 
 ## Commands
 
@@ -76,10 +79,10 @@ blood run -- deploy embed --templates src/camp/templates --out src/camp/embedded
 | Command | What it does |
 |---|---|
 | `deploy list [--json]` | Lists every registered platform (built-ins plus custom layers) with its tier and summary. |
-| `deploy doctor <target> [--json]` | Runs read-only probes (git state, local CLIs such as `docker`/`flyctl`/`wrangler`, `Manifest` compatibility) and reports pass/warn/fail checks without modifying anything. |
+| `deploy doctor <target> [--json]` | Runs read-only probes (git state, local CLIs such as `docker`/`flyctl`/`wrangler`, `Manifest` compatibility) and reports pass/warn/fail checks without modifying anything. Each missing CLI gets an install hint (`[HINT]`, or `hints` in `--json`). |
 | `deploy init <target>` | Writes or updates the target's config files (`Dockerfile`, `fly.toml`, systemd unit, `Caddyfile`, `wrangler.jsonc`) and prints `next_steps`. Makes no provider calls. |
 | `deploy diff <target>` | Shows unified diffs between what `init` would write and what is on disk. |
-| `deploy env push <target> [--env-file .env.prod]` | Pushes `required_secrets` straight to the target's secret store over stdin (never in CLI arguments and never logged). |
+| `deploy env push <target> [--env-file .env.prod]` | Pushes `required_secrets` straight to the target's secret store over stdin (never in CLI arguments and never logged). Targets without a remote store fail with what to do instead: `docker` reads `.env`, and `kamal` reads `.kamal/secrets`. It also fails when `env_schema` declares no secrets. |
 | `deploy up <target>` | Runs `init`, executes build, secret push, migrate, and deploy steps in order, writes redacted output to `.djugular/deploy.log`, and verifies `/readyz`. |
 | `deploy verify <target> [--url https://...]` | Checks the live readiness endpoint, retrying for up to 30 seconds while the service comes up. Plain `http://` is accepted only for loopback hosts (`127.0.0.1`, `localhost`, `[::1]`); anything else must be `https://`. |
 | `deploy embed [--templates dir] [--static dir] [--locale dir] [--out path] [--namespace ns]` | Packs templates, static bytes, and `.po` catalogs into one Blood module for diskless images and serverless bundles. |
@@ -99,18 +102,30 @@ Paths are checked against traversal (`..`, absolute paths, and backslashes are r
 
 | Target | Tier | What `init` generates |
 |---|---|---|
-| `vps` | `Vps` | `deploy/<app>.service` (systemd unit with `runserver 127.0.0.1:<port> [--with-worker]`), `deploy/Caddyfile` (auto-HTTPS reverse proxy), `deploy/Dockerfile.build`. `up` pushes secrets to `/etc/<app>.env` first, then runs `migrate` with that environment from `/srv/<app>`, restarts the service, and verifies |
+| `vps` | `Vps` | `deploy/<app>.service` (systemd unit with `runserver 127.0.0.1:<port> [--with-worker]` and `EnvironmentFile=-/etc/<app>.env`, so a VPS without secrets still starts), `deploy/Caddyfile` (auto-HTTPS reverse proxy), `deploy/Dockerfile.build`. `up` uploads the binary plus whichever of `templates/`, `static/`, `staticfiles/`, and `locale/` exist under `package_dir` (override with `--set upload_dirs=a,b`), pushes secrets to `/etc/<app>.env`, then runs `migrate` from `/srv/<app>` with that file read line by line like systemd does (never sourced as shell, so `$`, `;`, and `&` stay literal), restarts the service, and verifies |
 | `docker` | `Container` | Multi-stage Linux `Dockerfile`, `.dockerignore`, `docker-compose.yml` (with `/readyz` healthcheck and persistent volume for SQLite). `up` runs `docker compose build`, migrates in a one-off container, starts the stack with `docker compose up -d`, and verifies `http://127.0.0.1:<port>/readyz` |
-| `fly` | `Container` | `Dockerfile`, `.dockerignore`, `fly.toml` (`release_command` migrations, persistent SQLite volume, `/readyz` HTTP check, `fly secrets import` stdin secret push) |
+| `fly` | `Container` | `Dockerfile`, `.dockerignore`, `fly.toml` (`/readyz` HTTP check, `fly secrets import` stdin secret push). With PostgreSQL, `release_command` runs `migrate`. With SQLite, the volume is mounted and the `app` process runs `migrate` before `runserver`, because Fly's release Machine has no volumes |
 | `kamal` | `Container` | `Dockerfile`, `.dockerignore`, `config/deploy.yml` (proxy `/readyz` healthcheck, persistent volume), `.kamal/secrets` template |
-| `cloudflare-containers` | `Container` | `Dockerfile`, `.dockerignore`, `wrangler.jsonc`, `worker/index.ts` Container router (native Linux binary on Cloudflare's network with no Wasm limits) |
-| `lambda` | `Serverless` | `deploy/Dockerfile.lambda` (compiles `bootstrap` for `provided.al2023`, built with `--platform linux/arm64` or `linux/amd64` to match `--set arch=arm64\|x86_64`), `template.yaml` (AWS SAM Function URL / HTTP API v2), `aws ssm put-parameter` stdin secret push |
-| `cloud-run` | `Serverless` | `Dockerfile`, `.dockerignore`, `service.yaml` (Knative/Cloud Run service with `/healthz` startup probe and `/readyz` readiness probe), `gcloud secrets versions add --data-file=-` stdin secret push |
+| `cloudflare-containers` | `Container` | `Dockerfile`, `.dockerignore`, `wrangler.jsonc`, `worker/index.ts` Container router (native Linux binary on Cloudflare's network with no Wasm limits). Worker secrets aren't visible inside the container, so the generated `AppContainer` forwards each `env_schema` secret through `envVars` |
+| `lambda` | `Serverless` | `deploy/Dockerfile.lambda` (compiles `bootstrap` for `provided.al2023`, built with `--platform linux/arm64` or `linux/amd64` to match `--set arch=arm64\|x86_64`), `template.yaml` (AWS SAM Function URL / HTTP API v2), `aws ssm put-parameter --value file:///dev/stdin` secret push. See [Lambda secrets](#aws-lambda-djugularlambda) |
+| `cloud-run` | `Serverless` | `Dockerfile`, `.dockerignore`, `service.yaml` (Knative/Cloud Run service with a `/readyz` startup probe and a `/healthz` liveness probe, so a database blip doesn't restart a running container), `gcloud secrets versions add --data-file=-` stdin secret push |
 | `cloudflare-workers` | `EdgeWasm` | `wrangler.jsonc` (D1/KV/R2 bindings), `worker/index.ts` (JSPI-capable Worker shim), `deploy/build-wasm.sh` (`--target wasm32-unknown-unknown --emit cdylib`), `wrangler secret put` stdin secret push |
 
 The generated `Dockerfile` ends with the runnable `runtime` stage, so a plain `docker build .` (Docker, Compose, Fly, Kamal, Cloud Run, Cloudflare Containers) builds the container image; its `export` stage holds only the binary, for `docker build --target export` (as `vps` uses). The runtime image creates `/data` (and the SQLite directory) owned by the unprivileged `app` user, so a mounted volume is writable.
 
+The image doesn't run `collectstatic`: djugular hashes and serves `static_dirs` itself at boot. With `with_ribosome`, the builder runs the built binary's `compilemessages`, giving every required `env_schema` variable without a default a placeholder that passes its checks (never a real secret, and never in the runtime image), so a `read_env` in `main` doesn't fail during `docker build`. If `main` connects to PostgreSQL before `manage()`, that build step needs a reachable database.
+
 Targets reject incompatible topologies during `doctor` and `init`. For example, `vps` requires `--domain`, `lambda` refuses native `.Sqlite` and in-process `with_worker: true`, `cloudflare-workers` refuses `.Sqlite`, `with_worker: true`, and `assets: .Disk`, and `cloudflare-containers` and `cloud-run` warn when SQLite is configured without `bloodbank` backups.
+
+## Current limitations
+
+- **Not yet verified live.** Every target above is scaffolding tested offline only; expect to adjust generated files on first deploy.
+- **`.Turso` and `.NeonHttp`** are accepted in a `Manifest` as placeholders, but Blood has no SQL driver for either yet, so a site can't open them.
+- **Fly with SQLite** migrates in the `app` process at boot, not in `release_command` (Fly's release Machine doesn't mount volumes).
+- **Cloudflare Containers** only see Worker secrets that `worker/index.ts` forwards through `envVars`; secrets you add outside `env_schema` need adding there too.
+- **Lambda** gets SSM parameter names, not values; your code reads them at startup.
+- **`deploy embed`** writes a Blood module, but `static.blood` doesn't serve its embedded static files yet.
+- **Cloudflare Workers** (`cloudflare-workers`) host bindings and the `djugular_fetch` export aren't wired for a production `wrangler deploy`.
 
 ## Health checks (`/healthz` and `/readyz`)
 
@@ -193,7 +208,9 @@ pub fn lambda_main() needs { djugular.Host, djugular.Workers, djugular.Website }
 
 It preserves `rawPath` and `rawQueryString` (including repeated query parameters), strips non-`$default` API Gateway stage prefixes, joins incoming `cookies` into `Cookie`, splits outgoing `Set-Cookie` headers back into the Lambda `cookies` array, and base64-decodes/encodes binary request and response bodies (`image/*`, `application/octet-stream`, `font/*`, `application/pdf`, `application/zip`, gzip, brotli). In tests, call `djugular.lambda.handle_event(event_json)` directly inside `provide { ... }` with no AWS credentials or network calls.
 
-`lambda` refuses native SQLite and in-process `drip` workers. Use PostgreSQL, Turso, or NeonHttp and run migrations as a separate release step, never on cold start.
+`lambda` refuses native SQLite and in-process `drip` workers. Use PostgreSQL and run migrations as a separate release step, never on cold start.
+
+`deploy env push lambda` stores each secret as an SSM `SecureString` named `/<app>/<NAME>`, piping the value on stdin to `aws ssm put-parameter --value file:///dev/stdin` so it never appears in any process's arguments. CloudFormation can't resolve `ssm-secure` references in Lambda environment variables, so `template.yaml` gives the function read access (`SSMParameterReadPolicy`) and each parameter's name as `<NAME>_SSM_PARAMETER`, not its value. `djugular.lambda` doesn't fetch SSM parameters yet: read them at startup (for example with the AWS Parameters and Secrets Lambda Extension) before `read_env`.
 
 ## Build-time asset embedding (`deploy embed`)
 
@@ -207,6 +224,9 @@ blood run -- deploy embed \
   --namespace camp.assets \
   --out src/camp/embedded_assets.blood
 ```
+
+> [!NOTE]
+> The generated module exposes the bundled files as Blood data, but `static.blood` doesn't serve its static files automatically yet; templates and catalogs still need wiring in `main`.
 
 In tests or build scripts, `djugular.deploy.render_embedded_module(ns, templates, static_files, catalogs)` produces the same deterministic Blood source in memory:
 
@@ -232,7 +252,7 @@ For Tier 4 edge WebAssembly isolates, `djugular.edge` replaces POSIX and WASI ru
 |---|---|
 | `djugular.edge.Clock`, `Random`, `Console` (with `std.sys.MemFs()`) | Satisfy `djugular.Config` and `djugular.Serve` without WASI clock, `getentropy`, or POSIX file calls |
 | `djugular.edge.D1("DB")` | Implements `sql.Db` (`Dialect.Sqlite`) over `Bindings.d1_query`, running `hemorm` queries without linking `sql.sqlite`. Multi-statement `begin`/`commit`/`rollback` fail closed with `sql.Error.Transaction` because D1 is non-interactive |
-| `djugular.edge.Kv("CACHE")` | Implements `djugular.cache.Cache` (not atomic `Counters`) over Workers KV |
+| `djugular.edge.Kv("CACHE")` | Implements `djugular.cache.Cache` (not atomic `Counters`) over Workers KV. Workers KV has no bulk delete, so `Cache.clear()` fails with `djugular.Error.Broken` |
 | `djugular.edge.R2("MEDIA")` | Implements `djugular.storage.ObjectStore` over Cloudflare R2 |
 | `djugular.edge.handle_fetch(req_json)` | Parses the Worker shim's JSON fetch envelope and returns the JSON response envelope, preserving repeated headers (`Set-Cookie`) and binary bodies |
 

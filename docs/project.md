@@ -75,6 +75,7 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `workers` | `8` | How many requests can be answered [at the same moment](#answer-several-visitors-at-once) |
 | `https` | `false` | Set this once people reach your site over HTTPS. Cookies are then never sent without it, and [forms](middleware.md#csrf) have to come from the `https://` version |
 | `static_url`, `static_dirs`, `static_root` | `/static/`, `["static"]`, `staticfiles` | See [static files](#static-files) |
+| `media_url` | `/media/` | Where public [uploads](files.md#configure-stores) from local and in-memory stores are linked (and served in `debug` mode) |
 | `login_url`, `login_redirect_url` | `/accounts/login/`, `/` | Where people are sent to log in, and where they go afterwards. See [login pages](auth.md#login-pages) |
 | `session_cookie_age` | `1209600` | Two weeks, in seconds |
 | `x_frame_options`, `ssl_redirect`, `hsts_seconds` | `DENY`, `false`, `0` | See [security headers](middleware.md#security-headers) |

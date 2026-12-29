@@ -29,6 +29,8 @@ pub struct DeployDoctorJson {
     pub ok: bool
     pub checks: Vec<DeployCheckJson>
     pub warnings: Vec<str>
+    /// Install hints for required tools that are missing (`"<program>: <hint>"`).
+    pub hints: Vec<str> = []
 }
 
 /// Returns registered deployment platforms as structured JSON.
@@ -43,6 +45,11 @@ pub fn list_platforms_json() -> str needs { Platforms } {
 
 /// Converts a planned doctor result into structured JSON (`(ok, json_string)`).
 pub fn doctor_plan_json(target: str, plan: DeployPlan) -> (bool, str) {
+    doctor_report_json(target, plan, [])
+}
+
+/// Like `doctor_plan_json`, plus install hints for missing tools (see `missing_tool_hints`).
+pub fn doctor_report_json(target: str, plan: DeployPlan, hints: Vec<str>) -> (bool, str) {
     let checks: Vec<DeployCheckJson> = []
     let failed: u64 = 0
     for c in plan.checks {
@@ -51,8 +58,39 @@ pub fn doctor_plan_json(target: str, plan: DeployPlan) -> (bool, str) {
         checks.push(DeployCheckJson { name: c.name.clone(), status: st, detail: c.detail.clone() })
     }
     let ok = failed == 0
-    let report = DeployDoctorJson { target: target.clone(), ok, checks, warnings: plan.warnings.clone() }
+    let report = DeployDoctorJson { target: target.clone(), ok, checks, warnings: plan.warnings.clone(), hints: hints.clone() }
     (ok, std.json.encode(report))
+}
+
+/// `deploy doctor` hints for every `ToolAvailable` probe whose program is missing (`"<program>: <hint>"`).
+pub fn missing_tool_hints(probes: Vec<Probe>, snapshot: ProbeSnapshot) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in probes {
+        if p is .ToolAvailable { program, hint } {
+            if !snapshot.has_tool(program) {
+                let line = if hint.trim().is_empty() { "$program: not found on PATH" } else { "$program: ${hint.trim()}" }
+                if !out.contains(line) { out.push(line) }
+            }
+        }
+    }
+    out
+}
+
+/// Why `deploy env push <target>` has nothing to do, or `.None` when `plan` has at least one secret push step.
+pub fn env_push_problem(target: str, plan: DeployPlan) -> Option<str> {
+    for st in plan.steps {
+        if st is .PushSecret { .. } { return .None }
+    }
+    if target == "docker" {
+        return .Some("`docker` has no remote secret store to push to: Compose reads runtime secrets from `.env` (the `env_file` in docker-compose.yml). Put them there, then run `deploy up docker`.")
+    }
+    if target == "kamal" {
+        return .Some("`kamal` reads secrets from `.kamal/secrets` when it deploys: copy `.kamal/secrets.example` to `.kamal/secrets`, fill it from your secret manager, then run `deploy up kamal`.")
+    }
+    if plan.required_secrets.is_empty() {
+        return .Some("nothing to push for `$target`: `Manifest.env_schema` declares no secret fields. Mark secrets with `djugular.Secret` in your `@derive(djugular.Env)` struct and pass `env_schema: .Some(MyEnv.schema())`.")
+    }
+    .Some("`$target` has no secret push steps for ${std.text.join(plan.required_secrets, ", ")}; set them with the platform's own secret store.")
 }
 
 /// Pure dry-run planner: resolves `target` from `Platforms` and runs `plan` against `snapshot`.
@@ -233,9 +271,10 @@ priv fn run_cli(base_manifest: Manifest, args: Vec<str>) needs { Platforms, std.
 priv fn run_doctor(target: str, m: Manifest, as_json: bool) needs { Platforms, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { DeployError } {
     let probes = Platforms.probes(target, m) ?? fail DeployError.UnknownPlatform { name: target.clone() }
     let snap = execute_probes(probes)
+    let hints = missing_tool_hints(probes, snap)
     let plan = dry_run(target, m, snap)?
     if as_json {
-        let (ok, body) = doctor_plan_json(target, plan)
+        let (ok, body) = doctor_report_json(target, plan, hints)
         djugular.write_stdout_line(body)
         if !ok {
             fail DeployError.ValidationFailed { problems: ["doctor checks failed for `$target`."] }
@@ -249,6 +288,7 @@ priv fn run_doctor(target: str, m: Manifest, as_json: bool) needs { Platforms, s
         std.sys.Stdio.eprintln("  $badge ${c.name}: ${c.detail}")
     }
     for w in plan.warnings { std.sys.Stdio.eprintln("  [WARN] $w") }
+    for h in hints { std.sys.Stdio.eprintln("  [HINT] $h") }
     if failed > 0 {
         fail DeployError.ValidationFailed { problems: ["doctor found $failed failing check(s) for `$target`."] }
     }
@@ -291,6 +331,9 @@ priv fn run_env_push(target: str, m: Manifest, opts: CliOpts) needs { Platforms,
     let probes = Platforms.probes(target, m) ?? fail DeployError.UnknownPlatform { name: target.clone() }
     let snap = execute_probes(probes)
     let plan = dry_run(target, m, snap)?
+    if env_push_problem(target, plan) is .Some(problem) {
+        fail DeployError.ValidationFailed { problems: [problem] }
+    }
     let secrets = load_secret_values(plan.required_secrets, opts.env_file)?
     let pushed: u64 = 0
     for st in plan.steps {

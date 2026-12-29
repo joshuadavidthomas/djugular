@@ -189,9 +189,30 @@ priv fn s3_run_url(b: djugular.storage.Bucket, key: str, private: bool, expires_
     }
 }
 
+/// `url_prefix` with exactly one trailing `/`; an empty `url_prefix` follows `Settings.media_url` (`/media/`).
+priv fn media_prefix_for(url_prefix: str) -> str needs { djugular.Configuration } {
+    let own = url_prefix.trim()
+    let raw = if own.is_empty() { djugular.Configuration.media_url().trim() } else { own }
+    if raw.is_empty() { return "/media/" }
+    if raw.ends_with("/") { raw } else { "$raw/" }
+}
+
+/// `Settings.media_url` with exactly one trailing `/`.
+priv fn media_prefix() -> str needs { djugular.Configuration } { media_prefix_for("") }
+
+/// The media key under the prefix for a request path, or `.None` when the path is elsewhere (or the prefix
+/// points at another host, which this server doesn't serve).
+priv fn media_key_for(url_prefix: str, path: str) -> Option<str> needs { djugular.Configuration } {
+    let pref = media_prefix_for(url_prefix)
+    if !pref.starts_with("/") || pref.starts_with("//") || !path.starts_with(pref) { return .None }
+    .Some(path[pref.len()..path.len()].clone())
+}
+
+priv fn media_key(path: str) -> Option<str> needs { djugular.Configuration } { media_key_for("", path) }
+
 // ── 1. Local Folder Layer (`Dir`) ────────────────────────────────────────────
 
-/// Local folder storage layer (public `/media/` in `debug` mode; signed private URLs via `/__files/signed/...`).
+/// Local folder storage layer (public files under `Settings.media_url` in `debug` mode; signed private URLs via `/__files/signed/...`).
 pub layer Dir(dir: str): Storage needs { std.sys.Fs, std.sys.Clock, djugular.Configuration } {
     fn put(store: str, key: str, data: Vec<u8>, ct: str, inm: bool, req_priv: bool) fails { djugular.Error } {
         enforce_privacy(store, false, req_priv)?
@@ -225,7 +246,7 @@ pub layer Dir(dir: str): Storage needs { std.sys.Fs, std.sys.Clock, djugular.Con
         if private {
             return make_local_signed_get(store, clean, expires_secs, filename)?
         }
-        "/media/${djugular.storage.url_path(clean)}"
+        "${media_prefix()}${djugular.storage.url_path(clean)}"
     }
     fn presign_put(store: str, key: str, ct: str, cl: u64, exp: u64) -> djugular.storage.PresignedRequest fails { djugular.Error } {
         let clean = djugular.storage.validate_key(key) catch { e => fail e.to_djugular() }
@@ -234,8 +255,8 @@ pub layer Dir(dir: str): Storage needs { std.sys.Fs, std.sys.Clock, djugular.Con
     fn is_private(_store: str) -> bool { false }
     fn is_disabled() -> bool { false }
     fn serve_media(path: str) -> Option<http.Response> {
-        if !djugular.Configuration.debug() || !path.starts_with("/media/") { return .None }
-        let key = path[7..path.len()].clone()
+        if !djugular.Configuration.debug() { return .None }
+        let .Some(key) = media_key(path) else { return .None }
         let data: Option<Vec<u8>> = try djugular.storage.local_get(dir, false, key)
         match data {
             .Some(b) => .Some(safe_file_response(move b, "", "", false))
@@ -306,8 +327,7 @@ pub layer DirWith(dir: str, opts: DirOptions): Storage needs { std.sys.Fs, std.s
         if private || opts.private {
             return make_local_signed_get(store, clean, expires_secs, filename)?
         }
-        let pref = if opts.url_prefix.ends_with("/") { opts.url_prefix.clone() } else { "${opts.url_prefix}/" }
-        "$pref${djugular.storage.url_path(clean)}"
+        "${media_prefix_for(opts.url_prefix)}${djugular.storage.url_path(clean)}"
     }
     fn presign_put(store: str, key: str, ct: str, cl: u64, exp: u64) -> djugular.storage.PresignedRequest fails { djugular.Error } {
         let clean = djugular.storage.validate_key(key) catch { e => fail e.to_djugular() }
@@ -317,9 +337,7 @@ pub layer DirWith(dir: str, opts: DirOptions): Storage needs { std.sys.Fs, std.s
     fn is_disabled() -> bool { false }
     fn serve_media(path: str) -> Option<http.Response> {
         if opts.private || !djugular.Configuration.debug() { return .None }
-        let pref = if opts.url_prefix.ends_with("/") { opts.url_prefix.clone() } else { "${opts.url_prefix}/" }
-        if !path.starts_with(pref) { return .None }
-        let key = path[pref.len()..path.len()].clone()
+        let .Some(key) = media_key_for(opts.url_prefix, path) else { return .None }
         let data: Option<Vec<u8>> = try djugular.storage.local_get(dir, false, key)
         match data {
             .Some(b) => .Some(safe_file_response(move b, "", "", false))
@@ -442,7 +460,7 @@ pub layer Memory: Storage needs { std.sys.Clock, djugular.Configuration } {
         if private {
             return make_local_signed_get(store, clean, expires_secs, filename)?
         }
-        "/media/${djugular.storage.url_path(clean)}"
+        "${media_prefix()}${djugular.storage.url_path(clean)}"
     }
     fn presign_put(store: str, key: str, ct: str, cl: u64, exp: u64) -> djugular.storage.PresignedRequest fails { djugular.Error } {
         let clean = djugular.storage.validate_key(key) catch { e => fail e.to_djugular() }
@@ -451,8 +469,7 @@ pub layer Memory: Storage needs { std.sys.Clock, djugular.Configuration } {
     fn is_private(_store: str) -> bool { false }
     fn is_disabled() -> bool { false }
     fn serve_media(path: str) -> Option<http.Response> {
-        if !path.starts_with("/media/") { return .None }
-        let key = path[7..path.len()].clone()
+        let .Some(key) = media_key(path) else { return .None }
         let data: Option<Vec<u8>> = try djugular.storage.mem_get(box, key)
         match data {
             .Some(b) => .Some(safe_file_response(move b, "", "", false))
@@ -532,8 +549,7 @@ pub layer FromStore(opts: FromStoreOptions): Storage needs { djugular.storage.Ob
         match djugular.storage.ObjectStore.public_url(clean.clone()) {
             .Some(u) => u
             .None => {
-                let pref = if opts.url_prefix.ends_with("/") { opts.url_prefix.clone() } else { "${opts.url_prefix}/" }
-                "$pref${djugular.storage.url_path(clean)}"
+                "${media_prefix_for(opts.url_prefix)}${djugular.storage.url_path(clean)}"
             }
         }
     }
@@ -549,9 +565,7 @@ pub layer FromStore(opts: FromStoreOptions): Storage needs { djugular.storage.Ob
     fn is_disabled() -> bool { djugular.storage.ObjectStore.is_disabled() }
     fn serve_media(path: str) -> Option<http.Response> {
         if djugular.storage.ObjectStore.is_private() || !djugular.Configuration.debug() { return .None }
-        let pref = if opts.url_prefix.ends_with("/") { opts.url_prefix.clone() } else { "${opts.url_prefix}/" }
-        if !path.starts_with(pref) { return .None }
-        let key = path[pref.len()..path.len()].clone()
+        let .Some(key) = media_key_for(opts.url_prefix, path) else { return .None }
         let data: Option<Vec<u8>> = try djugular.storage.ObjectStore.get(key)
         match data {
             .Some(b) => .Some(safe_file_response(move b, "", "", false))
@@ -788,13 +802,12 @@ pub layer Stores(configs: Vec<(str, StoreConfig)>): Storage needs { std.sys.Fs, 
         match cfg {
             .Dir { private: is_priv, url_prefix, .. } => {
                 if private || is_priv { return make_local_signed_get(sname, clean, expires_secs, filename)? }
-                let pref = if url_prefix.ends_with("/") { url_prefix.clone() } else { "$url_prefix/" }
-                "$pref${djugular.storage.url_path(clean)}"
+                "${media_prefix_for(url_prefix)}${djugular.storage.url_path(clean)}"
             }
             .S3(b) => s3_run_url(b, clean, private, expires_secs, filename)?
             .Memory { private: is_priv } => {
                 if private || is_priv { return make_local_signed_get(sname, clean, expires_secs, filename)? }
-                "/media/${djugular.storage.url_path(clean)}"
+                "${media_prefix()}${djugular.storage.url_path(clean)}"
             }
         }
     }
@@ -818,9 +831,7 @@ pub layer Stores(configs: Vec<(str, StoreConfig)>): Storage needs { std.sys.Fs, 
         for entry in configs {
             match entry.1 {
                 .Dir { path: dir, private: false, url_prefix } => {
-                    let pref = if url_prefix.ends_with("/") { url_prefix.clone() } else { "$url_prefix/" }
-                    if path.starts_with(pref) {
-                        let key = path[pref.len()..path.len()].clone()
+                    if media_key_for(url_prefix, path) is .Some(key) {
                         let data: Option<Vec<u8>> = try djugular.storage.local_get(dir, false, key)
                         return match data {
                             .Some(b) => .Some(safe_file_response(move b, "", "", false))
@@ -829,8 +840,7 @@ pub layer Stores(configs: Vec<(str, StoreConfig)>): Storage needs { std.sys.Fs, 
                     }
                 }
                 .Memory { private: false } => {
-                    if path.starts_with("/media/") {
-                        let key = path[7..path.len()].clone()
+                    if media_key(path) is .Some(key) {
                         let data: Option<(Vec<u8>, str)> = try multi_mem_get(mm, entry.0, key)
                         return match data {
                             .Some((b, ct)) => .Some(safe_file_response(move b, ct, "", false))

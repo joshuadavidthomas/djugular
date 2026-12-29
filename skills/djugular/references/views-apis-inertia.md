@@ -22,7 +22,7 @@ Declare routes on a `@derive(djugular.Views)` service (one HTTP method per metho
 ## Real-Time (`pulse`)
 
 - **SSE:** define a tagged `@derive(intake.Schema)` event enum, register `SseSpec` on `App.sse`, publish after commit via `djugular.pulse.publish("topic", event)?`.
-- **WebSockets:** derive `djugular.pulse.Socket` on a dedicated service (`on_connect`, `on_message`, `on_close`) and register `MySocket.spec("/ws/...")` on `App.sockets` (not `Settings`). Provide `http.SseHub.Memory(http.SseHubConfig {})`, `djugular.pulse.MemoryBroker()`, the socket's layer, and a `djugular.pulse.Sockets` layer in `main`. In `Sockets.handshake`, `djugular.pulse.ws_handshake(req)` checks headers and `Origin`, and `djugular.pulse.ws_login_required(req)` also answers `401` before `101` without a session or bearer token.
+- **WebSockets:** derive `djugular.pulse.Socket` on a dedicated service (`on_connect`, `on_message`, `on_close`) and register `MySocket.spec("/ws/...")` on `App.sockets` (not `Settings`). Provide `http.SseHub.Memory(http.SseHubConfig {})`, `djugular.pulse.MemoryBroker()`, the socket's layer, and a `djugular.pulse.Sockets` layer in `main`. In `Sockets.handshake`, `djugular.pulse.ws_handshake(req)` checks headers and `Origin`, and `djugular.pulse.ws_login_required(req)` also answers `401` before `101` without a session or bearer token. At most 16 WebSockets are served at once (a fixed pool); NDJSON `StreamWriter` buffers the whole body before sending.
 
 ## Inertia and Vite
 

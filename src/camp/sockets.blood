@@ -1,0 +1,48 @@
+namespace camp
+
+// A WebSocket that reads the database. Building `manage()` with one of these is what once failed
+// (`UseUninit` in `serve_on`), so camp keeps one, and `scripts/smoke.sh` opens it.
+
+@derive(intake.Schema)
+@intake.Schema(tag: "type")
+pub enum FeedIn {
+    Ping
+}
+
+@derive(intake.Schema)
+@intake.Schema(tag: "type")
+pub enum FeedOut {
+    Welcome { incidents: i64 }
+    Pong
+}
+
+@derive(djugular.pulse.Socket)
+pub service IncidentFeed {
+    fn on_connect(conn: djugular.pulse.Conn<FeedOut>) fails { djugular.Error, hemorm.Error }
+    fn on_message(conn: djugular.pulse.Conn<FeedOut>, msg: FeedIn) fails { djugular.Error, hemorm.Error }
+    fn on_close(conn: djugular.pulse.Conn<FeedOut>)
+}
+
+layer IncidentFeedImpl: IncidentFeed needs { djugular.pulse.Broker, hemorm.Db } {
+    fn on_connect(conn: djugular.pulse.Conn<FeedOut>) fails { djugular.Error, hemorm.Error } {
+        conn.join("incidents")?
+        let count = Incident.objects().count()?
+        conn.send(.Welcome { incidents: count.to_i64() })?
+    }
+    fn on_message(conn: djugular.pulse.Conn<FeedOut>, msg: FeedIn) fails { djugular.Error, hemorm.Error } {
+        match msg {
+            .Ping => conn.send(.Pong)?
+        }
+    }
+    fn on_close(conn: djugular.pulse.Conn<FeedOut>) { conn.leave("incidents") }
+}
+
+layer CampSockets: djugular.pulse.Sockets needs { IncidentFeed, djugular.pulse.Broker, hemorm.Db, djugular.Configuration, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    fn paths() -> Vec<str> { ["/ws/incidents/"] }
+    fn handshake(_path: str, req: http.Request) -> djugular.pulse.WsHandshake { djugular.pulse.ws_handshake(req) }
+    fn serve(path: str, conn_id: u64, move duplex: http.Duplex) -> Option<http.Duplex> {
+        if path != "/ws/incidents/" { return .Some(move duplex) }
+        IncidentFeed.serve_duplex(move duplex, conn_id)
+        .None
+    }
+}

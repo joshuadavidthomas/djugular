@@ -30,7 +30,10 @@ SSE streams resume from `Last-Event-ID`, send keepalive comments automatically, 
 
 ## Stream rows as NDJSON
 
-For finite streams such as exports or incremental generation, write records straight to a `djugular.pulse.StreamWriter<T>` instead of buffering the whole response in memory.
+For finite streams such as exports, write records to a `djugular.pulse.StreamWriter<T>` inside `djugular.pulse.ndjson_stream`. Each record becomes one `application/x-ndjson` line.
+
+> [!NOTE]
+> `StreamWriter` currently collects every line and sends the body once `ndjson_stream` returns, so the whole export is held in memory and the client sees nothing until the last row. Incremental chunked flushing isn't wired yet; page large exports instead.
 
 ## WebSockets
 
@@ -139,4 +142,4 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error, std.sys
 }
 ```
 
-Handlers run on their own tasks while idle sockets wait on the network reactor, so a slow database query does not stall other connections or ordinary requests.
+WebSockets run on their own fixed pool of 16 tasks, off the request workers, so a socket never takes a worker from ordinary pages. Each open connection holds one of those tasks until it closes: at most 16 WebSockets are served at once, and further upgrades (up to 128) wait, already switched to the WebSocket protocol, until one closes. That suits a staff dashboard or a few cabins of counselors, not thousands of open tabs.
