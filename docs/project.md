@@ -126,18 +126,19 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 | `runserver` | Serves the site to your own computer, on port 8000 unless you say. `runserver 0.0.0.0:8000` lets others in |
 | `makemigrations`, `migrate`, `showmigrations`, `sqlmigrate` | See [migrations](bloodline.md) |
 | `createsuperuser`, `changepassword` | See [users](auth.md) |
-| `check`, `check --deploy` | Looks for mistakes, and for settings that aren't safe in public |
+| `check [--deploy] [--json]` | Looks for startup mistakes, and for production security issues with `--deploy` (`--json` writes structured findings to stdout) |
+| `inspect [--json]` | Lists every app, model, migration status, mounted route, admin model, background job, schedule, and feature flag (`--json` for scripts and agents) |
 | `collectstatic` | Export hashed and compressed static files to `static_root` for nginx, Caddy or a bucket. See [static files](#static-files) |
 | `build` | Regenerate TypeScript types, run `vite build` (and `--ssr` if enabled), and export static files |
 | `backups`, `transfusion` | See [backups](bloodbank.md) (`restore` works as an alias for `transfusion`) |
 | `dumpdata`, `loaddata`, `flush` | Save rows as JSON, load them, or delete them all |
 | `runworker` | Runs [background tasks](drip.md), and queues the ones on a schedule |
-| `tourniquet` | Controls [feature flags](tourniquet.md) (`status`, `sync`, `kill`, `unkill`, `on`, `off`, `percent`, `staff`) |
+| `tourniquet` | Controls [feature flags](tourniquet.md) (`status [--json]`, `sync`, `kill`, `unkill`, `on`, `off`, `percent`, `staff`) |
 | `clearsessions` | Removes old sessions |
 | `typescript` | Writes `frontend/djugular.ts` with [API clients](api.md#typescript-client), [Inertia page types](inertia.md#typescript), and typed route helpers (`--check` fails if stale) |
 | `makemessages`, `compilemessages` | See [translation](ribosome.md) |
-| `env` | `env schema [--check] [--ts path]`, `env check`, and `env scan`. See [environment and secrets](env.md) |
-| `deploy` | `deploy list`, `doctor`, `init`, `diff`, `env push`, `up`, `verify`, `embed`. See [deployment](deploy.md) |
+| `env` | `env schema [--check] [--ts path]`, `env check [--json]`, and `env scan`. See [environment and secrets](env.md) |
+| `deploy` | `deploy list [--json]`, `doctor [--json]`, `init`, `diff`, `env push`, `up`, `verify`, `embed`. See [deployment](deploy.md) |
 | `sendtestemail` | Checks that [mail](capillary.md) works |
 
 To add one, look at the command before `manage` does:

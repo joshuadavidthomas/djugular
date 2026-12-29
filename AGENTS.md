@@ -4,11 +4,16 @@ An arteries included web framework written in [Blood](https://blood-lang.org).
 
 ## Layout
 
-Blood source goes in `src/`, one folder per package, listed in `workspace.blood`. Keep it out of the top level. Run `blood` from the top level.
+Blood source goes in `src/`, one folder per package, listed in `workspace.blood`. Keep it out of the top level. Run `blood` from the top level (add `export PATH="$HOME/.blood:$PATH"` if `blood` is not on `PATH`).
 
 ## Docs first
 
 The [README](README.md) and [docs/](docs/README.md) describe djugular as it should be, and are written before the code. To change the API, change the docs first, then build to match them. After editing an example, run `blood run src/stubs/check.blood` to check that they all still compile ([src/stubs/](src/stubs/README.md)). They are written for people using djugular, so open questions go in the wiki.
+
+## Agent docs and verification
+
+- **Using djugular:** [skills/djugular/SKILL.md](skills/djugular/SKILL.md) and [llms.txt](llms.txt) document djugular for agents building apps with it; keep them in sync when adding CLI flags or changing wiring rules.
+- **Verify changes:** run `blood test`, `blood run src/stubs/check.blood`, and `blood run src/camp -- check --json` before committing.
 
 ## Wiki
 

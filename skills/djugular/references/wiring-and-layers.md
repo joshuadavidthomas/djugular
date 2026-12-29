@@ -1,0 +1,117 @@
+# Wiring, Settings, and Layers
+
+Open when wiring `main`, `Settings`, `App`, `Urls`, `@derive(djugular.Serve)`, pre-boot CLI hooks, or custom Blood layers.
+
+## Canonical `main` Order
+
+Run pre-boot commands (`manage_env`, `deploy.manage`) *before* `read_env()` and before opening a database. Place `bloodbank.Backups` *before* `sql.sqlite.Open` so cold-boot restores run before SQLite creates an empty file:
+
+```blood
+pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
+    let manifest = camp_manifest()
+    if djugular.manage_env<CampEnv>()? { return }
+    if djugular.deploy.manage(manifest)? { return }
+
+    let env: CampEnv = djugular.read_env()?
+    let settings = build_settings(env)
+    provide {
+        djugular.Config(settings)
+        djugular.Workers
+        // Optional: djugular.bloodbank.Backups("camp.db", .{ to: .S3(bucket) })  // MUST precede sql.sqlite.Open
+        sql.sqlite.Open("camp.db", readers: 4)
+        hemorm.Sql
+        templatelet.Dir("templates")
+        // Optional: djugular.capillary.Sender(way, from: "Camp <office@example.com>")
+        // Optional: djugular.tourniquet.Database
+        // Optional: djugular.cache.Memory(.{})
+        // Optional: djugular.files.Dir("media")
+        // Optional: djugular.ribosome.Compiled
+        // Optional: djugular.vite.Assets(.{ entry: "frontend/app.tsx" })
+        // Optional: djugular.inertia.Config(layout: "app.html")
+        visitors.Server
+        // Wrappers around Website go AFTER visitors.Server:
+        // djugular.vitals.Monitor(.{})
+        // djugular.RateLimit(.{ path: "/api/", max: 60, window_secs: 60 })
+        // djugular.Cors(.{ origins: ["https://app.example.com"], paths: ["/api/"] })
+    } {
+        djugular.manage()?
+    }
+}
+```
+
+## Bundles and Mounting (`Site`, `Urls`, `visitors`)
+
+- `djugular.Host`: machine services (`std.sys.Host`) plus default no-op layers (`NoShared`, `PrintCoroner`, `NoErrorReports`, `NoBackups`, `NoBroker`, `NoSockets`, `NoVite`, `NoWorker`, `NoTrace`, `cache.Disabled`, `files.Disabled`, `tourniquet.Disabled`, `auth.NoSocial`, `ribosome.Disabled`, `health.Healthy`, `deploy.Builtins`).
+- `djugular.Workers`: 8-worker concurrency pool (`std.tasks.PoolTasks`).
+- `djugular.Web`: request-scoped bundle needed by views (`Request`, `hemorm.Db`, `templatelet.Templates`, `Configuration`, `Shared`, `Cache`, `Storage`, `Switches`, `Social`, `Catalog`, `Readiness`).
+
+Mount app services into a root `Site` service and wrap with `@derive(djugular.Serve)`:
+
+```blood
+@derive(djugular.Views)
+pub service Site {
+    @http.mount(path: "/camp")
+    fn camp(mut r: http.At<Incidents.Routes>) -> http.Response
+    @http.mount(path: "/accounts")
+    fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response
+    @http.mount(path: "/admin")
+    fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
+}
+
+layer Urls: Site needs { djugular.Web, djugular.capillary.Mailer } {
+    fn camp(mut r: http.At<Incidents.Routes>) -> http.Response {
+        provide { IncidentViews } { Incidents.handle(mut r) }
+    }
+    fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response {
+        provide { djugular.auth.AccountViews } { djugular.auth.Accounts.handle(mut r) }
+    }
+    fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
+        provide { djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
+    }
+}
+
+@derive(djugular.Serve)
+fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.capillary.Mailer } {
+    provide { Urls, Site.App } { http.App.handle(mut req) }
+}
+```
+
+## App Registration Order
+
+List built-in apps in `Settings.apps` before project apps (especially `djugular.auth.app()` before `djugular.morgue.app()`):
+
+```blood
+apps: [
+    djugular.auth.app()
+    djugular.morgue.app()
+    djugular.capillary.app()   // if using send_later / Accounts
+    djugular.drip.app()        // if using background jobs
+    djugular.tourniquet.app(Flag.specs())
+    djugular.cache.app()       // if using cache.Database
+    djugular.api.app()         // if using OpenAPI /docs/ or PATs
+    camp.app()
+]
+```
+
+## Overriding Layers Without `ambiguous_provider`
+
+Never put `djugular.Host` and a replacement for one of its bundled services in the same `provide { ... }` block. Always nest:
+
+```blood
+provide { djugular.Host } {
+    provide {
+        djugular.Config(settings)
+        hemorm.Memory
+        djugular.tourniquet.Rules(rules)
+    } {
+        // inner layers win cleanly
+    }
+}
+```
+
+## Custom Layers Instead of Signals
+
+- **Database rules (soft delete, multi-tenancy, audit hooks):** wrap `hemorm.Db` with a layer needing `hemorm.Db` and override `run` / `execute`.
+- **Error reporting:** wrap `djugular.Coroner` and provide before `visitors.Server`.
+- **Template globals:** implement `djugular.Shared` and provide inside `visitors` before `Urls`.
+- **Readiness checks (`/readyz`):** wrap `djugular.health.Readiness` and chain `djugular.health.Readiness.check()?`.

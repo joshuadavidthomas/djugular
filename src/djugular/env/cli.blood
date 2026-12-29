@@ -245,7 +245,70 @@ priv fn is_scannable_source_file(name: str) -> bool {
     false
 }
 
-priv const ENV_HELP: str = "Env commands:\n  env schema [--check] [--out .env.schema] [--ts path]  Generate or verify Varlock @env-spec .env.schema (and optional public TS types)\n  env check [--allow-exec]                              Validate current environment and print a masked status table\n  env scan [dir...]                                     Statically scan templates/frontend/static for sensitive variable names\n"
+@derive(std.Json, Eq, Show)
+pub struct EnvVarCheckReport {
+    pub name: str
+    pub status: str
+    pub source: str
+    pub sensitive: bool
+    pub public: bool
+    pub error: Option<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EnvCheckJsonReport {
+    pub env: str
+    pub ok: bool
+    pub variables: Vec<EnvVarCheckReport>
+}
+
+/// Validates `sources` against `T` and returns `(ok, json_string)`.
+/// Never includes any live secret value.
+pub fn check_env_json<T: Env>(sources: EnvSources) -> (bool, str) {
+    let schema = Env.schema<T>()
+    let errors = EnvErrors {}
+    let resolved = resolve_env_from_sources(schema.clone(), sources, mut errors)
+    let _ = Env.decode_env<T>(resolved.clone(), mut errors)
+
+    let vars: Vec<EnvVarCheckReport> = []
+    for f in schema.fields {
+        let err_msg: Option<str> = .None
+        for p in errors.items {
+            if p.var_name == f.var_name { err_msg = .Some(p.reason.clone()); break }
+        }
+        let status = ""
+        let src = "-"
+        if err_msg.is_some() {
+            status = "invalid"
+            if resolved.find(f.var_name) is .Some(e) && !e.source_label.is_empty() { src = e.source_label }
+        } else {
+            match resolved.find(f.var_name) {
+                .Some(e) if e.value is .Some(v) && !v.is_empty() => {
+                    status = match e.source { .DevDefault => "dev_default", _ => "set" }
+                    src = if e.source_label.is_empty() { "-" } else { e.source_label }
+                }
+                _ => {
+                    if f.is_optional { status = "optional_unset" }
+                    else if f.has_default { status = "default"; src = "struct default" }
+                    else { status = "missing" }
+                }
+            }
+        }
+        vars.push(EnvVarCheckReport {
+            name: f.var_name.clone()
+            status
+            source: src
+            sensitive: f.is_secret
+            public: f.is_public
+            error: err_msg
+        })
+    }
+    let ok = errors.is_empty()
+    let report = EnvCheckJsonReport { env: resolved.active_env.clone(), ok, variables: vars }
+    (ok, std.json.encode(report))
+}
+
+priv const ENV_HELP: str = "Env commands:\n  env schema [--check] [--out .env.schema] [--ts path]  Generate or verify Varlock @env-spec .env.schema (and optional public TS types)\n  env check [--allow-exec] [--json]                     Validate current environment and print a masked status table or JSON\n  env scan [dir...]                                     Statically scan templates/frontend/static for sensitive variable names\n"
 
 /// Handles `blood run -- env <schema|check|scan>` BEFORE `read_env()` or DB startup.
 /// Returns `true` if an `env` subcommand was handled, or `false` so `main()` continues normally.
@@ -302,13 +365,24 @@ pub fn manage_env<T: Env>() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Std
         }
         "check" => {
             let allow_exec = false
-            for a in args { if a == "--allow-exec" { allow_exec = true } }
+            let as_json = false
+            for a in args {
+                if a == "--allow-exec" { allow_exec = true }
+                else if a == "--json" { as_json = true }
+                else { fail Error.Broken { message: "unknown `env check` option `$a` (supported: `--allow-exec`, `--json`)" } }
+            }
             let schema = Env.schema<T>()
             let sources = collect_live_sources(schema.clone(), EnvLoadOptions { allow_exec })
             hydrate_exec_sources(schema, mut sources)
-            let (ok, report) = check_env_report<T>(sources)
-            std.sys.Stdio.eprintln(report)
-            if !ok { fail Error.Broken { message: "environment check failed" } }
+            if as_json {
+                let (ok, body) = check_env_json<T>(sources)
+                write_stdout_line(body)
+                if !ok { fail Error.Broken { message: "environment check failed" } }
+            } else {
+                let (ok, report) = check_env_report<T>(sources)
+                std.sys.Stdio.eprintln(report)
+                if !ok { fail Error.Broken { message: "environment check failed" } }
+            }
             true
         }
         "scan" => {

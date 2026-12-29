@@ -1,0 +1,94 @@
+---
+name: djugular
+description: Use when building, debugging, testing, or deploying a web application with djugular in Blood (.blood files, workspace.blood, package.blood). Covers hemorm models and queries, bloodline migrations, views, intake forms and API schemas, templatelet Jinja templates, Inertia with Vite, pulse SSE/WebSockets, auth and morgue admin, capillary mail, drip jobs, cache, files, tourniquet flags, ribosome i18n, env secrets, vitals profiling, specimens, and deploy plugins. Handles compiler errors about needs/provide/ambiguous_provider, moved_read_param, pure traits, and djugular CLI commands.
+---
+
+# djugular
+
+Build, debug, test, and deploy full-stack web applications in [Blood](https://blood-lang.org) using djugular. Every subsystem is a Blood `service` + `layer` wired explicitly in `main`, and models, queries, forms, API schemas, feature flags, cache keys, and translations are checked at compile time.
+
+## First Step in Any djugular Project
+
+Inspect the live app before grepping files:
+
+```sh
+blood run -- inspect --json        # apps, models, FKs, migrations, routes, jobs, flags, settings
+blood run -- check --json          # multi-pass startup diagnostics with fix hints
+```
+
+If `blood` is not on `PATH`, prefix commands with `export PATH="$HOME/.blood:$PATH"`.
+
+## Critical Rules and Blood 0.0.21 Gotchas
+
+1. **Never declare `needs` on a `trait` method.** Blood traits are strictly pure (`trait method cannot declare 'needs'`). Use a `service` + `layer` for effectful abstractions, or return plain data from a pure trait method and execute effects in an ordinary function.
+2. **Clone borrowed `str` parameters before moving them into structs, tuples, or vectors.** Blood rejects moving a read-borrowed parameter (`moved_read_param`); write `title: data.title.clone()`.
+3. **Never provide a second layer for a service already inside `djugular.Host` in the same `provide` block.** That triggers `ambiguous_provider`. Override with a nested block: `provide { djugular.Host } { provide { djugular.Config(s), hemorm.Memory, ... } { ... } }`.
+4. **Always provide layers explicitly in `test` blocks.** `default` layers work in `main`, not in `test` blocks. Tests need `provide { djugular.Host } { provide { ... } { ... } }`.
+5. **Preserve startup order in `main`.** Run `djugular.manage_env<E>()` and `djugular.deploy.manage(manifest)` *before* `djugular.read_env()` and before opening a database. Place `djugular.bloodbank.Backups(...)` (or `restore_if_missing(...)`) *before* `sql.sqlite.Open(...)` so SQLite does not create an empty file first.
+6. **Never derive `intake.Schema` on a `hemorm.Model`.** The compiler refuses it so new model columns cannot leak over APIs or Inertia. Project models into explicit `*Out` structs.
+7. **Always declare `id: i64 = 0` on `hemorm.Model` structs.** Use `Model.create(...)` (not a filtered `QuerySet`) to insert, and always `.filter { ... }` before `.delete()`.
+8. **Load relations before rendering templates.** Accessing an unloaded `ForeignKey` in `templatelet` fails instead of running a hidden query. Call `.select_related { x => x.rel }` in the view.
+9. **Name enum variants in full on generic calls.** Blood cannot infer the enum type for `.Variant` in generic functions like `is_on(Flag.NightSwimming)` or `t.say(CampMsg.Missing)`.
+10. **Keep `djugular.Secret` wrapped until the boundary.** `Show` and `std.Json` emit `"[REDACTED]"`; call `.expose()` only where a driver or header requires the raw string, and pass `env_secrets: env.secrets()` into `Settings` so Secret Guard is active.
+
+## Open the Right Reference
+
+Load only the reference needed for the current task:
+
+| Task | Open |
+|------|------|
+| Wiring `main`, `Settings`, `App`, `Urls`, `Serve`, nested `provide`, custom DB/Coroner/Readiness layers | [references/wiring-and-layers.md](references/wiring-and-layers.md) |
+| Models, queries, relations, `before_save`, transactions, `bloodline` migrations, SQLite & `bloodbank` | [references/models-and-migrations.md](references/models-and-migrations.md) |
+| Views, `templatelet` Jinja, `intake` forms/schemas, REST/OpenAPI/TS, `pulse` SSE/WS, Inertia + Vite, `feeds`, `ribosome` | [references/views-apis-inertia.md](references/views-apis-inertia.md) |
+| Auth (passkeys, 2FA, social, lockout, impersonation), `morgue`, `env`, `capillary`, `drip`, `cache`, `files`, `tourniquet`, `deploy` | [references/auth-and-ops.md](references/auth-and-ops.md) |
+| Tests, `specimens` trays, `vitals` query budgets, offline fakes, full CLI & `--json` commands | [references/testing-and-cli.md](references/testing-and-cli.md) |
+
+## Minimal View + Model Shape
+
+```blood
+@derive(hemorm.Model)
+@hemorm.Model(display: "title")
+pub struct Incident {
+    id: i64 = 0
+    @hemorm.Model(max_length: 200) title: str
+    @hemorm.Model(on_delete: .Cascade) reporter: hemorm.ForeignKey<djugular.auth.User>
+}
+
+@derive(templatelet.Context)
+struct IndexPage { incidents: Vec<Incident> }
+
+@derive(djugular.Views)
+pub service Incidents {
+    @http.get(path: "/")
+    fn index() -> http.Response fails { djugular.Error, hemorm.Error }
+}
+
+pub layer IncidentViews: Incidents needs { djugular.Web } {
+    fn index() -> http.Response fails { djugular.Error, hemorm.Error } {
+        let incidents = Incident.objects().select_related { i => i.reporter }.all()?
+        djugular.render("camp/index.html", IndexPage { incidents })?
+    }
+}
+```
+
+## Verification Loop
+
+Run after every change:
+
+```sh
+blood check                                    # type, effect, and derive checks
+blood test                                     # unit and HTTP client tests
+blood run -- check --json                      # startup config, morgue, auth, drip, tourniquet, ribosome, capillary
+```
+
+Before shipping or opening a PR, run the full static/drift checks that apply to the project:
+
+```sh
+blood run -- check --deploy --json             # production security settings
+blood run -- env check --json                  # masked env validation (zero secrets printed)
+blood run -- env schema --check                # .env.schema matches @derive(djugular.Env)
+blood run -- typescript --check                # frontend/djugular.ts matches routes/API/Inertia
+blood run -- makemessages --all --check        # .po catalogs up to date
+blood run -- compilemessages --check           # .mo catalogs valid and up to date
+blood run -- deploy doctor <target> --json     # target topology and CLI preflight
+```

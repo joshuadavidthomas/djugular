@@ -1,0 +1,181 @@
+namespace djugular
+
+// Tests for `inspect`, structured `check_report`, and `--json` CLI report helpers.
+
+@derive(hemorm.Model)
+@hemorm.Model(display: "title")
+priv struct InspectItem {
+    id: i64 = 0
+    @hemorm.Model(max_length: 120, unique: true) title: str
+    @hemorm.Model(secret: true) note: str = ""
+    @hemorm.Model(on_delete: .Cascade) owner: hemorm.ForeignKey<djugular.auth.User>
+}
+
+@derive(Eq, Show, djugular.tourniquet.Flags)
+priv enum InspectFlagEnum {
+    @djugular.tourniquet.Flags(description: "Night patrol", expose: true)
+    NightPatrol
+    @djugular.tourniquet.Flags(description: "New siren", default_on: true)
+    NewSiren
+}
+
+@derive(std.Json, djugular.drip.Job)
+@djugular.drip.Job(queue: "alerts", kind: "inspect.ping")
+priv struct InspectPingJob { pub id: i64 }
+
+@derive(djugular.drip.Jobs)
+priv enum InspectJobs { Ping(InspectPingJob) }
+
+@derive(djugular.Views)
+priv service InspectViews {
+    @http.get(path: "/items/")
+    fn list() -> http.Response
+}
+
+priv layer InspectViewsImpl: InspectViews {
+    fn list() -> http.Response { http.Response.text(200, "ok") }
+}
+
+@derive(djugular.Serve)
+priv fn inspect_site(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    provide { InspectViewsImpl, InspectViews.App } { http.App.handle(mut req) }
+}
+
+@derive(djugular.Env)
+priv struct InspectEnv {
+    @djugular.Env(min_length: 16)
+    pub secret_key: djugular.Secret
+    @djugular.Env(public: true)
+    pub site_name: str = "Camp Redwater"
+}
+
+priv fn inspect_test_settings(secret: str, debug: bool) -> Settings {
+    let app = App {
+        name: "demo"
+        models: [InspectItem.model()]
+        admin: [.{ model: InspectItem.model() }]
+        jobs: InspectJobs.specs()
+        schedules: [djugular.drip.cron("nightly_ping", "0 21 * * *", InspectPingJob { id: 1 }, .RunOnce)]
+        flags: InspectFlagEnum.specs()
+    }
+    Settings {
+        apps: [djugular.auth.app(), djugular.morgue.app(), djugular.drip.app(), app]
+        urls: InspectViews.urls()
+        secret_key: secret.clone()
+        debug
+        allowed_hosts: ["camp.example.com"]
+    }
+}
+
+test "inspect_report captures models, routes, jobs, flags, and never leaks secrets" {
+    let secret = "super-secret-do-not-leak-0123456789abcdef"
+    provide { djugular.Host } {
+        provide {
+            Config(inspect_test_settings(secret, true))
+            hemorm.Memory
+            templatelet.Memory([])
+            inspect_site.Server
+        } {
+            let report = inspect_report()
+            assert report.apps.len() == 4
+            assert report.routes.len() == 1
+            assert report.routes[0].method == "GET" && report.routes[0].path == "/items/"
+            assert report.jobs.len() == 1 && report.jobs[0].kind == "inspect.ping"
+            assert report.schedules.len() == 1 && report.schedules[0].name == "nightly_ping"
+            assert report.flags.len() == 2 && report.flags[0].key == "night_patrol"
+            assert report.settings.has_secret_key && report.settings.debug
+
+            let encoded = std.json.encode(report)
+            assert encoded.contains("\"InspectItem\"")
+            assert encoded.contains("\"night_patrol\"")
+            assert !encoded.contains(secret)
+
+            let text = format_inspect_text(report)
+            assert text.contains("Models (")
+            assert text.contains("GET /items/")
+            assert text.contains("Feature flags (2): night_patrol, new_siren")
+        }
+    }
+}
+
+test "check_report collects multiple findings in one pass with fix hints" {
+    provide { djugular.Host } {
+        provide {
+            Config(inspect_test_settings("", true))
+            hemorm.Memory
+            templatelet.Memory([])
+            inspect_site.Server
+        } {
+            let report = check_report(true)
+            assert !report.ok
+            assert report.deploy_mode
+            // Must contain empty_secret_key AND deploy security findings in the same pass.
+            let has_secret = false
+            let has_deploy = false
+            for f in report.findings {
+                assert !f.fix.is_empty()
+                if f.code == "settings.empty_secret_key" { has_secret = true }
+                if f.code == "deploy.security" { has_deploy = true }
+            }
+            assert has_secret && has_deploy
+            let encoded = std.json.encode(report)
+            assert encoded.contains("settings.empty_secret_key")
+            assert encoded.contains("deploy.security")
+        }
+    }
+}
+
+test "check_env_json returns structured masked JSON without leaking secret values" {
+    let secret = "top-secret-value-never-print-me-1234"
+    let sources = EnvSources.empty()
+    sources.os("SECRET_KEY", secret)
+    let (ok, json_ok) = check_env_json<InspectEnv>(sources)
+    assert ok
+    assert json_ok.contains("\"SECRET_KEY\"")
+    assert json_ok.contains("\"sensitive\":true")
+    assert !json_ok.contains(secret)
+
+    let bad = EnvSources.empty()
+    bad.os("SECRET_KEY", "short")
+    let (ok2, json_bad) = check_env_json<InspectEnv>(bad)
+    assert !ok2
+    assert json_bad.contains("\"status\":\"invalid\"")
+    assert !json_bad.contains("short")
+}
+
+test "tourniquet status_report returns structured JSON for registered and orphaned flags" {
+    provide { djugular.Host } {
+        provide {
+            Config(inspect_test_settings("0123456789abcdef0123456789abcdef", true))
+            hemorm.Memory
+            templatelet.Memory([])
+        } {
+            hemorm.create_tables([djugular.tourniquet.FlagRule.model()])?
+            let _ = djugular.tourniquet.FlagRule.create(djugular.tourniquet.FlagRule { key: "night_patrol", mode: "on", killed: true })?
+            let _ = djugular.tourniquet.FlagRule.create(djugular.tourniquet.FlagRule { key: "old_flag", mode: "off" })?
+            let rep = djugular.tourniquet.status_report()?
+            assert rep.flags.len() == 3
+            assert rep.flags[0].key == "night_patrol" && rep.flags[0].killed && !rep.flags[0].orphaned
+            assert rep.flags[1].key == "new_siren" && !rep.flags[1].has_row && rep.flags[1].default_on
+            assert rep.flags[2].key == "old_flag" && rep.flags[2].orphaned
+            let encoded = std.json.encode(rep)
+            assert encoded.contains("\"night_patrol\"") && encoded.contains("\"orphaned\":true")
+        }
+    }
+}
+
+test "deploy list_platforms_json and doctor_plan_json emit structured JSON" {
+    provide { djugular.deploy.Builtins } {
+        let list_json = djugular.deploy.list_platforms_json()
+        assert list_json.contains("\"fly\"") && list_json.contains("\"cloudflare-workers\"")
+        let m = djugular.deploy.Manifest { app: "camp", domain: .Some("camp.example.com") }
+        let snap = djugular.deploy.ProbeSnapshot { tools: [("flyctl", true)], git_clean: true }
+        let res = djugular.deploy.dry_run("fly", m, snap)
+        assert res is .Ok(_)
+        if res is .Ok(plan) {
+            let (ok, doc_json) = djugular.deploy.doctor_plan_json("fly", plan)
+            assert ok
+            assert doc_json.contains("\"target\":\"fly\"") && doc_json.contains("\"ok\":true")
+        }
+    }
+}

@@ -1,0 +1,38 @@
+# Views, Templates, Forms, APIs, Real-Time, Inertia, and i18n
+
+Open when writing HTTP views, Jinja templates, HTML forms, REST/OpenAPI APIs, SSE/WebSockets, Inertia + Vite pages, RSS/sitemaps, or translations.
+
+## Views and `templatelet`
+
+Declare routes on a `@derive(djugular.Views)` service (one HTTP method per method) and implement them in a `layer ... needs { djugular.Web }`:
+
+- Read request data anywhere with `djugular.Request.get("q")`, `djugular.Request.post()`, `djugular.Request.header("...")`, `djugular.Request.file("photo")`.
+- Render templates with `djugular.render("camp/index.html", IndexPage { ... })?` where the context struct derives `templatelet.Context`.
+- Redirect with `djugular.redirect("/camp/")`; abort with `fail djugular.Error.NotFound`, `PermissionDenied`, `Unauthorized`, `BadRequest`, or `Broken { message }`.
+- Templates use Jinja syntax (`{{ url("camp:detail", incident.id) }}`, `{{ static("camp/app.css") }}`, `{{ csrf_input }}`, `{% cache "key", 300, tags=["incidents"] %}...{% endcache %}`). Never place `csrf_input` or `csrf_token` inside `{% cache %}`.
+
+## Forms (`intake.Form`) and API Schemas (`intake.Schema`)
+
+- **HTML forms:** `@derive(intake.Form)` with `@intake.Form(min_length: 1, max_length: 200, min: 0, kind: .Email)`. Parse with `let form = IncidentForm.from_post()?` and branch on `match form.clean() { .Right { data } => ..., .Wrong { .. } => ... }`.
+- **API & Inertia schemas:** `@derive(intake.Schema)` on dedicated `*In` and `*Out` structs (never on a `hemorm.Model`). Add `@intake.Schema(check: true)` + `impl intake.Check` for cross-field rules. Use `djugular.api.check(|mut errors| { ... })?` inside views for database uniqueness checks (returns `422` RFC 9457 Problem Details).
+- **Pagination:** prefer `djugular.api.cursor_paginate(qs, q.cursor, q.limit, { i => shown(i) })?` (requires a unique tie-breaker in `order_by`).
+- **API auth & scopes:** declare scopes with `@derive(djugular.api.Scopes)`, register in `Settings.account.tokens`, and enforce with `djugular.api.require_scope(Scope.IncidentsWrite)?`. Bearer tokens are rejected (`403`) on `/admin/*` and `/accounts/*`.
+- **OpenAPI & TypeScript:** add `djugular.api.app()` to `Settings.apps` for `/openapi.json` and `/docs/` (in debug), and run `blood run -- typescript [--check]` to generate `frontend/djugular.ts`. Annotate 64-bit JS-unsafe IDs with `@intake.Schema(ts_type: .String)`.
+
+## Real-Time (`pulse`)
+
+- **SSE:** define a tagged `@derive(intake.Schema)` event enum, register `SseSpec` on `App.sse`, publish after commit via `djugular.pulse.publish("topic", event)?`.
+- **WebSockets:** derive `djugular.pulse.Socket` on a dedicated service (`on_connect`, `on_message`, `on_close`) and register `MySocket.spec("/ws/...")` on `App.sockets`. Auth and `Origin` checks run before upgrade.
+
+## Inertia and Vite
+
+- Derive `djugular.inertia.Page` on prop structs (`@djugular.inertia.Page(component: "Incidents/Show")`), list `ShowIncident.page()` in `App.pages`, provide `djugular.vite.Assets(...)` and `djugular.inertia.Config(layout: "app.html")`, and add `djugular.Inertia` to `Urls` and `visitors` `needs`.
+- Validate Inertia form submissions with `djugular.inertia.validate_to<IncidentIn>("/incidents/new/")?` and `djugular.inertia.check_to(...)` (flashes errors and redirects `303`).
+- Slow props use `djugular.inertia.Prop<T>` with `@djugular.inertia.Page(defer: true, rescue: true)` and `props.field.load(|| { ... })?`.
+- Run `blood run -- runserver` (managed Vite on `/__vite/*` in debug) and `blood run -- build` for production.
+
+## Translations (`ribosome`) and Feeds (`feeds`)
+
+- Define messages with `@derive(djugular.ribosome.Messages)` (`text`, `one`/`many`, `ctx`, `count`), register `CampMsg.entries()` in `Settings.i18n.messages`, provide `djugular.ribosome.Compiled` in `main`, and mount `djugular.ribosome.I18n` at `/i18n`.
+- Use `djugular.ribosome.locale().say(CampMsg.X)` in views and `djugular.ribosome.for_lang(code).say(...)` in jobs/emails (always pass full enum variant names). Extract/compile with `makemessages` and `compilemessages`.
+- Pure feeds & sitemaps: `djugular.feeds.rss(feed)`, `atom(feed)`, `json_feed(feed)`, `sitemap(pages)`, `sitemap_index(refs)`, `robots(rules, sitemaps)`.

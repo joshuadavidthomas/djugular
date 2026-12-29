@@ -122,6 +122,7 @@ pub fn lake_menu() -> http.Response needs { djugular.Web } fails { djugular.Erro
 
 ```sh
 blood run -- tourniquet status                        # show all registered (and orphaned) flags
+blood run -- tourniquet status --json                 # same flag status as JSON on stdout
 blood run -- tourniquet sync                          # create mode="default" rows for new flags
 blood run -- tourniquet night_swimming kill           # emergency cut-off (overrides everything)
 blood run -- tourniquet night_swimming unkill         # lift the kill-switch

@@ -273,7 +273,60 @@ pub fn check() needs { djugular.Configuration, Switches } fails { djugular.Error
 
 // ── CLI (`blood run -- tourniquet ...`) ─────────────────────────────────────
 
-priv const USAGE: str = "Usage:\n  tourniquet status\n  tourniquet sync\n  tourniquet <flag> status | kill | unkill | on | off | default | percent <0-100> | staff <on|off>"
+priv const USAGE: str = "Usage:\n  tourniquet status [--json]\n  tourniquet sync\n  tourniquet <flag> status | kill | unkill | on | off | default | percent <0-100> | staff <on|off>"
+
+@derive(std.Json, Eq, Show)
+pub struct FlagStatusItem {
+    pub key: str
+    pub mode: str
+    pub killed: bool
+    pub default_on: bool
+    pub expose: bool
+    pub orphaned: bool
+    pub has_row: bool
+    pub everyone: bool
+    pub staff: bool
+    pub superusers: bool
+    pub authenticated: bool
+    pub percent: i32
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FlagStatusReport {
+    pub flags: Vec<FlagStatusItem>
+}
+
+/// Returns structured status for every registered and orphaned flag rule.
+pub fn status_report() -> FlagStatusReport needs { hemorm.Db, djugular.Configuration } fails { djugular.Error } {
+    let specs = djugular.Configuration.flags()
+    let rows = try { FlagRule.objects().all()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+    let items: Vec<FlagStatusItem> = []
+    let shown: Vec<str> = []
+    for s in specs {
+        let found: Option<FlagRule> = .None
+        for r in rows { if r.key == s.key { found = .Some(r.clone()) } }
+        items.push(match found {
+            .None => FlagStatusItem {
+                key: s.key.clone(), mode: "default", killed: false, default_on: s.default_on, expose: s.expose,
+                orphaned: false, has_row: false, everyone: false, staff: false, superusers: false, authenticated: false, percent: 0
+            }
+            .Some(r) => FlagStatusItem {
+                key: s.key.clone(), mode: r.mode.clone(), killed: r.killed, default_on: s.default_on, expose: s.expose,
+                orphaned: false, has_row: true, everyone: r.everyone, staff: r.staff, superusers: r.superusers, authenticated: r.authenticated, percent: r.percent
+            }
+        })
+        shown.push(s.key.clone())
+    }
+    for r in rows {
+        if !shown.contains(r.key) {
+            items.push(FlagStatusItem {
+                key: r.key.clone(), mode: r.mode.clone(), killed: r.killed, default_on: false, expose: false,
+                orphaned: true, has_row: true, everyone: r.everyone, staff: r.staff, superusers: r.superusers, authenticated: r.authenticated, percent: r.percent
+            })
+        }
+    }
+    FlagStatusReport { flags: items }
+}
 
 priv fn find_spec(specs: Vec<FlagSpec>, key: str) -> Option<FlagSpec> {
     for s in specs { if s.key == key { return .Some(s.clone()) } }
@@ -313,6 +366,16 @@ pub fn command(words: Vec<str>) needs { hemorm.Db, djugular.Configuration, std.s
         return
     }
     if words[0] == "status" {
+        let as_json = false
+        for i in 1..words.len() {
+            if words[i] == "--json" { as_json = true }
+            else { fail djugular.Error.Broken { message: "unknown `tourniquet status` option `${words[i]}` (supported: `--json`)" } }
+        }
+        if as_json {
+            let report = status_report()?
+            djugular.write_stdout_line(std.json.encode(report))
+            return
+        }
         let rows = try { FlagRule.objects().all()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
         let shown: Vec<str> = []
         for s in specs {

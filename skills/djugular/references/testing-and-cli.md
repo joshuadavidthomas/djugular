@@ -1,0 +1,113 @@
+# Testing, Query Profiling, Fakes, and CLI Reference
+
+Open when writing Blood tests, creating fixture rows with `specimens`, asserting query budgets with `vitals`, testing subsystems offline, or running djugular CLI commands.
+
+## Test Setup Pattern
+
+Tests do not inherit `default` layers and must nest overrides inside `provide { djugular.Host }`:
+
+```blood
+test "index lists explained incidents" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(settings(true))
+            hemorm.Memory
+            templatelet.Dir("src/camp/templates")
+            djugular.capillary.Memory
+            visitors.Server
+        } {
+            djugular.testing.create_tables()?
+            let tray = djugular.specimens.tray()
+            let staff = tray.staff()?
+            let _ = tray.create(Incident { status: .Explained, ..tray.build<Incident>() })?
+
+            let client = djugular.testing.client()
+            client.login(staff)?
+            let res = client.get("/camp/")?
+            assert res.status == 200
+        }
+    }
+}
+```
+
+- Use `client.login(user)?` (no 2FA) or `client.login_2fa(user)?` (with 2FA + fresh auth verified).
+- Use `djugular.testing.inertia_client()` and `djugular.testing.inertia(res)?` for Inertia pages.
+
+## Sample Rows (`djugular.specimens`)
+
+- `Incident.specimen(n)` builds a deterministic unsaved row without touching the DB (`unique` and `unique_together` fields vary with `n`).
+- `let tray = djugular.specimens.tray()` keeps a local counter (`1, 2, ...`) safe for parallel tests:
+  - `tray.create_one<Incident>()?` / `tray.create(row)?` recursively fills blank non-null `ForeignKey`s inside `hemorm.atomic` (rolling back on failure).
+  - `tray.share(robin)?` reuses an already-saved parent across rows (`tray.share_column(table, col, id)` pins one column; `tray.unshare<T>()` clears).
+  - `tray.create_many_with<Incident>(10) { mut row, i => ... }?` mutates rows in place.
+  - `tray.attach(mut row.weapons, 2)?` creates and attaches `ManyToMany` rows.
+  - Auth helpers: `tray.user()?`, `tray.staff()?`, `tray.superuser()?`, `tray.user_with_password("secret")?`.
+
+## Query Budgets (`djugular.vitals`)
+
+```blood
+provide { djugular.vitals.Profiler } {
+    let (_, prof) = djugular.vitals.capture(|| { load_bylines()? })?
+    prof.assert_budget(.{ max_queries: 1, max_duplicates: 0, max_similar: 0, max_n_plus_one: 0 })?
+}
+```
+
+Shorthands: `djugular.vitals.assert_queries(max, || { ... })?`, `djugular.vitals.assert_no_n_plus_one(|| { ... })?`, `djugular.vitals.history()`, `djugular.vitals.find(id)`.
+
+## Offline Test Doubles
+
+| Subsystem | Provide / Helper |
+|-----------|------------------|
+| Database | `hemorm.Memory` + `djugular.testing.create_tables()?` |
+| Templates | `templatelet.Memory([("path.html", "...")])` |
+| Email | `djugular.capillary.Memory` |
+| Social login | `djugular.auth.FakeSocial(providers, exchanges)` |
+| WebAuthn / TOTP | `djugular.auth.FakeAuthenticator.new(rp_id, origin)`, `djugular.auth.totp_code_at(secret_b32, unix_secs)?` |
+| Env & secrets | `djugular.EnvSources.empty()` + `djugular.read_env_from<T>(sources)?` |
+| Feature flags | `djugular.tourniquet.Rules(rules)` or `AllOn` / `AllOff` |
+| Background jobs | `djugular.drip.Database` + `enqueued_of<J>()`, `inspect`, `run_next`, `drain`, `advance_secs`, `Ctx.fake()` |
+| Cache & files | `djugular.cache.Memory(.{})`, `djugular.files.Memory` |
+| Translations | `djugular.ribosome.Memory([("es", po_source)])` |
+| Vite | `djugular.vite.Fake` |
+| Lambda / Edge / Deploy | `djugular.lambda.handle_event(json)`, `djugular.edge.MemoryBindings`, `djugular.deploy.run_plan_in_memory(...)` |
+
+## CLI Command Reference (Grouped by Task)
+
+### Inspect and Verify (Machine-Readable `--json`)
+
+```sh
+blood run -- inspect [--json]                      # full app/model/route/job/flag/migration graph
+blood run -- check [--deploy] [--json]             # multi-pass startup + security checks with fix hints
+blood run -- env check [--allow-exec] [--json]     # masked env validation (never prints secret values)
+blood run -- env schema [--check] [--ts path]      # generate or verify .env.schema and public TS types
+blood run -- env scan [dir...]                     # scan templates/frontend for leaked secret var names
+blood run -- tourniquet status [--json]            # registered + orphaned feature flag states
+blood run -- typescript [--check] [path]           # generate or verify frontend/djugular.ts
+blood run -- makemessages [-l lang | --all] [--check]
+blood run -- compilemessages [--check]
+blood run -- deploy list [--json]
+blood run -- deploy doctor <target> [--json]
+```
+
+### Run and Operate
+
+```sh
+blood run -- runserver [addr:port] [--with-worker] [--queues a,b] [--worker-concurrency N]
+blood run -- runworker [--queues a,b] [--concurrency N] [--once]
+blood run -- makemigrations [app]
+blood run -- migrate [app] [name]
+blood run -- showmigrations [app]
+blood run -- sqlmigrate app name
+blood run -- createsuperuser
+blood run -- changepassword <username>
+blood run -- reset2fa <username>
+blood run -- unlock --user <name> | --ip <ip> | --all
+blood run -- clearsessions
+blood run -- sendtestemail <address>
+blood run -- collectstatic [--clear] [--dry-run]
+blood run -- build [--collectstatic]
+blood run -- backups
+blood run -- transfusion <file> [--at <utc> | --if-missing]
+blood run -- tourniquet <flag> kill | unkill | on | off | default | percent <0-100> | staff <on|off>
+blood run -- deploy init | diff | env push | up | verify | embed ...
+```

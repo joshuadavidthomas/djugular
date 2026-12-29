@@ -1,0 +1,40 @@
+# Auth, Admin, Environment, Mail, Jobs, Cache, Files, Flags, and Deploy
+
+Open when configuring authentication, `morgue` admin, `env` secrets, `capillary` mail, `drip` jobs, `cache`, `files`, `tourniquet` flags, or `deploy` targets.
+
+## Auth (`djugular.auth`) and Admin (`djugular.morgue`)
+
+- Add `djugular.auth.app()` before `djugular.morgue.app()` in `Settings.apps`. Mount `djugular.auth.Accounts` at `/accounts` (needs `capillary.Mailer`) or `djugular.auth.Logins` (no email). Mount `djugular.morgue.Admin` at `/admin` with `djugular.morgue.AdminViews`.
+- View guards: `djugular.auth.user()?`, `login_required()?`, `permission_required("camp.change_incident")?`, `second_step_required()?`, `fresh_auth_required(300)?`, `auth_required(AuthPolicy { second_step: true, max_age_secs: .Some(300) })?`.
+- Social login: provide `djugular.auth.SocialProviders([Provider.github(...), Provider.google(...), Provider.oidc(...)])` alongside `http.Client`. Every provider takes a `djugular.Secret` and starts fail-closed (no silent account takeover).
+- Account options live in `Settings.account` (`signup`, `email_login`, `lockout`, `impersonation`, `tokens`, `security_alerts`) and `Settings.two_factor` (`issuer`, `rp_id`, `origins`, `allow_passkey_login`).
+- Register models in `App.admin: [.{ model: Incident.model(), list_display: [...], search_fields: [...] }]`. Use `Incident.fields().title.name()` so column names are compile-checked.
+
+## Environment and Secrets (`djugular.env`)
+
+- Derive `djugular.Env` on a struct; wrap secrets in `djugular.Secret` (or `Option<djugular.Secret>`) and mark browser-safe fields `@djugular.Env(public: true)`.
+- Call `if djugular.manage_env<CampEnv>()? { return }` before `djugular.read_env<CampEnv>()?` in `main`. Pass `env_secrets: env.secrets()` into `Settings` to activate runtime Secret Guard (blocks secret leaks in text responses and headers, and scrubs `Coroner` and `vitals`).
+- Use `djugular.read_env_with(|cfg, mut errors| { ... })?` for cross-field rules (e.g. forbidding SQLite or `debug: true` in production).
+
+## Email (`djugular.capillary`) and Background Jobs (`djugular.drip`)
+
+- **Mail:** add `djugular.capillary.app()`, set `site_url`, and provide `djugular.capillary.Sender(way, from: "...")` in `main`. Use `send_later(.{ ... })?` inside views and `hemorm.atomic` transactions; use `send(.{ ... })?` only in commands or jobs. Provide `djugular.capillary.ErrorReports(["admin@example.com"])` or a custom `djugular.Coroner` layer for 500 alerts.
+- **Jobs:** derive `std.Json` and `djugular.drip.Job` on job structs (pass IDs, not full rows), group them in `@derive(djugular.drip.Jobs)` enum, register `jobs: CampJob.specs()` and `schedules: [djugular.drip.cron(...)]` on `App`, implement `djugular.drip.Worker`, add `djugular.drip.app()`, and provide `djugular.drip.Database` (or `Immediate`). Queue with `enqueue`, `job(...).in_secs(...)`, `chain`, or `batch`.
+
+## Caching (`djugular.cache`) and Uploads (`djugular.files`)
+
+- **Cache:** derive `djugular.cache.Key` (`template`, `ttl`, `version`, `tags`), read/coalesce misses with `djugular.cache.fetch(key, || { ... })?`, invalidate after commit with `invalidate_tags(key)?`, and cache public views with `djugular.cache.page(...)`. Atomic `add`/`incr` require `djugular.cache.Counters` (provided by `Memory`, `Database`, `RespStore`, `Memcached`, NOT `CloudflareKv` or `Disabled`).
+- **Files:** derive `djugular.files.Policy` (`folder`, `max_bytes`, `allow`, `visibility`, `naming`, `store`). Validate in memory (`check<P>`), stage writes (`let s = djugular.files.stage(); defer s.cleanup(); ...; s.commit()`), and resolve URLs via `url_for<P>(key)?`. Large files use `begin_upload<P>` + `finish_upload<P>`. Provide `Dir`, `S3`, `Stores`, `FromStore`, or `Memory`.
+
+## Feature Flags (`djugular.tourniquet`)
+
+- Derive `Eq, Show, djugular.tourniquet.Flags` on a unit enum (`description`, `default_on`, `expose`, `key`). Register `djugular.tourniquet.app(Flag.specs())` in `Settings.apps` and provide `djugular.tourniquet.Database` in `main` (omitting `Database` when the app is installed fails startup).
+- Check with `is_on(Flag.X)?`, `require(Flag.X)?` (404 when off), `is_on_for(Flag.X, Context.entity("cabin", id))?`, or `Context.user(user)?` in jobs. Pass `active_exposed<Flag>()?` to templates/Inertia. Emergency stop: `blood run -- tourniquet <flag> kill` (`killed` overrides every rule and `default_on`).
+
+## Deployment (`djugular.deploy`, `djugular.lambda`, `djugular.edge`)
+
+- Build a `djugular.deploy.Manifest` (setting `env_schema: .Some(CampEnv.schema())`), call `if djugular.deploy.manage(manifest)? { return }` before `read_env()`, and call `check_manifest(manifest)` after `Config`.
+- Built-in targets: `vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`, `cloudflare-workers`. Custom plugins are layers wrapping `djugular.deploy.Platforms`.
+- Single-binary supervision: `blood run -- runserver 0.0.0.0:8080 --with-worker` drains HTTP -> `drip`/`capillary` -> `bloodbank` in order on `SIGTERM`.
+- Health endpoints: exact-match `/healthz` and `/readyz` run before `allowed_hosts`/CSRF/auth; wrap `djugular.health.Readiness` for custom checks.
+- Edge Wasm (`cloudflare-workers`): use `djugular.edge.Clock`, `Random`, `Console`, `std.sys.MemFs()`, `djugular.edge.D1`, `Kv`, `R2`, and `handle_fetch(req_json)` (zero SQLite or POSIX imports).

@@ -188,6 +188,7 @@ blood run src/camp -- env schema                         # write Varlock @env-sp
 blood run src/camp -- env schema --check                 # CI: fail if .env.schema drifted from struct
 blood run src/camp -- env schema --ts web/src/env.d.ts   # emit TypeScript interface for public: true vars only
 blood run src/camp -- env check                          # validate current env and print masked status table
+blood run src/camp -- env check --json                   # same masked status as JSON on stdout
 blood run src/camp -- env scan                           # statically scan templates/ and frontend/ for secret names
 ```
 

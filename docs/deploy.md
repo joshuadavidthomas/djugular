@@ -75,8 +75,8 @@ blood run -- deploy embed --templates src/camp/templates --out src/camp/embedded
 
 | Command | What it does |
 |---|---|
-| `deploy list` | Lists every registered platform (built-ins plus custom layers) with its tier and summary. |
-| `deploy doctor <target>` | Runs read-only probes (git state, local CLIs such as `docker`/`flyctl`/`wrangler`, `Manifest` compatibility) and reports pass/warn/fail checks without modifying anything. |
+| `deploy list [--json]` | Lists every registered platform (built-ins plus custom layers) with its tier and summary. |
+| `deploy doctor <target> [--json]` | Runs read-only probes (git state, local CLIs such as `docker`/`flyctl`/`wrangler`, `Manifest` compatibility) and reports pass/warn/fail checks without modifying anything. |
 | `deploy init <target>` | Writes or updates the target's config files (`Dockerfile`, `fly.toml`, systemd unit, `Caddyfile`, `wrangler.jsonc`) and prints `next_steps`. Makes no provider calls. |
 | `deploy diff <target>` | Shows unified diffs between what `init` would write and what is on disk. |
 | `deploy env push <target> [--env-file .env.prod]` | Pushes `required_secrets` straight to the target's secret store over stdin (never in CLI arguments and never logged). |

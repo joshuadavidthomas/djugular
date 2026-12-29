@@ -7,7 +7,53 @@ namespace djugular.deploy
 priv const STATE_PATH: str = ".djugular/deploy.state.json"
 priv const LOG_PATH: str = ".djugular/deploy.log"
 
-priv const DEPLOY_HELP: str = "Deploy commands:\n  deploy list                                          List registered deployment platforms\n  deploy doctor <target>                               Run read-only preflight checks for <target>\n  deploy init <target> [--dry-run] [--allow-dirty] [--overwrite-modified] [--domain H] [--location L] [--set k=v]\n                                                       Generate/update deployment files safely\n  deploy diff <target>                                 Show diffs between generated config and disk\n  deploy env push <target> [--env-file .env.prod] [--dry-run]\n                                                       Push required secrets over stdin (never in args/logs)\n  deploy up <target> [--dry-run] [--allow-dirty] [--overwrite-modified] [--env-file .env.prod]\n                                                       Init files, build, push secrets, migrate, deploy, and verify\n  deploy verify <target> [--url https://...]           Check the deployed readiness endpoint\n  deploy embed [--templates dir] [--static dir] [--locale dir] [--namespace ns] [--out path] [--dry-run]\n                                                       Bundle templates, static files, and .po catalogs into Blood source\n"
+priv const DEPLOY_HELP: str = "Deploy commands:\n  deploy list [--json]                                 List registered deployment platforms\n  deploy doctor <target> [--json]                      Run read-only preflight checks for <target>\n  deploy init <target> [--dry-run] [--allow-dirty] [--overwrite-modified] [--domain H] [--location L] [--set k=v]\n                                                       Generate/update deployment files safely\n  deploy diff <target>                                 Show diffs between generated config and disk\n  deploy env push <target> [--env-file .env.prod] [--dry-run]\n                                                       Push required secrets over stdin (never in args/logs)\n  deploy up <target> [--dry-run] [--allow-dirty] [--overwrite-modified] [--env-file .env.prod]\n                                                       Init files, build, push secrets, migrate, deploy, and verify\n  deploy verify <target> [--url https://...]           Check the deployed readiness endpoint\n  deploy embed [--templates dir] [--static dir] [--locale dir] [--namespace ns] [--out path] [--dry-run]\n                                                       Bundle templates, static files, and .po catalogs into Blood source\n"
+
+@derive(std.Json, Eq, Show)
+pub struct DeployPlatformJson {
+    pub name: str
+    pub tier: str
+    pub summary: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DeployCheckJson {
+    pub name: str
+    pub status: str
+    pub detail: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DeployDoctorJson {
+    pub target: str
+    pub ok: bool
+    pub checks: Vec<DeployCheckJson>
+    pub warnings: Vec<str>
+}
+
+/// Returns registered deployment platforms as structured JSON.
+pub fn list_platforms_json() -> str needs { Platforms } {
+    let items: Vec<DeployPlatformJson> = []
+    for p in Platforms.list() {
+        let tier_str = match p.tier { .Vps => "vps", .Container => "container", .Serverless => "serverless", .EdgeWasm => "edge-wasm" }
+        items.push(DeployPlatformJson { name: p.name.clone(), tier: tier_str, summary: p.summary.clone() })
+    }
+    std.json.encode(items)
+}
+
+/// Converts a planned doctor result into structured JSON (`(ok, json_string)`).
+pub fn doctor_plan_json(target: str, plan: DeployPlan) -> (bool, str) {
+    let checks: Vec<DeployCheckJson> = []
+    let failed: u64 = 0
+    for c in plan.checks {
+        let st = match c.status { .Pass => "pass", .Warn => "warn", .Fail => "fail" }
+        if c.status == .Fail { failed += 1 }
+        checks.push(DeployCheckJson { name: c.name.clone(), status: st, detail: c.detail.clone() })
+    }
+    let ok = failed == 0
+    let report = DeployDoctorJson { target: target.clone(), ok, checks, warnings: plan.warnings.clone() }
+    (ok, std.json.encode(report))
+}
 
 /// Pure dry-run planner: resolves `target` from `Platforms` and runs `plan` against `snapshot`.
 pub fn dry_run(target: str, manifest: Manifest, snapshot: ProbeSnapshot) -> Result<DeployPlan, DeployError> needs { Platforms } {
@@ -113,6 +159,7 @@ pub fn manage(manifest: Manifest) -> bool needs { Platforms, std.sys.Env, std.sy
 
 priv struct CliOpts {
     dry_run: bool = false
+    as_json: bool = false
     allow_dirty: bool = false
     overwrite_modified: bool = false
     domain: Option<str> = .None
@@ -129,10 +176,19 @@ priv fn run_cli(base_manifest: Manifest, args: Vec<str>) needs { Platforms, std.
     }
     let sub = args[0]
     if sub == "list" {
+        let as_json = false
+        for i in 1..args.len() {
+            if args[i] == "--json" { as_json = true }
+            else { fail DeployError.ValidationFailed { problems: ["unknown `deploy list` option `${args[i]}` (supported: `--json`)."] } }
+        }
+        if as_json {
+            djugular.write_stdout_line(list_platforms_json())
+            return
+        }
         let items = Platforms.list()
         for p in items {
             let tier_str = match p.tier { .Vps => "vps", .Container => "container", .Serverless => "serverless", .EdgeWasm => "edge-wasm" }
-            std.sys.Stdio.eprintln("  ${p.name} [$tier_str] — ${p.summary}")
+            std.sys.Stdio.eprintln("  ${p.name} [$tier_str]: ${p.summary}")
         }
         return
     }
@@ -158,7 +214,7 @@ priv fn run_cli(base_manifest: Manifest, args: Vec<str>) needs { Platforms, std.
     let m = apply_cli_overrides(base_manifest, opts)
 
     if sub == "doctor" {
-        run_doctor(target, m)?
+        run_doctor(target, m, opts.as_json)?
     } else if sub == "init" {
         run_init(target, m, opts)?
     } else if sub == "diff" {
@@ -174,10 +230,18 @@ priv fn run_cli(base_manifest: Manifest, args: Vec<str>) needs { Platforms, std.
     }
 }
 
-priv fn run_doctor(target: str, m: Manifest) needs { Platforms, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { DeployError } {
+priv fn run_doctor(target: str, m: Manifest, as_json: bool) needs { Platforms, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { DeployError } {
     let probes = Platforms.probes(target, m) ?? fail DeployError.UnknownPlatform { name: target.clone() }
     let snap = execute_probes(probes)
     let plan = dry_run(target, m, snap)?
+    if as_json {
+        let (ok, body) = doctor_plan_json(target, plan)
+        djugular.write_stdout_line(body)
+        if !ok {
+            fail DeployError.ValidationFailed { problems: ["doctor checks failed for `$target`."] }
+        }
+        return
+    }
     let failed: u64 = 0
     for c in plan.checks {
         let badge = match c.status { .Pass => "[PASS]", .Warn => "[WARN]", .Fail => "[FAIL]" }
@@ -578,6 +642,8 @@ priv fn parse_flags(args: Vec<str>) -> CliOpts fails { DeployError } {
         let a = args[i]
         if a == "--dry-run" {
             opts.dry_run = true
+        } else if a == "--json" {
+            opts.as_json = true
         } else if a == "--allow-dirty" {
             opts.allow_dirty = true
         } else if a == "--overwrite-modified" {

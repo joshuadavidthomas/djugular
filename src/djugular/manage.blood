@@ -6,7 +6,8 @@ pub fn command() -> Option<str> needs { std.sys.Env } { std.sys.Env.arg(0) }
 priv const COMMANDS: str = "Commands:\n  runserver [address:port] [--with-worker] [--queues a,b] [--worker-concurrency N]  Serve the site (default 8000; optionally supervise drip workers)\n  runworker [--queues a,b] [--concurrency N] [--once]  Run queued and scheduled background jobs (drip)\n  makemigrations [app]            Write a migration for whatever changed in your models\n  migrate [app] [name]            Apply the migrations that haven't run, or go to one\n  showmigrations [app]            List them, and which have run\n  sqlmigrate app name             Print a migration's SQL\n  createsuperuser                 Make somebody who can do everything\n  changepassword username         Change somebody's password
   reset2fa username               Remove somebody's 2FA devices, passkeys, recovery codes, and sessions
   unlock --user U | --ip IP | --all  Clear brute-force login lockouts\n  sendtestemail address           Send a message, to see whether mail works\n  collectstatic [--clear] [--dry-run]  Export hashed and compressed static files into static_root\n  build [--collectstatic]         Regenerate TypeScript, build Vite/SSR assets, and export static files\n  typescript [--check] [path]     Write TypeScript types, Inertia props, routes, and API client\n  tourniquet [status|sync|<flag> ...]  Manage feature flags and emergency kill-switches
-  check [--deploy]                Run framework startup checks (and production security checks with --deploy)
+  check [--deploy] [--json]       Run framework startup checks (and production security checks with --deploy)
+  inspect [--json]                List apps, models, migrations, routes, jobs, schedules, and feature flags
   makemessages [-l lang | --all] [--check]  Extract translations into locale/<lang>/LC_MESSAGES/django.po
   compilemessages [--check]       Validate and compile .po translation files into binary .mo catalogs
   clearsessions                   Remove sessions that have run out\n  backups                         Say what's backed up, and how far back it goes\n  transfusion file [--at time | --if-missing]  Restore a backup into a new file: the newest, from a UTC time, or only when absent (alias: restore)\n"
@@ -45,6 +46,7 @@ pub fn manage() needs { Website, hemorm.Db, templatelet.Templates, Configuration
         .Some("typescript") => djugular.api.typescript_command(words_after())?
         .Some("tourniquet") | .Some("flag") => djugular.tourniquet.command(words_after())?
         .Some("check") => check_command(words_after())?
+        .Some("inspect") => inspect_command(words_after())?
         .Some("makemessages") => djugular.ribosome.makemessages_command(words_after())?
         .Some("compilemessages") => djugular.ribosome.compilemessages_command(words_after())?
         .Some(name) if name == "backups" || name == "transfusion" || name == "restore" => djugular.bloodbank.command(name, words_after())?
@@ -55,26 +57,29 @@ pub fn manage() needs { Website, hemorm.Db, templatelet.Templates, Configuration
 /// Returns deployment security warnings for `blood run -- check --deploy`.
 pub fn deploy_checks() -> Vec<str> needs { Configuration } { Configuration.deploy_issues() }
 
-/// Runs `blood run -- check [--deploy]`.
+/// Runs `blood run -- check [--deploy] [--json]`.
 pub fn check_command(args: [str]) needs { Website, templatelet.Templates, Configuration, djugular.tourniquet.Switches, djugular.ribosome.Catalog, std.sys.Stdio } fails { Error } {
     let deploy = false
+    let as_json = false
     for a in args {
         if a == "--deploy" { deploy = true }
-        else { fail Error.Broken { message: "unknown `check` option `$a` (supported: `--deploy`)" } }
+        else if a == "--json" { as_json = true }
+        else { fail Error.Broken { message: "unknown `check` option `$a` (supported: `--deploy`, `--json`)" } }
     }
-    if !Configuration.has_secret() { fail Error.Broken { message: "`secret_key` is empty in your settings." } }
-    djugular.morgue.check()?
-    djugular.auth.check()?
-    if Configuration.has_app("drip") { djugular.drip.check()? }
-    djugular.tourniquet.check()?
-    djugular.ribosome.check()?
-    let _ = djugular.capillary.check_site()?
-    if deploy {
-        let issues = Configuration.deploy_issues()
-        if !issues.is_empty() {
-            for w in issues { std.sys.Stdio.eprintln("  $w") }
-            fail Error.Broken { message: "Deployment check found ${issues.len()} issue(s)." }
+    let report = check_report(deploy)
+    if as_json {
+        write_stdout_line(std.json.encode(report))
+        if !report.ok {
+            fail Error.Broken { message: "check failed with ${report.findings.len()} issue(s)." }
         }
+        return
+    }
+    if !report.ok {
+        for f in report.findings {
+            std.sys.Stdio.eprintln("  [${f.code}] ${f.message}")
+            if !f.fix.is_empty() { std.sys.Stdio.eprintln("    fix: ${f.fix}") }
+        }
+        fail Error.Broken { message: "System check found ${report.findings.len()} issue(s)." }
     }
     std.sys.Stdio.eprintln("System check identified no issues.")
 }
