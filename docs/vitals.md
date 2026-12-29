@@ -61,7 +61,7 @@ Monitored responses carry `Server-Timing` and `X-Vitals-Id` headers. Full HTML r
 The usual cause of a slow page is a loop that follows a foreign key, one query per row:
 
 ```blood
-fn bylines_slow() -> Vec<str> needs { djugular.hemorm.Db, djugular.Telemetry } fails { djugular.hemorm.Error } {
+fn bylines_slow() -> Vec<str> needs { djugular.hemorm.Db, djugular.telemetry.Telemetry } fails { djugular.hemorm.Error } {
     djugular.vitals.span("load_bylines", || {
         let names: Vec<str> = []
         for incident in Incident.objects().all()? {
@@ -72,12 +72,12 @@ fn bylines_slow() -> Vec<str> needs { djugular.hemorm.Db, djugular.Telemetry } f
 }
 ```
 
-Even without a span, vitals flags repeated primary-key lookups by table (`auth_user queried by id 4 times, consider .select_related(...)`). Call `djugular.vitals.span("name", || { ... })` or `djugular.vitals.note("cache", "miss")` to label queries and add entries to the Pulse waterfall. Both need `djugular.Telemetry`, which every view has in `djugular.Web`, and do nothing when no trace is kept.
+Even without a span, vitals flags repeated primary-key lookups by table (`auth_user queried by id 4 times, consider .select_related(...)`). Call `djugular.vitals.span("name", || { ... })` or `djugular.vitals.note("cache", "miss")` to label queries and add entries to the Pulse waterfall. Both need `djugular.telemetry.Telemetry`, which every view has in `djugular.Web` (name it with the [`djugular.telemetry` dep](coroner.md#breadcrumbs-tags-and-manual-capture)), and do nothing when no trace is kept.
 
 Load the rows together with [`select_related`](hemorm.md#follow-a-foreign-key) so one query answers the loop:
 
 ```blood
-fn bylines() -> Vec<str> needs { djugular.hemorm.Db, djugular.Telemetry } fails { djugular.hemorm.Error } {
+fn bylines() -> Vec<str> needs { djugular.hemorm.Db, djugular.telemetry.Telemetry } fails { djugular.hemorm.Error } {
     djugular.vitals.span("load_bylines", || {
         let names: Vec<str> = []
         let rows = Incident.objects().select_related { i => i.reporter }.all()?
@@ -91,7 +91,7 @@ fn bylines() -> Vec<str> needs { djugular.hemorm.Db, djugular.Telemetry } fails 
 
 ## Assert query budgets in tests
 
-Provide `djugular.vitals.Profiler` in a test alongside `djugular.hemorm.Memory` and `djugular.templatelet.Memory` to catch N+1 regressions. It's `djugular.Recording`, which keeps a trace of everything, with `djugular.WatchDb` and `djugular.WatchTemplates` recording into it:
+Provide `djugular.vitals.Profiler` in a test alongside `djugular.hemorm.Memory` and `djugular.templatelet.Memory` to catch N+1 regressions. It's `djugular.telemetry.Recording`, which keeps a trace of everything, with `djugular.telemetry.WatchDb` and `djugular.telemetry.WatchTemplates` recording into it:
 
 ```blood
 fn check_bylines() needs { djugular.hemorm.Db, djugular.templatelet.Templates, std.sys.Clock } fails { djugular.Error, djugular.hemorm.Error } {

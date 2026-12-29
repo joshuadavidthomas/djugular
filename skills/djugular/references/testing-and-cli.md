@@ -57,7 +57,7 @@ provide { djugular.vitals.Profiler } {
 }
 ```
 
-Shorthands: `djugular.vitals.assert_queries(max, || { ... })?`, `djugular.vitals.assert_no_n_plus_one(|| { ... })?`, `djugular.vitals.history()`, `djugular.vitals.find(id)` (these two need `djugular.vitals.Monitor(...)`, provided before `visitors.Server`). `Profiler` is `djugular.Recording` + `djugular.WatchDb` + `djugular.WatchTemplates`; `capture`, `span`, and `note` need `djugular.Telemetry`.
+Shorthands: `djugular.vitals.assert_queries(max, || { ... })?`, `djugular.vitals.assert_no_n_plus_one(|| { ... })?`, `djugular.vitals.history()`, `djugular.vitals.find(id)` (these two need `djugular.vitals.Monitor(...)`, provided before `visitors.Server`). `Profiler` is `djugular.telemetry.Recording` + `djugular.telemetry.WatchDb` + `djugular.telemetry.WatchTemplates`; `capture`, `span`, and `note` need `djugular.telemetry.Telemetry`.
 
 The toolbar and `history()` only record visitors in `internal_ips`, and a test client without an address isn't one: use `djugular.testing.client().from_ip("127.0.0.1")`, or send `X-Djugular-Peer: 127.0.0.1` with `djugular.testing.visit`. `X-Forwarded-For` counts only with `trust_proxy_headers: true`, for vitals, `RateLimit`, and lockouts alike.
 

@@ -28,7 +28,7 @@ pub enum Flag {
 ## Set it up
 
 1. `djugular.tourniquet` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.tourniquet", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
-2. Add `djugular.tourniquet.app()` to `apps`, and run `migrate` (tourniquet ships its own initial migration for `tourniquet_flagrule` and a `morgue` admin panel).
+2. Add `djugular.tourniquet.app()` to `apps`, and run `migrate` (tourniquet ships its own initial migration for `tourniquet_flagrule`). For [the admin](morgue.md#whats-already-in-the-admin), add `djugular.tourniquet.admins()` to what `main` gives `djugular.morgue.Registered`.
 3. Provide `djugular.tourniquet.Database` (or `djugular.tourniquet.DatabaseWith(.{ cache_ttl_secs: 5 })`) in `main`, and give your flags to `djugular.tourniquet.manage` before `djugular.manage()`. If several enums have flags, put their `specs()` together; duplicate keys are rejected at startup.
 
 ```blood
@@ -128,7 +128,7 @@ pub fn lake_menu() -> http.Response needs { djugular.Web, djugular.tourniquet.Sw
 
 ## Control flags from the admin or CLI
 
-`morgue` lists every `FlagRule` with bulk **Kill selected flags** and **Unkill selected flags** actions. From the terminal:
+With `djugular.tourniquet.admins()` registered, `morgue` lists every `FlagRule` with bulk **Kill selected flags** and **Unkill selected flags** actions. From the terminal:
 
 ```sh
 blood run -- tourniquet status                        # show all registered (and orphaned) flags

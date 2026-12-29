@@ -30,6 +30,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.env.Error
         djugular.templatelet.Dir("templates")
         djugular.auth.Defaults
         djugular.auth.Middleware
+        djugular.morgue.Registered([.{ model: Incident.model() }])
         visitors.Server
     } {
         if djugular.morgue.manage()? { return }
@@ -119,12 +120,11 @@ pub fn app() -> djugular.App {
         name: "camp"
         models: [Incident.model()]
         migrations: camp.migrations.all()
-        admin: [.{ model: Incident.model() }]
     }
 }
 ```
 
-If it's for other people to use, set `installed: true`, and `makemigrations` in their projects leaves it alone. It can ship `templates` and `static_assets` of its own, as `(name, contents)` pairs, as `djugular.morgue.app()` ships the admin's pages, `admin/admin.css` and `admin/admin.js`. The project's own templates and `static_dirs` win over them. If it has [template filters](templatelet.md#add-a-filter-a-function-or-a-test), list them in `main`. Its views are [mounted](views.md#mount-an-app) in the project's URLs. Each app's name goes in front of its tables, so it has to be unique. Its [migrations](bloodline.md#set-it-up) need one file before you start.
+What [the admin](morgue.md#add-a-model) shows of it goes in `main`, in `djugular.morgue.Registered(..)`. If it's for other people to use, set `installed: true`, and `makemigrations` in their projects leaves it alone. It can ship `templates` and `static_assets` of its own, as `(name, contents)` pairs, as `djugular.morgue.app()` ships the admin's pages, `admin/admin.css` and `admin/admin.js`. The project's own templates and `static_dirs` win over them. If it has [template filters](templatelet.md#add-a-filter-a-function-or-a-test), list them in `main`. Its views are [mounted](views.md#mount-an-app) in the project's URLs. Each app's name goes in front of its tables, so it has to be unique. Its [migrations](bloodline.md#set-it-up) need one file before you start.
 
 ## Commands
 

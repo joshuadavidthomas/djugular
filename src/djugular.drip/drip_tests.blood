@@ -2,7 +2,7 @@ namespace djugular.drip
 
 // Comprehensive tests for the redesigned `djugular.drip`:
 // - `@derive(std.Json, djugular.drip.Job)` + `@derive(djugular.drip.Jobs)` (lock_key interpolation, kind, aliases)
-// - Transactional `Database` queue (`djugular.hemorm.atomic` rollback/commit), uniqueness/dedup, priority, `Immediate`, `morgue.check()`, `drip.check()`
+// - Transactional `Database` queue (`djugular.hemorm.atomic` rollback/commit), uniqueness/dedup, priority, `Immediate`, `morgue.check()` over `admins()`, `drip.check()`
 // - Explicit `Outcome` (`.Done`, `.Snooze`, `.Discard`, `.Cancelled`), rolling-deploy-safe `.None` unrouted release, backoff retries, lock-key exclusivity, lease rescue
 // - Composable workflows: `batch(...).then(...).then(...)` with `on_failure: .Stop` / `.Continue`, empty batches, and `chain(...).then(...)`
 // - Parameterized cron schedules (`Missed.RunOnce` / `.Skip` / `.RunAll`), `ctx.scheduled_for()`, `run_now`, `prune_completed()`, and `runworker --once`
@@ -79,7 +79,7 @@ enum TestCampJob {
 priv struct TestLog {
     ran: Vec<str> = []
     reports: Vec<str> = []
-    events: Vec<djugular.Report> = []
+    events: Vec<djugular.telemetry.Report> = []
     quiet_hours: bool = false
     snooze_limit: i64 = 4
 }
@@ -105,7 +105,7 @@ priv fn is_quiet(s: std.sync.Shared<std.sync.Mutex<TestLog>>) -> bool {
     std.sync.Shared.with_mutex<TestLog, bool>(s) { mut st => st.quiet_hours }
 }
 
-layer TestWorker(log: std.sync.Shared<std.sync.Mutex<TestLog>>): Worker needs { djugular.hemorm.Db, djugular.Configuration, djugular.Telemetry } {
+layer TestWorker(log: std.sync.Shared<std.sync.Mutex<TestLog>>): Worker needs { djugular.hemorm.Db, djugular.Configuration, djugular.telemetry.Telemetry } {
     fn perform(raw: RawJob, ctx: Ctx) -> Option<Outcome> fails { djugular.Error, djugular.capillary.Error, djugular.hemorm.Error } {
         let decoded = TestCampJob.try_decode(raw)?
         let .Some(job) = decoded else { return .None }
@@ -145,9 +145,9 @@ layer TestWorker(log: std.sync.Shared<std.sync.Mutex<TestLog>>): Worker needs { 
                 if j.discard {
                     .Discard { reason: j.reason }
                 } else {
-                    djugular.Telemetry.push_crumb(djugular.Breadcrumb { category: "boathouse", message: "checking oars before: ${j.reason}" })
-                    djugular.Telemetry.set_tag("cabin", "pine")
-                    djugular.Telemetry.set_extra("dock", "north")
+                    djugular.telemetry.Telemetry.push_crumb(djugular.telemetry.Breadcrumb { category: "boathouse", message: "checking oars before: ${j.reason}" })
+                    djugular.telemetry.Telemetry.set_tag("cabin", "pine")
+                    djugular.telemetry.Telemetry.set_extra("dock", "north")
                     fail djugular.Error.Broken { message: j.reason }
                 }
             }
@@ -160,17 +160,17 @@ layer TestWorker(log: std.sync.Shared<std.sync.Mutex<TestLog>>): Worker needs { 
 }
 
 layer CaptureReports(log: std.sync.Shared<std.sync.Mutex<TestLog>>): djugular.Coroner {
-    fn failed(report: djugular.Report) { push_report(log, report.error.clone()) }
+    fn failed(report: djugular.telemetry.Report) { push_report(log, report.error.clone()) }
 }
 
 layer CaptureContexts(log: std.sync.Shared<std.sync.Mutex<TestLog>>): djugular.Coroner {
-    fn failed(report: djugular.Report) {
+    fn failed(report: djugular.telemetry.Report) {
         std.sync.Shared.with_mutex(log) { mut st => st.events.push(report.clone()) }
     }
 }
 
-priv fn event_list(s: std.sync.Shared<std.sync.Mutex<TestLog>>) -> Vec<djugular.Report> {
-    std.sync.Shared.with_mutex<TestLog, Vec<djugular.Report>>(s) { mut st => st.events.clone() }
+priv fn event_list(s: std.sync.Shared<std.sync.Mutex<TestLog>>) -> Vec<djugular.telemetry.Report> {
+    std.sync.Shared.with_mutex<TestLog, Vec<djugular.telemetry.Report>>(s) { mut st => st.events.clone() }
 }
 
 @derive(djugular.Views)
@@ -243,7 +243,7 @@ test "drip derived Job/Jobs: transactional enqueue, deduplication, priority, ali
     assert Job.aliases<TestWelcome>() == ["camp.LegacyGreet"]
 
     provide { djugular.Host, djugular.auth.Defaults } {
-        provide { djugular.hemorm.Memory, djugular.templatelet.Memory([]), djugular.Config(drip_settings()), Registered(drip_setup()), TestWorker(log), CaptureReports(log) } {
+        provide { djugular.hemorm.Memory, djugular.templatelet.Memory([]), djugular.Config(drip_settings()), Registered(drip_setup()), djugular.morgue.Registered(admins()), TestWorker(log), CaptureReports(log) } {
             djugular.testing.run_migrations()?
             djugular.morgue.check()?
             check()?
@@ -706,10 +706,10 @@ test "breadcrumbs, tags and extras left by a failing job go into its Coroner rep
             assert seen.len() == 1 && seen[0].source == "drip" && seen[0].error_kind == "drip.JobFailed"
             assert seen[0].context is .Some(_)
             if seen[0].context is .Some(c) {
-                assert c.tags.contains(djugular.KeyValue { key: "drip.kind", value: Job.kind<TestBoom>() })
+                assert c.tags.contains(djugular.telemetry.KeyValue { key: "drip.kind", value: Job.kind<TestBoom>() })
                 assert c.breadcrumbs.len() == 1 && c.breadcrumbs[0].category == "boathouse"
-                assert c.tags.contains(djugular.KeyValue { key: "cabin", value: "pine" })
-                assert c.extra.contains(djugular.KeyValue { key: "dock", value: "north" })
+                assert c.tags.contains(djugular.telemetry.KeyValue { key: "cabin", value: "pine" })
+                assert c.extra.contains(djugular.telemetry.KeyValue { key: "dock", value: "north" })
             }
             // The next job starts with a clean context.
             let _ = job(TestBoom { reason: "rudder", discard: true }).enqueue()?

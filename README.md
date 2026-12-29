@@ -59,6 +59,8 @@ pub fn incident_admin() -> djugular.morgue.ModelAdmin {
 }
 ```
 
+`djugular.morgue.Registered([incident_admin()])` in `main` puts it there.
+
 URLs are a service, and views are what it does. These only show incidents that have been explained. Officially, there are no others:
 
 ```blood

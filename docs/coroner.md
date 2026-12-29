@@ -43,10 +43,10 @@ Without coroner, djugular reports through `djugular.PrintCoroner`, which prints 
 
 ## Breadcrumbs, tags, and manual capture
 
-Leave breadcrumbs and tags during a request or background job. On a 500, or a [drip](drip.md) job that fails for good, djugular snapshots them onto the report before unwinding. They go on `djugular.Telemetry`: a request `Capture` watches gets one of its own, and outside a request `djugular.Host` provides `djugular.JobTelemetry`, which `runworker` clears around each job:
+Leave breadcrumbs and tags during a request or background job. On a 500, or a [drip](drip.md) job that fails for good, djugular snapshots them onto the report before unwinding. They go on `djugular.telemetry.Telemetry`: a request `Capture` watches gets one of its own, and outside a request `djugular.Host` provides `djugular.telemetry.JobTelemetry`, which `runworker` clears around each job. `djugular.telemetry` is a package of its own, beneath `djugular`, so add `Dep { name: "djugular.telemetry", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }` to `deps` to name it:
 
 ```blood
-fn check_boathouse(cabin: str) needs { djugular.Configuration, djugular.Telemetry, djugular.coroner.Store, djugular.coroner.Scrubber } {
+fn check_boathouse(cabin: str) needs { djugular.Configuration, djugular.telemetry.Telemetry, djugular.coroner.Store, djugular.coroner.Scrubber } {
     djugular.coroner.tag("cabin", cabin.clone())
     djugular.coroner.crumb("boathouse", "counting canoes")
     djugular.coroner.extra("dock", "north")
@@ -62,7 +62,7 @@ fn check_boathouse(cabin: str) needs { djugular.Configuration, djugular.Telemetr
 Use `djugular.coroner.with_scope` to attach temporary breadcrumbs and tags around a block. Even when the block fails with `?`, its scoped context stays attached to the captured failure:
 
 ```blood
-fn run_headcount(count: i64) -> i64 needs { djugular.Telemetry } fails { djugular.Error } {
+fn run_headcount(count: i64) -> i64 needs { djugular.telemetry.Telemetry } fails { djugular.Error } {
     djugular.coroner.with_scope { mut s =>
         s.tag("job", "headcount")
         s.crumb("step", "checking eleven cabins")
@@ -82,7 +82,7 @@ With `Capture` provided, `@derive(djugular.Serve)` runs a cheap per-request reco
 - Last-N parameterized SQL queries, **including the failing query** and each query's row count (e.g. `SELECT ... FROM camp_incident WHERE id = ? -> 0 rows`), never storing bind values or raw SQL literals.
 - Value-free input shape (query, form, and path parameter names, presence, empty vs non-empty, byte length, and whether a value parses as an integer), never storing raw input values.
 - [Feature flags](tourniquet.md) the request checked with `is_on`, `require`, or `active_exposed` (`flag -> bool`), active `ribosome` locale, user role flags (`authenticated`, `is_staff`, `is_superuser`, never passwords or session keys), and exact `std.sys.Clock` timestamp.
-- Breadcrumbs, tags, and extra entries from `djugular.Telemetry`.
+- Breadcrumbs, tags, and extra entries from `djugular.telemetry.Telemetry`.
 
 Blood traps (such as out-of-bounds indexing or division by zero) end the process immediately and cannot be caught in-process. `coroner` keeps small on-disk worker slots when `trap_dir` is set so the next `runserver` boot (through `djugular.coroner.manage()`) detects uncleared slots and files a `fatal` issue naming the method and route that was in flight.
 

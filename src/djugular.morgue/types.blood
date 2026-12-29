@@ -31,6 +31,112 @@ pub fn app() -> djugular.App {
     }
 }
 
+/// How the admin shows one model. List it in [[Registered]].
+pub struct ModelAdmin {
+    pub model: djugular.hemorm.ModelInfo
+    pub list_display: Vec<str> = []
+    pub list_display_links: Vec<str> = []
+    pub list_filter: Vec<str> = []
+    pub search_fields: Vec<str> = []
+    pub ordering: Vec<str> = []
+    pub list_editable: Vec<str> = []
+    pub list_per_page: u64 = 100
+    pub date_hierarchy: Option<str> = .None
+    pub fields: Vec<str> = []
+    pub fieldsets: Vec<(str, Vec<str>)> = []
+    pub readonly_fields: Vec<str> = []
+    pub autocomplete_fields: Vec<str> = []
+    pub prepopulated_fields: Vec<(str, str)> = []
+    pub added_by: Option<str> = .None
+    pub columns: Vec<Column> = []
+    pub inlines: Vec<Inline> = []
+    pub actions: Vec<Action> = []
+    pub links: Vec<(str, str)> = []
+    pub can_add: bool = true
+    pub can_change: bool = true
+    pub can_delete: bool = true
+    pub superuser_only: bool = false
+    pub skip_hooks: bool = false
+}
+
+/// A computed column backed by a `djugular.templatelet.Filter`.
+pub struct Column {
+    pub name: str
+    pub filter: str
+    pub label: str = ""
+}
+
+/// Related child rows edited on their parent's change page.
+pub struct Inline {
+    pub model: djugular.hemorm.ModelInfo
+    pub key: str
+    pub fields: Vec<str> = []
+    pub readonly_fields: Vec<str> = []
+    pub extra: u64 = 3
+    pub max_num: u64 = 0
+    pub stacked: bool = false
+}
+
+/// A bulk update offered on a model's list page.
+pub struct Action {
+    priv name: str
+    priv table: str
+    priv changes: Vec<djugular.hemorm.DynamicChange>
+    priv filter: Option<djugular.hemorm.DynamicCond> = .None
+    priv filter_table: str = ""
+}
+
+/// Builds a typed admin action from one or more `djugular.hemorm.Set<M>` assignments.
+pub fn action<M: djugular.hemorm.Model>(name: str, changes: [djugular.hemorm.Set<M>]) -> Action {
+    Action {
+        name: name.clone()
+        table: djugular.hemorm.Model.table<M>()
+        changes: [djugular.hemorm.dynamic_change_of(c) for c in changes]
+    }
+}
+
+/// The action's name, as staff see it in the list page's menu.
+pub fn Action.label(a: Action) -> str { a.name.clone() }
+/// The table of the model the action was built for.
+pub fn Action.model_table(a: Action) -> str { a.table.clone() }
+/// The columns the action sets, and what to.
+pub fn Action.updates(a: Action) -> Vec<djugular.hemorm.DynamicChange> { a.changes.clone() }
+/// What `.only(..)` narrowed it to, if anything.
+pub fn Action.condition(a: Action) -> Option<djugular.hemorm.DynamicCond> { a.filter.clone() }
+/// The table `.only(..)`'s condition was built for, or `""`.
+pub fn Action.condition_table(a: Action) -> str { a.filter_table.clone() }
+
+/// Narrows an action so it only updates ticked rows that also match `q`.
+pub fn Action.only<M: djugular.hemorm.Model>(move a: Action, q: djugular.hemorm.Q<M>) -> Action {
+    let (table, cond) = djugular.hemorm.dynamic_cond_of(q)
+    a.filter = .Some(cond)
+    a.filter_table = table
+    a
+}
+
+/// The models the admin shows, for its views, `check`, and `manage`.
+pub service Registry default Unregistered {
+    fn admins() -> Vec<ModelAdmin>
+}
+
+/// No models in the admin.
+pub layer Unregistered: Registry {
+    fn admins() -> Vec<ModelAdmin> { [] }
+}
+
+/// The models the admin shows: `djugular.morgue.Registered(admins())` in `main`, with
+/// `djugular.morgue.auth_admins()` and the other packages' admins in the list. When two describe the same model, the
+/// later one wins, so a project can replace a built-in one. They're listed in `inspect` too.
+pub layer Registered(admins: Vec<ModelAdmin>): Registry, djugular.Extras needs { djugular.Extras } {
+    fn admins() -> Vec<ModelAdmin> { admins.clone() }
+    fn typescript() -> Vec<djugular.TypescriptPart> { djugular.Extras.typescript() }
+    fn listed() -> Vec<djugular.InspectExtra> {
+        let all = djugular.Extras.listed()
+        for ma in admins { all.push(djugular.InspectExtra { kind: "admin", name: ma.model.name.clone(), path: ma.model.table.clone() }) }
+        all
+    }
+}
+
 /// A resolved model registration with its canonical owning app and URL slug.
 struct Entry {
     app: str
@@ -59,34 +165,32 @@ fn find_owner(app_models: [(str, Vec<djugular.hemorm.ModelInfo>)], table: str) -
     .None
 }
 
-/// Resolves all registered `ModelAdmin`s. When a later app registers the same `model.table`,
-/// it replaces the earlier registration while keeping the model's owning app name.
-fn registry() -> Vec<Entry> needs { djugular.Configuration } {
+/// Resolves the `Registry`'s `ModelAdmin`s, each under the app whose `models` list its model. When a later one
+/// describes the same `model.table`, it replaces the earlier one.
+fn registry() -> Vec<Entry> needs { djugular.Configuration, Registry } {
     let app_models = djugular.Configuration.app_models()
     let out: Vec<Entry> = []
-    for pair in djugular.Configuration.admins() {
-        for ma in pair.1 {
-            let owner = match find_owner(app_models, ma.model.table) {
-                .Some(o) => o.0
-                .None => pair.0.clone()
-            }
-            let entry = Entry { app: owner, slug: model_slug(ma.model), admin: ma.clone() }
-            let replaced = false
-            for i in 0..out.len() {
-                if out[i].admin.model.table == ma.model.table {
-                    out[i] = entry.clone()
-                    replaced = true
-                    break
-                }
-            }
-            if !replaced { out.push(entry) }
+    for ma in Registry.admins() {
+        let owner = match find_owner(app_models, ma.model.table) {
+            .Some(o) => o.0
+            .None => ""
         }
+        let entry = Entry { app: owner, slug: model_slug(ma.model), admin: ma.clone() }
+        let replaced = false
+        for i in 0..out.len() {
+            if out[i].admin.model.table == ma.model.table {
+                out[i] = entry.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced { out.push(entry) }
     }
     out
 }
 
 /// Looks up one registered model by URL `(app, model)` slug.
-fn find_entry(app_name: str, slug: str) -> Option<Entry> needs { djugular.Configuration } {
+fn find_entry(app_name: str, slug: str) -> Option<Entry> needs { djugular.Configuration, Registry } {
     for e in registry() { if e.app == app_name && e.slug == slug { return .Some(e.clone()) } }
     .None
 }

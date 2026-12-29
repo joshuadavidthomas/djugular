@@ -159,7 +159,7 @@ Every backend is a Blood layer, named by protocol or storage rather than locked 
 | Provide | Backed by | Provides | `needs` |
 |---|---|---|---|
 | `djugular.cache.Memory(.{})` | Bounded in-process LRU (`max_entries: 10_000`, `max_bytes: 64 MB`), TTL, and non-evicting tag table | `Cache`, `Counters` | `Clock` |
-| `djugular.cache.Database(.{})` | Your `djugular.hemorm.Db` (add `djugular.cache.app()` to `Settings.apps` for migrations and `morgue` admin) | `Cache`, `Counters` | `djugular.hemorm.Db`, `Clock`, `Coroner` |
+| `djugular.cache.Database(.{})` | Your `djugular.hemorm.Db` (add `djugular.cache.app()` to `Settings.apps` for its migrations) | `Cache`, `Counters` | `djugular.hemorm.Db`, `Clock`, `Coroner` |
 | `djugular.cache.RespStore("valkey://localhost:6379", .{})` | RESP2/3 over TCP/TLS (`valkey://`, `valkeys://`, `redis://`, `rediss://`; works with Valkey, Redis, Dragonfly, KeyDB, Garnet). Also `RespStore.Secret(env.cache_url, .{})` | `Cache`, `Counters` | `Net`, `Dns`, `Poll`, `Clock`, `Random`, `TlsRoots`, `Coroner` |
 | `djugular.cache.Memcached("memcached://localhost:11211", .{})` | Memcached ASCII protocol over TCP with safe key sanitization | `Cache`, `Counters` | `Net`, `Dns`, `Poll`, `Clock`, `Coroner` |
 | `djugular.cache.CloudflareKv(.{ account_id, namespace_id, api_token })` | Cloudflare Workers KV REST API (`api_token` is a `djugular.env.Secret`). Workers KV has no bulk delete, so `Cache.clear()` fails with `djugular.Error.Broken`; invalidate by tag or `key_prefix` instead | `Cache` only | `http.Client`, `Clock`, `Coroner` |
@@ -169,4 +169,4 @@ Network and database backends support `fail_open: true` (the default on `fetch`)
 
 ## Observability in `vitals`
 
-`djugular.cache.WatchCache` records every cache operation (`get` hit or miss, `set`, `delete`, `invalidate_tag`, `page`) into the request's `djugular.Telemetry`. When [vitals](vitals.md) is active (`Monitor`, or `Profiler` in a test), they show up in `Profile.cache_ops` alongside SQL queries and templates. Each request gets its own telemetry, so `WatchCache` goes inside the function with `@derive(djugular.Serve)`, as in [Set it up](#set-it-up). In a test, provide it beside `djugular.vitals.Profiler`.
+`djugular.cache.WatchCache` records every cache operation (`get` hit or miss, `set`, `delete`, `invalidate_tag`, `page`) into the request's `djugular.telemetry.Telemetry`. When [vitals](vitals.md) is active (`Monitor`, or `Profiler` in a test), they show up in `Profile.cache_ops` alongside SQL queries and templates. Each request gets its own telemetry, so `WatchCache` goes inside the function with `@derive(djugular.Serve)`, as in [Set it up](#set-it-up). In a test, provide it beside `djugular.vitals.Profiler`.

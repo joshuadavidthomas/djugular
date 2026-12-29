@@ -204,7 +204,7 @@ priv fn reclaim_expired(now: std.time.Timestamp) needs { djugular.hemorm.Db, dju
                 _ => fail djugular.Error.Broken { message: "drip: lease fail update failed" }
             }
             if failed {
-                djugular.Coroner.failed(djugular.Report {
+                djugular.Coroner.failed(djugular.telemetry.Report {
                     method: "DRIP"
                     path: "drip://${row.queue}/${row.kind}#${row.id}"
                     error: "Job #${row.id} (${row.kind}) permanently failed: $err_msg"
@@ -362,25 +362,25 @@ priv fn settle(job: JobRecord, claim: i64, changes: Vec<djugular.hemorm.Set<JobR
 }
 
 /// Atomically claims and executes one due job (respecting `queues`, `priority`, and `lock_key` exclusivity).
-pub fn run_next(queues: Vec<str> = []) -> Step needs { djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio, djugular.Telemetry } fails { djugular.Error } {
+pub fn run_next(queues: Vec<str> = []) -> Step needs { djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio, djugular.telemetry.Telemetry } fails { djugular.Error } {
     let now = djugular.Configuration.now()
     reclaim_expired(now)?
     let .Some(job) = claim_next_due(queues, now)? else { return .Idle }
     run_claimed(job, now)?
 }
 
-/// Runs a job this worker has just claimed. The `djugular.Telemetry` is cleared before and after it, so the breadcrumbs,
+/// Runs a job this worker has just claimed. The `djugular.telemetry.Telemetry` is cleared before and after it, so the breadcrumbs,
 /// tags and extras the job leaves go along with its failure's report, and no further.
-priv fn run_claimed(job: JobRecord, now: std.time.Timestamp) -> Step needs { djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio, djugular.Telemetry } fails { djugular.Error } {
-    djugular.Telemetry.clear()
-    defer djugular.Telemetry.clear()
+priv fn run_claimed(job: JobRecord, now: std.time.Timestamp) -> Step needs { djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio, djugular.telemetry.Telemetry } fails { djugular.Error } {
+    djugular.telemetry.Telemetry.clear()
+    defer djugular.telemetry.Telemetry.clear()
     run_scoped(job, now)?
 }
 
-priv fn run_scoped(job: JobRecord, now: std.time.Timestamp) -> Step needs { djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio, djugular.Telemetry } fails { djugular.Error } {
-    djugular.Telemetry.set_tag("drip.kind", job.kind.clone())
-    djugular.Telemetry.set_tag("drip.queue", job.queue.clone())
-    djugular.Telemetry.set_tag("drip.attempt", "${job.tries}/${job.max_tries}")
+priv fn run_scoped(job: JobRecord, now: std.time.Timestamp) -> Step needs { djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio, djugular.telemetry.Telemetry } fails { djugular.Error } {
+    djugular.telemetry.Telemetry.set_tag("drip.kind", job.kind.clone())
+    djugular.telemetry.Telemetry.set_tag("drip.queue", job.queue.clone())
+    djugular.telemetry.Telemetry.set_tag("drip.attempt", "${job.tries}/${job.max_tries}")
     let claim = job.claims
     let f = JobRecord.fields()
 
@@ -449,14 +449,14 @@ priv fn run_scoped(job: JobRecord, now: std.time.Timestamp) -> Step needs { djug
                 f.finished_at.set(.Some(finished)),
             ], .Some(false), finished, "dead-letter")?
             if failed {
-                djugular.Coroner.failed(djugular.Report {
+                djugular.Coroner.failed(djugular.telemetry.Report {
                     method: "DRIP"
                     path: "drip://${job.queue}/${job.kind}#${job.id}"
                     error: "Job #${job.id} (${job.kind}) failed after ${job.tries} attempt(s): $msg"
                     source: "drip"
                     culprit: job.kind.clone()
                     error_kind: "drip.JobFailed"
-                    context: .Some(djugular.Telemetry.context())
+                    context: .Some(djugular.telemetry.Telemetry.context())
                 })
             }
             return .Failed
@@ -530,14 +530,14 @@ priv fn run_scoped(job: JobRecord, now: std.time.Timestamp) -> Step needs { djug
                 f.claimed_until.set(.None),
             ], .None, finished, "release unrouted")?
             if released {
-                djugular.Coroner.failed(djugular.Report {
+                djugular.Coroner.failed(djugular.telemetry.Report {
                     method: "DRIP"
                     path: "drip://${job.queue}/${job.kind}#${job.id}"
                     error: "Job #${job.id}: $note"
                     source: "drip"
                     culprit: job.kind.clone()
                     error_kind: "drip.UnroutedJob"
-                    context: .Some(djugular.Telemetry.context())
+                    context: .Some(djugular.telemetry.Telemetry.context())
                 })
             }
             .Unrouted
@@ -742,7 +742,7 @@ priv fn queue_ticks(sid: i64, due_at: std.time.Timestamp, next_at: Option<std.ti
 
 /// Runs all currently due scheduled ticks and queued jobs (including newly unblocked callbacks) until idle.
 /// Stops cleanly without looping on `.Unrouted` jobs.
-pub fn drain(queues: Vec<str> = []) -> u64 needs { Registry, djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio, djugular.Telemetry } fails { djugular.Error } {
+pub fn drain(queues: Vec<str> = []) -> u64 needs { Registry, djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio, djugular.telemetry.Telemetry } fails { djugular.Error } {
     let _ = tick_schedules()?
     let ran: u64 = 0
     loop {
@@ -813,7 +813,7 @@ pub fn check() needs { Registry, djugular.Configuration } fails { djugular.Error
 }
 
 /// CLI handler for `blood run -- runworker [--queues a,b] [--concurrency N] [--once] [--shutdown-timeout 30]`.
-pub fn runworker_command(args: [str]) needs { Registry, djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, djugular.Telemetry, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { djugular.Error } {
+pub fn runworker_command(args: [str]) needs { Registry, djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, djugular.telemetry.Telemetry, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { djugular.Error } {
     let queues: Vec<str> = []
     let once = false
     let concurrency: u64 = 1
@@ -925,26 +925,26 @@ priv fn active_jobs(active: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<st
 }
 
 /// Runs the drip worker pool until `stop` opens, for single-binary `runserver --with-worker` supervision.
-pub fn run_until(stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, concurrency: u64) needs { Registry, djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, djugular.Telemetry, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run_until(stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, concurrency: u64) needs { Registry, djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, djugular.telemetry.Telemetry, std.sys.Stdio, std.tasks.Tasks } {
     let n = if concurrency < 1 { 1 } else { concurrency }
     let active: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
     defer std.sync.Shared.release_mutex(move active)
     run_pool(n, stop, queues, true, active)
 }
 
-/// Starts `rem` worker loops. With more than one, jobs run side by side but share the `djugular.Telemetry` the `Worker` layer was given,
+/// Starts `rem` worker loops. With more than one, jobs run side by side but share the `djugular.telemetry.Telemetry` the `Worker` layer was given,
 /// so none of them clears it or attaches it to a report: that would mix one job's breadcrumbs into another's.
-priv fn run_pool(rem: u64, stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, is_leader: bool, active: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { Registry, djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, djugular.Telemetry, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_pool(rem: u64, stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, is_leader: bool, active: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { Registry, djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, djugular.telemetry.Telemetry, std.sys.Stdio, std.tasks.Tasks } {
     if rem <= 1 && is_leader {
         worker_loop(stop, queues, is_leader, active)
         return
     }
-    provide { djugular.NoTelemetry } {
+    provide { djugular.telemetry.NoTelemetry } {
         run_pool_unscoped(rem, stop, queues, is_leader, active)
     }
 }
 
-priv fn run_pool_unscoped(rem: u64, stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, is_leader: bool, active: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { Registry, djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, djugular.Telemetry, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_pool_unscoped(rem: u64, stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, is_leader: bool, active: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { Registry, djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, djugular.telemetry.Telemetry, std.sys.Stdio, std.tasks.Tasks } {
     if rem <= 1 {
         worker_loop(stop, queues, is_leader, active)
         return
@@ -958,7 +958,7 @@ priv fn run_pool_unscoped(rem: u64, stop: std.sync.Shared<std.sync.Latch>, queue
 }
 
 /// [[run_next]], keeping the job in `active` while it runs, so a shutdown that times out can say which ones it left.
-priv fn run_next_tracked(queues: Vec<str>, active: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Step needs { djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio, djugular.Telemetry } fails { djugular.Error } {
+priv fn run_next_tracked(queues: Vec<str>, active: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Step needs { djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio, djugular.telemetry.Telemetry } fails { djugular.Error } {
     let now = djugular.Configuration.now()
     reclaim_expired(now)?
     let .Some(job) = claim_next_due(queues, now)? else { return .Idle }
@@ -980,7 +980,7 @@ priv fn forget_active(active: std.sync.Shared<std.sync.Mutex<Vec<str>>>, label: 
     }
 }
 
-priv fn worker_loop(stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, is_leader: bool, active: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { Registry, djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, djugular.Telemetry, std.sys.Stdio } {
+priv fn worker_loop(stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, is_leader: bool, active: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { Registry, djugular.hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, djugular.telemetry.Telemetry, std.sys.Stdio } {
     let ticks: u64 = 0
     while !stopped(stop, 0) {
         let busy = try {

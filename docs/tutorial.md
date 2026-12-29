@@ -76,9 +76,17 @@ pub fn incident_admin() -> djugular.morgue.ModelAdmin {
         actions: [djugular.morgue.action("Blame raccoons", [i.status.set(.Explained)])]
     }
 }
+
+/// What the admin shows: users and groups, the mail waiting to go out, and incidents.
+pub fn admins() -> Vec<djugular.morgue.ModelAdmin> {
+    let all = djugular.morgue.auth_admins()
+    all.append_cloned(djugular.morgue.capillary_admins())
+    all.push(incident_admin())
+    all
+}
 ```
 
-Management can now pick any number of incidents and explain them all at once.
+Management can now pick any number of incidents and explain them all at once. `djugular.morgue.auth_admins()` and `capillary_admins()` are the admins for the accounts and the mail, which come with morgue.
 
 `i.title.name()` is just `"title"`, except that a typo doesn't compile. More in [the admin](morgue.md).
 
@@ -263,7 +271,6 @@ pub fn app() -> djugular.App {
         name: "camp"
         models: [Incident.model()]
         migrations: camp.migrations.all()
-        admin: [incident_admin()]
     }
 }
 
@@ -277,7 +284,7 @@ pub service Site {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-layer Urls: Site needs { djugular.Web, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.capillary.Mailer } {
+layer Urls: Site needs { djugular.Web, djugular.morgue.Registry, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.capillary.Mailer } {
     fn camp(mut r: http.At<Incidents.Routes>) -> http.Response {
         provide { IncidentViews } { Incidents.handle(mut r) }
     }
@@ -301,13 +308,13 @@ namespace camp.migrations
 pub fn all() -> Vec<djugular.bloodline.Migration> { [] }
 ```
 
-`Urls` is your root `urls.py`. Each function puts one app's views at its address. The account pages ask for the services `djugular.auth` lets you change: social login, its hooks, and Bearer tokens. `main` gives them the defaults.
+`Urls` is your root `urls.py`. Each function puts one app's views at its address. The account pages ask for the services `djugular.auth` lets you change: social login, its hooks, and Bearer tokens. `main` gives them the defaults. The admin asks for `djugular.morgue.Registry`, the models it shows, which `main` gives it too.
 
 Every request goes through one function, which passes it on to those URLs:
 
 ```blood
 @derive(djugular.Serve)
-fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.capillary.Mailer } {
+fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.morgue.Registry, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.capillary.Mailer } {
     provide { Urls, Site.App } { http.App.handle(mut req) }
 }
 ```
@@ -340,6 +347,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.env.Error
         djugular.auth.Defaults
         djugular.auth.Middleware
         djugular.auth.Letters
+        djugular.morgue.Registered(admins())
         visitors.Server
     } {
         if djugular.capillary.manage()? { return }
@@ -350,7 +358,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.env.Error
 }
 ```
 
-`sql.sqlite.Open` and `djugular.hemorm.Sql` open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it. The account pages can [reset a forgotten password](auth.md#forgotten-passwords), so they need a way to send mail. `.Console` prints it, which will do until you have real counselors, and `Draining` sends what the pages leave for it while the site runs. `djugular.auth.Defaults` is no social login, no hooks and no Bearer tokens. `djugular.auth.Middleware` tells every page who is logged in, and `djugular.auth.Letters` writes the password reset mail. `djugular.Workers` lets the site answer several visitors at once, and `visitors.Server` is the site itself, made from `visitors`. `djugular.morgue.manage()` checks [the admin](morgue.md#add-a-model) before `runserver`, and `djugular.auth.manage()` adds `createsuperuser` and the other [account commands](auth.md#set-it-up). More in [project](project.md).
+`sql.sqlite.Open` and `djugular.hemorm.Sql` open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it. The account pages can [reset a forgotten password](auth.md#forgotten-passwords), so they need a way to send mail. `.Console` prints it, which will do until you have real counselors, and `Draining` sends what the pages leave for it while the site runs. `djugular.auth.Defaults` is no social login, no hooks and no Bearer tokens. `djugular.auth.Middleware` tells every page who is logged in, and `djugular.auth.Letters` writes the password reset mail. `djugular.Workers` lets the site answer several visitors at once, and `visitors.Server` is the site itself, made from `visitors`. `djugular.morgue.Registered(admins())` is what the admin shows, and `djugular.morgue.manage()` checks [it](morgue.md#add-a-model) before `runserver`, and `djugular.auth.manage()` adds `createsuperuser` and the other [account commands](auth.md#set-it-up). More in [project](project.md).
 
 ## Run it
 
@@ -380,6 +388,7 @@ test "an incident needs a title" {
         djugular.capillary.Memory
         djugular.auth.Defaults
         djugular.auth.Middleware
+        djugular.morgue.Registered(admins())
         visitors.Server
     } {
         djugular.testing.create_tables()?

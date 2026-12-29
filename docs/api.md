@@ -301,7 +301,7 @@ fn write_incident_user() -> djugular.auth.User needs { djugular.Web } fails { dj
 | `rotate_token(user, token_id)?` | Atomically revokes an existing token and mints a replacement with the same name, scopes, and expiry |
 | `user_tokens(user)?` | Lists `djugular.auth.TokenInfo` summaries without hashes (`revoke_user_token`, `revoke_all_tokens`, and `prune_expired_tokens` manage lifecycle; password reset and `reset2fa` revoke all PATs) |
 
-The older unscoped `djugular.api.create_token(user, name)?` stays available for internal scripts and is rejected on `require_scope(...)` endpoints unless `Settings.account.tokens.allow_unscoped_legacy: true`. In [morgue](morgue.md), `ApiToken` is read-only with a bulk **Revoke selected** action.
+The older unscoped `djugular.api.create_token(user, name)?` stays available for internal scripts and is rejected on `require_scope(...)` endpoints unless `Settings.account.tokens.allow_unscoped_legacy: true`. In [morgue](morgue.md#whats-already-in-the-admin), `djugular.morgue.api_admins()` shows `ApiToken` read-only with a bulk **Revoke selected** action.
 
 [Permissions](auth.md#permissions) work the same way for both session and Bearer users. To require authentication for an entire mounted API before any request body is parsed, check `djugular.api.login_required()` or `djugular.api.require_scope(...)` inside the mount handler in `Urls` or in `visitors`.
 

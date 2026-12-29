@@ -6,14 +6,15 @@ Only the package is called morgue. Its options have the names they have in Djang
 
 ## Turn it on
 
-`djugular.morgue` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.morgue", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`, and `Dep { name: "djugular.files", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` for [its uploads](#the-form). What an app shows in the admin (`djugular.morgue.ModelAdmin`, `Inline`, `Column` and `djugular.morgue.action(..)` on `App.admin`) is plain data that comes with `djugular` itself, so an app can describe its admin without depending on morgue.
+`djugular.morgue` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.morgue", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`, and `Dep { name: "djugular.files", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` for [its uploads](#the-form). What the admin shows is a list of `djugular.morgue.ModelAdmin`s, plain data that you give `djugular.morgue.Registered` in `main`.
 
 [The tutorial](tutorial.md#put-it-together) shows this in place:
 
 1. Add `djugular.auth.app()` and `djugular.morgue.app()` (in that order) to `apps` in your settings. `morgue` has the table that keeps [history](#history), and its templates and static files.
-2. Mount `djugular.morgue.Admin` at `/admin` (or another path) with `djugular.morgue.AdminViews`. `AdminViews` keeps what's uploaded to `.Image` and `.File` fields in `djugular.files.Storage`, so provide [a store](files.md#configure-stores) in `main`, or `djugular.files.Disabled` next to `AdminViews` if your models have no such fields.
-3. Let `djugular.morgue.manage()` go before `djugular.manage()` in `main`, so `runserver` and `check` [check the admin](#add-a-model) first. The admin logs people in with [`djugular.auth`](auth.md#set-it-up), so provide its layers and call `djugular.auth.manage()` too.
-4. Run `blood run -- migrate` and `blood run -- createsuperuser`.
+2. Mount `djugular.morgue.Admin` at `/admin` (or another path) with `djugular.morgue.AdminViews`. `AdminViews` keeps what's uploaded to `.Image` and `.File` fields in `djugular.files.Storage`, so provide [a store](files.md#configure-stores) in `main`, or `djugular.files.Disabled` next to `AdminViews` if your models have no such fields. It reads the models it shows from `djugular.morgue.Registry`, so list that in the `needs` of the layer that mounts it and of your Serve function, next to `djugular.Web`.
+3. Provide `djugular.morgue.Registered(admins())` in `main`, with [the models to show](#add-a-model). It lists them in `blood run -- inspect` too.
+4. Let `djugular.morgue.manage()` go before `djugular.manage()` in `main`, so `runserver` and `check` [check the admin](#add-a-model) first. The admin logs people in with [`djugular.auth`](auth.md#set-it-up), so provide its layers and call `djugular.auth.manage()` too.
+5. Run `blood run -- migrate` and `blood run -- createsuperuser`.
 
 ```blood
 @derive(djugular.Views)
@@ -22,7 +23,7 @@ pub service Backroom {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-pub layer BackroomUrls: Backroom needs { djugular.Web, djugular.auth.AccountHook } {
+pub layer BackroomUrls: Backroom needs { djugular.Web, djugular.morgue.Registry, djugular.auth.AccountHook } {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
         provide { djugular.files.Disabled, djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
     }
@@ -37,6 +38,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.templatelet.Dir("templates")
         djugular.auth.Defaults
         djugular.auth.Middleware
+        djugular.morgue.Registered(admins())
         visitors.Server
     } {
         if djugular.morgue.manage()? { return }
@@ -46,34 +48,33 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-The admin has its own login, logout and password-change pages at `/admin/login/`, `/admin/logout/` and `/admin/password_change/`. `AdminViews` needs only `djugular.Web`, `djugular.files.Storage` and `djugular.auth.AccountHook` (which [`djugular.auth.Defaults`](auth.md#set-it-up) provides), so a site without mail or public login pages can still have an admin.
+The admin has its own login, logout and password-change pages at `/admin/login/`, `/admin/logout/` and `/admin/password_change/`. `AdminViews` needs only `djugular.Web`, `djugular.morgue.Registry`, `djugular.files.Storage` and `djugular.auth.AccountHook` (which [`djugular.auth.Defaults`](auth.md#set-it-up) provides), so a site without mail or public login pages can still have an admin.
 
 Only active users with `is_staff` can log in. Each sees only the apps and models their [permissions](auth.md#permissions) allow: someone with only `view` can open a model and its rows read-only, with no Save, Add or Delete buttons.
 
 ## What's already in the admin
 
-Several built-in apps register models of their own when listed in `settings.apps`:
+Nothing, until you list it. The packages that have models ship admins for them, ready to go in the list you give `Registered`:
 
-- `djugular.auth.app()` registers `User` (searchable by `username` and `email`), `Group` (searchable by `name`), read-only two-factor devices (`TotpDevice`, `Passkey`), and superuser-only `AuthLockout` and `ImpersonationLog` views. Adding a user checks the password with `password_problems` and stores a hash; editing never shows the hash and links to a separate "Change password" page that logs out their other sessions. Only superusers can grant or change `is_superuser`, `is_staff`, `groups`, `user.permissions` or `Group.permissions`, or touch a superuser account; those guards stay on even if you replace `User`'s or `Group`'s `ModelAdmin`.
-- `djugular.capillary.app()` registers waiting mail (`Waiting`) as read-only with **Try sending again** (for `"gave up"` rows) and **Delete selected**.
-- `djugular.drip.app()`, `djugular.tourniquet.app()`, `djugular.cache.app()`, and `djugular.api.app()` register their own admin views for background jobs and schedules, feature flags (with bulk kill/unkill), database cache rows, and read-only API tokens (with bulk revoke).
+- `djugular.morgue.auth_admins()` shows `User` (searchable by `username` and `email`), `Group` (searchable by `name`), read-only two-factor devices (`TotpDevice`, `Passkey`), and superuser-only `AuthLockout` and `ImpersonationLog` views. Adding a user checks the password with `password_problems` and stores a hash; editing never shows the hash and links to a separate "Change password" page that logs out their other sessions. Only superusers can grant or change `is_superuser`, `is_staff`, `groups`, `user.permissions` or `Group.permissions`, or touch a superuser account; those guards stay on even if you replace `User`'s or `Group`'s `ModelAdmin`.
+- `djugular.morgue.capillary_admins()` shows waiting mail (`Waiting`) as read-only with **Try sending again** (for `"gave up"` rows) and **Delete selected**.
+- `djugular.morgue.api_admins()` shows read-only API tokens, with bulk revoke.
+- `djugular.drip.admins()` shows background jobs, batches and schedules, and `djugular.tourniquet.admins()` feature flags, with bulk kill and unkill. Those two packages describe their own admins, so they depend on morgue; morgue builds on auth, capillary and api, so it describes theirs.
 
-To replace a built-in model's admin with your own, put a `ModelAdmin` for it in an app listed after that one in `settings.apps`. The later one wins, while the model keeps its original app's URL and permissions.
+Each model's app still needs to be in `settings.apps`. To replace a built-in model's admin with your own, list your `ModelAdmin` for it later in the list. The later one wins, while the model keeps its app's URL and permissions.
 
 ## Add a model
 
-List it in your app's `admin`:
+List it in what `main` gives `djugular.morgue.Registered`, after the built-in ones you want. The model has to be in one of the apps in `settings.apps` too, which is where its URL and permissions come from:
 
 ```blood
-pub fn app() -> djugular.App {
-    djugular.App {
-        name: "camp"
-        models: [Weapon.model(), Incident.model(), Witness.model()]
-        admin: [
-            .{ model: Weapon.model(), search_fields: [Weapon.fields().name.name()] }
-            incident_admin()
-        ]
-    }
+pub fn admins() -> Vec<djugular.morgue.ModelAdmin> {
+    let all = djugular.morgue.auth_admins()
+    all.append_cloned([
+        .{ model: Weapon.model(), search_fields: [Weapon.fields().name.name()] }
+        incident_admin()
+    ])
+    all
 }
 ```
 
@@ -101,7 +102,7 @@ pub fn incident_admin() -> djugular.morgue.ModelAdmin {
 
 `i.title.name()` is checked when you compile, so a typo doesn't build. Both field names (`"reporter"`) and column names (`i.reporter.name()`, which is `"reporter_id"`) work.
 
-`djugular.morgue.manage()` runs `djugular.morgue.check()?` before `runserver` and `check` (you can call it in tests too). It refuses to start if:
+`djugular.morgue.manage()` runs `djugular.morgue.check()?` before `runserver` and `check` (you can call it in tests too, inside a `provide` with `Registered`). It refuses to start if:
 
 - `Admin` is mounted without `djugular.morgue.app()` in `settings.apps`
 - a `ModelAdmin` or `Inline` names a model not listed in any app's `models`, or a field that doesn't exist
@@ -248,7 +249,7 @@ pub service Office {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-pub layer OfficeUrls: Office needs { djugular.Web, djugular.files.Storage, djugular.auth.AccountHook } {
+pub layer OfficeUrls: Office needs { djugular.Web, djugular.morgue.Registry, djugular.files.Storage, djugular.auth.AccountHook } {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
         provide { OwnSightings(), djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
     }

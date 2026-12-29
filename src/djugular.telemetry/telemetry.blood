@@ -1,9 +1,9 @@
-namespace djugular
+namespace djugular.telemetry
 
 // What a request or a background job leaves behind while it runs: breadcrumbs, tags, flags, and value-free SQL for an
 // error report, and, when somebody asks for it, a full trace of queries, templates, spans, notes, jobs, and cache use.
 // djugular records it into `Telemetry`; packages such as `djugular.coroner` and `djugular.vitals` read it through
-// `Observer`, which djugular asks about every request. Neither package has to wrap anything inside a request.
+// `djugular.Observer`, which djugular asks about every request. Neither package has to wrap anything inside a request.
 
 // ── What gets recorded ───────────────────────────────────────────────────────
 
@@ -140,9 +140,36 @@ pub struct Trace {
     pub cache_ops: Vec<CacheEntry> = []
 }
 
+/// What went wrong: a page that failed with a 500, a background job, a message that couldn't be sent,
+/// or a manual `djugular.coroner.capture` event. `method` and `path` are empty for non-HTTP events.
+pub struct Report {
+    pub method: str
+    /// Without the query string.
+    pub path: str
+    /// The view's address as it's written in the code, such as `/camp/{id}/`.
+    pub route: Option<str> = .None
+    pub error: str
+    /// Producer source: `"http"`, `"drip"`, `"capillary"`, `"cache"`, `"health"`, `"trap"`, or `"manual"`.
+    pub source: str = ""
+    /// Severity level (`"info"`, `"warning"`, `"error"`, `"fatal"`).
+    pub level: str = "error"
+    /// Stable culprit identifier (route pattern, job kind, or module name).
+    pub culprit: str = ""
+    /// Structured error kind/variant (e.g. `"djugular.hemorm.Error.DoesNotExist"`, `"djugular.Error.Broken"`).
+    pub error_kind: str = ""
+    /// Optional table name associated with a database error.
+    pub table: str = ""
+    /// Optional release override (defaults to the store's configured `Options.release`).
+    pub release: str = ""
+    /// Optional explicit fingerprint override.
+    pub fingerprint: Vec<str> = []
+    /// Scrubbed deterministic request/scope snapshot captured before unwinding.
+    pub context: Option<EventContext> = .None
+}
+
 // ── How closely to watch ─────────────────────────────────────────────────────
 
-/// What an `Observer` wants kept about a request. A `0` limit means the default.
+/// What a `djugular.Observer` wants kept about a request. A `0` limit means the default.
 @derive(Eq, Show)
 pub struct Watching {
     /// Whether to record anything.
@@ -268,12 +295,28 @@ priv struct WatchState {
     reports: Vec<Report> = []
 }
 
-/// One request's or job's record, made by `open_watch` and freed by `close_watch`.
+/// One request's or job's record, made by `djugular.open_watch` and freed by `djugular.close_watch`.
 pub struct WatchSlot {
     priv inner: std.sync.Shared<std.sync.Mutex<WatchState>>
-    /// What `Observer.opened` said, for `Observer.closed`.
+    /// What `djugular.Observer.opened` said, for `Observer.closed`.
     priv token: str = ""
 }
+
+/// A new record for a request djugular watches, which `djugular.Observer.opened` gave `token`.
+pub fn WatchSlot.new(opts: Watching, started_ns: i64, token: str) -> WatchSlot {
+    let slot = new_slot(opts, started_ns)
+    slot.token = token.clone()
+    slot
+}
+
+/// What `djugular.Observer.opened` said, for `Observer.closed`.
+pub fn WatchSlot.token(s: WatchSlot) -> str { s.token.clone() }
+
+/// The trace so far, `now` nanoseconds into the clock.
+pub fn WatchSlot.trace(s: WatchSlot, now: i64) -> Trace { w_trace(s, now) }
+
+/// Frees the record.
+pub fn WatchSlot.release(move s: WatchSlot) { release_slot(move s) }
 
 priv fn new_slot(opts: Watching, started_ns: i64) -> WatchSlot {
     WatchSlot { inner: std.sync.Shared.new_mutex(WatchState { opts: opts.clone(), started_ns }) }
@@ -668,93 +711,6 @@ pub layer WatchTemplates: djugular.templatelet.Templates needs { djugular.templa
     fn seed() -> u64 { djugular.templatelet.Templates.seed() }
     fn cache_get(key: str, tags: Vec<str>) -> Option<str> { djugular.templatelet.Templates.cache_get(key, tags) }
     fn cache_set(key: str, value: str, ttl_secs: u64, tags: Vec<str>) { djugular.templatelet.Templates.cache_set(key, value, ttl_secs, tags) }
-}
-
-// ── Observer: who reads it ───────────────────────────────────────────────────
-
-/// A watched request, as an `Observer` sees it once it's answered. Nothing in it is a secret that the request didn't
-/// carry itself; an `Observer` that keeps it scrubs it.
-pub struct Seen {
-    pub method: http.Method = http.Method.Get
-    pub path: str = "/"
-    /// The view's address as it's written in the code, or `""`.
-    pub route: str = ""
-    /// The visitor's address, as for [[auth_client_ip]].
-    pub peer_ip: str = ""
-    pub headers: Vec<(str, str)> = []
-    pub query: Vec<(str, str)> = []
-    pub post: Vec<(str, str)> = []
-    pub session_keys: Vec<str> = []
-}
-
-/// Hears about every request `@derive(djugular.Serve)` answers, to say how closely to watch it and to see what it left.
-/// `djugular.coroner.Capture` and `djugular.vitals.Monitor` are observers. Each layer wraps the one beneath it, and
-/// they go before `visitors.Server` in `main`, so the server sees them.
-pub service Observer default NoObserver {
-    /// How closely to watch this request. `Watching.on` false leaves it alone, at no cost.
-    fn watch(method: http.Method, path: str, peer_ip: str) -> Watching
-    /// An answer of its own, before CSRF and the site's views, such as vitals' `/__vitals/` or files' `/media/`. It
-    /// sees the request as djugular read it (`method`, decoded `path`, `headers`, `body_bytes`).
-    fn answer(req: Incoming, peer_ip: str) -> Option<http.Response>
-    /// A watched request has started. What it gives back comes to `closed` when the request is done.
-    fn opened(method: str, path: str) -> str
-    fn closed(token: str)
-    /// A watched request's answer, on its way out.
-    fn finished(seen: Seen, trace: Trace, move res: http.Response) -> http.Response
-    /// HTML for the debug error page about the request so far, when a trace is kept.
-    fn panels(trace: Trace) -> str
-}
-
-/// Watches nothing.
-pub layer NoObserver: Observer {
-    fn watch(_method: http.Method, _path: str, _peer_ip: str) -> Watching { Watching {} }
-    fn answer(_req: Incoming, _peer_ip: str) -> Option<http.Response> { .None }
-    fn opened(_method: str, _path: str) -> str { "" }
-    fn closed(_token: str) {}
-    fn finished(_seen: Seen, _trace: Trace, move res: http.Response) -> http.Response { res }
-    fn panels(_trace: Trace) -> str { "" }
-}
-
-/// Whether an `Observer` wants this request watched.
-pub fn watching(req: http.Request) -> bool needs { Request, Configuration, Observer } {
-    Observer.watch(req.method(), Request.path(), auth_client_ip()).on
-}
-
-/// Starts watching a request.
-pub fn open_watch(req: http.Request) -> WatchSlot needs { Request, Configuration, Observer, std.sys.Clock } {
-    let opts = Observer.watch(req.method(), Request.path(), auth_client_ip())
-    let token = Observer.opened(http.method_name(req.method()), std.text.from_utf8_lossy(req.path().to_vec()))
-    let slot = new_slot(opts, std.sys.Clock.now().to_i64())
-    slot.token = token
-    slot
-}
-
-/// Stops watching it.
-pub fn close_watch(move slot: WatchSlot) needs { Observer } {
-    if !slot.token.is_empty() { Observer.closed(slot.token) }
-    release_slot(move slot)
-}
-
-/// Shows the `Observer` what a watched request answered and left behind.
-pub fn finish_watch(move res: http.Response, req: http.Request, slot: WatchSlot) -> http.Response needs { Request, Configuration, Observer, std.sys.Clock } {
-    let inc = Request.incoming()
-    let seen = Seen {
-        method: inc.method
-        path: inc.path.clone()
-        route: (req.route_pattern() ?? "").to_owned()
-        peer_ip: auth_client_ip()
-        headers: inc.headers.clone()
-        query: inc.query.clone()
-        post: inc.post.clone()
-        session_keys: session_keys()
-    }
-    Observer.finished(seen, w_trace(slot, std.sys.Clock.now().to_i64()), move res)
-}
-
-/// The `Observer`'s HTML about the request so far, for a debug error page.
-pub fn observed_panels() -> str needs { Telemetry, Observer } {
-    if !Telemetry.tracing() { return "" }
-    Observer.panels(Telemetry.trace())
 }
 
 // ── Error context helpers ────────────────────────────────────────────────────

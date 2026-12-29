@@ -1,0 +1,88 @@
+namespace djugular
+
+// Who reads what a request leaves in `djugular.telemetry.Telemetry`: an `Observer`, which djugular asks about every
+// request it answers, such as `djugular.coroner.Capture` and `djugular.vitals.Monitor`.
+
+/// A watched request, as an `Observer` sees it once it's answered. Nothing in it is a secret that the request didn't
+/// carry itself; an `Observer` that keeps it scrubs it.
+pub struct Seen {
+    pub method: http.Method = http.Method.Get
+    pub path: str = "/"
+    /// The view's address as it's written in the code, or `""`.
+    pub route: str = ""
+    /// The visitor's address, as for [[auth_client_ip]].
+    pub peer_ip: str = ""
+    pub headers: Vec<(str, str)> = []
+    pub query: Vec<(str, str)> = []
+    pub post: Vec<(str, str)> = []
+    pub session_keys: Vec<str> = []
+}
+
+/// Hears about every request `@derive(djugular.Serve)` answers, to say how closely to watch it and to see what it left.
+/// `djugular.coroner.Capture` and `djugular.vitals.Monitor` are observers. Each layer wraps the one beneath it, and
+/// they go before `visitors.Server` in `main`, so the server sees them.
+pub service Observer default NoObserver {
+    /// How closely to watch this request. `Watching.on` false leaves it alone, at no cost.
+    fn watch(method: http.Method, path: str, peer_ip: str) -> djugular.telemetry.Watching
+    /// An answer of its own, before CSRF and the site's views, such as vitals' `/__vitals/` or files' `/media/`. It
+    /// sees the request as djugular read it (`method`, decoded `path`, `headers`, `body_bytes`).
+    fn answer(req: Incoming, peer_ip: str) -> Option<http.Response>
+    /// A watched request has started. What it gives back comes to `closed` when the request is done.
+    fn opened(method: str, path: str) -> str
+    fn closed(token: str)
+    /// A watched request's answer, on its way out.
+    fn finished(seen: Seen, trace: djugular.telemetry.Trace, move res: http.Response) -> http.Response
+    /// HTML for the debug error page about the request so far, when a trace is kept.
+    fn panels(trace: djugular.telemetry.Trace) -> str
+}
+
+/// Watches nothing.
+pub layer NoObserver: Observer {
+    fn watch(_method: http.Method, _path: str, _peer_ip: str) -> djugular.telemetry.Watching { djugular.telemetry.Watching {} }
+    fn answer(_req: Incoming, _peer_ip: str) -> Option<http.Response> { .None }
+    fn opened(_method: str, _path: str) -> str { "" }
+    fn closed(_token: str) {}
+    fn finished(_seen: Seen, _trace: djugular.telemetry.Trace, move res: http.Response) -> http.Response { res }
+    fn panels(_trace: djugular.telemetry.Trace) -> str { "" }
+}
+
+/// Whether an `Observer` wants this request watched.
+pub fn watching(req: http.Request) -> bool needs { Request, Configuration, Observer } {
+    Observer.watch(req.method(), Request.path(), auth_client_ip()).on
+}
+
+/// Starts watching a request.
+pub fn open_watch(req: http.Request) -> djugular.telemetry.WatchSlot needs { Request, Configuration, Observer, std.sys.Clock } {
+    let opts = Observer.watch(req.method(), Request.path(), auth_client_ip())
+    let token = Observer.opened(http.method_name(req.method()), std.text.from_utf8_lossy(req.path().to_vec()))
+    djugular.telemetry.WatchSlot.new(opts, std.sys.Clock.now().to_i64(), token)
+}
+
+/// Stops watching it.
+pub fn close_watch(move slot: djugular.telemetry.WatchSlot) needs { Observer } {
+    let token = slot.token()
+    if !token.is_empty() { Observer.closed(token) }
+    djugular.telemetry.WatchSlot.release(move slot)
+}
+
+/// Shows the `Observer` what a watched request answered and left behind.
+pub fn finish_watch(move res: http.Response, req: http.Request, slot: djugular.telemetry.WatchSlot) -> http.Response needs { Request, Configuration, Observer, std.sys.Clock } {
+    let inc = Request.incoming()
+    let seen = Seen {
+        method: inc.method
+        path: inc.path.clone()
+        route: (req.route_pattern() ?? "").to_owned()
+        peer_ip: auth_client_ip()
+        headers: inc.headers.clone()
+        query: inc.query.clone()
+        post: inc.post.clone()
+        session_keys: session_keys()
+    }
+    Observer.finished(seen, slot.trace(std.sys.Clock.now().to_i64()), move res)
+}
+
+/// The `Observer`'s HTML about the request so far, for a debug error page.
+pub fn observed_panels() -> str needs { djugular.telemetry.Telemetry, Observer } {
+    if !djugular.telemetry.Telemetry.tracing() { return "" }
+    Observer.panels(djugular.telemetry.Telemetry.trace())
+}

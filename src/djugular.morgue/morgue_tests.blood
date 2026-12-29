@@ -69,9 +69,9 @@ struct Camper {
 }
 
 /// Plain admins (no autocomplete), so `badges` is a checklist and `photo` a file input.
-fn kit_app() -> djugular.App {
-    djugular.App { name: "morguekit", models: [Badge.model(), Camper.model()], admin: [.{ model: Badge.model() }, .{ model: Camper.model() }] }
-}
+fn kit_app() -> djugular.App { djugular.App { name: "morguekit", models: [Badge.model(), Camper.model()] } }
+
+fn kit_admins() -> Vec<ModelAdmin> { [.{ model: Badge.model() }, .{ model: Camper.model() }] }
 
 @derive(djugular.templatelet.Filter)
 fn note_words(row: djugular.templatelet.Value, _args: djugular.templatelet.Args) -> djugular.templatelet.Value {
@@ -104,18 +104,27 @@ fn case_admin() -> ModelAdmin {
 }
 
 fn test_app() -> djugular.App {
+    djugular.App { name: "morguetest", models: [Tool.model(), CaseFile.model(), Clue.model(), Seal.model()] }
+}
+
+fn test_admins() -> Vec<ModelAdmin> {
     let t = Tool.fields()
     let k = Clue.fields()
-    djugular.App {
-        name: "morguetest"
-        models: [Tool.model(), CaseFile.model(), Clue.model(), Seal.model()]
-        admin: [
-            .{ model: Tool.model(), list_display: [t.name.name()], search_fields: [t.name.name()] }
-            case_admin()
-            .{ model: Clue.model(), list_display: [k.name.name(), k.case_file.name()] }
-            .{ model: Seal.model() }
-        ]
-    }
+    [
+        .{ model: Tool.model(), list_display: [t.name.name()], search_fields: [t.name.name()] }
+        case_admin()
+        .{ model: Clue.model(), list_display: [k.name.name(), k.case_file.name()] }
+        .{ model: Seal.model() }
+    ]
+}
+
+/// auth's and capillary's admins, then these tests', then `extra`, which replaces any of them for the same model.
+fn office_admins(extra: Vec<ModelAdmin> = []) -> Vec<ModelAdmin> {
+    let all = auth_admins()
+    all.append_cloned(capillary_admins())
+    all.append_cloned(test_admins())
+    all.append_cloned(extra)
+    all
 }
 
 // Mount at a non-default path `/office` with a non-default mount method name `staff_desk`.
@@ -125,14 +134,14 @@ service OfficeSite {
     fn staff_desk(mut r: http.At<Admin.Routes>) -> http.Response
 }
 
-layer OfficeUrls: OfficeSite needs { djugular.Web, djugular.files.Storage, djugular.auth.AccountHook } {
+layer OfficeUrls: OfficeSite needs { Registry, djugular.Web, djugular.files.Storage, djugular.auth.AccountHook } {
     fn staff_desk(mut r: http.At<Admin.Routes>) -> http.Response {
         provide { AdminViews } { Admin.handle(mut r) }
     }
 }
 
 @derive(djugular.Serve)
-fn office_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.files.Storage, djugular.auth.AccountHook } {
+fn office_visitors(mut req: http.Request) -> http.Response needs { Registry, djugular.Web, djugular.files.Storage, djugular.auth.AccountHook } {
     provide { OfficeUrls, OfficeSite.App } { http.App.handle(mut req) }
 }
 
@@ -153,14 +162,14 @@ layer OwnCases(): djugular.hemorm.Db needs { djugular.hemorm.Db, djugular.Reques
     }
 }
 
-layer ScopedUrls: OfficeSite needs { djugular.Web, djugular.files.Storage, djugular.auth.AccountHook } {
+layer ScopedUrls: OfficeSite needs { Registry, djugular.Web, djugular.files.Storage, djugular.auth.AccountHook } {
     fn staff_desk(mut r: http.At<Admin.Routes>) -> http.Response {
         provide { OwnCases(), AdminViews } { Admin.handle(mut r) }
     }
 }
 
 @derive(djugular.Serve)
-fn scoped_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.files.Storage, djugular.auth.AccountHook } {
+fn scoped_visitors(mut req: http.Request) -> http.Response needs { Registry, djugular.Web, djugular.files.Storage, djugular.auth.AccountHook } {
     provide { ScopedUrls, OfficeSite.App } { http.App.handle(mut req) }
 }
 
@@ -233,8 +242,8 @@ fn between(hay: str, start: str, end: str) -> str {
 
 fn pad3(n: i64) -> str { if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" } }
 
-fn check_fails(move settings: djugular.Settings, needle: str) needs { djugular.Host } {
-    provide { djugular.Config(move settings), djugular.templatelet.Memory([]), note_words.Filter } {
+fn check_fails(move settings: djugular.Settings, admins: Vec<ModelAdmin>, needle: str) needs { djugular.Host } {
+    provide { djugular.Config(move settings), Registered(admins), djugular.templatelet.Memory([]), note_words.Filter } {
         let err = try { check()?; "" } catch { djugular.Error.Broken { message } => message, _ => "other" }
         assert err.contains(needle)
     }
@@ -245,50 +254,55 @@ fn check_fails(move settings: djugular.Settings, needle: str) needs { djugular.H
 test "morgue.check validates ModelAdmin configs" {
     provide { djugular.Host, djugular.auth.Defaults } {
         // Valid configuration passes.
-        provide { djugular.Config(office_settings()), djugular.templatelet.Memory([]), note_words.Filter } { check()? }
+        provide { djugular.Config(office_settings()), Registered(office_admins()), djugular.templatelet.Memory([]), note_words.Filter } {
+            check()?
+            // `inspect` lists them too.
+            let listed = djugular.Extras.listed()
+            assert listed.len() == office_admins().len()
+            assert listed[0].kind == "admin" && listed[0].name == "User" && listed[0].path == "auth_user"
+        }
 
         // Missing djugular.morgue.app() fails.
-        check_fails(djugular.Settings { apps: [djugular.auth.app(), test_app()], urls: OfficeSite.urls(), secret_key: "k" }, "djugular.morgue.app()")
+        check_fails(djugular.Settings { apps: [djugular.auth.app(), test_app()], urls: OfficeSite.urls(), secret_key: "k" }, test_admins(), "djugular.morgue.app()")
 
         // Missing filter fails.
-        provide { djugular.Config(office_settings()), djugular.templatelet.Memory([]) } {
+        provide { djugular.Config(office_settings()), Registered(office_admins()), djugular.templatelet.Memory([]) } {
             let err = try { check()?; "" } catch { djugular.Error.Broken { message } => message, _ => "" }
             assert err.contains("note_words")
         }
 
         // Secret field in list_display fails.
-        let bad_secret = djugular.App { name: "bad", models: [Tool.model()], admin: [.{ model: Tool.model(), list_display: ["serial"] }] }
-        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_secret], urls: OfficeSite.urls(), secret_key: "k" }, "secret field")
+        let bad_secret = djugular.App { name: "bad", models: [Tool.model()] }
+        let bad_secret_admins: Vec<ModelAdmin> = [.{ model: Tool.model(), list_display: ["serial"] }]
+        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_secret], urls: OfficeSite.urls(), secret_key: "k" }, bad_secret_admins, "secret field")
 
         // Non-text search_fields fails.
-        let bad_search = djugular.App { name: "bad", models: [Tool.model(), CaseFile.model()], admin: [.{ model: CaseFile.model(), search_fields: ["screams"] }] }
-        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_search], urls: OfficeSite.urls(), secret_key: "k" }, "text or choice")
+        let bad_search = djugular.App { name: "bad", models: [Tool.model(), CaseFile.model()] }
+        let bad_search_admins: Vec<ModelAdmin> = [.{ model: CaseFile.model(), search_fields: ["screams"] }]
+        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_search], urls: OfficeSite.urls(), secret_key: "k" }, bad_search_admins, "text or choice")
 
         // autocomplete_fields targeting a model without search_fields fails.
-        let bad_auto = djugular.App {
-            name: "bad"
-            models: [Tool.model(), CaseFile.model()]
-            admin: [.{ model: Tool.model() }, .{ model: CaseFile.model(), autocomplete_fields: ["tools"] }]
-        }
-        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_auto], urls: OfficeSite.urls(), secret_key: "k" }, "no `search_fields`")
+        let bad_auto = djugular.App { name: "bad", models: [Tool.model(), CaseFile.model()] }
+        let bad_auto_admins: Vec<ModelAdmin> = [.{ model: Tool.model() }, .{ model: CaseFile.model(), autocomplete_fields: ["tools"] }]
+        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_auto], urls: OfficeSite.urls(), secret_key: "k" }, bad_auto_admins, "no `search_fields`")
 
         // hooks: true without skip_hooks fails; passes with skip_hooks: true.
-        let bad_hook = djugular.App { name: "bad", models: [Hooked.model()], admin: [.{ model: Hooked.model() }] }
-        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_hook], urls: OfficeSite.urls(), secret_key: "k" }, "skip_hooks: true")
-        let ok_hook = djugular.App { name: "ok", models: [Hooked.model()], admin: [.{ model: Hooked.model(), skip_hooks: true }] }
-        provide { djugular.Config(djugular.Settings { apps: [djugular.auth.app(), app(), ok_hook], urls: OfficeSite.urls(), secret_key: "k" }), djugular.templatelet.Memory([]) } { check()? }
+        let bad_hook = djugular.App { name: "bad", models: [Hooked.model()] }
+        let bad_hook_admins: Vec<ModelAdmin> = [.{ model: Hooked.model() }]
+        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_hook], urls: OfficeSite.urls(), secret_key: "k" }, bad_hook_admins, "skip_hooks: true")
+        let ok_hook = djugular.App { name: "ok", models: [Hooked.model()] }
+        let ok_hook_admins: Vec<ModelAdmin> = [.{ model: Hooked.model(), skip_hooks: true }]
+        provide { djugular.Config(djugular.Settings { apps: [djugular.auth.app(), app(), ok_hook], urls: OfficeSite.urls(), secret_key: "k" }), Registered(ok_hook_admins), djugular.templatelet.Memory([]) } { check()? }
 
         // Wrong-model Action fails.
-        let bad_act = djugular.App {
-            name: "bad"
-            models: [Tool.model(), CaseFile.model()]
-            admin: [.{ model: Tool.model(), actions: [action("Wrong", [CaseFile.fields().screams.set(0)])] }]
-        }
-        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_act], urls: OfficeSite.urls(), secret_key: "k" }, "is for table")
+        let bad_act = djugular.App { name: "bad", models: [Tool.model(), CaseFile.model()] }
+        let bad_act_admins: Vec<ModelAdmin> = [.{ model: Tool.model(), actions: [action("Wrong", [CaseFile.fields().screams.set(0)])] }]
+        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_act], urls: OfficeSite.urls(), secret_key: "k" }, bad_act_admins, "is for table")
 
         // Omitting required field on Add form fails.
-        let bad_req = djugular.App { name: "bad", models: [Tool.model(), CaseFile.model()], admin: [.{ model: CaseFile.model(), fields: ["notes"] }] }
-        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_req], urls: OfficeSite.urls(), secret_key: "k" }, "omits required field")
+        let bad_req = djugular.App { name: "bad", models: [Tool.model(), CaseFile.model()] }
+        let bad_req_admins: Vec<ModelAdmin> = [.{ model: CaseFile.model(), fields: ["notes"] }]
+        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_req], urls: OfficeSite.urls(), secret_key: "k" }, bad_req_admins, "omits required field")
     }
 }
 
@@ -298,6 +312,7 @@ test "morgue login, assets, list, search, filter, date hierarchy, custom column,
     provide { djugular.Host, djugular.auth.Defaults } {
         provide {
             djugular.Config(office_settings())
+            Registered(office_admins())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([
                 ("admin/base_site.html", "{% extends \"admin/base.html\" %}{% block branding %}Camp Redwater Desk{% endblock %}")
@@ -410,6 +425,7 @@ test "morgue add, edit, inlines, list_editable, actions, history, and Waiting re
     provide { djugular.Host, djugular.auth.Defaults } {
         provide {
             djugular.Config(office_settings())
+            Registered(office_admins())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             note_words.Filter
@@ -518,12 +534,10 @@ test "morgue add, edit, inlines, list_editable, actions, history, and Waiting re
 test "User and Group admin enforce superuser privilege invariant" {
     provide { djugular.Host, djugular.auth.Defaults } {
         // Override User's ModelAdmin to prove guards survive registration overrides!
-        let custom_user_app = djugular.App {
-            name: "override"
-            admin: [.{ model: djugular.auth.User.model(), list_display: ["username", "is_superuser", "is_staff"], search_fields: ["username"] }]
-        }
+        let custom_user: ModelAdmin = .{ model: djugular.auth.User.model(), list_display: ["username", "is_superuser", "is_staff"], search_fields: ["username"] }
         provide {
-            djugular.Config(office_settings([custom_user_app]))
+            djugular.Config(office_settings())
+            Registered(office_admins([custom_user]))
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             note_words.Filter
@@ -601,6 +615,7 @@ test "row rules scope admin, preserve hidden M2M links, and block hidden or prot
     provide { djugular.Host, djugular.auth.Defaults } {
         provide {
             djugular.Config(office_settings())
+            Registered(office_admins())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             note_words.Filter
@@ -681,6 +696,7 @@ test "checklists keep links past the first 500 choices, image fields save upload
     provide { djugular.Host, djugular.auth.Defaults } {
         provide {
             djugular.Config(office_settings([kit_app()]))
+            Registered(office_admins(kit_admins()))
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             note_words.Filter
@@ -776,6 +792,7 @@ test "morgue works on PostgreSQL" {
         }
         provide {
             djugular.Config(office_settings())
+            Registered(office_admins())
             djugular.hemorm.Postgres(url)
             djugular.templatelet.Memory([])
             note_words.Filter

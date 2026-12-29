@@ -199,7 +199,7 @@ To send errors somewhere else, write a layer for `djugular.Coroner`, and provide
 
 ```blood
 pub layer Flagpole: djugular.Coroner needs { djugular.Coroner, std.sys.Fs } {
-    fn failed(report: djugular.Report) {
+    fn failed(report: djugular.telemetry.Report) {
         // Still print it.
         djugular.Coroner.failed(report)
         let _: Option<()> = try std.sys.Fs.write("flagpole.txt", std.bytes.of_str("${report.method} ${report.path}: ${report.error}"))
