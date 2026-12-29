@@ -1,6 +1,6 @@
 # Models, Queries, Migrations, and SQLite
 
-Open when defining `djugular.hemorm.Model` structs, writing queries, adding `before_save` hooks, running `bloodline` migrations, or configuring SQLite / `bloodbank`.
+Open when defining `djugular.hemorm.Model` structs, writing queries, adding `before_save` hooks, running `bloodline` migrations, or configuring SQLite and `bloodbank` backups.
 
 ## Defining Models
 
@@ -25,7 +25,7 @@ pub struct Incident {
 }
 ```
 
-Field options in `@djugular.hemorm.Model(...)`: `max_length`, `unique: true`, `index: true`, `secret: true` (redacted from admin, vitals, and logs), `kind: .Email | .Url | .Slug | .Image | .File`, `on_delete: .Cascade | .Protect | .SetNull`, `label`, `help_text`.
+Field options in `@djugular.hemorm.Model(..)`: `max_length`, `unique`, `index`, `column`, `kind` (`.Email`, `.Url`, `.Slug`, `.Image`, `.File`), `on_delete` (required on a `ForeignKey`: `.Cascade`, `.Protect`, `.Restrict`, `.SetNull`, `.DoNothing`), `auto_now`, `auto_now_add`, `include`, `label`, `help_text`, `blank`, `editable`, and `secret` (kept out of templates, the admin and vitals). For one-to-one, use a `ForeignKey` with `unique: true`.
 
 ## Querying and Mutations
 
@@ -35,7 +35,7 @@ Field options in `@djugular.hemorm.Model(...)`: `max_length`, `unique: true`, `i
 - **Single row or 404:** `djugular.get_object_or_404(Incident.objects().filter { i => i.id.eq(id) })?`.
 - **Relations:** always preload with `.select_related { i => i.reporter }` (SQL JOIN) or `.prefetch_related` before reading in loops or templates. Access via `incident.reporter.get()?`.
 - **Transactions:** wrap multi-step writes in `djugular.hemorm.atomic(|| { ... })?`. Never call blocking `capillary.send` inside an atomic block on SQLite; use `capillary.send_later` instead.
-- **Validation hooks:** add `hooks: true` on `@djugular.hemorm.Model(...)` and implement `before_save` for pure row normalization/refusal. Note that `morgue` rejects writable `ModelAdmin` on `hooks: true` models unless `skip_hooks: true` is set explicitly.
+- **Validation hooks:** add `hooks: true` to `@djugular.hemorm.Model(..)` and implement `before_save` to tidy or refuse a row. It runs on `create`, `bulk_create` and `save`, not on `update` or from the admin, so `morgue` refuses a writable `ModelAdmin` for such a model unless it sets `skip_hooks: true`.
 
 ## Migrations (`bloodline`)
 
@@ -43,7 +43,7 @@ Each app's `App` struct lists `models: [...]` and `migrations: camp.migrations.a
 
 ```sh
 blood run -- makemigrations [app]   # diff models against migrations and write files
-blood run -- migrate [app] [name]   # apply pending migrations + sync auth permissions
+blood run -- migrate [app] [name]   # apply pending migrations (djugular.auth.manage() also makes permissions)
 blood run -- showmigrations [app]   # list applied/unapplied migrations
 blood run -- sqlmigrate app name    # preview SQL without running it
 ```
@@ -54,5 +54,5 @@ blood run -- sqlmigrate app name    # preview SQL without running it
 ## SQLite in Production and `bloodbank`
 
 - Provide `sql.sqlite.Open("camp.db", readers: 4)` + `djugular.hemorm.Sql`. SQLite uses WAL mode with multiple readers and one writer; keep transactions short.
-- Continuous Litestream-compatible backups live in the opt-in `djugular.bloodbank` package (add its `Dep`). Provide `djugular.bloodbank.Backups("camp.db", .{ to: .S3(bucket) })` **before** `sql.sqlite.Open(...)` and `djugular.bloodbank.Copying` after `djugular.hemorm.Sql` (it's `runserver`'s `djugular.Background`; `manage()` refuses `runserver` with `Backups` but no `Copying`), or call `djugular.bloodbank.restore_if_missing(path, opts)?` before `provide`.
-- CLI commands: `blood run -- backups` and `blood run -- transfusion /data/camp.db [--at <utc> | --if-missing]`, run by `if djugular.bloodbank.manage()? { return }` before `djugular.manage()?`.
+- `djugular.bloodbank` keeps Litestream-style continuous copies. Provide `djugular.bloodbank.Backups("camp.db", to: .S3(bucket))` **before** `sql.sqlite.Open(..)` (it fetches the newest copy if the file is missing), and `djugular.bloodbank.Copying` after the database (`runserver`'s `djugular.Background`; `manage()` refuses `runserver` with `Backups` and no `Copying`). `to:` is `.S3(bucket)`, `.Folder(path)` or `.Nowhere`. Or call `djugular.bloodbank.restore_if_missing(path, .{ to: .S3(bucket) })?` before `provide`.
+- Commands: `blood run -- backups` and `blood run -- transfusion /data/camp.db [--at <utc>] [--if-missing]`, from `if djugular.bloodbank.manage()? { return }`, the first `manage` in the body.

@@ -1,54 +1,75 @@
 ---
 name: djugular
-description: Use when building, debugging, testing, or deploying a web application with djugular in Blood (.blood files, workspace.blood, package.blood). Covers hemorm models and queries, bloodline migrations, views, intake forms and API schemas, templatelet Jinja templates, Inertia with Vite, pulse SSE/WebSockets, auth and morgue admin, capillary mail, drip jobs, cache, files, tourniquet flags, ribosome i18n, env secrets, vitals profiling, coroner error tracking, specimens, and deploy plugins. Handles compiler errors about needs/provide/ambiguous_provider, moved_read_param, pure traits, and djugular CLI commands.
+description: Use when building, debugging, testing, or deploying a web application with djugular in Blood (.blood files, workspace.blood, package.blood). Covers the 30 djugular packages and their wiring in main, hemorm models and queries, bloodline migrations, views, intake forms and API schemas, templatelet Jinja templates, Inertia with Vite, pulse SSE/WebSockets, auth, auth.social login, auth.mfa passkeys and 2FA, morgue admin, api tokens and OpenAPI, capillary mail, drip jobs, cache, files, tourniquet flags, ribosome i18n, env secrets, vitals profiling, coroner error tracking, specimens, bloodbank backups, and deploy plugins. Handles compiler errors about unprovided services in needs/provide, ambiguous_provider, moved_read_param, pure traits, and djugular CLI commands.
 ---
 
 # djugular
 
-Build, debug, test, and deploy full-stack web applications in [Blood](https://blood-lang.org) using djugular. Every subsystem is a Blood `service` + `layer` wired explicitly in `main`, and models, queries, forms, API schemas, feature flags, cache keys, and translations are checked at compile time.
+djugular is a Django-like web framework in [Blood](https://blood-lang.org) `0.0.21`. Each part is its own package and namespace (`djugular.auth`, `djugular.morgue`, ...), and each subsystem is a Blood `service` with `layer`s that `main` provides by name. Models, queries, forms, API schemas, flags, cache keys and translations are checked at compile time.
 
-## First Step in Any djugular Project
+## First Step
 
-Inspect the live app before grepping files. From the djugular workspace root, qualify the app package directory (e.g. `examples/camp` or `src/<app>`); inside a standalone single-package repo, omit the path (`blood run -- ...`):
+Ask the running app before grepping files. From the workspace root, name the app's package directory; in a standalone single-package repo, drop it (`blood run -- ...`):
 
 ```sh
-blood run examples/camp -- inspect --json   # apps, models, FKs, pending migrations, live/disabled services, routes, flags
-blood run examples/camp -- check --json     # multi-pass startup diagnostics + warnings with fix hints
+blood run examples/camp -- inspect --json   # apps, models, FKs, pending migrations, routes, admin models, pages, streams, sockets
+blood run examples/camp -- check --json     # startup, migration and security findings, each with a fix hint
 ```
 
-If `blood` is not on `PATH`, prefix commands with `export PATH="$HOME/.blood:$PATH"`.
+If `blood` is not on `PATH`, run `export PATH="$HOME/.blood:$PATH"` first.
 
-Starting a brand-new app in a clone of the djugular repo:
-1. Add `"src/<app>"` to `members` in `workspace.blood` and copy `examples/camp/package.blood` (updating `name` and `entry`, keeping the `deps` and `caps` grants). If the app uses `djugular.feeds`, `djugular.specimens`, `djugular.lambda`, `djugular.edge`, or `djugular.deploy`, add each as its own `Dep`, like `Dep { name: "djugular.deploy", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }`; they are separate workspace packages.
-2. Model `src/<app>/main.blood` on `examples/camp/main.blood`, **starting with `migrations: []` on your `App`** (so the app compiles before `makemigrations` generates `src/<app>/migrations/`).
-3. Run `blood run src/<app> -- makemigrations`, then change `migrations: []` to `migrations: <app>.migrations.all()`, and run `blood run src/<app> -- migrate` and `blood run src/<app> -- check --json`.
+To start an app in a clone of the djugular repo:
 
-## Critical Rules and Blood 0.0.21 Gotchas
+1. Add `"src/<app>"` to `members` in `workspace.blood`. Copy `examples/camp/package.blood`, change `name` and `entry`, and add a `Dep` for each package the app uses ([references/packages.md](references/packages.md)).
+2. Model `src/<app>/main.blood` on `examples/camp/main.blood`, with `migrations: []` on your `djugular.App` so it compiles before any migration exists.
+3. Run `blood run src/<app> -- makemigrations`, change `migrations: []` to `migrations: <app>.migrations.all()`, then run `blood run src/<app> -- migrate` and `blood run src/<app> -- check --json`.
 
-1. **Never declare `needs` on a `trait` method.** Blood traits are strictly pure (`trait method cannot declare 'needs'`). Use a `service` + `layer` for effectful abstractions, or return plain data from a pure trait method and execute effects in an ordinary function.
-2. **Clone borrowed `str` parameters before moving them into structs, tuples, or vectors.** Blood rejects moving a read-borrowed parameter (`moved_read_param`); write `title: data.title.clone()`.
-3. **Never provide a second layer for a service already inside `djugular.Host` in the same `provide` block.** That triggers `ambiguous_provider`. (A layer that wraps the service, such as `djugular.auth.Middleware` around `Host`'s `NoMiddleware`, is fine beside it.) Override with a nested block: `provide { djugular.Host } { provide { djugular.Config(s), djugular.hemorm.Memory, ... } { ... } }`.
-4. **Always provide layers explicitly in `test` blocks.** `default` layers work in `main`, not in `test` blocks. Tests need `provide { djugular.Host } { provide { ... } { ... } }`.
-5. **Preserve startup order in `main`.** Run `djugular.env.manage<E>()` and `djugular.deploy.manage(manifest)` *before* `djugular.env.read()` and before opening a database. Place `djugular.bloodbank.Backups(...)` (or `restore_if_missing(...)`) *before* `sql.sqlite.Open(...)` so SQLite does not create an empty file first, and `djugular.bloodbank.Copying` after it. Inside the `provide` body, call optional packages' `manage` before `djugular.manage()?`: `if djugular.bloodbank.manage()? { return }`, `if djugular.capillary.manage()? { return }`, `if djugular.tourniquet.manage(Flag.specs())? { return }`, `if djugular.auth.manage()? { return }`.
-6. **Never derive `djugular.intake.Schema` on a `djugular.hemorm.Model`.** The compiler refuses it (`duplicate_definition … not_both_hemorm_model_and_intake_schema`) so new model columns cannot leak over APIs or Inertia. Project models into explicit `*Out` structs.
-7. **Always declare `id: i64 = 0` on `djugular.hemorm.Model` structs.** Use `Model.create(...)` (not a filtered `QuerySet`) to insert, and always `.filter { ... }` before `.delete()`.
-8. **Load relations before rendering templates.** Accessing an unloaded `ForeignKey` in `templatelet` fails instead of running a hidden query. Call `.select_related { x => x.rel }` in the view.
-9. **Name enum variants in full on generic calls.** Blood cannot infer the enum type for `.Variant` in generic functions like `is_on(Flag.NightSwimming)` or `t.say(CampMsg.Missing)`.
-10. **Keep `djugular.env.Secret` wrapped until the boundary.** `Show` and `std.Json` emit `"[REDACTED]"`; call `.expose()` only where a driver or header requires the raw string, and pass `env_secrets: env.secrets()` into `Settings` so Secret Guard is active.
+## Wiring a Package
+
+Nothing optional is on by default. A package you use needs up to five things: a `Dep` in `package.blood`, its `app()` in `Settings.apps`, its layers in `main`'s `provide`, a `manage()` call before `djugular.manage()?`, and its services in `needs`. [references/packages.md](references/packages.md) has the row for each of the 30 packages.
+
+**The `needs` trap.** `@derive(djugular.Serve)` expands only the `djugular.Web` and `djugular.Workers` bundles. Every other service that a mounted layer needs must be spelled out, one by one, in the `needs` of that layer, of `Urls`, and of `visitors`:
+
+```blood
+@derive(djugular.Serve)
+fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.morgue.Registry, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
+    provide { Urls, Site.App } { http.App.handle(mut req) }
+}
+```
+
+Never write `djugular.auth.Defaults` or `djugular.inertia.Web` in `visitors`; list the services instead. If the compiler says a service isn't provided, find the package's row in the map and add what's in its Needs column. When a layer provided inside a function (such as `AdminViews` inside `Urls.admin`) lacks a service, Blood names the service that layer *provides*, not the one it lacks.
+
+## Blood 0.0.21 Traps
+
+1. **No `needs` on a `trait` method.** Traits are pure (`trait method cannot declare 'needs'`). Use a `service` and `layer`, or return data from the trait and do the effects in a function.
+2. **Clone borrowed `str` before moving it** into a struct, tuple or `Vec`: `title: data.title.clone()` (`moved_read_param`).
+3. **One provider per service in a `provide` block.** `djugular.Host` already provides `Shared`, `Coroner`, `Observer`, `Translator` and others as no-ops; replacing one beside `Host` is `ambiguous_provider`. Nest instead: `provide { djugular.Host } { provide { djugular.ribosome.Configured(setup), djugular.ribosome.Compiled } { .. } }`. Services `Host` lacks (`Config`, a database, templates) and layers that wrap a `Host` service (`djugular.auth.Middleware` around `NoMiddleware`) can sit beside it.
+4. **Tests get no `default` layers.** A `test` provides every service it uses: `djugular.Host` and the app's layers, nested as in trap 3 when one replaces a `Host` service.
+5. **Name enum variants in full in generic calls:** `is_on(Flag.NightSwimming)`, `t.say(CampMsg.Missing)`, not `.NightSwimming`.
+6. **A closure in braces can't end an `if`, `while` or `for` header.** Write `filter({ w => .. })` there.
+7. **`blood check` can pass and `blood build` still fail** with `BIR ownership rule UseUninit`, when a block uses a value moved later. Run `blood run` (or `scripts/smoke.sh`) before you call it done.
+8. **`blood run` skips `tests.blood` and `*_tests.blood`.** Keep code that `main` uses out of them.
+
+## djugular Rules
+
+1. **Keep startup order.** `djugular.env.manage<E>()` and `djugular.deploy.manage(manifest)` go before `djugular.env.read()` and before opening a database. `djugular.bloodbank.Backups(..)` goes before `sql.sqlite.Open(..)`. In the body, `bloodbank.manage()` goes first and `auth.manage()` last, right before `djugular.manage()?`.
+2. **Never derive `djugular.intake.Schema` on a `djugular.hemorm.Model`** (`not_both_hemorm_model_and_intake_schema`). Project rows into `*Out` structs.
+3. **Start every model with `id: i64 = 0`.** Insert with `Model.create(..)`, and `.filter { .. }` before `.delete()`.
+4. **Load relations before rendering.** Templates refuse an unloaded `ForeignKey`, so call `.select_related { i => i.reporter }` in the view.
+5. **Keep `djugular.env.Secret` wrapped** until a driver or header needs `.expose()`, and pass `env_secrets: env.secrets()` to `Settings` to turn on Secret Guard.
 
 ## Open the Right Reference
 
-Load only the reference needed for the current task:
-
 | Task | Open |
 |------|------|
-| Wiring `main`, `Settings`, `App`, `Urls`, `Serve`, nested `provide`, custom DB/Coroner/Readiness layers | [references/wiring-and-layers.md](references/wiring-and-layers.md) |
-| Models, queries, relations, `before_save`, transactions, `bloodline` migrations, SQLite & `bloodbank` | [references/models-and-migrations.md](references/models-and-migrations.md) |
-| Views, `templatelet` Jinja, `intake` forms/schemas, REST/OpenAPI/TS, `pulse` SSE/WS, Inertia + Vite, `feeds`, `ribosome` | [references/views-apis-inertia.md](references/views-apis-inertia.md) |
-| Auth (passkeys, 2FA, social, lockout, impersonation), `morgue`, `env`, `capillary`, `drip`, `cache`, `files`, `tourniquet`, `coroner`, `deploy` | [references/auth-and-ops.md](references/auth-and-ops.md) |
-| Tests, `specimens` trays, `vitals` query budgets, offline fakes, full CLI & `--json` commands | [references/testing-and-cli.md](references/testing-and-cli.md) |
+| Adding a package: `Dep`, `app()`, layers, `manage()`, `needs` | [references/packages.md](references/packages.md) |
+| `main`, `Settings`, `App`, `Urls`, `visitors`, nested `provide`, custom layers | [references/wiring-and-layers.md](references/wiring-and-layers.md) |
+| Models, queries, relations, `before_save`, transactions, migrations, SQLite, `bloodbank` | [references/models-and-migrations.md](references/models-and-migrations.md) |
+| Views, templates, forms, API schemas, OpenAPI/TypeScript, `pulse`, Inertia + Vite, `ribosome`, `feeds` | [references/views-apis-inertia.md](references/views-apis-inertia.md) |
+| `auth`, `auth.social`, `auth.mfa`, `morgue`, `env`, `capillary`, `drip`, `cache`, `files`, `tourniquet`, `coroner`, `deploy` | [references/auth-and-ops.md](references/auth-and-ops.md) |
+| Tests, `specimens`, `vitals` query budgets, offline fakes, every CLI command | [references/testing-and-cli.md](references/testing-and-cli.md) |
 
-## Minimal View + Model Shape
+## Minimal View and Model
 
 ```blood
 @derive(djugular.hemorm.Model)
@@ -76,24 +97,27 @@ pub layer IncidentViews: Incidents needs { djugular.Web } {
 }
 ```
 
-## Verification Loop
+## Verify
 
-Run after every change:
+**Memory:** testing the whole workspace at once can use more than 16 GB of RAM. On a 16 GB machine, test one package at a time (`blood test src/<app>`, `blood test src/djugular.auth`), never several at once, and stop a runaway run by its PID, never with `pkill` or `killall`.
 
-```sh
-blood check                                    # type, effect, and derive checks
-blood test                                     # unit and HTTP client tests
-blood run -- check --json                      # startup config and auth (capillary.manage(), morgue.manage(), auth.manage() and ribosome.manage() check mail, the admin, accounts and i18n first)
-```
-
-Before shipping or opening a PR, run the full static/drift checks that apply to the project:
+After each change:
 
 ```sh
-blood run -- check --deploy --json             # production security settings
-blood run -- env check --json                  # masked env validation (zero secrets printed)
-blood run -- env schema --check                # .env.schema matches @derive(djugular.env.Env)
-blood run -- typescript --check                # frontend/djugular.ts matches routes/API/Inertia (djugular.api.manage())
-blood run -- makemessages --all --check        # .po catalogs up to date
-blood run -- compilemessages --check           # .mo catalogs valid and up to date
-blood run -- deploy doctor <target> --json     # target topology and CLI preflight
+blood test src/<app>                          # one package's tests
+blood run src/<app> -- check --json           # startup checks, including each package's manage()
 ```
+
+Before opening a PR, run the checks that apply (shown with `blood run --`; add the package path in a workspace):
+
+```sh
+blood run -- check --deploy --json            # production security settings
+blood run -- env check --json                 # environment, secrets masked
+blood run -- env schema --check               # .env.schema matches @derive(djugular.env.Env)
+blood run -- typescript --check               # frontend/djugular.ts is current (djugular.api.manage())
+blood run -- makemessages --all --check       # .po catalogs current (djugular.ribosome.manage())
+blood run -- compilemessages --check          # .mo catalogs current
+blood run -- deploy doctor <target> --json    # target preflight
+```
+
+In the djugular repo itself, also run `blood run tools/doctest/check.blood` (every docs example compiles) and `bash scripts/smoke.sh` (boots camp and probes it).

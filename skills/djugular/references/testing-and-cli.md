@@ -1,42 +1,44 @@
 # Testing, Query Profiling, Fakes, and CLI Reference
 
-Open when writing Blood tests, creating fixture rows with `specimens`, asserting query budgets with `vitals`, testing subsystems offline, or running djugular CLI commands.
+Open when writing Blood tests, making sample rows with `specimens`, asserting query budgets with `vitals`, faking a subsystem offline, or looking up a djugular CLI command.
 
-## Test Setup Pattern
+## Test Setup
 
-Tests do not inherit `default` layers and must nest overrides inside `provide { djugular.Host }`:
+Tests get no `default` layers, so a test provides every service it uses. Services that `djugular.Host` doesn't have, such as `Config`, a database or templates, can sit beside it. To replace one that `Host` has (`Shared`, `Coroner`, `Translator`, ..), nest a second `provide` inside `provide { djugular.Host } { .. }`, or you get `ambiguous_provider`.
 
 ```blood
-test "index lists explained incidents" {
-    provide { djugular.Host } {
-        provide {
-            djugular.Config(settings(true))
-            djugular.hemorm.Memory
-            djugular.templatelet.Dir("examples/camp/templates")
-            djugular.capillary.Memory
-            djugular.auth.Defaults
-            djugular.auth.Middleware
-            djugular.auth.Letters
-            visitors.Server
-        } {
-            djugular.testing.create_tables()?
-            let tray = djugular.specimens.tray()
-            let staff = tray.staff()?
-            let _ = tray.create(Incident { status: .Explained, ..tray.build<Incident>() })?
+test "staff see the incident list" {
+    provide {
+        djugular.Host
+        djugular.Config(settings(true))
+        djugular.hemorm.Memory
+        djugular.templatelet.Dir("examples/camp/templates")
+        official.Filter
+        djugular.capillary.Memory
+        djugular.auth.Defaults
+        djugular.auth.Middleware
+        djugular.auth.Letters
+        djugular.morgue.Registered(admins())
+        visitors.Server
+    } {
+        djugular.testing.create_tables()?
+        let tray = djugular.specimens.tray()
+        let staff = tray.staff()?
+        let _ = tray.create(Incident { title: "Lights under the lake", ..tray.build<Incident>() })?
 
-            let client = djugular.testing.client()
-            djugular.auth.login_client(mut client, staff)?
-            let res = client.get("/camp/")?
-            assert res.status == 200
-        }
+        let client = djugular.testing.client()
+        djugular.auth.login_client(mut client, staff)?
+        let res = client.get("/camp/")
+        assert res.status == 200
     }
 }
 ```
 
-- Use `djugular.auth.login_client(mut client, user)?` (no 2FA) or `djugular.auth.mfa.login_2fa_client(mut client, user)?` (with 2FA + fresh auth verified). For a view called directly, `djugular.auth.as_user(djugular.testing.post(..), user)` logs the request in.
-- `djugular.auth.Middleware` wraps `djugular.Host`'s `NoMiddleware`, so it can sit in the same `provide` as `djugular.Host`. Without `Host`, provide `djugular.NoMiddleware` beneath it. Tests that mount `Accounts`, `Logins` or the admin need `djugular.auth.Defaults` (or its five layers) somewhere above.
-- `create_tables()` and `run_migrations()` don't make permissions; call `djugular.auth.sync_permissions()?` when a test grants them. `djugular.capillary.deliver_mail()` needs a `LetterBuilder`: `djugular.auth.Letters` or `djugular.capillary.NoLetters`.
-- Use `djugular.testing.inertia_client()` and `djugular.inertia.read_page(res)?` (from the `djugular.inertia` package) for Inertia pages.
+- The `provide` block must hold every service in `visitors`' `needs`: here camp's `morgue.Registry`, auth's five (from `Defaults`) and `capillary.Mailer`.
+- `client.get(..)` and `client.post(path, [("title", "..")])` return a response and don't fail; `post` sends a CSRF token. `djugular.auth.login_client(mut client, user)?` logs in with no second step; `djugular.auth.mfa.login_2fa_client(mut client, user)?` with one, just taken. For a view called directly, `djugular.auth.as_user(djugular.testing.post(..), user)` logs the request in, and `provide { djugular.Request.Of(request), IncidentViews } { .. }` runs it.
+- `djugular.auth.Middleware` wraps `Host`'s `NoMiddleware`. Without `Host`, provide `djugular.NoMiddleware` beneath it.
+- `create_tables()` builds tables from the models; `run_migrations()` runs the migrations. Neither makes permissions: call `djugular.auth.sync_permissions()?` when a test grants some.
+- Inertia: `djugular.testing.inertia_client()` and `djugular.inertia.read_page(res)?`.
 
 ## Sample Rows (`djugular.specimens`)
 
@@ -80,9 +82,9 @@ The toolbar and `history()` only record visitors in `internal_ips`, and a test c
 | Vite | `djugular.vite.Fake` |
 | Lambda / Edge / Deploy | `djugular.lambda.handle_event(json)`, `djugular.edge.MemoryBindings`, `djugular.deploy.run_plan_in_memory(...)` |
 
-## CLI Command Reference (Grouped by Task)
+## CLI Commands
 
-### Inspect and Verify (Machine-Readable `--json`)
+### Inspect and Verify
 
 ```sh
 blood run -- inspect [--json]                      # full app/model/route/migration graph
@@ -98,9 +100,9 @@ blood run -- deploy list [--json]
 blood run -- deploy doctor <target> [--json]
 blood run -- coroner list [--status open|resolved|all] [--release R] [--json]
 blood run -- coroner show <id> [--events N] [--json]
-blood run -- coroner repro <id> [--json]
-blood run -- coroner verify <id> --test "<name>" [--baseline <ref>] [--json]
-blood run -- coroner resolve <id> (--test "<name>" | --unproven) --note "..." [--release R] [--json]
+blood run -- coroner repro <id> [--helper fn] [--json]
+blood run -- coroner verify <id> --test "<name>" [--file <path>] [--json]
+blood run -- coroner resolve <id> (--test "<name>" | --unproven) [--note "..."] [--release R] [--json]
 blood run -- coroner reopen <id> [--json]
 blood run -- coroner prune [--days N] [--json]
 blood run -- coroner test-event [--json]
@@ -115,16 +117,17 @@ blood run -- makemigrations [app]
 blood run -- migrate [app] [name]
 blood run -- showmigrations [app]
 blood run -- sqlmigrate app name
-blood run -- createsuperuser                      # this and the next two via djugular.auth.manage()
+blood run -- createsuperuser                      # this and the next two: djugular.auth.manage()
 blood run -- changepassword <username>
 blood run -- unlock --user <name> | --ip <ip> | --all
 blood run -- reset2fa <username>                  # djugular.auth.mfa.manage()
 blood run -- clearsessions
-blood run -- sendtestemail <address>                # via djugular.capillary.manage()
+blood run -- sendtestemail <address>              # djugular.capillary.manage()
 blood run -- collectstatic [--clear] [--dry-run]
-blood run -- build [--collectstatic]                # via djugular.vite.manage()
-blood run -- backups                                # via djugular.bloodbank.manage()
+blood run -- build [--collectstatic]              # djugular.vite.manage()
+blood run -- backups                              # this and transfusion: djugular.bloodbank.manage()
 blood run -- transfusion <file> [--at <utc>] [--if-missing]
+blood run -- tourniquet sync                         # rows for new flags
 blood run -- tourniquet <flag> kill | unkill | on | off | default | percent <0-100> | staff <on|off>
 blood run -- deploy init | diff | env push | up | verify | embed ...
 ```

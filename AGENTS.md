@@ -4,7 +4,11 @@ An arteries included web framework written in [Blood](https://blood-lang.org).
 
 ## Layout
 
-Framework packages live in `src/` (`djugular` and its `djugular.templatelet`, `djugular.hemorm`, `djugular.bloodline`, `djugular.intake`, `djugular.auth`, `djugular.auth.social`, `djugular.auth.mfa`, `djugular.feeds`, `djugular.specimens`, `djugular.lambda`, `djugular.edge`, `djugular.deploy` siblings), listed in `workspace.blood`. Runnable example apps live in `examples/` (`examples/camp`), and developer tooling lives in `tools/` (`tools/doctest`). Keep Blood source out of the top level, and run `blood` from the top level (add `export PATH="$HOME/.blood:$PATH"` if `blood` is not on `PATH`).
+- `src/`: the framework, 30 packages listed in `workspace.blood`. `src/djugular` is the core; each other part is a sibling package with a namespace of its own, such as `src/djugular.auth` for `djugular.auth` and `src/djugular.auth.mfa` for `djugular.auth.mfa`.
+- `examples/camp`: the runnable example site.
+- `tools/doctest`: checks that the docs' examples compile.
+
+Keep Blood source out of the top level, and run `blood` from the top level (add `export PATH="$HOME/.blood:$PATH"` if `blood` is not on `PATH`).
 
 ## Docs first
 
@@ -12,8 +16,8 @@ The [README](README.md) and [docs/](docs/README.md) describe djugular as it shou
 
 ## Agent docs and verification
 
-- **Using djugular:** [skills/djugular/SKILL.md](skills/djugular/SKILL.md) and [llms.txt](llms.txt) document djugular for agents building apps with it; keep them in sync when adding CLI flags or changing wiring rules.
-- **Verify changes:** run targeted `blood test <package>` (one package at a time on 16 GB machines), `blood run tools/doctest/check.blood`, `blood run examples/camp -- check --json`, and `bash scripts/smoke.sh` before committing.
+- **Using djugular:** [skills/djugular/SKILL.md](skills/djugular/SKILL.md) and [llms.txt](llms.txt) document djugular for agents building apps with it. Keep them in sync when you add a CLI flag, a package, or a wiring rule; each package's wiring is one row in [skills/djugular/references/packages.md](skills/djugular/references/packages.md).
+- **Verify changes:** before committing, run `blood test src/<package>` for each package you touched (one at a time: the whole workspace at once can use more than 16 GB of RAM), `blood run tools/doctest/check.blood`, `blood run examples/camp -- check --json`, and `bash scripts/smoke.sh`.
 
 ## Wiki
 
