@@ -4,7 +4,7 @@ Users, sessions, permissions, email confirmation, password reset, OAuth2 / OpenI
 
 ## In the framework today
 
-Built in [`src/djugular.auth/`](../../src/djugular.auth/models.blood) as an opt-in sibling package (`djugular.auth.Defaults`, `djugular.auth.Middleware`, `djugular.auth.Letters`, `djugular.auth.manage()`) and documented in [docs/auth.md](../../docs/auth.md). All auth stubs have been removed.
+Built as three focused sibling packages — [`src/djugular.auth/`](../../src/djugular.auth/models.blood) (core users/sessions/passwords/lockout/impersonation, `Configured`, `Defaults`, `Middleware`, `Letters`, `manage()`, zero `tls` dep), [`src/djugular.auth.social/`](../../src/djugular.auth.social/models.blood) (OAuth2/OIDC providers, `Live`/`Fake`/`Hook`/`Enabled`/`SocialViews`/`admins()`), and [`src/djugular.auth.mfa/`](../../src/djugular.auth.mfa/models.blood) (TOTP/QR/WebAuthn passkeys/recovery codes/Conditional UI, `Configured`/`Enabled`/`TwoFactorViews`/`FakeAuthenticator`/`manage()`/`admins()`) — documented in [docs/auth.md](../../docs/auth.md), [docs/social.md](../../docs/social.md), and [docs/mfa.md](../../docs/mfa.md).
 
 - **Core auth:** `User`, `Group`, `Permission`, `Session`, Argon2id password hashing (19 MiB / 2 passes, transparently upgrading older/Django hashes), `Accounts` / `Logins` views, password reset, email confirmation ([Mail](mail.md)), and `is_auth_query(query)` for row-level `hemorm.Db` layers.
 - **Social login:** approved after [a blind 2x2 A/B test](../sources/2026-12-28-josh-social-login.md).

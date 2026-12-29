@@ -2,7 +2,7 @@
 
 Format-agnostic HTTP APIs, OpenAPI 3.1, Scalar docs, and generated Blood and TypeScript clients ([APIs](../../docs/api.md)), paired with real-time streaming (SSE, NDJSON, WebSockets) under `djugular.pulse` ([pulse](../../docs/pulse.md); [naming decision](../sources/2026-12-28-josh-naming.md)).
 
-Pass 1 and Pass 2 are both built in [src/djugular.intake/](../../src/djugular.intake/), [src/djugular.api/](../../src/djugular.api/), and [src/djugular.pulse/](../../src/djugular.pulse/), with all API stubs removed from [tools/doctest/djugular/djugular.blood](../../tools/doctest/djugular/djugular.blood).
+Pass 1 and Pass 2 are both built in [src/djugular.intake/](../../src/djugular.intake/), [src/djugular.api/](../../src/djugular.api/) (`Configured(TokenOptions)`, `Tokens`, `Docs`, `ScopeSpec`, `manage()`), and [src/djugular.pulse/](../../src/djugular.pulse/), with all API stubs removed from [tools/doctest/djugular/djugular.blood](../../tools/doctest/djugular/djugular.blood).
 
 ## In the framework today
 

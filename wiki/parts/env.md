@@ -15,7 +15,7 @@ Typed `.env` loading, secret handling, [Varlock](https://varlock.dev) `@env-spec
 
 ## In the framework today
 
-Built in `src/djugular.env/` (`types.blood`, `error.blood`, `loader.blood`, `derive.blood`, `guard.blood`, `cli.blood`, `env_tests.blood`), wired into `djugular.Settings`, `djugular.Configuration`, `middleware.blood`, `pages.blood`, `manage.blood`, and `djugular.vitals`, and documented in [docs/env.md](../../docs/env.md) and [docs/project.md](../../docs/project.md).
+Built in `src/djugular.env/` (`namespace djugular.env`: `Secret`, `@derive(djugular.env.Env)`, `Error`, `read`, `read_options`, `read_from`, `manage`, `SecretGuard`, `Sources`, `SchemaSpec`), wired into `djugular.Settings`, `djugular.Configuration`, `middleware.blood`, `pages.blood`, and `djugular.vitals`, and documented in [docs/env.md](../../docs/env.md) and [docs/project.md](../../docs/project.md).
 
 ## Open
 

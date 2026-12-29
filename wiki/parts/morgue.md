@@ -4,7 +4,7 @@ The admin: Django's `contrib.admin`.
 
 ## In the framework today
 
-Built in `src/djugular.morgue/` as an opt-in sibling package (`djugular.morgue.manage()`, shipping templates and static assets via `App.templates`/`App.static_assets`), wired into [the example site](../../examples/camp/main.blood), with [docs/morgue.md](../../docs/morgue.md) type-checking against the real package. Tested on SQLite and PostgreSQL.
+Built in `src/djugular.morgue/` as an opt-in sibling package (`ModelAdmin`, `Registered([...])`, `auth_admins()`, `capillary_admins()`, `api_admins()`, `manage()`, shipping templates and static assets via `App.templates`/`App.static_assets`), wired into [the example site](../../examples/camp/main.blood), with [docs/morgue.md](../../docs/morgue.md) type-checking against the real package. Tested on SQLite and PostgreSQL.
 
 ## Direction
 
