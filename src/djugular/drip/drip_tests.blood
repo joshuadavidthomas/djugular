@@ -514,3 +514,88 @@ test "queue filter runs in SQL before LIMIT (no starvation) and lease ownership 
         }
     }
 }
+
+test "jobs waiting on a held lock_key never starve a free job behind LIMIT" {
+    let log = new_log()
+    defer drop_log(move log)
+    provide { djugular.Host } {
+        provide { hemorm.Memory, djugular.Config(drip_settings([])), Database, TestWorker(log), CaptureReports(log) } {
+            djugular.testing.run_migrations()?
+            let now = djugular.Configuration.now()
+            let _ = JobRecord.create(JobRecord {
+                kind: Job.kind<TestAlert>()
+                queue: "alerts"
+                payload: std.json.encode(TestAlert { incident_id: 7, urgent: false })
+                state: "running"
+                tries: 1
+                max_tries: 3
+                lock_key: "incident:7"
+                scheduled_at: now
+                run_at: now
+                claimed_until: .Some(std.time.Timestamp { ns: now.ns + 600 * 1_000_000_000 })
+            })?
+            // 55 higher-priority jobs on the held key: more than one batch of candidates.
+            for _ in 0..55 {
+                let _ = job(TestAlert { incident_id: 7, urgent: true }).unique_key("", 0).priority(10).enqueue()?
+            }
+            let free_h = job(TestAlert { incident_id: 8, urgent: true }).unique_key("", 0).priority(0).enqueue()?
+            assert run_next(["alerts"])? == .Done
+            assert inspect(free_h)?.state == "done"
+            assert ran_list(log) == ["alert:8:true:s0"]
+            // Nothing else can run while the key is held.
+            assert run_next(["alerts"])? == .Idle
+        }
+    }
+}
+
+test "a stale claim can't finish a job that was reclaimed and claimed again, and reclaim spares a renewed lease" {
+    let log = new_log()
+    defer drop_log(move log)
+    provide { djugular.Host } {
+        provide { hemorm.Memory, djugular.Config(drip_settings([])), Database, TestWorker(log), CaptureReports(log) } {
+            djugular.testing.run_migrations()?
+            let id = enqueue(TestExport { cabin_id: 3, week: "stale" })?.id
+            let now = djugular.Configuration.now()
+            let claimed = claim_next_due(["reports"], now)?
+            assert claimed is .Some(_)
+            if claimed is .Some(c) {
+                let lease = c.claimed_until ?? now
+                let done: Vec<hemorm.Set<JobRecord>> = [JobRecord.fields().state.set("done"), JobRecord.fields().claimed_until.set(.None)]
+                // The admin retried it after its lease ran out, and another worker claimed it on the same attempt number,
+                // with a lease of its own.
+                let other = std.time.Timestamp { ns: lease.ns + 1_500_000_000 }
+                let _ = JobRecord.objects().filter { j => j.id.eq(id) }.update { j => [j.claimed_until.set(.Some(other))] }?
+                let stale_won = settle(c, c.tries, lease, done, .Some(true), now, "mark done")?
+                assert !stale_won
+                let row = JobRecord.objects().filter { j => j.id.eq(id) }.get()?
+                assert row.state == "running" && row.claimed_until == .Some(other)
+                // A heartbeat adds whole seconds, so the claim that made `lease` still holds the job after one.
+                let renewed = std.time.Timestamp { ns: lease.ns + 60 * 1_000_000_000 }
+                let _ = JobRecord.objects().filter { j => j.id.eq(id) }.update { j => [j.claimed_until.set(.Some(renewed))] }?
+                // Reclaim scanned while the lease had run out, but the heartbeat came first: it must leave the job alone.
+                let later = std.time.Timestamp { ns: lease.ns + 1_000_000_000 }
+                assert expire_lease(id, c.tries, later, [JobRecord.fields().state.set("waiting")])? == 0
+                assert expire_lease(id, c.tries + 1, std.time.Timestamp { ns: renewed.ns + 1 }, [JobRecord.fields().state.set("waiting")])? == 0
+                let owner_won = settle(c, c.tries, lease, done, .Some(true), now, "mark done")?
+                assert owner_won
+                assert JobRecord.objects().filter { j => j.id.eq(id) }.get()?.state == "done"
+            }
+            // A heartbeat from an attempt that no longer holds the job changes nothing.
+            let id2 = enqueue(TestExport { cabin_id: 4, week: "stale" })?.id
+            let c2 = claim_next_due(["reports"], djugular.Configuration.now())?
+            assert c2 is .Some(_)
+            if c2 is .Some(c) {
+                let before = c.claimed_until
+                let ghost = Ctx { id: id2, current_attempt: c.tries + 1, max_tries: 5, snooze_count: 0, timeout: 60, scheduled_at: now }
+                ghost.heartbeat()?
+                ghost.progress(50, "ghost")?
+                let row = JobRecord.objects().filter { j => j.id.eq(id2) }.get()?
+                assert row.claimed_until == before && row.progress == 0
+                let mine = Ctx { id: id2, current_attempt: c.tries, max_tries: 5, snooze_count: 0, timeout: 60, scheduled_at: now }
+                mine.heartbeat()?
+                let after = JobRecord.objects().filter { j => j.id.eq(id2) }.get()?.claimed_until ?? now
+                assert lease_mark(after) == lease_mark(before ?? now) && after.ns > (before ?? now).ns
+            }
+        }
+    }
+}

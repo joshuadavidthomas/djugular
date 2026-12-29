@@ -179,6 +179,23 @@ test "Database layer, bloodline migration, user/group M2M targeting, CLI command
                 // Unknown key exits with error
                 assert (try command(["no_such_flag", "kill"])) is .Err(_)
 
+                // Commands change only their own columns: one that read the rule before somebody else's `kill` can't
+                // write the old `killed: false` back, as saving the whole row would.
+                let read_before = FlagRule.objects().filter { r => r.key.eq("new_bunk_matcher") }.get()?
+                command(["new_bunk_matcher", "kill"])?
+                assert !read_before.killed
+                let f = FlagRule.fields()
+                assert update_rule("new_bunk_matcher", [f.mode.set("targeted"), f.percent.set(40i32)], false)? == 1
+                let after = FlagRule.objects().filter { r => r.key.eq("new_bunk_matcher") }.get()?
+                assert after.killed && after.mode == "targeted" && after.percent == 40
+                assert decide(CampFlag.NewBunkMatcher, anon)? == Decision { enabled: false, reason: .Killed }
+                // Turning a flag on never lands on a killed rule, however late the kill came.
+                assert update_rule("new_bunk_matcher", [f.mode.set("on")], true)? == 0
+                assert FlagRule.objects().filter { r => r.key.eq("new_bunk_matcher") }.get()?.mode == "targeted"
+                command(["new_bunk_matcher", "unkill"])?
+                command(["new_bunk_matcher", "default"])?
+                assert decide(CampFlag.NewBunkMatcher, anon)? == Decision { enabled: true, reason: .Default }
+
                 // User and Group M2M targeting with Context.user (no HTTP Request!)
                 let grp = djugular.auth.Group.create(djugular.auth.Group { name: "lifeguards" })?
                 let robin = djugular.auth.User.create(djugular.auth.User { username: "robin", is_active: true })?

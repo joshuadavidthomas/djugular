@@ -155,7 +155,7 @@ blood run -- runserver 0.0.0.0:8080 --with-worker --queues default,mail --worker
 
 On `SIGINT` or `SIGTERM`, djugular shuts down in order:
 
-1. Flips `/readyz` to `503` and stops accepting new HTTP connections while draining in-flight requests.
+1. Flips `/readyz` to `503` while still accepting connections for a short readiness window (300 ms), so a load balancer's probe sees the `503` instead of a refused connection. Then it stops accepting new HTTP connections and drains in-flight requests.
 2. Signals `drip` workers and `capillary` mail loops to stop and waits for active jobs to finish.
 3. Signals `bloodbank` last so the final WAL changes written by draining jobs are replicated before the process exits.
 

@@ -887,14 +887,46 @@ pub fn record_inflight(trap_dir: str, slot_id: str, method: str, route: str, rel
     let _ = try std.sys.write_text("$trap_dir/slot-$slot_id.json", std.json.encode(entry))
 }
 
+/// Arms an in-flight slot that no other request shares, and says its id (`""` if it couldn't write one). Two requests can
+/// start in the same clock tick, so the id names the thread too, and the file is created only if it doesn't exist yet,
+/// with a counter added until one is free.
+priv fn arm_inflight(trap_dir: str, method: str, route: str, release: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try std.sys.Fs.make_dir_all(trap_dir)
+    let base = "${std.sys.Clock.now()}-${std.perf.thread_id()}"
+    for n in 0u64..16 {
+        let sid = if n == 0 { base.clone() } else { "$base-$n" }
+        let entry = TrapSlot {
+            slot_id: sid.clone()
+            method: method.clone()
+            route: route.clone()
+            release: release.clone()
+            started_ns: std.sys.Clock.wall().ns
+        }
+        let path = "$trap_dir/slot-$sid.json"
+        let opened: Option<std.os.Fd> = try std.sys.Fs.open(path, .CreateNew)
+        match move opened {
+            .Some(fd) => {
+                let wrote: Option<()> = try std.sys.Fs.write_all(fd, std.bytes.of_str(std.json.encode(entry)))
+                let _: Option<()> = try std.sys.Fs.close(move fd)
+                if wrote.is_some() { return sid }
+                let _: Option<()> = try std.sys.Fs.remove(path)
+                return ""
+            }
+            .None => ()
+        }
+    }
+    ""
+}
+
 /// Removes the worker marker file on normal request completion.
 pub fn clear_inflight(trap_dir: str, slot_id: str) needs { std.sys.Fs } {
     if trap_dir.is_empty() { return }
     let _ = try std.sys.Fs.remove("$trap_dir/slot-$slot_id.json")
 }
 
-/// Scans `trap_dir` on boot, records a `fatal` coroner issue for each uncleared worker slot,
-/// and deletes the stale slot files. Returns the count of recovered crash slots.
+/// Scans `trap_dir` on boot, records a `fatal` coroner issue for each uncleared worker slot, and deletes each slot file
+/// once its issue is stored. A slot whose issue the store drops, or that can't be read, stays for the next boot. Returns
+/// the count of recovered crash slots.
 pub fn recover_crashed_slots(trap_dir: str) -> u64 needs { Store, djugular.Configuration, std.sys.Fs } {
     if trap_dir.is_empty() || !Store.active() { return 0 }
     let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(trap_dir)
@@ -904,25 +936,28 @@ pub fn recover_crashed_slots(trap_dir: str) -> u64 needs { Store, djugular.Confi
         if !ent.name.starts_with("slot-") || !ent.name.ends_with(".json") { continue }
         let full = "$trap_dir/${ent.name}"
         let txt_opt: Option<str> = try std.sys.Fs.read_text(full)
-        let _ = try std.sys.Fs.remove(full)
-        if txt_opt is .Some(txt) {
-            let parsed: Option<TrapSlot> = try std.json.decode<TrapSlot>(txt)
-            if parsed is .Some(slot) {
-                let target = if !slot.route.is_empty() { "${slot.method} ${slot.route}" } else { slot.method.clone() }
-                let ev = scrub_event(EventInput {
-                    source: "trap"
-                    level: .Fatal
-                    culprit: target.clone()
-                    error_kind: "blood.trap"
-                    message: "Process terminated abnormally while handling $target"
-                    method: slot.method.clone()
-                    route: slot.route.clone()
-                    release: slot.release.clone()
-                })
-                let _ = Store.record(ev)
-                count += 1
-            }
+        let .Some(txt) = txt_opt else { continue }
+        let parsed: Option<TrapSlot> = try std.json.decode<TrapSlot>(txt)
+        let .Some(slot) = parsed else {
+            // Nothing in it can ever be recorded.
+            let _ = try std.sys.Fs.remove(full)
+            continue
         }
+        let target = if !slot.route.is_empty() { "${slot.method} ${slot.route}" } else { slot.method.clone() }
+        let ev = scrub_event(EventInput {
+            source: "trap"
+            level: .Fatal
+            culprit: target.clone()
+            error_kind: "blood.trap"
+            message: "Process terminated abnormally while handling $target"
+            method: slot.method.clone()
+            route: slot.route.clone()
+            release: slot.release.clone()
+        })
+        let out = Store.record(ev)
+        if out.kind == "dropped" { continue }
+        let _ = try std.sys.Fs.remove(full)
+        count += 1
     }
     count
 }

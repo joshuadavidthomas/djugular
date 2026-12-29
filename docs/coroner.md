@@ -107,6 +107,8 @@ To close the loop, run `coroner verify <id> --test "<test name>" --json` or `cor
 2. It runs the same test on the current working tree and checks that it passes.
 3. It reports one verdict: `fixed`, `reproduced`, `different_failure`, `not_reproduced`, or `inconclusive`. `coroner resolve --test` only marks the issue resolved when the verdict is `fixed` (use `--unproven --note "..."` for races or third-party outages).
 
+`--test` names exactly one test, by its whole name (`blood test --exact`): a name that picks no test, or several, is `inconclusive`, so another test's failure can never be credited to yours. Keep the test in a `*_tests.blood` file. `coroner` copies that file into the old commit's worktree, and refuses (`inconclusive`) when the file can't be found or copied, or when it isn't a test file, since copying source code would carry the fix back into the commit that crashed. When the working tree has uncommitted changes, the resolution's `fix_commit` ends in `-dirty`, because the fix isn't in that commit yet.
+
 ## Export to Sentry, GlitchTip, or Bugsink
 
 Provide `djugular.coroner.Sentry` to forward scrubbed `Coroner` reports as standard Sentry Envelope payloads over `http.Client`:

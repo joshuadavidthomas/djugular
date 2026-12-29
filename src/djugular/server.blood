@@ -30,7 +30,8 @@ priv linear struct Work { job: http.OffloadJob<http.Outcome>, conn: http.ConnId,
 priv struct PullEntry {
     flight_id: u64
     conn_id: u64
-    body: str
+    /// Bytes, not text: a piece can end in the middle of a letter, and cutting text there would end the program.
+    body: Vec<u8>
     offset: u64 = 0
 }
 priv struct PullState { next_flight: u64 = 1, entries: Vec<PullEntry> = [] }
@@ -38,7 +39,7 @@ priv struct PullStore { inner: std.sync.Shared<std.sync.Mutex<PullState>> }
 
 priv fn PullStore.new() -> PullStore { PullStore { inner: std.sync.Shared.new_mutex(PullState {}) } }
 priv fn PullStore.release(move p: PullStore) { let PullStore { inner } = move p; std.sync.Shared.release_mutex(move inner) }
-priv fn PullStore.add(p: PullStore, conn_id: u64, body: str) -> http.FlightId {
+priv fn PullStore.add(p: PullStore, conn_id: u64, body: Vec<u8>) -> http.FlightId {
     let fid = std.sync.Shared.with_mutex<PullState, u64>(p.inner) { mut st =>
         let id = st.next_flight
         st.next_flight = id + 1
@@ -49,22 +50,17 @@ priv fn PullStore.add(p: PullStore, conn_id: u64, body: str) -> http.FlightId {
 }
 priv fn PullStore.step(p: PullStore, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
     let target = flight.raw()
-    let (chunk, done) = std.sync.Shared.with_mutex<PullState, (str, bool)>(p.inner) { mut st =>
+    let (chunk, done) = std.sync.Shared.with_mutex<PullState, (Vec<u8>, bool)>(p.inner) { mut st =>
         for i in 0..st.entries.len() {
             if st.entries[i].flight_id == target {
                 let start = st.entries[i].offset
                 let total = st.entries[i].body.len()
                 if start >= total {
                     st.entries = [e.clone() for e in st.entries if e.flight_id != target]
-                    return ("", true)
+                    return ([], true)
                 }
-                let end = if start + PULL_CHUNK_BYTES < total { start + PULL_CHUNK_BYTES } else { total }
-                // Prefer splitting on a newline boundary so NDJSON chunks emit whole records.
-                if end < total {
-                    let nl: Option<u64> = try st.entries[i].body[start..end].rfind("\n")
-                    if nl is .Some(pos) { end = start + pos + 1 }
-                }
-                let piece = st.entries[i].body[start..end].clone()
+                let end = ndjson_piece_end(st.entries[i].body, start, PULL_CHUNK_BYTES)
+                let piece = st.entries[i].body[start..end].to_vec()
                 st.entries[i].offset = end
                 let finished = end >= total
                 if finished {
@@ -73,12 +69,28 @@ priv fn PullStore.step(p: PullStore, flight: http.FlightId, mut out: std.bytes.B
                 return (piece, finished)
             }
         }
-        ("", true)
+        ([], true)
     }
     if !chunk.is_empty() {
-        out.push_bytes(std.bytes.of_str(chunk))
+        out.push_bytes(chunk.view_of())
     }
     if done { http.PullStep.Done } else { http.PullStep.More }
+}
+
+/// Where the piece of an NDJSON body that starts at `start` ends: after the last whole record that fits in `most` bytes,
+/// or, if one record is longer than that, at the start of a letter, so no piece ends halfway through one.
+priv fn ndjson_piece_end(body: Vec<u8>, start: u64, most: u64) -> u64 {
+    let total = body.len()
+    if start >= total || total - start <= most { return total }
+    let end = start + most
+    let i = end
+    while i > start {
+        if body[i - 1] == '\n' { return i }
+        i -= 1
+    }
+    // A UTF-8 letter goes on in bytes `10xxxxxx`.
+    while end > start + 1 && (body[end] & 0xC0u8) == 0x80u8 { end -= 1 }
+    end
 }
 priv fn PullStore.drop_conn(p: PullStore, conn_id: u64) {
     std.sync.Shared.with_mutex(p.inner) { mut st =>
@@ -521,10 +533,10 @@ priv fn answer_to_outcome(move answer: http.Response, conn: http.ConnId, pulls: 
         return http.Outcome.Sse { head, config: http.SseConfig { heartbeat_ms: keepalive_ms } }
     }
     if answer.status == 200u16 && response_header(answer, djugular.pulse.NDJSON_PULL_HEADER).is_some() {
-        let body = match answer.body {
-            .Text(t) => t.clone()
-            .Bytes(b) => std.text.from_utf8_lossy(b.clone())
-            _ => ""
+        let body: Vec<u8> = match answer.body {
+            .Text(t) => std.bytes.of_str(t)
+            .Bytes(b) => b.clone()
+            _ => []
         }
         let flight = pulls.add(conn.raw(), body)
         let head = response_head_from(answer, false)
@@ -533,6 +545,9 @@ priv fn answer_to_outcome(move answer: http.Response, conn: http.ConnId, pulls: 
     http.Outcome.Reply(answer)
 }
 
+/// Renames a visitor's own `X-Djugular-Peer` field, which only djugular's test client may send. Only a field with exactly that
+/// name counts, at the start of a line and followed by its colon, so a longer name or a value that mentions it stays as it is.
+/// The new name is as long as the old, so the request's offsets still hold.
 priv fn strip_internal_peer_header(mut req: http.Request) {
     let at = req.head.headers.off.to_u64()
     let len = req.head.headers.len.to_u64()
@@ -541,28 +556,36 @@ priv fn strip_internal_peer_header(mut req: http.Request) {
     let block = std.text.from_utf8_lossy(raw_slice.to_vec())
     if !std.text.lower(block).contains("x-djugular-peer") { return }
     let buf = req.rx.view_of().to_vec()
-    let needle = std.bytes.of_str("x-djugular-peer")
-    let repl = std.bytes.of_str("X-Stripped-Peer")
-    let nlen = needle.len()
     let end = at + len
     let i = at
-    while i + nlen <= end {
-        let matched = true
-        for k in 0..nlen {
-            let b = buf[i + k]
-            let low = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-            if low != needle[k] { matched = false; break }
+    while i < end {
+        if is_peer_field(buf, i, end) {
+            let repl = std.bytes.of_str("X-Stripped-Peer")
+            for k in 0..repl.len() { buf[i + k] = repl[k] }
         }
-        if matched {
-            for k in 0..nlen { buf[i + k] = repl[k] }
-            i += nlen
-        } else {
-            i += 1
-        }
+        // The next field starts after the next line break.
+        while i < end && buf[i] != '\n' { i += 1 }
+        i += 1
     }
     let out = std.bytes.Bytes.new()
     out.push_bytes(buf.view_of())
     req.rx = out
+}
+
+/// Whether the header line starting at `i` is named `X-Djugular-Peer`, in any case.
+priv fn is_peer_field(buf: Vec<u8>, i: u64, end: u64) -> bool {
+    let needle = std.bytes.of_str("x-djugular-peer")
+    let nlen = needle.len()
+    if i + nlen >= end { return false }
+    for k in 0..nlen {
+        let b = buf[i + k]
+        let low = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if low != needle[k] { return false }
+    }
+    let j = i + nlen
+    // Blood's parser may let spaces before the colon through.
+    while j < end && (buf[j] == ' ' || buf[j] == '\t') { j += 1 }
+    j < end && buf[j] == ':'
 }
 
 /// Answers requests until the lane closes.
@@ -601,32 +624,57 @@ priv fn tunnel_work(tunnel_inbox: TunnelInbox) needs { djugular.pulse.Broker, st
     }
 }
 
-/// Marks the server draining immediately when `SIGINT`/`SIGTERM` is received,
-/// before `BoundServer` stops serving, so `/readyz` flips to 503 during in-flight drain.
-priv layer DrainingSignals: std.sys.Signals needs { std.sys.Signals, Configuration } {
-    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
-        let got = std.sys.Signals.try_recv(w)?
-        if got is .Some(.Int) || got is .Some(.Term) {
-            Configuration.set_draining(true)
-        }
-        got
-    }
-    ..
-}
-
 /// Serves the site until the program is asked to stop. Then it finishes what it has.
 priv fn serve_with_workers(addr: u32, port: u16, workers: u64, vite_proxy: Option<str> = .None) needs { http.App, Configuration, http.SseHub, djugular.pulse.Broker, djugular.pulse.Sockets, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _: Option<()> = try signals.close() }
     let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port })?
     defer handle.release()
-    provide { DrainingSignals } {
-        serve_on(move server, signals, workers, WAITING, vite_proxy)?
-    }
+    serve_on(move server, signals, workers, WAITING, vite_proxy)?
 }
 
-/// `room` is how many requests can wait for a worker.
-pub fn serve_on(move server: http.BoundServer, signals: std.sys.SignalWatcher, workers: u64, room: u64, vite_proxy: Option<str> = .None) needs { http.App, http.SseHub, djugular.pulse.Broker, djugular.pulse.Sockets, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+/// How long `/readyz` answers 503 before the listener closes, after a signal to stop. A load balancer that asks in that time
+/// gets an answer, and stops sending visitors, instead of finding nobody there.
+priv const READINESS_GRACE_MS: u64 = 300
+
+/// How often [[stop_after_grace]] looks for a signal, or for the server having stopped by itself.
+priv const GRACE_POLL_MS: i64 = 25
+
+/// Hides a signal to stop from Blood's server, which would close the listener at once, so `/readyz` could never answer 503.
+/// It marks the site draining and leaves the stopping to [[stop_after_grace]]. `SIGHUP` still reaches the server.
+priv layer DrainingSignals(asked: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Signals needs { std.sys.Signals, Configuration } {
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let got = std.sys.Signals.try_recv(w)?
+        while got is .Some(sig) && sig != .Hup {
+            Configuration.set_draining(true)
+            raise(asked)
+            got = std.sys.Signals.try_recv(w)?
+        }
+        got
+    }
+    ..
+}
+
+/// Once a signal has asked the server to stop, waits [[READINESS_GRACE_MS]] while `/readyz` answers 503 and requests still
+/// come in, then stops the server. If the server stops first, so does this, without waiting.
+priv fn stop_after_grace(server: http.ServerHandle, asked: std.sync.Shared<std.sync.Atomic<bool>>, stopped: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.tasks.Tasks } {
+    while !is_set(asked) {
+        if is_set(stopped) { return }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(GRACE_POLL_MS))
+    }
+    let waited: u64 = 0
+    while waited < READINESS_GRACE_MS && !is_set(stopped) {
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(GRACE_POLL_MS))
+        waited += GRACE_POLL_MS.to_u64()
+    }
+    server.shutdown()
+}
+priv fn raise(flag: std.sync.Shared<std.sync.Atomic<bool>>) { std.sync.Shared.with(flag) { a => a.store(true, .SeqCst) } }
+priv fn is_set(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool { std.sync.Shared.with<std.sync.Atomic<bool>, bool>(flag) { a => a.load(.SeqCst) } }
+
+/// `room` is how many requests can wait for a worker. A signal in `signals` other than `SIGHUP` stops the server, after
+/// `/readyz` has answered 503 for a moment.
+pub fn serve_on(move server: http.BoundServer, signals: std.sys.SignalWatcher, workers: u64, room: u64, vite_proxy: Option<str> = .None) needs { http.App, Configuration, http.SseHub, djugular.pulse.Broker, djugular.pulse.Sockets, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
     let router = std.sync.Shared.new(try { http.compile_app()? } catch { e => { server.close(); fail e } })
     defer std.sync.Shared.release(move router)
     let lane = Lane.new(workers + room)
@@ -644,6 +692,12 @@ pub fn serve_on(move server: http.BoundServer, signals: std.sys.SignalWatcher, w
     let wake_handle = server.handle()
     djugular.pulse.Broker.bind_handle(wake_handle)
     wake_handle.release()
+    let shutter = server.handle()
+    defer shutter.release()
+    let asked = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move asked)
+    let stopped = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move stopped)
     let has_sockets = !djugular.pulse.Sockets.paths().is_empty()
     let has_vite = vite_proxy.is_some()
     let failed: Option<std.sys.IoKind> = .None
@@ -659,12 +713,15 @@ pub fn serve_on(move server: http.BoundServer, signals: std.sys.SignalWatcher, w
         if has_vite {
             for _ in 0..TUNNEL_WORKERS { tunnel_tasks.push_linear(fork { tunnel_work(tunnel_inbox) }) }
         }
+        let grace = fork { stop_after_grace(shutter, asked, stopped) }
         let pipe_cfg = http.PipeConfig {
             client: http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
         }
-        provide { Handing(lane), AllOfThem(pulls, upgrades, ws_inbox, tunnels, tunnel_inbox, vite_proxy), http.Ticker.None, LoopbackLookup, http.PipeLane.Live(pipe_cfg) } {
+        provide { Handing(lane), AllOfThem(pulls, upgrades, ws_inbox, tunnels, tunnel_inbox, vite_proxy), http.Ticker.None, LoopbackLookup, http.PipeLane.Live(pipe_cfg), DrainingSignals(asked) } {
             try { server.run_on_signals(signals)? } catch { std.sys.IoError { kind, .. } => failed = .Some(kind), e => clash = .Some(e) }
         }
+        raise(stopped)
+        std.tasks.Task.join_ok(move grace)
         djugular.pulse.Broker.unbind_handle()
         tunnel_inbox.close()
         ws_inbox.close()

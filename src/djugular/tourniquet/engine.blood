@@ -339,6 +339,21 @@ priv fn ensure_row(key: str) -> FlagRule needs { hemorm.Db } fails { djugular.Er
     try { FlagRule.create(FlagRule { key: key.clone(), mode: "default" })? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
 }
 
+/// Changes only the columns in `changes` on `key`'s rule, so a `kill` from someone else at the same moment isn't undone by
+/// writing back a whole row read before it. With `unless_killed`, a killed rule is left alone. Says how many rows changed.
+priv fn update_rule(key: str, changes: Vec<hemorm.Set<FlagRule>>, unless_killed: bool) -> u64 needs { hemorm.Db, djugular.Configuration } fails { djugular.Error } {
+    let now = djugular.Configuration.now()
+    let all = changes.clone()
+    all.push(FlagRule.fields().updated_at.set(.Some(now)))
+    try {
+        FlagRule.objects()
+            .filter { r => if unless_killed { r.key.eq(key.clone()).and(r.killed.eq(false)) } else { r.key.eq(key.clone()) } }
+            .update { _ => all.clone() }?
+    } catch {
+        e => fail djugular.Error.Broken { message: hemorm.Error.message(e) }
+    }
+}
+
 priv fn format_status_line(spec: Option<FlagSpec>, row: Option<FlagRule>) -> str {
     let key = match (spec, row) {
         (.Some(s), _) => s.key.clone()
@@ -423,33 +438,28 @@ pub fn command(words: Vec<str>) needs { hemorm.Db, djugular.Configuration, std.s
     }
 
     let row = ensure_row(key)?
+    let f = FlagRule.fields()
     match action {
         "kill" => {
-            row.killed = true
-            try { row.save()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+            let _ = update_rule(key, [f.killed.set(true)], false)?
             std.sys.Stdio.eprintln("$key: KILLED (overrides all rules and defaults).")
         }
         "unkill" => {
-            row.killed = false
-            try { row.save()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+            let _ = update_rule(key, [f.killed.set(false)], false)?
             std.sys.Stdio.eprintln("$key: kill-switch lifted (mode=${row.mode}).")
         }
         "on" => {
-            if row.killed {
+            if row.killed || update_rule(key, [f.mode.set("on")], true)? == 0 {
                 fail djugular.Error.Broken { message: "`$key` is KILLED. Run `tourniquet $key unkill` before turning it on." }
             }
-            row.mode = "on"
-            try { row.save()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
             std.sys.Stdio.eprintln("$key: mode=on.")
         }
         "off" => {
-            row.mode = "off"
-            try { row.save()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+            let _ = update_rule(key, [f.mode.set("off")], false)?
             std.sys.Stdio.eprintln("$key: mode=off.")
         }
         "default" => {
-            row.mode = "default"
-            try { row.save()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+            let _ = update_rule(key, [f.mode.set("default")], false)?
             std.sys.Stdio.eprintln("$key: mode=default.")
         }
         "percent" => {
@@ -460,9 +470,9 @@ pub fn command(words: Vec<str>) needs { hemorm.Db, djugular.Configuration, std.s
             let parsed: Option<i64> = try std.num.parse_i64(words[2])
             let .Some(n) = parsed else { fail djugular.Error.Broken { message: "`${words[2]}` is not a whole number from 0 to 100." } }
             if n < 0 || n > 100 { fail djugular.Error.Broken { message: "percent must be between 0 and 100 (got $n)." } }
-            row.mode = "targeted"
-            row.percent = n.to_i32()
-            try { row.save()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+            if update_rule(key, [f.mode.set("targeted"), f.percent.set(n.to_i32())], true)? == 0 {
+                fail djugular.Error.Broken { message: "`$key` is KILLED. Run `tourniquet $key unkill` before setting percent." }
+            }
             std.sys.Stdio.eprintln("$key: mode=targeted, percent=$n%.")
         }
         "staff" => {
@@ -472,9 +482,9 @@ pub fn command(words: Vec<str>) needs { hemorm.Db, djugular.Configuration, std.s
             let enable = if words.len() < 3 || words[2] == "on" || words[2] == "true" { true }
                 else if words[2] == "off" || words[2] == "false" { false }
                 else { fail djugular.Error.Broken { message: "`staff` expects `on` or `off` (got `${words[2]}`)." } }
-            row.mode = "targeted"
-            row.staff = enable
-            try { row.save()? } catch { e => fail djugular.Error.Broken { message: hemorm.Error.message(e) } }
+            if update_rule(key, [f.mode.set("targeted"), f.staff.set(enable)], true)? == 0 {
+                fail djugular.Error.Broken { message: "`$key` is KILLED. Run `tourniquet $key unkill` before changing targeting." }
+            }
             std.sys.Stdio.eprintln("$key: mode=targeted, staff=$enable.")
         }
         _ => fail djugular.Error.Broken { message: "unknown action `$action` for `$key`.\n$USAGE" }

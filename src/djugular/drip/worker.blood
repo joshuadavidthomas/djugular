@@ -170,7 +170,8 @@ priv fn cancel_batch_callbacks(bid: i64, now: std.time.Timestamp) needs { hemorm
     }
 }
 
-/// Reclaims jobs whose worker lease expired (`state == "running"` and `claimed_until <= now`).
+/// Reclaims jobs whose worker lease expired (`state == "running"` and `claimed_until <= now`). Each change checks again
+/// that the lease is still the expired one, so a heartbeat or another worker's claim since the scan is left alone.
 priv fn reclaim_expired(now: std.time.Timestamp) needs { hemorm.Db, djugular.Coroner } fails { djugular.Error } {
     let stale = try {
         JobRecord.objects()
@@ -181,21 +182,26 @@ priv fn reclaim_expired(now: std.time.Timestamp) needs { hemorm.Db, djugular.Cor
     }
     for row in stale {
         let jid = row.id
+        let tries = row.tries
         if row.tries >= row.max_tries {
             let err_msg = if row.error.is_empty() { "worker lease expired after max attempts" } else { row.error.clone() }
-            let updated = try {
-                JobRecord.objects()
-                    .filter { j => j.id.eq(jid).and(j.state.eq("running")) }
-                    .update { j => [
-                        j.state.set("failed"),
-                        j.error.set(err_msg.clone()),
-                        j.claimed_until.set(.None),
-                        j.finished_at.set(.Some(now)),
-                    ] }?
+            let failed = try {
+                hemorm.atomic(|| {
+                    let updated = expire_lease(jid, tries, now, [
+                        JobRecord.fields().state.set("failed"),
+                        JobRecord.fields().error.set(err_msg.clone()),
+                        JobRecord.fields().claimed_until.set(.None),
+                        JobRecord.fields().finished_at.set(.Some(now)),
+                    ])?
+                    if updated > 0 { propagate_terminal(row, false, now)? }
+                    updated > 0
+                })?
             } catch {
-                e => fail djugular.Error.Broken { message: "drip: lease fail update failed: ${hemorm.Error.message(e)}" }
+                djugular.Error.Broken { message } => fail djugular.Error.Broken { message }
+                hemorm.Error.DatabaseError { message } => fail djugular.Error.Broken { message: "drip: lease fail update failed: $message" }
+                _ => fail djugular.Error.Broken { message: "drip: lease fail update failed" }
             }
-            if updated > 0 {
+            if failed {
                 djugular.Coroner.failed(djugular.Report {
                     method: "DRIP"
                     path: "drip://${row.queue}/${row.kind}#${row.id}"
@@ -204,17 +210,22 @@ priv fn reclaim_expired(now: std.time.Timestamp) needs { hemorm.Db, djugular.Cor
                     culprit: row.kind.clone()
                     error_kind: "drip.LeaseExpired"
                 })
-                propagate_terminal(row, false, now)?
             }
         } else {
-            let _ = try {
-                JobRecord.objects()
-                    .filter { j => j.id.eq(jid).and(j.state.eq("running")) }
-                    .update { j => [j.state.set("waiting"), j.claimed_until.set(.None)] }?
-            } catch {
-                e => fail djugular.Error.Broken { message: "drip: lease reclaim failed: ${hemorm.Error.message(e)}" }
-            }
+            let _ = expire_lease(jid, tries, now, [JobRecord.fields().state.set("waiting"), JobRecord.fields().claimed_until.set(.None)])?
         }
+    }
+}
+
+/// Applies `changes` to a running job whose lease, on attempt `tries`, has expired by `now`. Says how many rows changed: none
+/// if a heartbeat renewed the lease or another worker claimed the job in the meantime.
+priv fn expire_lease(jid: i64, tries: i64, now: std.time.Timestamp, changes: Vec<hemorm.Set<JobRecord>>) -> u64 needs { hemorm.Db } fails { djugular.Error } {
+    try {
+        JobRecord.objects()
+            .filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(tries)).and(j.claimed_until.lte(now)) }
+            .update { _ => changes.clone() }?
+    } catch {
+        e => fail djugular.Error.Broken { message: "drip: lease reclaim failed: ${hemorm.Error.message(e)}" }
     }
 }
 
@@ -240,30 +251,37 @@ priv fn lock_is_busy(lock_key: str, now: std.time.Timestamp) -> bool needs { hem
 }
 
 priv fn claim_next_due(queues: Vec<str>, now: std.time.Timestamp) -> Option<JobRecord> needs { hemorm.Db } fails { djugular.Error } {
-    // Filter queues IN SQL before LIMIT so a busy queue can never starve other queues,
-    // and execute the lock check + claim UPDATE atomically inside `hemorm.atomic`.
+    // Filter queues and held lock keys IN SQL before LIMIT, so neither a busy queue nor a pile of jobs waiting on one
+    // `lock_key` can starve other jobs, and execute the lock check + claim UPDATE atomically inside `hemorm.atomic`.
     try {
         hemorm.atomic(|| {
-            let candidates = if queues.is_empty() {
-                JobRecord.objects()
-                    .filter { j => j.state.eq("waiting").and(j.run_at.lte(now)) }
-                    .order_by { j => [j.priority.desc(), j.run_at.asc(), j.id.asc()] }
-                    .limit(50)
-                    .all()?
-            } else {
-                let qs = queues.clone()
-                JobRecord.objects()
-                    .filter { j =>
+            let postgres = hemorm.dialect()? == .Postgres
+            let held: Vec<str> = []
+            let running = JobRecord.objects()
+                .filter { j => j.state.eq("running").and(j.claimed_until.gt(now)).and(j.lock_key.eq("").not()) }
+                .all()?
+            for r in running { if !held.contains(r.lock_key) { held.push(r.lock_key.clone()) } }
+            let qs = queues.clone()
+            let candidates = JobRecord.objects()
+                .filter { j =>
+                    let cond = j.state.eq("waiting").and(j.run_at.lte(now))
+                    if !qs.is_empty() {
                         let q_cond = j.queue.eq(qs[0].clone())
                         for qi in 1..qs.len() { q_cond = q_cond.or(j.queue.eq(qs[qi].clone())) }
-                        j.state.eq("waiting").and(j.run_at.lte(now)).and(q_cond)
+                        cond = cond.and(q_cond)
                     }
-                    .order_by { j => [j.priority.desc(), j.run_at.asc(), j.id.asc()] }
-                    .limit(50)
-                    .all()?
-            }
+                    if !held.is_empty() { cond = cond.and(j.lock_key.in_list(held).not()) }
+                    cond
+                }
+                .order_by { j => [j.priority.desc(), j.run_at.asc(), j.id.asc()] }
+                .limit(50)
+                .all()?
+            let won: Option<JobRecord> = .None
             for cand in candidates {
+                if won.is_some() { break }
                 if !cand.lock_key.is_empty() {
+                    // Two PostgreSQL workers can both see a key free. Only the one holding its advisory lock may claim it.
+                    if postgres && !try_key_lock(cand.lock_key)? { continue }
                     let lk = cand.lock_key.clone()
                     let active = JobRecord.objects()
                         .filter { j => j.lock_key.eq(lk.clone()).and(j.state.eq("running")).and(j.claimed_until.gt(now)) }
@@ -272,7 +290,7 @@ priv fn claim_next_due(queues: Vec<str>, now: std.time.Timestamp) -> Option<JobR
                 }
                 let cid = cand.id
                 let next_try = cand.tries + 1
-                let lease = std.time.Timestamp { ns: now.ns + cand.timeout_secs * 1_000_000_000 }
+                let lease = new_lease(now, cand.timeout_secs)
                 let claimed = JobRecord.objects()
                     .filter { j => j.id.eq(cid).and(j.state.eq("waiting")) }
                     .update { j => [
@@ -285,13 +303,79 @@ priv fn claim_next_due(queues: Vec<str>, now: std.time.Timestamp) -> Option<JobR
                     updated_cand.state = "running"
                     updated_cand.tries = next_try
                     updated_cand.claimed_until = .Some(lease)
-                    return .Some(updated_cand)
+                    won = .Some(updated_cand)
                 }
             }
-            Option<JobRecord>.None
+            won
         })?
     } catch {
         e => fail djugular.Error.Broken { message: "drip: failed to claim due job: ${hemorm.Error.message(e)}" }
+    }
+}
+
+/// Takes PostgreSQL's advisory lock on `key` for the rest of the transaction, without waiting, and says whether it got it.
+priv fn try_key_lock(key: str) -> bool needs { hemorm.Db } fails { hemorm.Error } {
+    let rows = hemorm.raw_rows("SELECT pg_try_advisory_xact_lock(hashtext(?))", [hemorm.value(key)])?
+    if rows.is_empty() || rows[0].is_empty() { return false }
+    match rows[0][0] {
+        .Bool { value } => value
+        .Int { value } => value != 0
+        _ => false
+    }
+}
+
+/// A lease that ends `timeout_secs` after `now`, to the microsecond, which is all a database keeps.
+priv fn new_lease(now: std.time.Timestamp, timeout_secs: i64) -> std.time.Timestamp {
+    let ns = now.ns + timeout_secs * 1_000_000_000
+    std.time.Timestamp { ns: ns - lease_mark_ns(ns) % 1000 }
+}
+
+/// The part of a lease past its last whole second. A heartbeat only adds whole seconds, so this marks one claim for as long
+/// as it lasts, and tells it apart from a later claim of the same job on the same attempt number.
+priv fn lease_mark(t: std.time.Timestamp) -> i64 { lease_mark_ns(t.ns) / 1000 }
+priv fn lease_mark_ns(ns: i64) -> i64 {
+    let left = ns % 1_000_000_000
+    if left < 0 { left + 1_000_000_000 } else { left }
+}
+
+/// The lease `claimed_until` holds now, if the job is still this claim's: still running, on attempt `tries`, with the
+/// same [[lease_mark]] as `lease`.
+priv fn held_lease(jid: i64, tries: i64, lease: std.time.Timestamp) -> Option<std.time.Timestamp> needs { hemorm.Db } fails { djugular.Error } {
+    let found = try {
+        JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(tries)) }.first()?
+    } catch {
+        e => fail djugular.Error.Broken { message: "drip: lease lookup for #$jid failed: ${hemorm.Error.message(e)}" }
+    }
+    let .Some(row) = found else { return .None }
+    let .Some(cu) = row.claimed_until else { return .None }
+    if lease_mark(cu) != lease_mark(lease) { return .None }
+    .Some(cu)
+}
+
+/// Moves a claimed job on with `changes`, only while this claim still holds its lease. A terminal outcome
+/// (`terminal: .Some(succeeded)`) goes on to the job's chain and batch in the same transaction, so a crash between the two
+/// can't strand the jobs that wait on it. Says whether the job was still this claim's.
+priv fn settle(job: JobRecord, tries: i64, lease: std.time.Timestamp, changes: Vec<hemorm.Set<JobRecord>>, terminal: Option<bool>, now: std.time.Timestamp, what: str) -> bool needs { hemorm.Db } fails { djugular.Error } {
+    let jid = job.id
+    try {
+        hemorm.atomic(|| {
+            let updated: u64 = 0
+            if held_lease(jid, tries, lease)? is .Some(cu) {
+                updated = try {
+                    JobRecord.objects()
+                        .filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(tries)).and(j.claimed_until.eq(cu)) }
+                        .update { _ => changes.clone() }?
+                } catch {
+                    e => fail djugular.Error.Broken { message: "drip: failed to $what #$jid: ${hemorm.Error.message(e)}" }
+                }
+                if updated > 0 && terminal is .Some(succeeded) { propagate_terminal(job, succeeded, now)? }
+            }
+            updated > 0
+        })?
+    } catch {
+        djugular.Error.Broken { message } => fail djugular.Error.Broken { message }
+        hemorm.Error.DatabaseError { message } => fail djugular.Error.Broken { message: "drip: failed to $what #$jid: $message" }
+        _ => fail djugular.Error.Broken { message: "drip: failed to $what #$jid" }
     }
 }
 
@@ -301,21 +385,17 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
     reclaim_expired(now)?
 
     let .Some(job) = claim_next_due(queues, now)? else { return .Idle }
-    let jid = job.id
     let claimed_tries = job.tries
+    let lease = job.claimed_until ?? now
+    let f = JobRecord.fields()
 
     // If cancellation was requested before execution began, finish as cancelled immediately (only if we still own the lease).
     if job.cancel_requested {
-        let updated = try {
-            JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(claimed_tries)) }.update { j => [
-                j.state.set("cancelled"),
-                j.claimed_until.set(.None),
-                j.finished_at.set(.Some(now)),
-            ] }?
-        } catch {
-            e => fail djugular.Error.Broken { message: "drip: cancel finalize failed: ${hemorm.Error.message(e)}" }
-        }
-        if updated > 0 { propagate_terminal(job, false, now)? }
+        let _ = settle(job, claimed_tries, lease, [
+            f.state.set("cancelled"),
+            f.claimed_until.set(.None),
+            f.finished_at.set(.Some(now)),
+        ], .Some(false), now, "finish cancelled")?
         return .Cancelled
     }
 
@@ -366,17 +446,13 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
     let finished = djugular.Configuration.now()
     if exec_err is .Some(msg) {
         if job.tries >= job.max_tries {
-            let updated = try {
-                JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(claimed_tries)) }.update { j => [
-                    j.state.set("failed"),
-                    j.error.set(msg.clone()),
-                    j.claimed_until.set(.None),
-                    j.finished_at.set(.Some(finished)),
-                ] }?
-            } catch {
-                e => fail djugular.Error.Broken { message: "drip: failed to dead-letter #$jid: ${hemorm.Error.message(e)}" }
-            }
-            if updated > 0 {
+            let failed = settle(job, claimed_tries, lease, [
+                f.state.set("failed"),
+                f.error.set(msg.clone()),
+                f.claimed_until.set(.None),
+                f.finished_at.set(.Some(finished)),
+            ], .Some(false), finished, "dead-letter")?
+            if failed {
                 djugular.Coroner.failed(djugular.Report {
                     method: "DRIP"
                     path: "drip://${job.queue}/${job.kind}#${job.id}"
@@ -385,23 +461,18 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
                     culprit: job.kind.clone()
                     error_kind: "drip.JobFailed"
                 })
-                propagate_terminal(job, false, finished)?
             }
             return .Failed
         } else {
             let delay = compute_backoff_secs(job.backoff_kind, job.backoff_secs, job.max_backoff_secs, job.tries, job.id)
             let retry_at = std.time.Timestamp { ns: finished.ns + delay * 1_000_000_000 }
-            let updated = try {
-                JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(claimed_tries)) }.update { j => [
-                    j.state.set("waiting"),
-                    j.error.set(msg.clone()),
-                    j.run_at.set(retry_at),
-                    j.claimed_until.set(.None),
-                ] }?
-            } catch {
-                e => fail djugular.Error.Broken { message: "drip: failed to reschedule #$jid: ${hemorm.Error.message(e)}" }
-            }
-            if updated > 0 {
+            let rescheduled = settle(job, claimed_tries, lease, [
+                f.state.set("waiting"),
+                f.error.set(msg.clone()),
+                f.run_at.set(retry_at),
+                f.claimed_until.set(.None),
+            ], .None, finished, "reschedule")?
+            if rescheduled {
                 std.sys.Stdio.eprintln("drip: job #${job.id} (${job.kind}) failed (try ${job.tries}/${job.max_tries}): $msg — retrying in ${delay}s")
             }
             return .Retry
@@ -410,63 +481,43 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
 
     match exec_out {
         .Some(.Some(.Done)) => {
-            let updated = try {
-                JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(claimed_tries)) }.update { j => [
-                    j.state.set("done"),
-                    j.error.set(""),
-                    j.claimed_until.set(.None),
-                    j.finished_at.set(.Some(finished)),
-                ] }?
-            } catch {
-                e => fail djugular.Error.Broken { message: "drip: failed to mark #$jid done: ${hemorm.Error.message(e)}" }
-            }
-            if updated > 0 { propagate_terminal(job, true, finished)? }
+            let _ = settle(job, claimed_tries, lease, [
+                f.state.set("done"),
+                f.error.set(""),
+                f.claimed_until.set(.None),
+                f.finished_at.set(.Some(finished)),
+            ], .Some(true), finished, "mark done")?
             .Done
         }
         .Some(.Some(.Snooze { secs })) => {
             let wait = if secs < 1 { 1 } else { secs }
             let next_run = std.time.Timestamp { ns: finished.ns + wait * 1_000_000_000 }
             let restored_tries = if job.tries > 0 { job.tries - 1 } else { 0 }
-            let next_snoozes = job.snoozes + 1
-            let _ = try {
-                JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(claimed_tries)) }.update { j => [
-                    j.state.set("waiting"),
-                    j.tries.set(restored_tries),
-                    j.snoozes.set(next_snoozes),
-                    j.run_at.set(next_run),
-                    j.claimed_until.set(.None),
-                ] }?
-            } catch {
-                e => fail djugular.Error.Broken { message: "drip: failed to snooze #$jid: ${hemorm.Error.message(e)}" }
-            }
+            let _ = settle(job, claimed_tries, lease, [
+                f.state.set("waiting"),
+                f.tries.set(restored_tries),
+                f.snoozes.set(job.snoozes + 1),
+                f.run_at.set(next_run),
+                f.claimed_until.set(.None),
+            ], .None, finished, "snooze")?
             .Snoozed
         }
         .Some(.Some(.Discard { reason })) => {
-            let updated = try {
-                JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(claimed_tries)) }.update { j => [
-                    j.state.set("discarded"),
-                    j.error.set(reason.clone()),
-                    j.claimed_until.set(.None),
-                    j.finished_at.set(.Some(finished)),
-                ] }?
-            } catch {
-                e => fail djugular.Error.Broken { message: "drip: failed to discard #$jid: ${hemorm.Error.message(e)}" }
-            }
-            if updated > 0 { propagate_terminal(job, false, finished)? }
+            let _ = settle(job, claimed_tries, lease, [
+                f.state.set("discarded"),
+                f.error.set(reason.clone()),
+                f.claimed_until.set(.None),
+                f.finished_at.set(.Some(finished)),
+            ], .Some(false), finished, "discard")?
             .Discarded
         }
         .Some(.Some(.Cancelled)) => {
-            let updated = try {
-                JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(claimed_tries)) }.update { j => [
-                    j.state.set("cancelled"),
-                    j.cancel_requested.set(true),
-                    j.claimed_until.set(.None),
-                    j.finished_at.set(.Some(finished)),
-                ] }?
-            } catch {
-                e => fail djugular.Error.Broken { message: "drip: failed to cancel #$jid: ${hemorm.Error.message(e)}" }
-            }
-            if updated > 0 { propagate_terminal(job, false, finished)? }
+            let _ = settle(job, claimed_tries, lease, [
+                f.state.set("cancelled"),
+                f.cancel_requested.set(true),
+                f.claimed_until.set(.None),
+                f.finished_at.set(.Some(finished)),
+            ], .Some(false), finished, "cancel")?
             .Cancelled
         }
         _ => {
@@ -474,18 +525,14 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
             let restored_tries = if job.tries > 0 { job.tries - 1 } else { 0 }
             let retry_at = std.time.Timestamp { ns: finished.ns + UNROUTED_DELAY_SECS * 1_000_000_000 }
             let note = "unhandled job kind `${job.kind}` (released without burning attempt)"
-            let updated = try {
-                JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(claimed_tries)) }.update { j => [
-                    j.state.set("waiting"),
-                    j.tries.set(restored_tries),
-                    j.error.set(note.clone()),
-                    j.run_at.set(retry_at),
-                    j.claimed_until.set(.None),
-                ] }?
-            } catch {
-                e => fail djugular.Error.Broken { message: "drip: failed to release unrouted #$jid: ${hemorm.Error.message(e)}" }
-            }
-            if updated > 0 {
+            let released = settle(job, claimed_tries, lease, [
+                f.state.set("waiting"),
+                f.tries.set(restored_tries),
+                f.error.set(note.clone()),
+                f.run_at.set(retry_at),
+                f.claimed_until.set(.None),
+            ], .None, finished, "release unrouted")?
+            if released {
                 djugular.Coroner.failed(djugular.Report {
                     method: "DRIP"
                     path: "drip://${job.queue}/${job.kind}#${job.id}"

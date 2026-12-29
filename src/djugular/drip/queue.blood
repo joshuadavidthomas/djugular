@@ -56,36 +56,37 @@ pub fn Ctx.fake(
     }
 }
 
-/// Extends the active worker lease (`claimed_until`) by `timeout_secs` so long-running jobs aren't reclaimed.
+/// Extends the active worker lease (`claimed_until`) by `timeout_secs` so long-running jobs aren't reclaimed. Only while
+/// this attempt still holds the job: once its lease was reclaimed, or the job claimed again, it changes nothing.
 pub fn Ctx.heartbeat(c: Ctx) needs { hemorm.Db } fails { djugular.Error } {
     if c.synthetic { return }
     let jid = c.id
-    let found = try { JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")) }.first()? } catch {
+    let attempt = c.current_attempt
+    let found = try { JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(attempt)) }.first()? } catch {
         e => fail djugular.Error.Broken { message: "drip: heartbeat lookup failed: ${hemorm.Error.message(e)}" }
     }
     let .Some(row) = found else { return }
-    let base_ns = match row.claimed_until {
-        .Some(cu) => cu.ns
-        .None => row.run_at.ns
-    }
-    let lease = std.time.Timestamp { ns: base_ns + c.timeout * 1_000_000_000 }
+    let .Some(cu) = row.claimed_until else { return }
+    // Whole seconds only, so the lease keeps the mark that tells this claim from a later one.
+    let lease = std.time.Timestamp { ns: cu.ns + c.timeout * 1_000_000_000 }
     let _ = try {
         JobRecord.objects()
-            .filter { j => j.id.eq(jid).and(j.state.eq("running")) }
+            .filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(attempt)).and(j.claimed_until.eq(cu)) }
             .update { j => [j.claimed_until.set(.Some(lease))] }?
     } catch {
         e => fail djugular.Error.Broken { message: "drip: heartbeat failed: ${hemorm.Error.message(e)}" }
     }
 }
 
-/// Records progress (`0..=100`) and a short note visible in `morgue`.
+/// Records progress (`0..=100`) and a short note visible in `morgue`, while this attempt still holds the job.
 pub fn Ctx.progress(c: Ctx, pct: i64, note: str = "") needs { hemorm.Db } fails { djugular.Error } {
     if c.synthetic { return }
     let clamped = if pct < 0 { 0 } else if pct > 100 { 100 } else { pct }
     let jid = c.id
+    let attempt = c.current_attempt
     let _ = try {
         JobRecord.objects()
-            .filter { j => j.id.eq(jid) }
+            .filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(attempt)) }
             .update { j => [j.progress.set(clamped), j.progress_note.set(note.clone())] }?
     } catch {
         e => fail djugular.Error.Broken { message: "drip: progress update failed: ${hemorm.Error.message(e)}" }

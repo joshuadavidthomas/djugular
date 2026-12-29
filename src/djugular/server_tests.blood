@@ -10,6 +10,8 @@ service Roll {
     fn long() -> http.Response fails { Error, hemorm.Error }
     @http.get(path: "/slow/")
     fn slow() -> http.Response fails { Error, hemorm.Error }
+    @http.get(path: "/ndjson/")
+    fn ndjson() -> http.Response fails { Error, hemorm.Error }
 }
 fn counted() -> u64 needs { hemorm.Db } fails { hemorm.Error } { djugular.auth.User.objects().count()? }
 @derive(templatelet.Context)
@@ -25,7 +27,12 @@ layer RollViews: Roll needs { Web, Workers } {
     fn page() -> http.Response fails { Error, hemorm.Error } { djugular.render("roll.html", RollPage { title: "Roll call" })? }
     fn long() -> http.Response fails { Error, hemorm.Error } { http.Response.ok("x".repeat(20_000_000)) }
     fn slow() -> http.Response fails { Error, hemorm.Error } { let _: Option<()> = try std.tasks.sleep(std.time.millis(300)); http.Response.ok("sorry") }
+    fn ndjson() -> http.Response fails { Error, hemorm.Error } {
+        http.Response.ok(long_records()).with_content_type("application/x-ndjson").with_header(djugular.pulse.NDJSON_PULL_HEADER, "1")
+    }
 }
+/// One record longer than a pull's 4096 bytes, whose byte 4096 is in the middle of an `é`, and a short one after it.
+fn long_records() -> str { "{\"a\":\"a${"é".repeat(3000)}\"}\n{\"b\":\"${"ü".repeat(5)}\"}\n" }
 @derive(Serve)
 fn roll_call(mut req: http.Request) -> http.Response needs { Web, Workers } { provide { RollViews, Roll.App } { http.App.handle(mut req) } }
 
@@ -82,7 +89,7 @@ test "several visitors at once, on PostgreSQL" {
 }
 
 /// What `people` get when they all ask a real server for `target` together: how many of each status.
-fn crowd(people: u64, target: str, workers: u64, room: u64) -> Vec<u16> needs { Host, Workers, Website } fails { std.sys.IoError } {
+fn crowd(people: u64, target: str, workers: u64, room: u64) -> Vec<u16> needs { Host, Workers, Website, Configuration } fails { std.sys.IoError } {
     let signals = std.sys.Signals.open([.Usr2])?
     defer { let _: Option<()> = try signals.close() }
     let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 0 })?
@@ -138,4 +145,150 @@ test "a server answers everybody, and refuses whoever doesn't fit" {
         assert count_of(full, 503) >= 1
         assert count_of(full, 200) + count_of(full, 503) == 12
     }
+}
+
+test "an NDJSON piece never ends in the middle of a letter" {
+    let body = std.bytes.of_str("a${"é".repeat(3000)}\n")
+    // Byte 4096 is the second half of an `é`, so the piece stops before it.
+    assert ndjson_piece_end(body, 0, 4096) == 4095
+    let piece: Option<str> = try std.text.from_utf8(body[0..4095].to_vec())
+    assert piece.is_some()
+    assert ndjson_piece_end(body, 4095, 4096) == body.len()
+    // A whole record that fits ends the piece.
+    let lines = std.bytes.of_str("{\"x\":1}\n${"é".repeat(3000)}\n")
+    assert ndjson_piece_end(lines, 0, 4096) == 8
+}
+
+test "a long NDJSON answer with letters across byte 4096 streams whole" {
+    provide { Host, Workers, hemorm.Memory, Config(roll_settings()), templatelet.Memory([]), roll_call.Server } {
+        let signals = std.sys.Signals.open([.Usr2])?
+        defer { let _: Option<()> = try signals.close() }
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 0 })?
+        defer handle.release()
+        let port = handle.port()
+        let got = scope {
+            let asking = fork { fetch_then_stop(port, "/ndjson/", handle) }
+            let _: Option<()> = provide { Serving } { try serve_on(move server, signals, 2, 8) }
+            std.tasks.Task.join_ok(move asking)
+        }
+        assert got.0 == 200
+        assert got.1 == long_records()
+    }
+}
+
+/// The status and the body of `target`, after undoing chunked encoding. Then it stops the server.
+fn fetch_then_stop(port: u16, target: str, handle: http.ServerHandle) -> (u16, str) needs { std.sys.Net } {
+    let got = raw_answer(port, target)
+    handle.shutdown()
+    got
+}
+fn raw_answer(port: u16, target: str) -> (u16, str) needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None) ?? return (0, "")
+    let _: Option<()> = try std.sys.Net.send(fd, std.bytes.of_str("GET $target HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+    while (std.sys.Net.recv(fd, mut got) ?? 0) > 0 {}
+    std.sys.Net.close_quiet(move fd)
+    let all = got.view_of().to_vec()
+    let start: Option<u64> = .None
+    for i in 0..all.len() {
+        if i + 3 < all.len() && all[i] == '\r' && all[i + 1] == '\n' && all[i + 2] == '\r' && all[i + 3] == '\n' { start = .Some(i); break }
+    }
+    let .Some(at) = start else { return (0, "") }
+    let head = std.text.lower(std.text.from_utf8_lossy(all[0..at].to_vec()))
+    let status: Option<u64> = try std.num.parse_u64(head[9..12])
+    let rest = all[at + 4..all.len()].to_vec()
+    let body = if head.contains("transfer-encoding: chunked") { unchunked(rest) } else { rest }
+    let text: Option<str> = try std.text.from_utf8(body)
+    ((status ?? 0).to_u16(), text ?? "not UTF-8")
+}
+fn unchunked(raw: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let size: u64 = 0
+        while i < raw.len() && raw[i] != '\r' {
+            let b = raw[i]
+            let digit: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 } else { 0 }
+            size = size * 16 + digit
+            i += 1
+        }
+        i += 2
+        if size == 0 { break }
+        for k in 0..size { if i + k < raw.len() { out.push(raw[i + k]) } }
+        i += size + 2
+    }
+    out
+}
+
+/// A request as the server would read it from `raw`.
+fn wire_request(raw: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0
+    match http.next_request(rx.view_of(), mut scan, rx.len()) {
+        http.Parsed.Whole { req: wire } => .Some(http.Request.from_wire(wire, move rx))
+        _ => .None
+    }
+}
+
+test "only a whole X-Djugular-Peer field name is taken from a visitor" {
+    let raw = "GET / HTTP/1.1\r\nHost: x\r\nX-Note: x-djugular-peer: 1\r\nX-Djugular-Peerage: keep\r\nx-DJUGULAR-peer: 6.6.6.6\r\nX-Forwarded-X-Djugular-Peer: 9\r\n\r\n"
+    let parsed = wire_request(raw)
+    assert parsed.is_some()
+    if parsed is .Some(req) {
+        let r = req
+        strip_internal_peer_header(mut r)
+        assert req_header_val(r, "X-Djugular-Peer") == ""
+        assert req_header_val(r, "X-Stripped-Peer") == "6.6.6.6"
+        assert req_header_val(r, "X-Note") == "x-djugular-peer: 1"
+        assert req_header_val(r, "X-Djugular-Peerage") == "keep"
+        assert req_header_val(r, "X-Forwarded-X-Djugular-Peer") == "9"
+        assert req_header_val(r, "Host") == "x"
+    }
+    let spaced = std.bytes.of_str("X-Djugular-Peer \t: 1\r\n")
+    assert is_peer_field(spaced, 0, spaced.len())
+    let longer = std.bytes.of_str("X-Djugular-Peers: 1\r\n")
+    assert !is_peer_field(longer, 0, longer.len())
+}
+
+test "a signal to stop turns /readyz to 503 while the server still answers, then stops it" {
+    provide { Host, Workers, sql.sqlite.Memory, hemorm.Sql, Config(roll_settings()), templatelet.Memory([]), roll_call.Server } {
+        djugular.testing.create_tables()?
+        // Nothing else in these tests listens for SIGUSR1, so it reaches only this server.
+        let signals = std.sys.Signals.open([.Usr1])?
+        defer { let _: Option<()> = try signals.close() }
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 0 })?
+        defer handle.release()
+        let port = handle.port()
+        let (before, during, page, stopped) = scope {
+            let asking = fork { probe_drain(port, handle) }
+            let _: Option<()> = provide { Serving } { try serve_on(move server, signals, 2, 8) }
+            std.tasks.Task.join_ok(move asking)
+        }
+        assert before == 200
+        // The listener is still open in the readiness window: a probe gets 503, not a refused connection.
+        assert during == 503
+        assert page == 200
+        assert stopped
+        assert Configuration.is_draining()
+    }
+}
+
+/// `/readyz` before a signal, `/readyz` and a page just after it, and whether the server then stopped by itself.
+fn probe_drain(port: u16, handle: http.ServerHandle) -> (u16, u16, u16, bool) needs { std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    let before: u16 = 0
+    for _ in 0..100 {
+        before = status_from(port, "/readyz")
+        if before != 0 { break }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+    }
+    let sent: Option<()> = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.sys.Signal.Usr1.number())
+    if sent.is_none() { handle.shutdown(); return (before, 0, 0, false) }
+    let _: Option<()> = try std.tasks.sleep(std.time.millis(100))
+    let during = status_from(port, "/readyz")
+    let page = status_from(port, "/")
+    // Well past the readiness window, so the server has to have stopped on its own.
+    let stopped = handle.wait_timeout(3_000_000_000)
+    if !stopped { handle.shutdown() }
+    (before, during, page, stopped)
 }

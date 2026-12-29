@@ -89,6 +89,8 @@ priv fn run_blood_test(workdir: str, test_file: str, test_name: str, fingerprint
     }
     std.sys.arg(mut cmd, "-k")
     std.sys.arg(mut cmd, test_name)
+    // The whole name only: `-k calc` alone would also run `calc_total`, and its failure would count as this test's.
+    std.sys.arg(mut cmd, "--exact")
     std.sys.arg(mut cmd, "--show-output")
     if !workdir.is_empty() { std.sys.in_dir(mut cmd, workdir) }
     let res: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
@@ -96,8 +98,14 @@ priv fn run_blood_test(workdir: str, test_file: str, test_name: str, fingerprint
         return VerifyRun { executed: false, passed: false, matched_fingerprint: false, detail: "`blood test` could not be launched" }
     }
     let combined = "${out.stdout}\n${out.stderr}"
-    if combined.contains("picked=0") {
-        return VerifyRun { executed: false, passed: false, matched_fingerprint: false, detail: "no test matched `-k $test_name`" }
+    let picked = picked_count(combined)
+    if picked != .Some(1) {
+        let why = match picked {
+            .Some(0) => "no test is named exactly `$test_name`"
+            .Some(n) => "$n tests are named `$test_name`; it has to pick exactly one"
+            .None => "`blood test` didn't say which tests it picked: ${summarize_output(combined)}"
+        }
+        return VerifyRun { executed: false, passed: false, matched_fingerprint: false, detail: why }
     }
     let ok = out.status is .Code { code: 0 }
     let marker = "coroner-fingerprint:$fingerprint"
@@ -108,6 +116,25 @@ priv fn run_blood_test(workdir: str, test_file: str, test_name: str, fingerprint
         matched_fingerprint: matched
         detail: if ok { "passed" } else { summarize_output(combined) }
     }
+}
+
+/// The `picked=N` that `blood test` ends with, or `.None` if it didn't say.
+priv fn picked_count(output: str) -> Option<u64> {
+    let at: Option<u64> = .None
+    let from: u64 = 0
+    while from < output.len() {
+        let rest = output[from..output.len()]
+        let found: Option<u64> = try rest.find("picked=")
+        let .Some(i) = found else { break }
+        at = .Some(from + i + 7)
+        from = from + i + 7
+    }
+    let .Some(start) = at else { return .None }
+    let end = start
+    while end < output.len() && output.byte(end) >= '0' && output.byte(end) <= '9' { end += 1 }
+    if end == start { return .None }
+    let n: Option<u64> = try std.num.parse_u64(output[start..end])
+    n
 }
 
 priv fn summarize_output(text: str) -> str {
@@ -164,12 +191,22 @@ priv fn find_test_file_in(dir: str, needle: str) -> Option<str> needs { std.sys.
     .None
 }
 
-priv fn copy_candidate_test(repo_dir: str, wt_dir: str, rel_file: str) -> bool needs { std.sys.Fs } {
-    if rel_file.is_empty() { return false }
+/// Whether `rel_file` holds only tests, so copying it into an old commit brings the test and not the fix.
+priv fn is_test_file(rel_file: str) -> bool {
+    let name = rel_file.split("/")[rel_file.split("/").len() - 1].clone()
+    name.ends_with("_tests.blood") || name == "tests.blood"
+}
+
+/// Copies the candidate test file from the current tree into the worktree, or says why it couldn't.
+priv fn copy_candidate_test(repo_dir: str, wt_dir: str, rel_file: str) -> Option<str> needs { std.sys.Fs } {
+    if rel_file.is_empty() { return .Some("couldn't find the file that defines the test; pass `--test-file`") }
+    if !is_test_file(rel_file) {
+        return .Some("`$rel_file` isn't a `*_tests.blood` file, so copying it into the crashing commit would bring the fix along too. Move the test into a `*_tests.blood` file")
+    }
     let src_path = if repo_dir.is_empty() { rel_file.clone() } else { "$repo_dir/$rel_file" }
     let dst_path = "$wt_dir/$rel_file"
     let txt_opt: Option<str> = try std.sys.Fs.read_text(src_path)
-    let .Some(txt) = txt_opt else { return false }
+    let .Some(txt) = txt_opt else { return .Some("couldn't read `$src_path`") }
     let last_slash: Option<u64> = .None
     for i in 0..dst_path.len() {
         if dst_path.byte(i) == '/' { last_slash = .Some(i) }
@@ -178,7 +215,24 @@ priv fn copy_candidate_test(repo_dir: str, wt_dir: str, rel_file: str) -> bool n
         let _ = try std.sys.Fs.make_dir_all(dst_path[0..pos])
     }
     let written: Option<()> = try std.sys.write_text(dst_path, txt)
-    written.is_some()
+    if written.is_none() { return .Some("couldn't write `$dst_path`") }
+    .None
+}
+
+/// Whether the working tree has changes that aren't committed (`git status --porcelain` says anything).
+priv fn git_is_dirty(repo_dir: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    if !repo_dir.is_empty() {
+        std.sys.arg(mut cmd, "-C")
+        std.sys.arg(mut cmd, repo_dir)
+    }
+    std.sys.arg(mut cmd, "status")
+    std.sys.arg(mut cmd, "--porcelain")
+    let res: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    match res {
+        .Some(o) if o.status is .Code { code: 0 } => !o.stdout.trim().is_empty()
+        _ => false
+    }
 }
 
 /// Runs `coroner verify <issue_id> --test <test_name>` against the current working tree and
@@ -229,8 +283,10 @@ pub fn verify_issue(issue_id: i64, test_name: str, test_file: str = "", repo_dir
                 std.sys.arg(mut rm, wt_dir)
                 let _ = try std.sys.Process.run_status(rm)
             }
-            let _ = copy_candidate_test(repo_dir, wt_dir, rel_file)
-            run_blood_test(wt_dir, rel_file, test_name, iss.fingerprint)
+            match copy_candidate_test(repo_dir, wt_dir, rel_file) {
+                .Some(why) => VerifyRun { executed: false, passed: false, matched_fingerprint: false, detail: "couldn't bring the test to `${iss.release}`: $why" }
+                .None => run_blood_test(wt_dir, rel_file, test_name, iss.fingerprint)
+            }
         } else {
             VerifyRun { executed: false, passed: false, matched_fingerprint: false, detail: "could not create detached worktree for `${iss.release}`" }
         }
@@ -250,7 +306,9 @@ pub fn resolve_proven(issue_id: i64, test_name: str, release: str = "", note: st
     }
     let sha = git_head_sha(repo_dir)
     let rel = if !release.is_empty() { release.clone() } else if !sha.is_empty() { sha.clone() } else { Store.options().release.clone() }
-    let iss = Store.mark_resolved(issue_id, rel, test_name, sha, note, true)?
+    // The fix was proven on the working tree; if that has changes HEAD doesn't, HEAD alone isn't the fix.
+    let fix_commit = if !sha.is_empty() && git_is_dirty(repo_dir) { "$sha-dirty" } else { sha.clone() }
+    let iss = Store.mark_resolved(issue_id, rel, test_name, fix_commit, note, true)?
     .Ok((iss, vr))
 }
 

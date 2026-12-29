@@ -158,17 +158,14 @@ pub fn build_repro(dossier: Dossier, helper_override: str = "") -> ReproScaffold
         lines.push("            let res = $helper(${blood_string_literal(method)}, ${blood_string_literal(req_path)})")
     } else {
         lines.push("            let client = djugular.testing.client()")
-        if method == "POST" {
-            lines.push("            let res = client.post(${blood_string_literal(req_path)}, [])")
-        } else {
-            lines.push("            let res = client.get(${blood_string_literal(req_path)})")
-        }
+        for l in request_lines(method, req_path) { lines.push(l.clone()) }
     }
     lines.push("            // 2. Assert the fixed behavior (fails on crashing baseline with `coroner-fingerprint:${iss.fingerprint}`, passes after fix):")
     lines.push("            let recorded = djugular.coroner.issues()")
     lines.push("            for iss in recorded { std.sys.Stdio.eprintln(\"coroner-fingerprint:$${iss.fingerprint}\") }")
     lines.push("            assert recorded.is_empty()")
-    lines.push("            assert res.status == 200")
+    lines.push("            // TODO: assert the expected non-500 status (e.g. `assert res.status == 200`); a fix may answer 302, 403, or 404.")
+    lines.push("            assert res.status != 500")
     lines.push("        }")
     lines.push("    }")
     lines.push("}")
@@ -183,4 +180,30 @@ pub fn build_repro(dossier: Dossier, helper_override: str = "") -> ReproScaffold
         fixture_hints
         blood_code: std.text.join(lines, "\n")
     }
+}
+
+/// The scaffold's lines that send the captured request. `method` comes from a visitor, so only a known one is written out.
+priv fn request_lines(method: str, req_path: str) -> Vec<str> {
+    let path = blood_string_literal(req_path)
+    let upper = std.text.upper(method.trim())
+    if upper == "GET" { return ["            let res = client.get($path)"] }
+    if upper == "POST" { return ["            let res = client.post($path, [])"] }
+    let variant = match upper {
+        "PUT" => "Put"
+        "PATCH" => "Patch"
+        "DELETE" => "Delete"
+        "HEAD" => "Head"
+        "OPTIONS" => "Options"
+        _ => ""
+    }
+    if variant.is_empty() {
+        return [
+            "            // The crash came from a method this can't send; it sends a GET instead.",
+            "            let res = client.get($path)",
+        ]
+    }
+    [
+        "            // `visit` sends no CSRF token: add `X-CSRFToken` and its cookie if the view checks CSRF.",
+        "            let res = djugular.testing.visit(.$variant, $path, \"Host: $${djugular.Configuration.a_host()}\\r\\n\")",
+    ]
 }

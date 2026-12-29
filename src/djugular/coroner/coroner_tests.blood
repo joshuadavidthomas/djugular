@@ -384,24 +384,37 @@ priv fn run_git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } {
     }
 }
 
+/// A git repository at `dir` whose one commit has `calc` wrong. Says that commit.
+priv fn buggy_demo_repo(dir: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+    std.sys.Fs.make_dir_all("$dir/src/app")?
+    let _ = run_git(dir, ["init", "-q"])
+    let _ = run_git(dir, ["config", "user.email", "coroner@camp.example"])
+    let _ = run_git(dir, ["config", "user.name", "Coroner Test"])
+    std.sys.write_text("$dir/workspace.blood", "Workspace { members: [\"src/app\"] }\n")?
+    std.sys.write_text("$dir/src/app/package.blood", "Package { name: \"verifydemo\" }\n")?
+    std.sys.write_text("$dir/src/app/demo.blood", "namespace verifydemo\npub fn calc(x: i64) -> i64 { x }\n")?
+    let _ = run_git(dir, ["add", "."])
+    let _ = run_git(dir, ["commit", "-q", "-m", "v1 buggy"])
+    run_git(dir, ["rev-parse", "--short", "HEAD"])
+}
+
+/// Fixes `calc` in the working tree only, with `tests` in `demo_tests.blood`.
+priv fn fix_demo(dir: str, tests: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/src/app/demo.blood", "namespace verifydemo\npub fn calc(x: i64) -> i64 { x + 1 }\n")?
+    std.sys.write_text("$dir/src/app/demo_tests.blood", "namespace verifydemo\n$tests")?
+}
+
+/// A test that fails with `fp` on the crashing commit and passes once `calc` is fixed.
+priv fn repro_test(name: str, fp: str) -> str {
+    "test \"$name\" {\n    if calc(1) != 2 { provide { std.sys.Host } { std.sys.Stdio.eprintln(\"coroner-fingerprint:$fp\") }; assert false }\n}\n"
+}
+
 test "verify_issue executes real blood test -k across detached git worktree with candidate test transfer" {
     provide { djugular.Host } {
         let dir = "/tmp/djugular-coroner-verify-e2e"
-        let _ = try std.sys.Fs.remove_tree(dir)
-        std.sys.Fs.make_dir_all("$dir/src")?
+        let bad_sha = buggy_demo_repo(dir)?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
-
-        let _ = run_git(dir, ["init", "-q"])
-        let _ = run_git(dir, ["config", "user.email", "coroner@camp.example"])
-        let _ = run_git(dir, ["config", "user.name", "Coroner Test"])
-
-        std.sys.write_text("$dir/workspace.blood", "Workspace { members: [\"src/app\"] }\n")?
-        std.sys.Fs.make_dir_all("$dir/src/app")?
-        std.sys.write_text("$dir/src/app/package.blood", "Package { name: \"verifydemo\" }\n")?
-        std.sys.write_text("$dir/src/app/demo.blood", "namespace verifydemo\npub fn calc(x: i64) -> i64 { x }\n")?
-        let _ = run_git(dir, ["add", "."])
-        let _ = run_git(dir, ["commit", "-q", "-m", "v1 buggy"])
-        let bad_sha = run_git(dir, ["rev-parse", "--short", "HEAD"])
         assert !bad_sha.is_empty()
 
         provide {
@@ -412,14 +425,13 @@ test "verify_issue executes real blood test -k across detached git worktree with
             let fp = o.fingerprint
 
             // Fix the bug on HEAD and add candidate regression tests (not present on bad_sha!)
-            std.sys.write_text("$dir/src/app/demo.blood", "namespace verifydemo\npub fn calc(x: i64) -> i64 { x + 1 }\n")?
-            let test_src = "namespace verifydemo\n"
-            test_src.push("test \"repro_calc_bug\" {\n")
-            test_src.push("    if calc(1) != 2 { provide { std.sys.Host } { std.sys.Stdio.eprintln(\"coroner-fingerprint:$fp\") }; assert false }\n")
-            test_src.push("}\n")
-            test_src.push("test \"bogus_always_passes\" { assert 1i64 == 1i64 }\n")
-            test_src.push("test \"wrong_failure\" { assert calc(1) == 2 }\n")
-            std.sys.write_text("$dir/src/app/demo_tests.blood", test_src)?
+            let tests = repro_test("repro_calc_bug", fp)
+            // Its name starts with the target's, and it fails with the fingerprint even on the fixed tree: matching by substring
+            // would credit its failure to `repro_calc_bug`.
+            tests.push("test \"repro_calc_bug again\" { provide { std.sys.Host } { std.sys.Stdio.eprintln(\"coroner-fingerprint:$fp\") }; assert false }\n")
+            tests.push("test \"bogus_always_passes\" { assert 1i64 == 1i64 }\n")
+            tests.push("test \"wrong_failure\" { assert calc(1) == 2 }\n")
+            fix_demo(dir, tests)?
 
             let v_fixed = verify_issue(o.issue_id, "repro_calc_bug", "src/app/demo_tests.blood", dir)
             assert v_fixed is .Ok(_)
@@ -454,4 +466,102 @@ test "scrubbing finds secrets by ASCII case so letters that change length when l
     assert !kv.contains("hunter2")
     assert kv == "İİİ ?PASSWORD=[REDACTED]&x=1 €"
     assert scrub_patterns("İé bearer x") == "İé bearer [REDACTED]"
+}
+
+test "verify_issue refuses a name that picks no test or several, and a test it can't carry back alone" {
+    provide { djugular.Host } {
+        let dir = "/tmp/djugular-coroner-verify-refusals"
+        let bad_sha = buggy_demo_repo(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        provide {
+            djugular.Config(coroner_test_settings(""))
+            Memory(.{ release: bad_sha.clone() })
+        } {
+            let o = capture(EventInput { source: "http", culprit: "GET /calc/", message: "calc returned 1", release: bad_sha.clone() })
+            let fp = o.fingerprint
+            // `test  "..."` with two spaces, so verify can't find the file that defines it.
+            fix_demo(dir, "${repro_test("repro_calc_bug", fp)}test  \"hidden_calc\" { assert calc(1) == 2 }\n")?
+
+            // Part of a name picks no test, so nothing is proven.
+            let v_part = verify_issue(o.issue_id, "repro_calc", "src/app/demo_tests.blood", dir)
+            assert v_part is .Ok(_)
+            if v_part is .Ok(r) { assert r.verdict == "inconclusive" && r.detail.contains("no test is named exactly") }
+
+            // The same name in two namespaces picks two tests: refused, not added together.
+            std.sys.write_text("$dir/src/app/extra_tests.blood", "namespace verifydemo.extra\ntest \"repro_calc_bug\" { assert 1i64 == 1i64 }\n")?
+            let both = run_blood_test(dir, "", "repro_calc_bug", fp)
+            assert !both.executed && both.detail.contains("2 tests")
+            std.sys.Fs.remove("$dir/src/app/extra_tests.blood")?
+
+            // Without its file, the test isn't run on the crashing commit as if it were there.
+            let v_lost = verify_issue(o.issue_id, "hidden_calc", "", dir)
+            assert v_lost is .Ok(_)
+            if v_lost is .Ok(r) { assert r.verdict == "inconclusive" && r.current_passed && r.detail.contains("couldn't find the file") }
+
+            // A test written in a source file can't be carried back to the crashing commit without the fix.
+            std.sys.write_text("$dir/src/app/demo.blood", "namespace verifydemo\npub fn calc(x: i64) -> i64 { x + 1 }\ntest \"inline_calc\" { assert calc(1) == 2 }\n")?
+            let v_inline = verify_issue(o.issue_id, "inline_calc", "src/app/demo.blood", dir)
+            assert v_inline is .Ok(_)
+            if v_inline is .Ok(r) { assert r.verdict == "inconclusive" && r.detail.contains("_tests.blood") }
+        }
+    }
+}
+
+test "resolve_proven marks a fix that's only in the working tree as dirty" {
+    provide { djugular.Host } {
+        let dir = "/tmp/djugular-coroner-verify-dirty"
+        let bad_sha = buggy_demo_repo(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        provide {
+            djugular.Config(coroner_test_settings(""))
+            Memory(.{ release: bad_sha.clone() })
+        } {
+            let o = capture(EventInput { source: "http", culprit: "GET /calc/", message: "calc returned 1", release: bad_sha.clone() })
+            fix_demo(dir, repro_test("repro_calc_bug", o.fingerprint))?
+            let resolved = resolve_proven(o.issue_id, "repro_calc_bug", "", "fixed calc", "src/app/demo_tests.blood", dir)
+            assert resolved is .Ok(_)
+            let rs = resolutions(o.issue_id)
+            assert rs.len() == 1 && rs[0].fix_commit == "$bad_sha-dirty"
+        }
+    }
+}
+
+test "verify reads how many tests blood picked" {
+    assert picked_count("ok listed=0 picked=1 executed=1 passed=1") == .Some(1)
+    assert picked_count("listed=0 picked=2 executed=2") == .Some(2)
+    assert picked_count("picked=1 earlier\nlisted=0 picked=0 executed=0") == .Some(0)
+    assert picked_count("nothing here") == .None
+    assert is_test_file("src/app/demo_tests.blood") && is_test_file("tests.blood")
+    assert !is_test_file("src/app/demo.blood") && !is_test_file("src/app/tests_demo.blood")
+}
+
+/// A store that keeps nothing, as a full or failing one would.
+priv layer DroppingStore: Store needs { Store } {
+    fn record(_ev: EventInput) -> RecordOutcome { RecordOutcome { kind: "dropped", issue_id: 0, event_id: "", fingerprint: "" } }
+    ..
+}
+
+test "trap slots get names of their own, and a crash slot stays until its issue is stored" {
+    provide { djugular.Host } {
+        let dir = "/tmp/djugular-coroner-test-slots-${std.time.wall_ns()}"
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        // Requests arming slots in the same moment still get one each.
+        let a = arm_inflight(dir, "GET", "/a/", "v1")
+        let b = arm_inflight(dir, "GET", "/b/", "v1")
+        assert !a.is_empty() && !b.is_empty() && a != b
+        assert std.sys.Fs.exists("$dir/slot-$a.json")? && std.sys.Fs.exists("$dir/slot-$b.json")?
+        clear_inflight(dir, a)
+        clear_inflight(dir, b)
+
+        record_inflight(dir, "w9", "POST", "/camp/boats/", "v1")
+        provide { djugular.Config(coroner_test_settings("")), Memory(.{ release: "v1" }) } {
+            provide { DroppingStore } { assert recover_crashed_slots(dir) == 0 }
+            // The issue wasn't stored, so the evidence is still there.
+            assert std.sys.Fs.exists("$dir/slot-w9.json")?
+            assert issues().is_empty()
+            assert recover_crashed_slots(dir) == 1
+            assert !std.sys.Fs.exists("$dir/slot-w9.json")?
+            assert issues().len() == 1 && issues()[0].culprit == "POST /camp/boats/"
+        }
+    }
 }
