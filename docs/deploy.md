@@ -5,6 +5,8 @@
 > [!WARNING]
 > **Experimental scaffolding.** Every built-in target generates configs and runs provider CLIs, and the plans are covered by offline tests, but none has been verified end to end in a live cloud deployment yet. Read what `deploy init` writes (and `deploy up --dry-run`) before pointing it at production. See [current limitations](#current-limitations).
 
+`djugular.deploy`, `djugular.lambda`, and `djugular.edge` are packages of their own, next to `djugular`. Add the ones your site uses to `deps` in its `package.blood`, for example `Dep { name: "djugular.deploy", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }`.
+
 ## Describe your deployment (`Manifest`)
 
 Describe how your project deploys as plain Blood data and hook `djugular.deploy.manage(manifest)` into `main` right beside `djugular.manage_env<E>()`:
@@ -31,10 +33,10 @@ pub fn camp_manifest() -> djugular.deploy.Manifest {
 }
 ```
 
-Run `manage_env` and `deploy.manage` before loading production secrets or opening SQLite, so `deploy list`, `doctor`, `init`, and `diff` work on a laptop with no production credentials. Once `Config` is provided, call `djugular.deploy.check_manifest(manifest)` so `Manifest` and `Settings` stay in sync:
+Run `manage_env` and `deploy.manage` before loading production secrets or opening SQLite, so `deploy list`, `doctor`, `init`, and `diff` work on a laptop with no production credentials. Once `Config` is provided, call `djugular.deploy.check_manifest(manifest)` so `Manifest` and `Settings` stay in sync. `djugular.Host` doesn't include deploy targets, so list `djugular.deploy.Platforms` in `needs`; `main` then wires the built-in targets (`djugular.deploy.Builtins`) for you:
 
 ```blood
-pub fn deploy_main() needs { djugular.Host, djugular.Workers } fails { djugular.Error } {
+pub fn deploy_main() needs { djugular.Host, djugular.Workers, djugular.deploy.Platforms } fails { djugular.Error } {
     let manifest = camp_manifest()
     if djugular.manage_env<CampEnv>()? { return }
     if djugular.deploy.manage(manifest)? { return }
@@ -325,7 +327,7 @@ pub layer HetznerBox(server_type: str): djugular.deploy.Platforms needs { djugul
 Register your plugin layer in `main` around `djugular.deploy.manage(manifest)`:
 
 ```blood
-pub fn main_with_hetzner() needs { djugular.Host, djugular.Workers } fails { djugular.Error } {
+pub fn main_with_hetzner() needs { djugular.Host, djugular.Workers, djugular.deploy.Platforms } fails { djugular.Error } {
     provide { HetznerBox("cx22") } {
         if djugular.deploy.manage(camp_manifest())? { return }
     }

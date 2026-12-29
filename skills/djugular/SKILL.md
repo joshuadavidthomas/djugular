@@ -19,7 +19,7 @@ blood run examples/camp -- check --json     # multi-pass startup diagnostics + w
 If `blood` is not on `PATH`, prefix commands with `export PATH="$HOME/.blood:$PATH"`.
 
 Starting a brand-new app in a clone of the djugular repo:
-1. Add `"src/<app>"` to `members` in `workspace.blood` and copy `examples/camp/package.blood` (updating `name` and `entry`, keeping the `deps` and `caps` grants).
+1. Add `"src/<app>"` to `members` in `workspace.blood` and copy `examples/camp/package.blood` (updating `name` and `entry`, keeping the `deps` and `caps` grants). If the app uses `djugular.feeds`, `djugular.specimens`, `djugular.lambda`, `djugular.edge`, or `djugular.deploy`, add each as its own `Dep`, like `Dep { name: "djugular.deploy", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }`; they are separate workspace packages.
 2. Model `src/<app>/main.blood` on `examples/camp/main.blood`, **starting with `migrations: []` on your `App`** (so the app compiles before `makemigrations` generates `src/<app>/migrations/`).
 3. Run `blood run src/<app> -- makemigrations`, then change `migrations: []` to `migrations: <app>.migrations.all()`, and run `blood run src/<app> -- migrate` and `blood run src/<app> -- check --json`.
 

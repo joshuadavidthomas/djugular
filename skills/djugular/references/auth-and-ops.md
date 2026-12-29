@@ -39,7 +39,7 @@ Open when configuring authentication, `morgue` admin, `env` secrets, `capillary`
 
 ## Deployment (`djugular.deploy`, `djugular.lambda`, `djugular.edge`)
 
-- Build a `djugular.deploy.Manifest` (setting `env_schema: .Some(CampEnv.schema())`), call `if djugular.deploy.manage(manifest)? { return }` before `read_env()`, and call `check_manifest(manifest)` after `Config`.
+- Build a `djugular.deploy.Manifest` (setting `env_schema: .Some(CampEnv.schema())`), call `if djugular.deploy.manage(manifest)? { return }` before `read_env()` (with `djugular.deploy.Platforms` in `main`'s `needs`; `main` wires `Builtins`), and call `check_manifest(manifest)` after `Config`.
 - Built-in targets: `vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`, and `cloudflare-workers`. All are experimental scaffolding, tested offline but not yet verified in live cloud deployments; review generated files and `deploy up --dry-run` first. Custom plugins are layers wrapping `djugular.deploy.Platforms`.
 - `Manifest.entry`: `"main"` builds `package_dir`; any other entry must be qualified (`"camp.lambda_main"`). Default SQLite path is `/data/app.db`; container targets refuse relative SQLite paths. `.Turso`/`.NeonHttp` are placeholders with no Blood driver.
 - `deploy env push docker|kamal` fails on purpose: Compose reads `.env`, Kamal reads `.kamal/secrets`. Lambda gets SSM parameter names (`<NAME>_SSM_PARAMETER`), not values; read them at startup. `deploy doctor` prints install hints for missing CLIs.
