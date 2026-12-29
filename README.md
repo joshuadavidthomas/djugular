@@ -120,9 +120,9 @@ Then open <http://127.0.0.1:8000/camp/>, and log in to file an incident. Don't u
 
 ## What got out of hand
 
-Somebody built an experimental, agent-first programming language and called it Blood. Naturally, the next step was to port Django and the best parts of its ecosystem into it, by babysitting agents, to see whether a strict, effect-typed language can make a full-stack web framework that agents don't trip over.
+Somebody built an experimental, agent-first programming language and called it Blood. Naturally, the next step was to port Django and the best parts of its ecosystem into it, to see whether a strict, effect-typed language can make a full-stack web framework that agents don't trip over.
 
-The premise is absurd, and nobody should run it in production. The engineering is played straight.
+It's a strange way to spend a week in 2026: steering agents through something far more ambitious than you'd ever type out by hand, delighted when it works, mildly horrified when it misses the room, and quietly wondering whether this is the future of software or a pile of cognitive debt you won't be able to read when the bubble bursts. Either way, the engineering is played straight.
 
 Instead of `settings.py` strings and signals firing behind your back, everything is a Blood layer wired in `main`. Swap SQLite for Postgres, SMTP for an in-memory mailbox, or S3 for local disk in one place; forget to provide something a view needs and the program doesn't compile. Queries, relations, forms, API schemas, feature flags, cache keys and translations are checked at build time, and an unloaded relation in a template fails loudly instead of firing a query per row.
 
