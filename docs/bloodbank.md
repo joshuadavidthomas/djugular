@@ -6,7 +6,7 @@ This is for [SQLite](sqlite.md). Whoever runs your PostgreSQL server should have
 
 ## Turn them on
 
-`djugular.bloodbank` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.bloodbank", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+`djugular.bloodbank` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.bloodbank", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`, and `Dep { name: "djugular.storage", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` for the `djugular.storage.Bucket` it copies to.
 
 Say where the copies go, with a [bucket](files.md#configure-stores) that has nothing else in it. Then provide `djugular.bloodbank.Backups` before the database, and `djugular.bloodbank.Copying` anywhere after it. Let `djugular.bloodbank.manage()` go first, so it can run its own commands:
 

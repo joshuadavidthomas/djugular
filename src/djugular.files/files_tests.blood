@@ -1,8 +1,8 @@
 namespace djugular.files
 
-// Comprehensive tests for shared `djugular.storage`, byte-safe multipart parsing, magic-byte
-// sniffing, `@derive(djugular.files.Policy)`, staged transactional cleanup, named stores,
-// safe `/media/*` + HMAC-signed `/__files/signed/*`, and two-step direct uploads.
+// Tests for byte-safe multipart parsing (in `djugular` itself), magic-byte sniffing, `@derive(djugular.files.Policy)`,
+// staged transactional cleanup, named stores, safe `/media/*` + HMAC-signed `/__files/signed/*` through `Serve`,
+// `file_url` through `Links`, and two-step direct uploads.
 
 // ── Test Policies & Sample Payloads ──────────────────────────────────────────
 
@@ -119,68 +119,11 @@ test "multipart parser preserves raw binary bytes alongside text fields and enfo
     assert parsed.files.len() == 1
     assert parsed.files[0].field == "photo"
     assert parsed.files[0].bytes() == png
-    assert parsed.files[0].sniffed_type() == "image/png"
+    assert sniffed_type(parsed.files[0]) == "image/png"
 
     // Exceeding max_bytes returns limit_error
     let over = parse_multipart("multipart/form-data; boundary=$bnd", raw.view_of(), 32, 10)
     assert over.limit_error.is_some()
-}
-
-// ── 2. Shared `djugular.storage.ObjectStore` (Memory, Local, SigV4 presign, Disabled)
-
-test "djugular.storage ObjectStore works across Memory, Local, S3 presigning, and fails closed when Disabled" {
-    provide { std.sys.Host } {
-        // Disabled fails closed
-        provide { djugular.storage.Disabled } {
-            assert (try djugular.storage.ObjectStore.put("a.txt", [1u8], .{})) is .Err(djugular.storage.Error.Misconfigured { .. })
-        }
-
-        // Memory ObjectStore: put, if_none_match, range, copy, list, multipart
-        provide { djugular.storage.Memory(false) } {
-            djugular.storage.ObjectStore.put("docs/a.bin", [10u8, 20u8, 30u8, 40u8, 50u8], .{ if_none_match: true })?
-            assert (try djugular.storage.ObjectStore.put("docs/a.bin", [99u8], .{ if_none_match: true })) is .Err(djugular.storage.Error.AlreadyExists)
-            assert djugular.storage.ObjectStore.get_range("docs/a.bin", 1, 3)? == [20u8, 30u8, 40u8]
-            djugular.storage.ObjectStore.copy("docs/a.bin", "docs/b.bin", true)?
-            assert djugular.storage.ObjectStore.list("docs/")?.len() == 2
-            let mp = djugular.storage.ObjectStore.begin_multipart("docs/big.bin", .{})?
-            djugular.storage.ObjectStore.put_part(mut mp, [1u8, 2u8])?
-            djugular.storage.ObjectStore.put_part(mut mp, [3u8, 4u8])?
-            djugular.storage.ObjectStore.complete_multipart(mp, 0)?
-            assert djugular.storage.ObjectStore.get("docs/big.bin")? == [1u8, 2u8, 3u8, 4u8]
-            djugular.storage.ObjectStore.delete("docs/b.bin")?
-            assert (try djugular.storage.ObjectStore.head("docs/b.bin")) is .Err(djugular.storage.Error.NotFound)
-        }
-
-        // Local ObjectStore in temp dir
-        let tmp = std.r#test.TempDir.with_prefix("djugular-storage-local")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = std.r#test.TempDir.path(tmp)
-        provide { djugular.storage.Local(root) } {
-            djugular.storage.ObjectStore.put("nested/item.txt", std.bytes.of_str("hello camp"), .{ if_none_match: true })?
-            assert (try djugular.storage.ObjectStore.put("nested/item.txt", std.bytes.of_str("overwrite"), .{ if_none_match: true })) is .Err(djugular.storage.Error.AlreadyExists)
-            assert djugular.storage.ObjectStore.get_range("nested/item.txt", 6, 4)? == std.bytes.of_str("camp")
-            assert djugular.storage.ObjectStore.list("nested/")?.len() == 1
-        }
-
-        // SigV4 presigned GET/PUT + Bucket.secret_key Secret support + public_url
-        let pub_b = djugular.storage.Bucket {
-            name: "camp-media"
-            location: "auto"
-            key: "AKIAEXAMPLE"
-            secret_key: .Some(djugular.Secret.new("super-secret-r2-key"))
-            endpoint: "https://acct.r2.cloudflarestorage.com"
-            public_url: "https://media.camp.example"
-            private: false
-        }
-        assert djugular.storage.s3_public_url(pub_b, "evidence/a.jpg") == .Some("https://media.camp.example/evidence/a.jpg")
-        let pre_put = djugular.storage.s3_presign(pub_b, "PUT", "pending/123", .{ expires_secs: 900, content_type: "video/mp4", content_length: 1024 }, std.time.Timestamp { ns: 1_798_027_200_000_000_000 })?
-        assert pre_put.method == "PUT"
-        assert pre_put.url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256")
-        assert pre_put.url.contains("X-Amz-Signature=")
-        assert pre_put.url.contains("content-length") && pre_put.url.contains("content-type")
-        let pre_get = djugular.storage.s3_presign(pub_b, "GET", "reports/1.pdf", .{ expires_secs: 3600, filename: "incident.pdf" }, std.time.Timestamp { ns: 1_798_027_200_000_000_000 })?
-        assert pre_get.url.contains("response-content-disposition=") && pre_get.url.contains("X-Amz-Signature=")
-    }
 }
 
 // ── 3. Policy validation, transactional Stage rollback, and privacy guardrails
@@ -271,7 +214,7 @@ service FilesTestSite {
     fn presign_finish() -> http.Response fails { djugular.Error, Error }
 }
 
-layer FilesTestViews: FilesTestSite needs { djugular.Web } {
+layer FilesTestViews: FilesTestSite needs { djugular.Web, Storage } {
     fn upload() -> http.Response fails { djugular.Error, Error } {
         let checked_p = check<TestPhotoPolicy>("photo")?
         let checked_r = check_opt<TestReportPolicy>("report_pdf")?
@@ -303,7 +246,7 @@ layer FilesTestViews: FilesTestSite needs { djugular.Web } {
 }
 
 @derive(djugular.Serve)
-fn files_visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+fn files_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, Storage } {
     provide { FilesTestViews, FilesTestSite.App } { http.App.handle(mut req) }
 }
 
@@ -351,6 +294,7 @@ test "End-to-end multipart CSRF upload, safe /media/ & signed private serving, a
                 ("public", .Memory { private: false })
                 ("private", .Memory { private: true })
             ])
+            Serve
             files_visitors.Server
         } {
             // 1. Multipart POST with CSRF token in body + binary PNG + private PDF
@@ -669,6 +613,7 @@ test "HEAD keeps every GET header but no body, and public URLs are percent-encod
                 ("public", .Memory { private: false })
                 ("private", .Memory { private: true })
             ])
+            Serve
             files_visitors.Server
         } {
             Storage.put("public", "camp photos/bear #1.png", png_bytes(), "image/png", true, false)?
@@ -713,6 +658,7 @@ test "Settings.media_url decides where public files are linked and served" {
                 ("public", .Memory { private: false })
                 ("custom", .Memory { private: false })
             ])
+            Serve
             files_visitors.Server
         } {
             Storage.put("public", "camp photos/bear.png", png_bytes(), "image/png", true, false)?
@@ -729,6 +675,7 @@ test "Settings.media_url decides where public files are linked and served" {
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             Memory
+            Serve
             files_visitors.Server
         } {
             Storage.put("default", "lake.png", png_bytes(), "image/png", true, false)?
@@ -745,6 +692,7 @@ test "Settings.media_url decides where public files are linked and served" {
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             DirWith(dir, DirOptions { url_prefix: "/evidence/" })
+            Serve
             files_visitors.Server
         } {
             Storage.put("default", "lake.png", png_bytes(), "image/png", true, false)?
@@ -756,11 +704,54 @@ test "Settings.media_url decides where public files are linked and served" {
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             Dir(dir)
+            Serve
             files_visitors.Server
         } {
             assert url("lake.png")? == "/uploads/lake.png"
             assert djugular.testing.visit(.Get, "/uploads/lake.png", "Host: localhost\r\n", "").status == 200u16
         }
         let _: Option<()> = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "Links gives templates file_url, and nothing answers at /media/ without Serve" {
+    let settings = djugular.Settings {
+        apps: []
+        urls: FilesTestSite.urls()
+        secret_key: "files-links-secret-0123456789abcdef"
+        debug: true
+        allowed_hosts: ["localhost"]
+    }
+    let page = "<img src=\"{{ file_url(photo) }}\">|{{ file_url(report, private=true, expires=60) }}|{{ file_url(missing) }}"
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(settings.clone())
+            djugular.hemorm.Memory
+            djugular.templatelet.Memory([("gallery.html", page)])
+            Memory
+            Links
+            djugular.Request.Empty
+        } {
+            Storage.put("default", "camp photos/bear.png", png_bytes(), "image/png", true, false)?
+            let ctx = djugular.templatelet.Value.Map { entries: [
+                djugular.templatelet.Entry { key: "photo", value: djugular.templatelet.text("camp photos/bear.png") }
+                djugular.templatelet.Entry { key: "report", value: djugular.templatelet.text("reports/lake.pdf") }
+                djugular.templatelet.Entry { key: "missing", value: djugular.templatelet.text("") }
+            ] }
+            let html = djugular.render_raw_template("gallery.html", ctx)?
+            assert html.starts_with("<img src=\"/media/camp%20photos/bear.png\">|/__files/signed/")
+            assert html.ends_with("|")
+        }
+        provide {
+            djugular.Config(settings.clone())
+            djugular.hemorm.Memory
+            djugular.templatelet.Memory([])
+            Memory
+            files_visitors.Server
+        } {
+            Storage.put("default", "lake.png", png_bytes(), "image/png", true, false)?
+            assert url("lake.png")? == "/media/lake.png"
+            assert djugular.testing.visit(.Get, "/media/lake.png", "Host: localhost\r\n", "").status != 200u16
+        }
     }
 }

@@ -21,8 +21,19 @@ fn static_site(mut req: http.Request) -> http.Response needs { Web } {
     provide { StaticPageViews, StaticPages.App } { http.App.handle(mut req) }
 }
 
-priv fn make_static_settings(dirs: Vec<str>, root: str, debug: bool, static_url: str = "/static/", with_admin: bool = false) -> Settings {
-    let apps: Vec<App> = if with_admin { [djugular.auth.app(), djugular.morgue.app()] } else { [] }
+/// An app that ships static files of its own, as morgue ships `admin/admin.css`. They're long enough to compress.
+priv fn kit_app() -> App {
+    let css = ""
+    let js = ""
+    for i in 0u64..40 {
+        css = "${css}header.topbar .item-$i { color: #7f1d1d; padding: .5rem 1rem; }\n"
+        js = "${js}document.querySelectorAll('.item-$i').forEach(function(el){ el.hidden = false; });\n"
+    }
+    App { name: "kit", static_assets: [("admin/admin.css", css), ("admin/admin.js", js)] }
+}
+
+priv fn make_static_settings(dirs: Vec<str>, root: str, debug: bool, static_url: str = "/static/", with_assets: bool = false) -> Settings {
+    let apps: Vec<App> = if with_assets { [djugular.auth.app(), kit_app()] } else { [] }
     Settings {
         apps
         urls: StaticPages.urls()
@@ -65,7 +76,7 @@ test "production static serving works from static_dirs without collectstatic" {
         let _: Option<()> = try std.sys.Fs.symlink("$base/outside", "$dir1/linked_dir")
 
         let s = make_static_settings([dir1.clone(), dir2.clone()], out.clone(), false, "/static/", true)
-        provide { Config(s), djugular.hemorm.Memory, djugular.templatelet.Memory([("home.html", "<link href=\"{{ static('camp/style.css') }}\"><link href=\"{{ static('/camp/style.css') }}\"><link href=\"{{ static('admin/admin.css') }}\"><link href=\"{{ static('missing.css') }}\">")]), NoShared, PrintCoroner, djugular.files.Disabled, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.NoTranslator, djugular.health.Healthy, static_site.Server } {
+        provide { Config(s), djugular.hemorm.Memory, djugular.templatelet.Memory([("home.html", "<link href=\"{{ static('camp/style.css') }}\"><link href=\"{{ static('/camp/style.css') }}\"><link href=\"{{ static('admin/admin.css') }}\"><link href=\"{{ static('missing.css') }}\">")]), NoShared, PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.NoTranslator, djugular.health.Healthy, static_site.Server } {
             Configuration.prepare_static()?
 
             // Template static() resolves hashed names without collectstatic, and degrades gracefully on missing.
@@ -181,14 +192,14 @@ test "debug mode serves live files, blocks symlinks, and fails loudly on missing
         let _: Option<()> = try std.sys.Fs.symlink("$base/outside", "$src/linked_dir")
 
         let s = make_static_settings([src.clone()], "$base/staticfiles", true, "/static/", true)
-        provide { Config(s), djugular.hemorm.Memory, djugular.templatelet.Memory([("home.html", "{{ static('camp/stlye.css') }}")]), NoShared, PrintCoroner, djugular.files.Disabled, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.NoTranslator, djugular.health.Healthy, static_site.Server } {
+        provide { Config(s), djugular.hemorm.Memory, djugular.templatelet.Memory([("home.html", "{{ static('camp/stlye.css') }}")]), NoShared, PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.NoTranslator, djugular.health.Healthy, static_site.Server } {
             // Missing static() in debug mode stops with error page naming the typo.
             let bad = whole_answer(.Get, "/", "Host: localhost\r\n")
             assert bad.status == 500
             let html = std.text.from_utf8_lossy(bad.body.as_bytes().to_vec())
             assert html.contains("camp/stlye.css")
 
-            // Existing files and built-in admin assets work with no-cache.
+            // Existing files and an app's `static_assets` work with no-cache.
             assert Configuration.static_file("camp/style.css")? == "/static/camp/style.css"
             assert Configuration.static_file("admin/admin.css")? == "/static/admin/admin.css"
             let css = whole_answer(.Get, "/static/camp/style.css", "Host: localhost\r\n")
@@ -218,7 +229,7 @@ test "CSS rewriting handles UTF-8, deep @import/url chains, missing targets, and
         put_file("$src/css/a.css", "@import url(\"b.css\");\n.a { background: url(\"https://example.com/a.png\"), url(\"data:image/gif;base64,R0lG\"), url(\"/abs.png\"); }\n")?
 
         let s = make_static_settings([src.clone()], "$base/staticfiles", false)
-        provide { Config(s), djugular.hemorm.Memory, djugular.templatelet.Memory([]), NoShared, PrintCoroner, djugular.files.Disabled, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.NoTranslator, djugular.health.Healthy, static_site.Server } {
+        provide { Config(s), djugular.hemorm.Memory, djugular.templatelet.Memory([]), NoShared, PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.NoTranslator, djugular.health.Healthy, static_site.Server } {
             Configuration.prepare_static()?
             let lake_hash = short_sha256(std.bytes.of_str("lake-bytes-v1"))
             let d_url = Configuration.static_file("css/d.css")?
@@ -274,7 +285,7 @@ test "CDN static_url supports https, protocol-relative, and bare host without hi
 
         // Full HTTPS CDN URL with /static/ prefix.
         let s1 = make_static_settings([src.clone()], "$base/out1", false, "https://cdn.example.com/static/")
-        provide { Config(s1), djugular.hemorm.Memory, djugular.templatelet.Memory([("home.html", "{{ static('camp/app.js') }}")]), NoShared, PrintCoroner, djugular.files.Disabled, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.NoTranslator, djugular.health.Healthy, static_site.Server } {
+        provide { Config(s1), djugular.hemorm.Memory, djugular.templatelet.Memory([("home.html", "{{ static('camp/app.js') }}")]), NoShared, PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.NoTranslator, djugular.health.Healthy, static_site.Server } {
             assert std.text.from_utf8_lossy(whole_answer(.Get, "/", "Host: localhost\r\n").body.as_bytes().to_vec()) == "https://cdn.example.com/static/camp/app.$h.js"
             let origin = whole_answer(.Get, "/static/camp/app.$h.js", "Host: localhost\r\n")
             assert origin.status == 200 && origin.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
@@ -282,14 +293,14 @@ test "CDN static_url supports https, protocol-relative, and bare host without hi
 
         // Protocol-relative CDN URL //cdn.example.com/assets
         let s2 = make_static_settings([src.clone()], "$base/out2", false, "//cdn.example.com/assets")
-        provide { Config(s2), djugular.hemorm.Memory, djugular.templatelet.Memory([]), NoShared, PrintCoroner, djugular.files.Disabled, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.NoTranslator, djugular.health.Healthy, static_site.Server } {
+        provide { Config(s2), djugular.hemorm.Memory, djugular.templatelet.Memory([]), NoShared, PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.NoTranslator, djugular.health.Healthy, static_site.Server } {
             assert Configuration.static_file("camp/app.js")? == "//cdn.example.com/assets/camp/app.$h.js"
             assert whole_answer(.Get, "/assets/camp/app.$h.js", "Host: localhost\r\n").status == 200
         }
 
         // Bare CDN host with no path prefix does not hijack `/`.
         let s3 = make_static_settings([src.clone()], "$base/out3", false, "https://cdn.example.com/")
-        provide { Config(s3), djugular.hemorm.Memory, djugular.templatelet.Memory([("home.html", "{{ static('camp/app.js') }}")]), NoShared, PrintCoroner, djugular.files.Disabled, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.NoTranslator, djugular.health.Healthy, static_site.Server } {
+        provide { Config(s3), djugular.hemorm.Memory, djugular.templatelet.Memory([("home.html", "{{ static('camp/app.js') }}")]), NoShared, PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.NoTranslator, djugular.health.Healthy, static_site.Server } {
             let home = whole_answer(.Get, "/", "Host: localhost\r\n")
             assert home.status == 200 && std.text.from_utf8_lossy(home.body.as_bytes().to_vec()) == "https://cdn.example.com/camp/app.$h.js"
         }

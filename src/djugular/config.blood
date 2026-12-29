@@ -9,7 +9,7 @@ pub service Configuration {
     fn https() -> bool
     /// Whether there's a secret to sign things with.
     fn has_secret() -> bool
-    /// The address of a static file. With `debug` on, fails if the file isn't in `static_dirs` or built-in admin assets.
+    /// The address of a static file. With `debug` on, fails if the file isn't in `static_dirs` or an app's `static_assets`.
     fn static_file(path: str) -> str fails { NoAddress }
     fn static_url() -> str
     fn static_dirs() -> Vec<str>
@@ -67,6 +67,11 @@ pub service Configuration {
     fn app_models() -> Vec<(str, Vec<djugular.hemorm.ModelInfo>)>
     /// Each app's name and its registered admin configs.
     fn admins() -> Vec<(str, Vec<djugular.morgue.ModelAdmin>)>
+    /// Every app's `static_assets`, in order.
+    fn static_assets() -> Vec<(str, str)>
+    /// The apps' own `templates` in the same folder as `name` (`admin/` for `admin/index.html`), for when the project
+    /// doesn't have them.
+    fn templates(name: str) -> Vec<(str, str)>
     /// What bloodline needs to know about each app.
     fn migrations() -> Vec<djugular.bloodline.App>
     /// The address of a view, such as `camp:detail`.
@@ -124,7 +129,7 @@ pub layer Config(move settings: Settings): Configuration needs { std.sys.Random,
     fn https() -> bool { settings.https }
     fn has_secret() -> bool { !settings.secret_key.trim().is_empty() }
     fn static_file(path: str) -> str fails { NoAddress } {
-        resolve_static_url(statics, settings.debug, settings.static_url, settings.static_dirs, app_installed(settings.apps, "admin"), path)?
+        resolve_static_url(statics, settings.debug, settings.static_url, settings.static_dirs, app_assets(settings.apps), path)?
     }
     fn static_url() -> str { settings.static_url.clone() }
     fn static_dirs() -> Vec<str> { settings.static_dirs.clone() }
@@ -133,11 +138,11 @@ pub layer Config(move settings: Settings): Configuration needs { std.sys.Random,
     fn has_app(name: str) -> bool { app_installed(settings.apps, name) }
     fn prepare_static() fails { Error } {
         if !settings.debug {
-            ensure_static_index(statics, settings.static_dirs, settings.static_url, app_installed(settings.apps, "admin"))?
+            ensure_static_index(statics, settings.static_dirs, settings.static_url, app_assets(settings.apps))?
         }
     }
     fn serve_static(method: http.Method, path: str, accept_encoding: str, if_none_match: str) -> Option<http.Response> {
-        serve_static_request(statics, settings.debug, settings.static_url, settings.static_dirs, app_installed(settings.apps, "admin"), method, path, accept_encoding, if_none_match)
+        serve_static_request(statics, settings.debug, settings.static_url, settings.static_dirs, app_assets(settings.apps), method, path, accept_encoding, if_none_match)
     }
     fn frame_options() -> str { settings.x_frame_options.clone() }
     fn ssl_redirect() -> bool { settings.ssl_redirect }
@@ -166,6 +171,8 @@ pub layer Config(move settings: Settings): Configuration needs { std.sys.Random,
     fn models() -> Vec<djugular.hemorm.ModelInfo> { all_models(settings.apps) }
     fn app_models() -> Vec<(str, Vec<djugular.hemorm.ModelInfo>)> { [(a.name.clone(), a.models.clone()) for a in settings.apps] }
     fn admins() -> Vec<(str, Vec<djugular.morgue.ModelAdmin>)> { [(a.name.clone(), a.admin.clone()) for a in settings.apps] }
+    fn static_assets() -> Vec<(str, str)> { app_assets(settings.apps) }
+    fn templates(name: str) -> Vec<(str, str)> { app_templates(settings.apps, name) }
     fn migrations() -> Vec<djugular.bloodline.App> { [djugular.bloodline.App { name: a.name.clone(), folder: a.folder.clone(), installed: a.installed, models: a.models.clone(), migrations: a.migrations.clone() } for a in settings.apps] }
     fn url(name: str, args: djugular.templatelet.Args) -> str fails { NoAddress } { address(settings.urls.contract.endpoints, name, args)? }
     fn knows(path: str) -> bool {
@@ -245,6 +252,8 @@ pub layer Config.Default: Configuration {
     fn models() -> Vec<djugular.hemorm.ModelInfo> { [] }
     fn app_models() -> Vec<(str, Vec<djugular.hemorm.ModelInfo>)> { [] }
     fn admins() -> Vec<(str, Vec<djugular.morgue.ModelAdmin>)> { [] }
+    fn static_assets() -> Vec<(str, str)> { [] }
+    fn templates(_name: str) -> Vec<(str, str)> { [] }
     fn migrations() -> Vec<djugular.bloodline.App> { [] }
     fn url(name: str, args: djugular.templatelet.Args) -> str fails { NoAddress } { address([], name, args)? }
     fn knows(_path: str) -> bool { false }
@@ -268,6 +277,22 @@ pub layer Config.Default: Configuration {
     fn set_draining(_v: bool) { () }
     fn health_cached_ready(_now_ms: i64) -> Option<bool> { .None }
     fn health_cache_store(_now_ms: i64, _ok: bool) { () }
+}
+
+/// Every app's `static_assets`, in order. An earlier app's file wins over a later one's with the same path.
+priv fn app_assets(apps: [App]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for a in apps { for f in a.static_assets { out.push(f.clone()) } }
+    out
+}
+
+/// The apps' `templates` in the folder `name` is in. A name without a folder gets none.
+priv fn app_templates(apps: [App], name: str) -> Vec<(str, str)> {
+    let slash = name.find("/") ?? return []
+    let folder = name[0..slash + 1].clone()
+    let out: Vec<(str, str)> = []
+    for a in apps { for t in a.templates { if t.0.starts_with(folder) { out.push(t.clone()) } } }
+    out
 }
 
 priv fn app_installed(apps: [App], name: str) -> bool {

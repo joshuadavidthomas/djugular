@@ -75,7 +75,7 @@ Provide something that remembers instead of acting:
 | `djugular.capillary.Memory` | `djugular.capillary.outbox()` |
 | `djugular.cache.Memory(.{})` | `djugular.cache.get(..)?` / `fetch(..)?` |
 | `djugular.drip.Immediate` | What the task did. It runs right away |
-| `djugular.files.Memory` | The name you got back |
+| `djugular.files.Memory` (and `djugular.files.Serve`, to fetch `/media/...`) | The name you got back, and `djugular.files.open(..)?` |
 
 ```blood
 test "new counselors get a welcome" {

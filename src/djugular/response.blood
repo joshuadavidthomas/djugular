@@ -39,30 +39,29 @@ fn render_first<C: djugular.templatelet.Context>(names: [str], context: C) -> ht
 
 priv const HTML: str = "text/html; charset=utf-8"
 
-priv fn page(name: str, context: djugular.templatelet.Value) -> str needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Translator, djugular.files.Storage } fails { djugular.templatelet.Error } {
+priv fn page(name: str, context: djugular.templatelet.Value) -> str needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Translator } fails { djugular.templatelet.Error } {
     if Configuration.debug() { djugular.templatelet.Templates.forget() }
-    let plain = if name.starts_with("registration/") { djugular.auth.plain_pages() } else if name.starts_with("admin/") { djugular.morgue.plain_pages() } else { [] }
+    let plain = if name.starts_with("registration/") { djugular.auth.plain_pages() } else { Configuration.templates(name) }
     provide { djugular.templatelet.Fallback(plain), ProjectTemplates } {
         djugular.templatelet.render(name, context)?
     }
 }
 
 /// Renders a template using `ProjectTemplates` (used by Inertia layouts with extra template functions layered outside).
-pub fn render_raw_template(name: str, context: djugular.templatelet.Value) -> str needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Translator, djugular.files.Storage } fails { djugular.templatelet.Error } {
+pub fn render_raw_template(name: str, context: djugular.templatelet.Value) -> str needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Translator } fails { djugular.templatelet.Error } {
     page(name, context)?
 }
 
-/// The project's templates, with `url`, `static`, `file_url`, translation functions & `{% trans %}`, CSRF, user, and messages.
-priv layer ProjectTemplates: djugular.templatelet.Templates needs { djugular.templatelet.Templates, Configuration, Request, djugular.hemorm.Db, Translator, djugular.files.Storage } {
+/// The project's templates, with `url`, `static`, translation functions & `{% trans %}`, CSRF, user, and messages.
+priv layer ProjectTemplates: djugular.templatelet.Templates needs { djugular.templatelet.Templates, Configuration, Request, djugular.hemorm.Db, Translator } {
     fn has(kind: djugular.templatelet.Kind, name: str) -> bool {
-        (kind == .Function && (name == "url" || name == "static" || name == "file_url" || name == "_" || name == "gettext" || name == "ngettext" || name == "pgettext" || name == "npgettext")) || djugular.templatelet.Templates.has(kind, name)
+        (kind == .Function && (name == "url" || name == "static" || name == "_" || name == "gettext" || name == "ngettext" || name == "pgettext" || name == "npgettext")) || djugular.templatelet.Templates.has(kind, name)
     }
     fn run_function(name: str, args: djugular.templatelet.Args) -> djugular.templatelet.Value fails { djugular.templatelet.Refused } {
         // The project can have its own.
         if djugular.templatelet.Templates.has(.Function, name) { return djugular.templatelet.Templates.run_function(name, args)? }
         if name == "url" { return djugular.templatelet.text(url_for(args)?) }
         if name == "static" { return djugular.templatelet.text(static_for(args)?) }
-        if name == "file_url" { return djugular.templatelet.text(file_url_for(args)?) }
         if name == "_" || name == "gettext" { return djugular.templatelet.text(gettext_for_tpl(args)?) }
         if name == "ngettext" { return djugular.templatelet.text(ngettext_for_tpl(args)?) }
         if name == "pgettext" { return djugular.templatelet.text(pgettext_for_tpl(args)?) }
@@ -105,31 +104,6 @@ fn url_for(args: djugular.templatelet.Args) -> str needs { Configuration } fails
 fn static_for(args: djugular.templatelet.Args) -> str needs { Configuration } fails { djugular.templatelet.Refused } {
     if args.list.len() != 1 || !args.named.is_empty() || args.list[0].to_text().is_empty() { fail djugular.templatelet.Refused { message: "static needs the path of one file" } }
     try { Configuration.static_file(args.list[0].to_text())? } catch { NoAddress { reason } => fail djugular.templatelet.Refused { message: "static: $reason" } }
-}
-
-/// `file_url(evidence.photo, store="public", private=false, expires=3600, filename="")`
-fn file_url_for(args: djugular.templatelet.Args) -> str needs { djugular.files.Storage } fails { djugular.templatelet.Refused } {
-    if args.list.len() != 1 { fail djugular.templatelet.Refused { message: "file_url needs one stored file key" } }
-    let key = args.list[0].to_text()
-    if key.is_empty() { return "" }
-    let store = "default"
-    let priv_flag = false
-    let expires: u64 = 3600
-    let filename = ""
-    for n in args.named {
-        if n.key == "store" { store = n.value.to_text() }
-        else if n.key == "private" {
-            priv_flag = match n.value { .Bool { value } => value, _ => std.text.lower(n.value.to_text()) == "true" }
-        }
-        else if n.key == "expires" {
-            let p: Option<u64> = try std.num.parse_u64(n.value.to_text())
-            if p is .Some(v) { expires = v }
-        } else if n.key == "filename" { filename = n.value.to_text() }
-    }
-    try { djugular.files.Storage.url(store, key, priv_flag, expires, filename)? } catch {
-        Error.Broken { message } => fail djugular.templatelet.Refused { message: "file_url: $message" }
-        _ => fail djugular.templatelet.Refused { message: "file_url: could not sign URL for `$key`" }
-    }
 }
 
 priv fn tpl_count_arg(v: djugular.templatelet.Value) -> u64 {

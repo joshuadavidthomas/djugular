@@ -1,0 +1,60 @@
+namespace djugular.files
+
+// How a site serves and links what `Storage` keeps, as layers on djugular's own services: `Serve` answers before CSRF
+// and the site's views, and `Links` gives templates `file_url(...)`.
+
+/// Serves stored files: public ones under `Settings.media_url` while `debug` is on, private ones at their signed
+/// `/__files/signed/...` addresses, and direct uploads to `Dir` and `Memory` at `PUT /__files/upload/...`. It's a
+/// `djugular.Observer`, so provide it after `djugular.Host` and the store, and anything else passes through.
+pub layer Serve: djugular.Observer needs { djugular.Observer, Storage } {
+    fn answer(req: djugular.Incoming, peer_ip: str) -> Option<http.Response> {
+        if serve_files(req.method, req.path, header_of(req.headers, "Content-Type"), req.body_bytes.clone()) is .Some(r) { return .Some(r) }
+        djugular.Observer.answer(req, peer_ip)
+    }
+    ..
+}
+
+/// Gives templates `file_url(key, store="default", private=false, expires=3600, filename="")`: a public file's
+/// address, or a private one's expiring signed address. Provide it after the templates and the store.
+pub layer Links: djugular.templatelet.Templates needs { djugular.templatelet.Templates, Storage } {
+    fn has(kind: djugular.templatelet.Kind, name: str) -> bool {
+        (kind == .Function && name == "file_url") || djugular.templatelet.Templates.has(kind, name)
+    }
+    fn run_function(name: str, args: djugular.templatelet.Args) -> djugular.templatelet.Value fails { djugular.templatelet.Refused } {
+        if name == "file_url" { return djugular.templatelet.text(file_url_for(args)?) }
+        djugular.templatelet.Templates.run_function(name, args)?
+    }
+    ..
+}
+
+/// The first header called `name`, whatever its capitals, or `""`.
+priv fn header_of(headers: [(str, str)], name: str) -> str {
+    let want = std.text.lower(name)
+    for h in headers { if std.text.lower(h.0) == want { return h.1.clone() } }
+    ""
+}
+
+/// `file_url(evidence.photo, store="public", private=false, expires=3600, filename="")`
+priv fn file_url_for(args: djugular.templatelet.Args) -> str needs { Storage } fails { djugular.templatelet.Refused } {
+    if args.list.len() != 1 { fail djugular.templatelet.Refused { message: "file_url needs one stored file key" } }
+    let key = args.list[0].to_text()
+    if key.is_empty() { return "" }
+    let store = "default"
+    let priv_flag = false
+    let expires: u64 = 3600
+    let filename = ""
+    for n in args.named {
+        if n.key == "store" { store = n.value.to_text() }
+        else if n.key == "private" {
+            priv_flag = match n.value { .Bool { value } => value, _ => std.text.lower(n.value.to_text()) == "true" }
+        }
+        else if n.key == "expires" {
+            let p: Option<u64> = try std.num.parse_u64(n.value.to_text())
+            if p is .Some(v) { expires = v }
+        } else if n.key == "filename" { filename = n.value.to_text() }
+    }
+    try { Storage.url(store, key, priv_flag, expires, filename)? } catch {
+        djugular.Error.Broken { message } => fail djugular.templatelet.Refused { message: "file_url: $message" }
+        _ => fail djugular.templatelet.Refused { message: "file_url: could not sign URL for `$key`" }
+    }
+}

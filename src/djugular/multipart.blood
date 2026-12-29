@@ -1,6 +1,7 @@
 namespace djugular.files
 
-// Pure-Blood byte-safe RFC 7578 `multipart/form-data` parser and strict magic-byte MIME sniffer.
+// Pure-Blood byte-safe RFC 7578 `multipart/form-data` parser. It's part of reading a request (before CSRF), so it
+// lives in `djugular` itself; checking and saving uploads (`Policy`, `Storage`, the MIME sniffer) is `djugular.files`.
 
 /// One uploaded file extracted from a `multipart/form-data` request.
 /// `name` and `client_content_type` come directly from the visitor's browser and must NEVER be trusted.
@@ -23,174 +24,10 @@ pub fn Upload.from_bytes(field: str, name: str, client_content_type: str, data: 
 /// Returns a copy of the uploaded file's raw bytes.
 pub fn Upload.bytes(u: Upload) -> Vec<u8> { u.data.clone() }
 
-/// Returns the MIME type detected from the file's magic bytes (never trusts `client_content_type` or `name`).
-pub fn Upload.sniffed_type(u: Upload) -> str { sniff_mime(u.data.view_of()) }
-
-// ── Strict Magic-Byte Sniffing ───────────────────────────────────────────────
-
 priv fn starts_bytes(data: [u8], pat: [u8]) -> bool {
     if data.len() < pat.len() { return false }
     for i in 0..pat.len() { if data[i] != pat[i] { return false } }
     true
-}
-
-priv fn match_at(data: [u8], off: u64, pat: [u8]) -> bool {
-    if off + pat.len() > data.len() { return false }
-    for i in 0..pat.len() { if data[off + i] != pat[i] { return false } }
-    true
-}
-
-priv fn contains_ascii(data: [u8], limit: u64, needle: str) -> bool {
-    let nb = std.bytes.of_str(needle)
-    let max_n = if limit < data.len() { limit } else { data.len() }
-    if nb.is_empty() || max_n < nb.len() { return false }
-    let last = max_n - nb.len()
-    for i in 0..last + 1 {
-        let ok = true
-        for j in 0..nb.len() {
-            if data[i + j] != nb[j] { ok = false; break }
-        }
-        if ok { return true }
-    }
-    false
-}
-
-/// Sniffs a file's real MIME type from its leading bytes.
-/// Explicitly distinguishes MP4 brands, WebM DocType, and HTML/SVG markup so spoofing is caught.
-pub fn sniff_mime(data: [u8]) -> str {
-    if data.is_empty() { return "application/octet-stream" }
-
-    // JPEG: FF D8 FF
-    if starts_bytes(data, [0xFFu8, 0xD8u8, 0xFFu8]) { return "image/jpeg" }
-    // PNG: 89 50 4E 47 0D 0A 1A 0A
-    if starts_bytes(data, [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]) { return "image/png" }
-    // GIF87a / GIF89a
-    if starts_bytes(data, [0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x37u8, 0x61u8]) || starts_bytes(data, [0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8]) {
-        return "image/gif"
-    }
-    // WebP: RIFF....WEBP
-    if data.len() >= 12 && starts_bytes(data, [0x52u8, 0x49u8, 0x46u8, 0x46u8]) && match_at(data, 8, [0x57u8, 0x45u8, 0x42u8, 0x50u8]) {
-        return "image/webp"
-    }
-    // ISO BMFF (`....ftyp<brand>`): check brand strictly (AVIF vs MP4; reject MOV/HEIC unless added)
-    if data.len() >= 12 && match_at(data, 4, [0x66u8, 0x74u8, 0x79u8, 0x70u8]) {
-        let brand = std.text.from_utf8_lossy(data[8..12].to_vec())
-        if brand == "avif" || brand == "avis" { return "image/avif" }
-        if brand == "isom" || brand == "iso2" || brand == "mp41" || brand == "mp42" || brand == "avc1" || brand == "M4V " || brand == "dash" {
-            return "video/mp4"
-        }
-        return "application/octet-stream"
-    }
-    // PDF: %PDF-
-    if starts_bytes(data, [0x25u8, 0x50u8, 0x44u8, 0x46u8, 0x2Du8]) { return "application/pdf" }
-    // WebM: EBML header (1A 45 DF A3) AND "webm" DocType inside first 64 bytes (rejects generic Matroska)
-    if starts_bytes(data, [0x1Au8, 0x45u8, 0xDFu8, 0xA3u8]) {
-        if contains_ascii(data, 64, "webm") { return "video/webm" }
-        return "application/octet-stream"
-    }
-    // ZIP: PK\x03\x04 / PK\x05\x06 / PK\x07\x08
-    if starts_bytes(data, [0x50u8, 0x4Bu8, 0x03u8, 0x04u8]) || starts_bytes(data, [0x50u8, 0x4Bu8, 0x05u8, 0x06u8]) || starts_bytes(data, [0x50u8, 0x4Bu8, 0x07u8, 0x08u8]) {
-        return "application/zip"
-    }
-
-    // Check leading text for HTML / SVG / XML active content (never misclassify as text/plain)
-    let sample_len = if data.len() < 512 { data.len() } else { 512 }
-    let has_binary = false
-    for i in 0..sample_len {
-        let b = data[i]
-        if b == 0u8 || (b < 0x09u8) || (b > 0x0Du8 && b < 0x20u8) || b == 0x7Fu8 { has_binary = true; break }
-    }
-    if !has_binary && !utf8_sample_ok(data, sample_len) { has_binary = true }
-    if !has_binary {
-        let low = std.text.lower(std.text.from_utf8_lossy(data[0..sample_len].to_vec())).trim()
-        if low.starts_with("<svg") || (low.starts_with("<?xml") && low.contains("<svg")) { return "image/svg+xml" }
-        if low.starts_with("<!doctype html") || low.starts_with("<html") || low.starts_with("<script") || low.starts_with("<head") || low.starts_with("<body") {
-            return "text/html"
-        }
-        return "text/plain"
-    }
-    "application/octet-stream"
-}
-
-/// Whether the letters starting in `data[0..len]` are valid UTF-8, rejecting overlong forms, surrogates and
-/// stray continuation bytes. One that starts in the sample but ends after it is checked against the bytes that follow.
-priv fn utf8_sample_ok(data: [u8], len: u64) -> bool {
-    let i: u64 = 0
-    while i < len {
-        let b = data[i]
-        if b < 0x80u8 { i += 1; continue }
-        let need: u64 = if b >= 0xC2u8 && b <= 0xDFu8 { 1 } else if b >= 0xE0u8 && b <= 0xEFu8 { 2 } else if b >= 0xF0u8 && b <= 0xF4u8 { 3 } else { return false }
-        // The second byte's allowed range rules out overlong forms, UTF-16 surrogates, and code points past U+10FFFF.
-        let lo: u8 = if b == 0xE0u8 { 0xA0u8 } else if b == 0xF0u8 { 0x90u8 } else { 0x80u8 }
-        let hi: u8 = if b == 0xEDu8 { 0x9Fu8 } else if b == 0xF4u8 { 0x8Fu8 } else { 0xBFu8 }
-        for j in 1..need + 1 {
-            // A letter that crosses the end of the sample is finished from the bytes after it.
-            // One that's cut off by the end of `data` itself isn't text.
-            if i + j >= data.len() { return false }
-            let c = data[i + j]
-            if j == 1 {
-                if c < lo || c > hi { return false }
-            } else if c < 0x80u8 || c > 0xBFu8 {
-                return false
-            }
-        }
-        i += need + 1
-    }
-    true
-}
-
-/// Safe canonical extension derived from a verified MIME type (never from the browser's filename).
-pub fn extension_for_mime(mime: str) -> str {
-    match mime {
-        "image/jpeg" => ".jpg"
-        "image/png" => ".png"
-        "image/webp" => ".webp"
-        "image/gif" => ".gif"
-        "image/avif" => ".avif"
-        "application/pdf" => ".pdf"
-        "video/mp4" => ".mp4"
-        "video/webm" => ".webm"
-        "application/zip" => ".zip"
-        "text/plain" => ".txt"
-        _ => ".bin"
-    }
-}
-
-/// Only safe raster image types may be served inline; PDF, SVG, HTML, and everything else force `attachment`.
-pub fn is_safe_inline_mime(mime: str) -> bool {
-    mime == "image/jpeg" || mime == "image/png" || mime == "image/webp" || mime == "image/gif" || mime == "image/avif"
-}
-
-/// Expands a comma-separated allowlist or preset (`"images"`, `"pdf"`, `"videos"`) into canonical MIME types.
-pub fn expand_allow_list(raw: str) -> Option<Vec<str>> {
-    let out: Vec<str> = []
-    for part in raw.split(",") {
-        let tok = std.text.lower(part).trim()
-        if tok.is_empty() { continue }
-        if tok == "images" {
-            for m in ["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"] { push_unique(mut out, m) }
-        } else if tok == "pdf" {
-            push_unique(mut out, "application/pdf")
-        } else if tok == "videos" {
-            for m in ["video/mp4", "video/webm"] { push_unique(mut out, m) }
-        } else if is_known_mime(tok) {
-            push_unique(mut out, tok)
-        } else {
-            return .None
-        }
-    }
-    if out.is_empty() { .None } else { .Some(out) }
-}
-
-priv fn push_unique(mut list: Vec<str>, item: str) {
-    for x in list { if x == item { return } }
-    list.push(item.clone())
-}
-
-pub fn is_known_mime(mime: str) -> bool {
-    mime == "image/jpeg" || mime == "image/png" || mime == "image/webp" || mime == "image/gif" || mime == "image/avif"
-        || mime == "application/pdf" || mime == "video/mp4" || mime == "video/webm"
-        || mime == "application/zip" || mime == "text/plain"
 }
 
 // ── Byte-Safe RFC 7578 `multipart/form-data` Parser ──────────────────────────

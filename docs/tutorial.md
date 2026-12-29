@@ -15,7 +15,7 @@ blood new camp
 cd camp
 ```
 
-Then add djugular to `package.blood`. There's nothing to add yet, so this step gets written when there is.
+Then add djugular to `package.blood`, with `djugular.morgue` and `djugular.files` next to it for [the admin](morgue.md#turn-it-on). There's nothing to add yet, so this step gets written when there is.
 
 A djugular project is an ordinary Blood program. Here is where things will go:
 
@@ -286,8 +286,9 @@ layer Urls: Site needs { djugular.Web, djugular.capillary.Mailer } {
         provide { djugular.auth.AccountsViews } { djugular.auth.Accounts.handle(mut r) }
     }
 
+    // Incidents have no uploaded files, so the admin has nowhere to keep them.
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
-        provide { djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
+        provide { djugular.files.Disabled, djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
     }
 }
 ```
@@ -336,12 +337,13 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.capillary.Sender(.Console, from: "Camp Redwater <office@example.com>")
         visitors.Server
     } {
+        if djugular.morgue.manage()? { return }
         djugular.manage()?
     }
 }
 ```
 
-`sql.sqlite.Open` and `djugular.hemorm.Sql` open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it. The account pages can [reset a forgotten password](auth.md#forgotten-passwords), so they need a way to send mail. `.Console` prints it, which will do until you have real counselors. `djugular.Workers` lets the site answer several visitors at once, and `visitors.Server` is the site itself, made from `visitors`. More in [project](project.md).
+`sql.sqlite.Open` and `djugular.hemorm.Sql` open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it. The account pages can [reset a forgotten password](auth.md#forgotten-passwords), so they need a way to send mail. `.Console` prints it, which will do until you have real counselors. `djugular.Workers` lets the site answer several visitors at once, and `visitors.Server` is the site itself, made from `visitors`. `djugular.morgue.manage()` checks [the admin](morgue.md#add-a-model) before `runserver`. More in [project](project.md).
 
 ## Run it
 

@@ -6,13 +6,44 @@ Only the package is called morgue. Its options have the names they have in Djang
 
 ## Turn it on
 
+`djugular.morgue` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.morgue", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`, and `Dep { name: "djugular.files", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` for [its uploads](#the-form). What an app shows in the admin (`djugular.morgue.ModelAdmin`, `Inline`, `Column` and `djugular.morgue.action(..)` on `App.admin`) is plain data that comes with `djugular` itself, so an app can describe its admin without depending on morgue.
+
 [The tutorial](tutorial.md#put-it-together) shows this in place:
 
-1. Add `djugular.auth.app()` and `djugular.morgue.app()` (in that order) to `apps` in your settings. `morgue` has the table that keeps [history](#history).
-2. Mount `djugular.morgue.Admin` at `/admin` (or another path) with `djugular.morgue.AdminViews`.
-3. Run `blood run -- migrate` and `blood run -- createsuperuser`.
+1. Add `djugular.auth.app()` and `djugular.morgue.app()` (in that order) to `apps` in your settings. `morgue` has the table that keeps [history](#history), and its templates and static files.
+2. Mount `djugular.morgue.Admin` at `/admin` (or another path) with `djugular.morgue.AdminViews`. `AdminViews` keeps what's uploaded to `.Image` and `.File` fields in `djugular.files.Storage`, so provide [a store](files.md#configure-stores) in `main`, or `djugular.files.Disabled` next to `AdminViews` if your models have no such fields.
+3. Let `djugular.morgue.manage()` go before `djugular.manage()` in `main`, so `runserver` and `check` [check the admin](#add-a-model) first.
+4. Run `blood run -- migrate` and `blood run -- createsuperuser`.
 
-The admin has its own login, logout and password-change pages at `/admin/login/`, `/admin/logout/` and `/admin/password_change/`. `AdminViews` needs only `djugular.Web`, so a site without mail or public login pages can still have an admin.
+```blood
+@derive(djugular.Views)
+pub service Backroom {
+    @http.mount(path: "/admin")
+    fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
+}
+
+pub layer BackroomUrls: Backroom needs { djugular.Web } {
+    fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
+        provide { djugular.files.Disabled, djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
+    }
+}
+
+pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
+    provide {
+        djugular.Config(settings())
+        djugular.Workers
+        sql.sqlite.Open("camp.db", readers: 4)
+        djugular.hemorm.Sql
+        djugular.templatelet.Dir("templates")
+        visitors.Server
+    } {
+        if djugular.morgue.manage()? { return }
+        djugular.manage()?
+    }
+}
+```
+
+The admin has its own login, logout and password-change pages at `/admin/login/`, `/admin/logout/` and `/admin/password_change/`. `AdminViews` needs only `djugular.Web` and `djugular.files.Storage`, so a site without mail or public login pages can still have an admin.
 
 Only active users with `is_staff` can log in. Each sees only the apps and models their [permissions](auth.md#permissions) allow: someone with only `view` can open a model and its rows read-only, with no Save, Add or Delete buttons.
 
@@ -67,7 +98,7 @@ pub fn incident_admin() -> djugular.morgue.ModelAdmin {
 
 `i.title.name()` is checked when you compile, so a typo doesn't build. Both field names (`"reporter"`) and column names (`i.reporter.name()`, which is `"reporter_id"`) work.
 
-`runserver` runs `djugular.morgue.check()?` before starting (you can call it in tests too). It refuses to start if:
+`djugular.morgue.manage()` runs `djugular.morgue.check()?` before `runserver` and `check` (you can call it in tests too). It refuses to start if:
 
 - `Admin` is mounted without `djugular.morgue.app()` in `settings.apps`
 - a `ModelAdmin` or `Inline` names a model not listed in any app's `models`, or a field that doesn't exist
@@ -214,7 +245,7 @@ pub service Office {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-pub layer OfficeUrls: Office needs { djugular.Web } {
+pub layer OfficeUrls: Office needs { djugular.Web, djugular.files.Storage } {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
         provide { OwnSightings(), djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
     }
@@ -227,7 +258,7 @@ Make sure your rule lets `djugular.auth.Session` and `djugular.auth.User` throug
 
 ## Change how it looks
 
-The admin's stylesheet and script are built in, so it works out of the box with `debug` on or off without running `collectstatic`. To override them, put your own `admin/admin.css` or `admin/admin.js` in `static/`. With `debug` off, they're hashed and compressed alongside your own [static files](project.md#static-files) (and exported by `collectstatic`).
+`djugular.morgue.app()` ships the admin's stylesheet and script in its `static_assets`, and its templates in its `templates`, so it works out of the box with `debug` on or off without running `collectstatic`. To override them, put your own `admin/admin.css` or `admin/admin.js` in `static/`. With `debug` off, they're hashed and compressed alongside your own [static files](project.md#static-files) (and exported by `collectstatic`).
 
 Its templates are [Jinja](templatelet.md), under Django's admin names:
 

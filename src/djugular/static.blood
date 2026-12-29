@@ -102,7 +102,7 @@ priv struct BuildOutput {
 }
 
 /// Ensures the `StaticIndex` inside `slot` is built (once per `Config`).
-fn ensure_static_index(slot: std.sync.Shared<std.sync.Mutex<StaticSlot>>, dirs: [str], static_url: str, include_admin: bool) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+fn ensure_static_index(slot: std.sync.Shared<std.sync.Mutex<StaticSlot>>, dirs: [str], static_url: str, app_assets: [(str, str)]) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
     let existing: Option<Result<(), str>> = std.sync.Shared.with_mutex(slot) { mut st =>
         match st.state {
             .Ready(_) => Option<Result<(), str>>.Some(.Ok(()))
@@ -118,7 +118,7 @@ fn ensure_static_index(slot: std.sync.Shared<std.sync.Mutex<StaticSlot>>, dirs: 
     }
 
     let serve_local = static_url_prefix(static_url).is_some()
-    let built: Result<BuildOutput, Error> = try build_static_index(dirs, include_admin, serve_local, false)
+    let built: Result<BuildOutput, Error> = try build_static_index(dirs, app_assets, serve_local, false)
     match move built {
         .Ok(out) => {
             std.sync.Shared.with_mutex(slot) { mut st =>
@@ -143,7 +143,7 @@ fn ensure_static_index(slot: std.sync.Shared<std.sync.Mutex<StaticSlot>>, dirs: 
 }
 
 /// Discovers, rewrites CSS (with cycle detection), hashes, and optionally pre-compresses all static assets.
-priv fn build_static_index(dirs: [str], include_admin: bool, precompress_memory: bool, for_export: bool) -> BuildOutput needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+priv fn build_static_index(dirs: [str], app_assets: [(str, str)], precompress_memory: bool, for_export: bool) -> BuildOutput needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
     let files: Vec<DiscoveredFile> = []
     let seen: std.Map<str, bool> = std.Map.new()
     let skipped_duplicates: u64 = 0
@@ -174,22 +174,20 @@ priv fn build_static_index(dirs: [str], include_admin: bool, precompress_memory:
         }
     }
 
-    if include_admin {
-        for asset in djugular.morgue.static_files() {
-            if !std.Map.contains_str(seen, asset.0) {
-                let raw = std.bytes.of_str(asset.1)
-                let size = raw.len()
-                std.Map.insert(mut seen, asset.0.clone(), true)
-                files.push(DiscoveredFile {
-                    rel: asset.0.clone()
-                    base_dir: ""
-                    embedded: .Some(raw)
-                    size
-                    is_css: std.text.lower(asset.0).ends_with(".css")
-                })
-            } else {
-                skipped_duplicates += 1
-            }
+    for asset in app_assets {
+        if !std.Map.contains_str(seen, asset.0) {
+            let raw = std.bytes.of_str(asset.1)
+            let size = raw.len()
+            std.Map.insert(mut seen, asset.0.clone(), true)
+            files.push(DiscoveredFile {
+                rel: asset.0.clone()
+                base_dir: ""
+                embedded: .Some(raw)
+                size
+                is_css: std.text.lower(asset.0).ends_with(".css")
+            })
+        } else {
+            skipped_duplicates += 1
         }
     }
 
@@ -400,7 +398,7 @@ fn resolve_static_url(
     debug: bool
     static_url: str
     dirs: [str]
-    include_admin: bool
+    app_assets: [(str, str)]
     path: str
 ) -> str needs { std.sys.Fs, std.sys.Stdio } fails { NoAddress } {
     let clean = strip_leading_slashes(path)
@@ -408,7 +406,7 @@ fn resolve_static_url(
 
     if debug {
         let safe = inside(clean.clone()) ?? fail NoAddress { reason: "`$path` isn't a valid static file path" }
-        if debug_static_exists(dirs, include_admin, safe) {
+        if debug_static_exists(dirs, app_assets, safe) {
             return static_address(static_url, safe)
         }
         let where = if dirs.is_empty() { "static_dirs" } else { std.text.join([d.clone() for d in dirs], ", ") }
@@ -416,7 +414,7 @@ fn resolve_static_url(
     }
 
     // Production (`debug: false`): ensure index is loaded (lazy in tests/mail, already ready in runserver).
-    let ensured: Result<(), Error> = try ensure_static_index(slot, dirs, static_url, include_admin)
+    let ensured: Result<(), Error> = try ensure_static_index(slot, dirs, static_url, app_assets)
     if ensured is .Err(e) {
         let msg = match e { .Broken { message } => message, _ => "couldn't index static files" }
         warn_once(slot, "__index_error__", "static: $msg")
@@ -453,7 +451,7 @@ priv fn warn_once(slot: std.sync.Shared<std.sync.Mutex<StaticSlot>>, key: str, m
     if should_print { std.sys.Stdio.eprintln(message) }
 }
 
-priv fn debug_static_exists(dirs: [str], include_admin: bool, rel: str) -> bool needs { std.sys.Fs } {
+priv fn debug_static_exists(dirs: [str], app_assets: [(str, str)], rel: str) -> bool needs { std.sys.Fs } {
     for dir in dirs {
         let base = clean_dir_path(dir)
         if base.is_empty() { continue }
@@ -465,10 +463,8 @@ priv fn debug_static_exists(dirs: [str], include_admin: bool, rel: str) -> bool 
     for asset in djugular.auth.static_files() {
         if asset.0 == rel { return true }
     }
-    if include_admin {
-        for asset in djugular.morgue.static_files() {
-            if asset.0 == rel { return true }
-        }
+    for asset in app_assets {
+        if asset.0 == rel { return true }
     }
     false
 }
@@ -482,7 +478,7 @@ fn serve_static_request(
     debug: bool
     static_url: str
     dirs: [str]
-    include_admin: bool
+    app_assets: [(str, str)]
     method: http.Method
     path: str
     accept_encoding: str
@@ -497,16 +493,16 @@ fn serve_static_request(
     let rel = inside(path[base.len()..path.len()].clone()) ?? return .Some(plain_404())
 
     if debug {
-        return .Some(serve_debug_file(dirs, include_admin, method, rel))
+        return .Some(serve_debug_file(dirs, app_assets, method, rel))
     }
-    .Some(serve_production_file(slot, dirs, static_url, include_admin, method, rel, accept_encoding, if_none_match))
+    .Some(serve_production_file(slot, dirs, static_url, app_assets, method, rel, accept_encoding, if_none_match))
 }
 
 priv fn plain_404() -> http.Response {
     http.Response.text(404, "Not Found").with_content_type("text/plain; charset=utf-8")
 }
 
-priv fn serve_debug_file(dirs: [str], include_admin: bool, method: http.Method, rel: str) -> http.Response needs { std.sys.Fs } {
+priv fn serve_debug_file(dirs: [str], app_assets: [(str, str)], method: http.Method, rel: str) -> http.Response needs { std.sys.Fs } {
     for dir in dirs {
         let base = clean_dir_path(dir)
         if base.is_empty() { continue }
@@ -536,17 +532,15 @@ priv fn serve_debug_file(dirs: [str], include_admin: bool, method: http.Method, 
                 .with_header("Cache-Control", "no-cache")
         }
     }
-    if include_admin {
-        for asset in djugular.morgue.static_files() {
-            if asset.0 == rel {
-                let raw = std.bytes.of_str(asset.1)
-                if method is .Head {
-                    return sized_head_response(content_type_for(rel), raw.len(), "no-cache", "", "", false)
-                }
-                return http.Response.bytes(200, raw)
-                    .with_content_type(content_type_for(rel))
-                    .with_header("Cache-Control", "no-cache")
+    for asset in app_assets {
+        if asset.0 == rel {
+            let raw = std.bytes.of_str(asset.1)
+            if method is .Head {
+                return sized_head_response(content_type_for(rel), raw.len(), "no-cache", "", "", false)
             }
+            return http.Response.bytes(200, raw)
+                .with_content_type(content_type_for(rel))
+                .with_header("Cache-Control", "no-cache")
         }
     }
     plain_404()
@@ -565,13 +559,13 @@ priv fn serve_production_file(
     slot: std.sync.Shared<std.sync.Mutex<StaticSlot>>
     dirs: [str]
     static_url: str
-    include_admin: bool
+    app_assets: [(str, str)]
     method: http.Method
     rel: str
     accept_encoding: str
     if_none_match: str
 ) -> http.Response needs { std.sys.Fs, std.sys.Stdio } {
-    let ensured: Result<(), Error> = try ensure_static_index(slot, dirs, static_url, include_admin)
+    let ensured: Result<(), Error> = try ensure_static_index(slot, dirs, static_url, app_assets)
     if ensured is .Err(_) { return plain_404() }
 
     // Acquire mutex only for O(1) lookup + selecting the single matching variant; zero disk I/O under lock.
@@ -756,7 +750,7 @@ pub fn collect_static(clear: bool, dry_run: bool) -> CollectReport needs { Confi
     validate_export_root(root, dirs)?
 
     // 2. Discover, rewrite CSS (with cycle detection), and hash BEFORE `--clear` deletes anything.
-    let built = build_static_index(dirs, Configuration.has_app("admin"), false, true)?
+    let built = build_static_index(dirs, Configuration.static_assets(), false, true)?
     let assets = built.index.assets
 
     // 3. Check for ambiguous output collisions (manifest filename, hashed vs logical, source vs sidecars).

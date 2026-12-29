@@ -68,7 +68,7 @@ The toolbar and `history()` only record visitors in `internal_ips`, and a test c
 | Env & secrets | `djugular.EnvSources.empty()` + `djugular.read_env_from<T>(sources)?` |
 | Feature flags | `djugular.tourniquet.Rules(rules)`, `AllOn` / `AllOff`, or `Disabled` (`Switches` isn't in `djugular.Host`) |
 | Background jobs | `djugular.drip.Database` + `djugular.drip.Registered(...)` + `enqueued_of<J>()`, `inspect`, `run_next`, `drain`, `advance_secs`, `Ctx.fake()` |
-| Cache & files | `djugular.cache.Memory(.{})`, `djugular.files.Memory` |
+| Cache & files | `djugular.cache.Memory(.{})`, `djugular.files.Memory` (+ `djugular.files.Serve` to fetch `/media/`) |
 | Translations | `djugular.ribosome.Configured(setup)`, `djugular.ribosome.Memory([("es", po_source)])` |
 | Error tracking | `djugular.coroner.Memory(.{ release: "v1.0" })` + `djugular.coroner.IdentityScrubber` + `djugular.coroner.Capture` |
 | Vite | `djugular.vite.Fake` |

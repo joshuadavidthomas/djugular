@@ -30,6 +30,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.hemorm.Er
         djugular.templatelet.Dir("templates")
         visitors.Server
     } {
+        if djugular.morgue.manage()? { return }
         djugular.manage()?
     }
 }
@@ -38,6 +39,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.hemorm.Er
 `djugular.Host` is the computer it runs on: files, the network, the clock and random numbers. `djugular.Workers` lets it do [several things at once](#answer-several-visitors-at-once).
 
 `visitors.Server` is your site. It comes from [`visitors`](views.md#mount-an-app), the function that answers everybody who comes to it. If you leave it out, the program doesn't compile.
+
+The admin ([morgue](morgue.md#turn-it-on)), [uploaded files](files.md#set-it-up) and the rest are packages of their own, next to `djugular`, each added to `deps` in `package.blood`. A package with commands or startup checks has a `manage()` of its own that goes before `djugular.manage()`, as `djugular.morgue.manage()` does here.
 
 ## Settings from the environment
 
@@ -97,7 +100,7 @@ What Django puts in settings as a class name, you provide:
 | `ADMINS` | [`djugular.capillary.ErrorReports(..)`](capillary.md#hear-about-errors) |
 | `CACHES` | [`djugular.cache.Memory(..)`, `.Database(..)`, `.RespStore(..)`, `.Memcached(..)`, `.CloudflareKv(..)`, `.Disabled`](cache.md#backends) |
 | `TASKS` | [`djugular.drip.Database`, `.Immediate`](drip.md#run-them) |
-| `STORAGES` | [`djugular.files.Dir(..)`, `.S3(..)`, `.Stores(..)`, `.FromStore(..)`, `.Memory`](files.md#configure-stores) |
+| `STORAGES` | [`djugular.files.Dir(..)`, `.S3(..)`, `.Stores(..)`, `.FromStore(..)`, `.Memory`](files.md#configure-stores), with `djugular.files.Serve` and `djugular.files.Links` |
 | `DJANGO_VITE` | [`djugular.vite.Assets(..)`, `djugular.vite.Fake`](project.md#build-scripts-and-styles-with-vite) |
 | `LANGUAGES`, `LANGUAGE_CODE`, `LOCALE_PATHS` | [`djugular.ribosome.Configured(..)` with `djugular.ribosome.Compiled` or `djugular.ribosome.Memory(..)`](ribosome.md#set-it-up) |
 
@@ -118,7 +121,7 @@ pub fn app() -> djugular.App {
 }
 ```
 
-If it's for other people to use, set `installed: true`, and `makemigrations` in their projects leaves it alone. If it has [template filters](templatelet.md#add-a-filter-a-function-or-a-test), list them in `main`. Its views are [mounted](views.md#mount-an-app) in the project's URLs. Each app's name goes in front of its tables, so it has to be unique. Its [migrations](bloodline.md#set-it-up) need one file before you start.
+If it's for other people to use, set `installed: true`, and `makemigrations` in their projects leaves it alone. It can ship `templates` and `static_assets` of its own, as `(name, contents)` pairs, as `djugular.morgue.app()` ships the admin's pages, `admin/admin.css` and `admin/admin.js`. The project's own templates and `static_dirs` win over them. If it has [template filters](templatelet.md#add-a-filter-a-function-or-a-test), list them in `main`. Its views are [mounted](views.md#mount-an-app) in the project's URLs. Each app's name goes in front of its tables, so it has to be unique. Its [migrations](bloodline.md#set-it-up) need one file before you start.
 
 ## Commands
 
@@ -168,8 +171,8 @@ Put CSS, scripts and images in `static/` (or any folder in `static_dirs`; the fi
 
 You don't need another web server for static files, and you don't need to run `collectstatic` to deploy:
 
-- **With `debug` on,** djugular serves files straight from `static_dirs` (plus the admin's built-in `admin/admin.css` and `admin/admin.js`, unless you override them in `static_dirs`) with `Cache-Control: no-cache`, so edits show up on reload. Calling `static("...")` for a file that isn't there stops with an error page so you catch typos while you're working.
-- **With `debug` off,** djugular indexes `static_dirs` and the admin's built-in files when `runserver` starts (or on first use in tests and mail), treating `static_dirs` as read-only while the server runs:
+- **With `debug` on,** djugular serves files straight from `static_dirs` (plus each app's `static_assets`, such as the admin's `admin/admin.css` and `admin/admin.js`, unless you override them in `static_dirs`) with `Cache-Control: no-cache`, so edits show up on reload. Calling `static("...")` for a file that isn't there stops with an error page so you catch typos while you're working.
+- **With `debug` off,** djugular indexes `static_dirs` and the apps' `static_assets` when `runserver` starts (or on first use in tests and mail), treating `static_dirs` as read-only while the server runs:
   - It puts a 12-character SHA-256 hash of each file's final bytes in its name, such as `style.55e7cbb9ba48.css`, and rewrites relative `url(...)` and `@import "..."` paths inside CSS files to match (leaving comments, `http(s)://`, `//`, `data:`, root-relative `/` and `#` references alone). Missing relative targets in CSS are left unrewritten with a warning on stderr; circular CSS imports stop `runserver` and `collectstatic` with the cycle chain.
   - It pre-compresses text assets up to 2 MB each (CSS, JS, SVG, JSON and similar formats, when smaller) into gzip and zstd in memory, and reads larger or already-compressed files (images, fonts, video; up to 64 MB per file) from disk on demand, checking each disk read against its startup hash so an edited file can't poison an immutable cache. Files over 64 MB are skipped with a warning on stderr.
   - `static("camp/style.css")` returns the hashed address. If a template names a file that isn't in the index, the page still renders with the unhashed address and logs the missing path to stderr once so one typo can't take down a live page.

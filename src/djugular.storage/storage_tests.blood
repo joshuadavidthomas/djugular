@@ -337,3 +337,60 @@ test "an S3 list has to be a whole ListBucketResult, not an error or half of one
     }
     assert seen(st).len() == 7
 }
+
+// ── `ObjectStore` across Memory, Local, SigV4 presign, and Disabled ──────────
+
+test "djugular.storage ObjectStore works across Memory, Local, S3 presigning, and fails closed when Disabled" {
+    provide { std.sys.Host } {
+        // Disabled fails closed
+        provide { Disabled } {
+            assert (try ObjectStore.put("a.txt", [1u8], .{})) is .Err(Error.Misconfigured { .. })
+        }
+
+        // Memory ObjectStore: put, if_none_match, range, copy, list, multipart
+        provide { Memory(false) } {
+            ObjectStore.put("docs/a.bin", [10u8, 20u8, 30u8, 40u8, 50u8], .{ if_none_match: true })?
+            assert (try ObjectStore.put("docs/a.bin", [99u8], .{ if_none_match: true })) is .Err(Error.AlreadyExists)
+            assert ObjectStore.get_range("docs/a.bin", 1, 3)? == [20u8, 30u8, 40u8]
+            ObjectStore.copy("docs/a.bin", "docs/b.bin", true)?
+            assert ObjectStore.list("docs/")?.len() == 2
+            let mp = ObjectStore.begin_multipart("docs/big.bin", .{})?
+            ObjectStore.put_part(mut mp, [1u8, 2u8])?
+            ObjectStore.put_part(mut mp, [3u8, 4u8])?
+            ObjectStore.complete_multipart(mp, 0)?
+            assert ObjectStore.get("docs/big.bin")? == [1u8, 2u8, 3u8, 4u8]
+            ObjectStore.delete("docs/b.bin")?
+            assert (try ObjectStore.head("docs/b.bin")) is .Err(Error.NotFound)
+        }
+
+        // Local ObjectStore in temp dir
+        let tmp = std.r#test.TempDir.with_prefix("djugular-storage-local")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        provide { Local(root) } {
+            ObjectStore.put("nested/item.txt", std.bytes.of_str("hello camp"), .{ if_none_match: true })?
+            assert (try ObjectStore.put("nested/item.txt", std.bytes.of_str("overwrite"), .{ if_none_match: true })) is .Err(Error.AlreadyExists)
+            assert ObjectStore.get_range("nested/item.txt", 6, 4)? == std.bytes.of_str("camp")
+            assert ObjectStore.list("nested/")?.len() == 1
+        }
+
+        // SigV4 presigned GET/PUT + Bucket.secret_key Secret support + public_url
+        let pub_b = Bucket {
+            name: "camp-media"
+            location: "auto"
+            key: "AKIAEXAMPLE"
+            secret_key: .Some(djugular.Secret.new("super-secret-r2-key"))
+            endpoint: "https://acct.r2.cloudflarestorage.com"
+            public_url: "https://media.camp.example"
+            private: false
+        }
+        assert s3_public_url(pub_b, "evidence/a.jpg") == .Some("https://media.camp.example/evidence/a.jpg")
+        let pre_put = s3_presign(pub_b, "PUT", "pending/123", .{ expires_secs: 900, content_type: "video/mp4", content_length: 1024 }, std.time.Timestamp { ns: 1_798_027_200_000_000_000 })?
+        assert pre_put.method == "PUT"
+        assert pre_put.url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256")
+        assert pre_put.url.contains("X-Amz-Signature=")
+        assert pre_put.url.contains("content-length") && pre_put.url.contains("content-type")
+        let pre_get = s3_presign(pub_b, "GET", "reports/1.pdf", .{ expires_secs: 3600, filename: "incident.pdf" }, std.time.Timestamp { ns: 1_798_027_200_000_000_000 })?
+        assert pre_get.url.contains("response-content-disposition=") && pre_get.url.contains("X-Amz-Signature=")
+    }
+}
