@@ -13,6 +13,21 @@ An arteries included web framework written in [Blood](https://blood-lang.org).
 
 djugular is a port of [Django](https://www.djangoproject.com). If you know Django, you should feel at home: models, migrations, templates, forms, the admin, and one command to manage them. Don't mind the dripping. Where Python and Blood pull in different directions, djugular goes with Blood.
 
+## Give it to your agent
+
+Paste one line into your agent and let it figure the rest out:
+
+```text
+Clone https://github.com/joshuadavidthomas/djugular, read llms.txt and skills/djugular/SKILL.md, and build a djugular app in Blood.
+```
+
+Or install the [djugular skill](skills/djugular/SKILL.md) directly:
+
+```sh
+npx @sentry/dotagents add joshuadavidthomas/djugular djugular
+# or: npx skills add joshuadavidthomas/djugular
+```
+
 ## A taste
 
 Camp Redwater has a lake, eleven cabins and trouble keeping counselors. Management wants every incident logged.
@@ -117,21 +132,6 @@ blood run src/camp -- runserver
 ```
 
 Then open <http://127.0.0.1:8000/camp/>, and log in to file an incident. Don't use a password you use anywhere else: nobody has audited the code that hashes it.
-
-## Give it to your agent
-
-Install the [djugular skill](skills/djugular/SKILL.md):
-
-```sh
-npx @sentry/dotagents add joshuadavidthomas/djugular djugular
-# or: npx skills add joshuadavidthomas/djugular
-```
-
-Or paste one line into your agent and let it figure the rest out:
-
-```text
-Clone https://github.com/joshuadavidthomas/djugular, read llms.txt and skills/djugular/SKILL.md, and build a djugular app in Blood.
-```
 
 ## What got out of hand
 
