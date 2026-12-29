@@ -78,7 +78,9 @@ pub fn propagate_terminal(job: JobRecord, succeeded: bool, now: std.time.Timesta
 
     // 2. Parent batch progress & callback release.
     if job.batch_id is .Some(bid) {
-        let batch_opt = try { BatchRecord.objects().filter { b => b.id.eq(bid) }.first()? } catch {
+        // Lock the batch row first, so two members finishing at once on PostgreSQL take turns: the second one counts
+        // after the first commits, and one of them is sure to see every member finished and release the callbacks.
+        let batch_opt = try { BatchRecord.objects().filter { b => b.id.eq(bid) }.select_for_update().first()? } catch {
             e => fail djugular.Error.Broken { message: "drip: failed to load batch #$bid: ${hemorm.Error.message(e)}" }
         }
         if batch_opt is .Some(b) && b.state == "running" {
@@ -182,12 +184,12 @@ priv fn reclaim_expired(now: std.time.Timestamp) needs { hemorm.Db, djugular.Cor
     }
     for row in stale {
         let jid = row.id
-        let tries = row.tries
+        let claim = row.claims
         if row.tries >= row.max_tries {
             let err_msg = if row.error.is_empty() { "worker lease expired after max attempts" } else { row.error.clone() }
             let failed = try {
                 hemorm.atomic(|| {
-                    let updated = expire_lease(jid, tries, now, [
+                    let updated = expire_lease(jid, claim, now, [
                         JobRecord.fields().state.set("failed"),
                         JobRecord.fields().error.set(err_msg.clone()),
                         JobRecord.fields().claimed_until.set(.None),
@@ -212,17 +214,17 @@ priv fn reclaim_expired(now: std.time.Timestamp) needs { hemorm.Db, djugular.Cor
                 })
             }
         } else {
-            let _ = expire_lease(jid, tries, now, [JobRecord.fields().state.set("waiting"), JobRecord.fields().claimed_until.set(.None)])?
+            let _ = expire_lease(jid, claim, now, [JobRecord.fields().state.set("waiting"), JobRecord.fields().claimed_until.set(.None)])?
         }
     }
 }
 
-/// Applies `changes` to a running job whose lease, on attempt `tries`, has expired by `now`. Says how many rows changed: none
-/// if a heartbeat renewed the lease or another worker claimed the job in the meantime.
-priv fn expire_lease(jid: i64, tries: i64, now: std.time.Timestamp, changes: Vec<hemorm.Set<JobRecord>>) -> u64 needs { hemorm.Db } fails { djugular.Error } {
+/// Applies `changes` to a running job whose lease, from claim number `claim`, has expired by `now`. Says how many rows
+/// changed: none if a heartbeat renewed the lease or another worker claimed the job in the meantime.
+priv fn expire_lease(jid: i64, claim: i64, now: std.time.Timestamp, changes: Vec<hemorm.Set<JobRecord>>) -> u64 needs { hemorm.Db } fails { djugular.Error } {
     try {
         JobRecord.objects()
-            .filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(tries)).and(j.claimed_until.lte(now)) }
+            .filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.claims.eq(claim)).and(j.claimed_until.lte(now)) }
             .update { _ => changes.clone() }?
     } catch {
         e => fail djugular.Error.Broken { message: "drip: lease reclaim failed: ${hemorm.Error.message(e)}" }
@@ -290,18 +292,22 @@ priv fn claim_next_due(queues: Vec<str>, now: std.time.Timestamp) -> Option<JobR
                 }
                 let cid = cand.id
                 let next_try = cand.tries + 1
+                let prev_claim = cand.claims
+                let next_claim = prev_claim + 1
                 let lease = new_lease(now, cand.timeout_secs)
                 let claimed = JobRecord.objects()
-                    .filter { j => j.id.eq(cid).and(j.state.eq("waiting")) }
+                    .filter { j => j.id.eq(cid).and(j.state.eq("waiting")).and(j.claims.eq(prev_claim)) }
                     .update { j => [
                         j.state.set("running"),
                         j.tries.set(next_try),
+                        j.claims.set(next_claim),
                         j.claimed_until.set(.Some(lease)),
                     ] }?
                 if claimed > 0 {
                     let updated_cand = cand.clone()
                     updated_cand.state = "running"
                     updated_cand.tries = next_try
+                    updated_cand.claims = next_claim
                     updated_cand.claimed_until = .Some(lease)
                     won = .Some(updated_cand)
                 }
@@ -327,49 +333,25 @@ priv fn try_key_lock(key: str) -> bool needs { hemorm.Db } fails { hemorm.Error 
 /// A lease that ends `timeout_secs` after `now`, to the microsecond, which is all a database keeps.
 priv fn new_lease(now: std.time.Timestamp, timeout_secs: i64) -> std.time.Timestamp {
     let ns = now.ns + timeout_secs * 1_000_000_000
-    std.time.Timestamp { ns: ns - lease_mark_ns(ns) % 1000 }
+    let left = ns % 1000
+    std.time.Timestamp { ns: ns - (if left < 0 { left + 1000 } else { left }) }
 }
 
-/// The part of a lease past its last whole second. A heartbeat only adds whole seconds, so this marks one claim for as long
-/// as it lasts, and tells it apart from a later claim of the same job on the same attempt number.
-priv fn lease_mark(t: std.time.Timestamp) -> i64 { lease_mark_ns(t.ns) / 1000 }
-priv fn lease_mark_ns(ns: i64) -> i64 {
-    let left = ns % 1_000_000_000
-    if left < 0 { left + 1_000_000_000 } else { left }
-}
-
-/// The lease `claimed_until` holds now, if the job is still this claim's: still running, on attempt `tries`, with the
-/// same [[lease_mark]] as `lease`.
-priv fn held_lease(jid: i64, tries: i64, lease: std.time.Timestamp) -> Option<std.time.Timestamp> needs { hemorm.Db } fails { djugular.Error } {
-    let found = try {
-        JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(tries)) }.first()?
-    } catch {
-        e => fail djugular.Error.Broken { message: "drip: lease lookup for #$jid failed: ${hemorm.Error.message(e)}" }
-    }
-    let .Some(row) = found else { return .None }
-    let .Some(cu) = row.claimed_until else { return .None }
-    if lease_mark(cu) != lease_mark(lease) { return .None }
-    .Some(cu)
-}
-
-/// Moves a claimed job on with `changes`, only while this claim still holds its lease. A terminal outcome
+/// Moves a claimed job on with `changes`, only while claim number `claim` still holds it. A terminal outcome
 /// (`terminal: .Some(succeeded)`) goes on to the job's chain and batch in the same transaction, so a crash between the two
 /// can't strand the jobs that wait on it. Says whether the job was still this claim's.
-priv fn settle(job: JobRecord, tries: i64, lease: std.time.Timestamp, changes: Vec<hemorm.Set<JobRecord>>, terminal: Option<bool>, now: std.time.Timestamp, what: str) -> bool needs { hemorm.Db } fails { djugular.Error } {
+priv fn settle(job: JobRecord, claim: i64, changes: Vec<hemorm.Set<JobRecord>>, terminal: Option<bool>, now: std.time.Timestamp, what: str) -> bool needs { hemorm.Db } fails { djugular.Error } {
     let jid = job.id
     try {
         hemorm.atomic(|| {
-            let updated: u64 = 0
-            if held_lease(jid, tries, lease)? is .Some(cu) {
-                updated = try {
-                    JobRecord.objects()
-                        .filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(tries)).and(j.claimed_until.eq(cu)) }
-                        .update { _ => changes.clone() }?
-                } catch {
-                    e => fail djugular.Error.Broken { message: "drip: failed to $what #$jid: ${hemorm.Error.message(e)}" }
-                }
-                if updated > 0 && terminal is .Some(succeeded) { propagate_terminal(job, succeeded, now)? }
+            let updated = try {
+                JobRecord.objects()
+                    .filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.claims.eq(claim)) }
+                    .update { _ => changes.clone() }?
+            } catch {
+                e => fail djugular.Error.Broken { message: "drip: failed to $what #$jid: ${hemorm.Error.message(e)}" }
             }
+            if updated > 0 && terminal is .Some(succeeded) { propagate_terminal(job, succeeded, now)? }
             updated > 0
         })?
     } catch {
@@ -380,18 +362,31 @@ priv fn settle(job: JobRecord, tries: i64, lease: std.time.Timestamp, changes: V
 }
 
 /// Atomically claims and executes one due job (respecting `queues`, `priority`, and `lock_key` exclusivity).
-pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio } fails { djugular.Error } {
+pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio, djugular.coroner.Scope } fails { djugular.Error } {
     let now = djugular.Configuration.now()
     reclaim_expired(now)?
-
     let .Some(job) = claim_next_due(queues, now)? else { return .Idle }
-    let claimed_tries = job.tries
-    let lease = job.claimed_until ?? now
+    run_claimed(job, now)?
+}
+
+/// Runs a job this worker has just claimed. The `djugular.coroner.Scope` is cleared before and after it, so the breadcrumbs,
+/// tags and extras the job leaves go along with its failure's report, and no further.
+priv fn run_claimed(job: JobRecord, now: std.time.Timestamp) -> Step needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio, djugular.coroner.Scope } fails { djugular.Error } {
+    djugular.coroner.Scope.clear()
+    defer djugular.coroner.Scope.clear()
+    run_scoped(job, now)?
+}
+
+priv fn run_scoped(job: JobRecord, now: std.time.Timestamp) -> Step needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio, djugular.coroner.Scope } fails { djugular.Error } {
+    djugular.coroner.tag("drip.kind", job.kind.clone())
+    djugular.coroner.tag("drip.queue", job.queue.clone())
+    djugular.coroner.tag("drip.attempt", "${job.tries}/${job.max_tries}")
+    let claim = job.claims
     let f = JobRecord.fields()
 
     // If cancellation was requested before execution began, finish as cancelled immediately (only if we still own the lease).
     if job.cancel_requested {
-        let _ = settle(job, claimed_tries, lease, [
+        let _ = settle(job, claim, [
             f.state.set("cancelled"),
             f.claimed_until.set(.None),
             f.finished_at.set(.Some(now)),
@@ -417,6 +412,7 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
         snooze_count: job.snoozes
         timeout: job.timeout_secs
         scheduled_at: job.scheduled_at
+        claim: job.claims
     }
 
     let exec_err: Option<str> = .None
@@ -446,7 +442,7 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
     let finished = djugular.Configuration.now()
     if exec_err is .Some(msg) {
         if job.tries >= job.max_tries {
-            let failed = settle(job, claimed_tries, lease, [
+            let failed = settle(job, claim, [
                 f.state.set("failed"),
                 f.error.set(msg.clone()),
                 f.claimed_until.set(.None),
@@ -460,13 +456,14 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
                     source: "drip"
                     culprit: job.kind.clone()
                     error_kind: "drip.JobFailed"
+                    context: .Some(djugular.coroner.Scope.snapshot())
                 })
             }
             return .Failed
         } else {
             let delay = compute_backoff_secs(job.backoff_kind, job.backoff_secs, job.max_backoff_secs, job.tries, job.id)
             let retry_at = std.time.Timestamp { ns: finished.ns + delay * 1_000_000_000 }
-            let rescheduled = settle(job, claimed_tries, lease, [
+            let rescheduled = settle(job, claim, [
                 f.state.set("waiting"),
                 f.error.set(msg.clone()),
                 f.run_at.set(retry_at),
@@ -481,7 +478,7 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
 
     match exec_out {
         .Some(.Some(.Done)) => {
-            let _ = settle(job, claimed_tries, lease, [
+            let _ = settle(job, claim, [
                 f.state.set("done"),
                 f.error.set(""),
                 f.claimed_until.set(.None),
@@ -493,7 +490,7 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
             let wait = if secs < 1 { 1 } else { secs }
             let next_run = std.time.Timestamp { ns: finished.ns + wait * 1_000_000_000 }
             let restored_tries = if job.tries > 0 { job.tries - 1 } else { 0 }
-            let _ = settle(job, claimed_tries, lease, [
+            let _ = settle(job, claim, [
                 f.state.set("waiting"),
                 f.tries.set(restored_tries),
                 f.snoozes.set(job.snoozes + 1),
@@ -503,7 +500,7 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
             .Snoozed
         }
         .Some(.Some(.Discard { reason })) => {
-            let _ = settle(job, claimed_tries, lease, [
+            let _ = settle(job, claim, [
                 f.state.set("discarded"),
                 f.error.set(reason.clone()),
                 f.claimed_until.set(.None),
@@ -512,7 +509,7 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
             .Discarded
         }
         .Some(.Some(.Cancelled)) => {
-            let _ = settle(job, claimed_tries, lease, [
+            let _ = settle(job, claim, [
                 f.state.set("cancelled"),
                 f.cancel_requested.set(true),
                 f.claimed_until.set(.None),
@@ -525,7 +522,7 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
             let restored_tries = if job.tries > 0 { job.tries - 1 } else { 0 }
             let retry_at = std.time.Timestamp { ns: finished.ns + UNROUTED_DELAY_SECS * 1_000_000_000 }
             let note = "unhandled job kind `${job.kind}` (released without burning attempt)"
-            let released = settle(job, claimed_tries, lease, [
+            let released = settle(job, claim, [
                 f.state.set("waiting"),
                 f.tries.set(restored_tries),
                 f.error.set(note.clone()),
@@ -540,6 +537,7 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
                     source: "drip"
                     culprit: job.kind.clone()
                     error_kind: "drip.UnroutedJob"
+                    context: .Some(djugular.coroner.Scope.snapshot())
                 })
             }
             .Unrouted
@@ -635,20 +633,10 @@ pub fn tick_schedules() -> u64 needs { hemorm.Db, djugular.Configuration } fails
 
         // 1. Honor admin "Run now" trigger atomically.
         if state.run_now {
-            let claimed = try {
-                ScheduleState.objects()
-                    .filter { s => s.id.eq(sid).and(s.run_now.eq(true)) }
-                    .update { s => [s.run_now.set(false), s.last_run_at.set(.Some(now))] }?
-            } catch {
-                e => fail djugular.Error.Broken { message: "drip: run_now claim failed: ${hemorm.Error.message(e)}" }
-            }
-            if claimed > 0 {
-                let p = item.pending.clone()
-                p.scheduled_at = .Some(now)
-                p.run_at = .Some(now)
-                let _ = insert_pending_row(p)?
-                queued += 1
-            }
+            let p = item.pending.clone()
+            p.scheduled_at = .Some(now)
+            p.run_at = .Some(now)
+            queued += queue_run_now(sid, now, p)?
         }
 
         // 2. Check due scheduled tick atomically (honoring `Missed.RunOnce` / `.Skip` / `.RunAll`).
@@ -662,53 +650,99 @@ pub fn tick_schedules() -> u64 needs { hemorm.Db, djugular.Configuration } fails
                 .Some(second_tick) => second_tick <= now_secs
                 .None => false
             }
-
-            let claimed = try {
-                ScheduleState.objects()
-                    .filter { s => s.id.eq(sid).and(s.next_run_at.eq(due_at)) }
-                    .update { s => [s.last_run_at.set(.Some(now)), s.next_run_at.set(next_future)] }?
-            } catch {
-                e => fail djugular.Error.Broken { message: "drip: schedule claim failed: ${hemorm.Error.message(e)}" }
-            }
-            if claimed > 0 {
-                match item.missed {
-                    .Skip => {
-                        // Skip only when the tick is strictly older than 60s (missed during downtime);
-                        // if we're within the current tick window, run it normally.
-                        if !missed_multiple && (now_secs - due_secs) < 60 {
-                            let p = item.pending.clone()
-                            p.scheduled_at = .Some(due_at)
-                            p.run_at = .Some(now)
-                            let _ = insert_pending_row(p)?
-                            queued += 1
-                        }
-                    }
-                    .RunOnce => {
+            let rows: Vec<PendingJob> = []
+            let cursor = next_future
+            match item.missed {
+                .Skip => {
+                    // Skip only when the tick is strictly older than 60s (missed during downtime);
+                    // if we're within the current tick window, run it normally.
+                    if !missed_multiple && (now_secs - due_secs) < 60 {
                         let p = item.pending.clone()
                         p.scheduled_at = .Some(due_at)
                         p.run_at = .Some(now)
-                        let _ = insert_pending_row(p)?
-                        queued += 1
+                        rows.push(p)
                     }
-                    .RunAll => {
-                        for tick_sec in parsed.all_between(due_secs, now_secs, tz_off, 10) {
-                            let p = item.pending.clone()
-                            p.scheduled_at = .Some(std.time.Timestamp { ns: tick_sec * 1_000_000_000 })
-                            p.run_at = .Some(now)
-                            let _ = insert_pending_row(p)?
-                            queued += 1
+                }
+                .RunOnce => {
+                    let p = item.pending.clone()
+                    p.scheduled_at = .Some(due_at)
+                    p.run_at = .Some(now)
+                    rows.push(p)
+                }
+                .RunAll => {
+                    let ticks = parsed.all_between(due_secs, now_secs, tz_off, RUN_ALL_BATCH)
+                    for tick_sec in ticks {
+                        let p = item.pending.clone()
+                        p.scheduled_at = .Some(std.time.Timestamp { ns: tick_sec * 1_000_000_000 })
+                        p.run_at = .Some(now)
+                        rows.push(p)
+                    }
+                    // More missed ticks than one batch: point the cursor at the first one left, so the next tick queues
+                    // it instead of jumping past it.
+                    if ticks.len() >= RUN_ALL_BATCH && ticks.len() > 0 {
+                        if parsed.next_after(ticks[ticks.len() - 1], tz_off) is .Some(left) && left <= now_secs {
+                            cursor = .Some(std.time.Timestamp { ns: left * 1_000_000_000 })
                         }
                     }
                 }
             }
+            queued += queue_ticks(sid, due_at, cursor, now, rows)?
         }
     }
     queued
 }
 
+/// How many missed ticks one `tick_schedules` queues for a `.RunAll` schedule. The rest wait for the next tick.
+priv const RUN_ALL_BATCH: u64 = 10
+
+/// Clears a schedule's "Run now" flag and queues `p`, in one transaction: a failed insert leaves the flag set.
+priv fn queue_run_now(sid: i64, now: std.time.Timestamp, p: PendingJob) -> u64 needs { hemorm.Db, djugular.Configuration } fails { djugular.Error } {
+    try {
+        hemorm.atomic(|| {
+            let claimed = ScheduleState.objects()
+                .filter { s => s.id.eq(sid).and(s.run_now.eq(true)) }
+                .update { s => [s.run_now.set(false), s.last_run_at.set(.Some(now))] }?
+            let n: u64 = 0
+            if claimed > 0 {
+                let _ = insert_pending_row(p)?
+                n = 1
+            }
+            n
+        })?
+    } catch {
+        djugular.Error.Broken { message } => fail djugular.Error.Broken { message }
+        hemorm.Error.DatabaseError { message } => fail djugular.Error.Broken { message: "drip: run_now claim failed: $message" }
+        _ => fail djugular.Error.Broken { message: "drip: run_now claim failed" }
+    }
+}
+
+/// Moves a schedule's cursor from `due_at` to `next_at` and queues `rows`, in one transaction, so a failed insert never uses
+/// up a tick. Only one worker moves the cursor from `due_at`; the others queue nothing.
+priv fn queue_ticks(sid: i64, due_at: std.time.Timestamp, next_at: Option<std.time.Timestamp>, now: std.time.Timestamp, rows: Vec<PendingJob>) -> u64 needs { hemorm.Db, djugular.Configuration } fails { djugular.Error } {
+    try {
+        hemorm.atomic(|| {
+            let claimed = ScheduleState.objects()
+                .filter { s => s.id.eq(sid).and(s.next_run_at.eq(due_at)) }
+                .update { s => [s.last_run_at.set(.Some(now)), s.next_run_at.set(next_at)] }?
+            let n: u64 = 0
+            if claimed > 0 {
+                for p in rows {
+                    let _ = insert_pending_row(p)?
+                    n += 1
+                }
+            }
+            n
+        })?
+    } catch {
+        djugular.Error.Broken { message } => fail djugular.Error.Broken { message }
+        hemorm.Error.DatabaseError { message } => fail djugular.Error.Broken { message: "drip: schedule claim failed: $message" }
+        _ => fail djugular.Error.Broken { message: "drip: schedule claim failed" }
+    }
+}
+
 /// Runs all currently due scheduled ticks and queued jobs (including newly unblocked callbacks) until idle.
 /// Stops cleanly without looping on `.Unrouted` jobs.
-pub fn drain(queues: Vec<str> = []) -> u64 needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio } fails { djugular.Error } {
+pub fn drain(queues: Vec<str> = []) -> u64 needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio, djugular.coroner.Scope } fails { djugular.Error } {
     let _ = tick_schedules()?
     let ran: u64 = 0
     loop {
@@ -779,7 +813,7 @@ pub fn check() needs { djugular.Configuration } fails { djugular.Error } {
 }
 
 /// CLI handler for `blood run -- runworker [--queues a,b] [--concurrency N] [--once] [--shutdown-timeout 30]`.
-pub fn runworker_command(args: [str]) needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { djugular.Error } {
+pub fn runworker_command(args: [str]) needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, djugular.coroner.Scope, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { djugular.Error } {
     let queues: Vec<str> = []
     let once = false
     let concurrency: u64 = 1
@@ -853,35 +887,100 @@ pub fn runworker_command(args: [str]) needs { hemorm.Db, djugular.Configuration,
     // Concurrent worker pool: `concurrency` worker fibers share the database safely via atomic claiming & lock keys.
     let stop = std.sync.Shared.new(std.sync.Latch.new(1))
     defer std.sync.Shared.release(move stop)
+    let done = std.sync.Shared.new(std.sync.Latch.new(1))
+    defer std.sync.Shared.release(move done)
+    let active: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move active)
     scope {
-        let pool = fork { run_pool(concurrency, stop, queues, true) }
+        let pool = fork {
+            run_pool(concurrency, stop, queues, true, active)
+            std.sync.Shared.with(done) { l => l.count_down() }
+        }
         while !wait_or_signal(signals, 500_000_000u64) {}
-        std.sys.Stdio.eprintln("drip: shutting down gracefully...")
+        std.sys.Stdio.eprintln("drip: shutting down gracefully (waiting up to ${shutdown_timeout}s for running jobs)...")
         std.sync.Shared.with(stop) { l => l.count_down() }
-        std.tasks.Task.join_ok(move pool)
+        if await_shutdown(done, shutdown_timeout) {
+            std.tasks.Task.join_ok(move pool)
+        } else {
+            std.sys.Stdio.eprintln(shutdown_timed_out(shutdown_timeout, active_jobs(active)))
+            std.tasks.Task.cancel(move pool)
+        }
     }
 }
 
-/// Runs the drip worker pool until `stop` opens, for single-binary `runserver --with-worker` supervision.
-pub fn run_until(stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, concurrency: u64) needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio, std.tasks.Tasks } {
-    let n = if concurrency < 1 { 1 } else { concurrency }
-    run_pool(n, stop, queues, true)
+/// Waits up to `timeout_secs` for the pool to say it's finished. `false` if it hasn't by then.
+priv fn await_shutdown(done: std.sync.Shared<std.sync.Latch>, timeout_secs: i64) -> bool {
+    let secs = if timeout_secs < 0 { 0 } else { timeout_secs }
+    std.sync.Shared.with(done) { l => l.wait_timeout(std.time.millis(secs * 1000)) }
 }
 
-priv fn run_pool(rem: u64, stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, is_leader: bool) needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio, std.tasks.Tasks } {
+/// What `runworker` says when jobs are still running after `--shutdown-timeout`.
+priv fn shutdown_timed_out(timeout_secs: i64, running: Vec<str>) -> str {
+    if running.is_empty() { return "drip: stopped waiting after ${timeout_secs}s (--shutdown-timeout)." }
+    "drip: stopped waiting after ${timeout_secs}s (--shutdown-timeout) with ${running.len()} job(s) still running: ${std.text.join(running, ", ")}. Their leases run out and another worker runs them again."
+}
+
+priv fn active_jobs(active: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(active) { mut a => a.clone() }
+}
+
+/// Runs the drip worker pool until `stop` opens, for single-binary `runserver --with-worker` supervision.
+pub fn run_until(stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, concurrency: u64) needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, djugular.coroner.Scope, std.sys.Stdio, std.tasks.Tasks } {
+    let n = if concurrency < 1 { 1 } else { concurrency }
+    let active: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move active)
+    run_pool(n, stop, queues, true, active)
+}
+
+/// Starts `rem` worker loops. With more than one, jobs run side by side but share the `Scope` the `Worker` layer was given,
+/// so none of them clears it or attaches it to a report: that would mix one job's breadcrumbs into another's.
+priv fn run_pool(rem: u64, stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, is_leader: bool, active: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, djugular.coroner.Scope, std.sys.Stdio, std.tasks.Tasks } {
+    if rem <= 1 && is_leader {
+        worker_loop(stop, queues, is_leader, active)
+        return
+    }
+    provide { djugular.coroner.NoScope } {
+        run_pool_unscoped(rem, stop, queues, is_leader, active)
+    }
+}
+
+priv fn run_pool_unscoped(rem: u64, stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, is_leader: bool, active: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, djugular.coroner.Scope, std.sys.Stdio, std.tasks.Tasks } {
     if rem <= 1 {
-        worker_loop(stop, queues, is_leader)
+        worker_loop(stop, queues, is_leader, active)
         return
     }
     let qs = queues.clone()
     scope {
-        let h = fork { worker_loop(stop, qs, is_leader) }
-        run_pool(rem - 1, stop, queues, false)
+        let h = fork { worker_loop(stop, qs, is_leader, active) }
+        run_pool_unscoped(rem - 1, stop, queues, false, active)
         std.tasks.Task.join_ok(move h)
     }
 }
 
-priv fn worker_loop(stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, is_leader: bool) needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio } {
+/// [[run_next]], keeping the job in `active` while it runs, so a shutdown that times out can say which ones it left.
+priv fn run_next_tracked(queues: Vec<str>, active: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Step needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio, djugular.coroner.Scope } fails { djugular.Error } {
+    let now = djugular.Configuration.now()
+    reclaim_expired(now)?
+    let .Some(job) = claim_next_due(queues, now)? else { return .Idle }
+    let label = "#${job.id} (${job.kind})"
+    std.sync.Shared.with_mutex(active) { mut a => a.push(label.clone()) }
+    defer forget_active(active, label)
+    run_claimed(job, now)?
+}
+
+priv fn forget_active(active: std.sync.Shared<std.sync.Mutex<Vec<str>>>, label: str) {
+    std.sync.Shared.with_mutex(active) { mut a =>
+        let at: Option<u64> = .None
+        for i in 0..a.len() { if at is .None && a[i] == label { at = .Some(i) } }
+        if at is .Some(i) {
+            let last = a.len() - 1
+            a[i] = a[last].clone()
+            let _ = try a.pop()
+        }
+    }
+}
+
+priv fn worker_loop(stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, is_leader: bool, active: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, djugular.coroner.Scope, std.sys.Stdio } {
     let ticks: u64 = 0
     while !stopped(stop, 0) {
         let busy = try {
@@ -890,7 +989,7 @@ priv fn worker_loop(stop: std.sync.Shared<std.sync.Latch>, queues: Vec<str>, is_
                 ticks += 1
                 if ticks % 240 == 0 { let _ = prune_completed()? }
             }
-            !(run_next(queues.clone())? is .Idle)
+            !(run_next_tracked(queues.clone(), active)? is .Idle)
         } catch {
             djugular.Error.Broken { message } => {
                 std.sys.Stdio.eprintln("drip worker error: $message")

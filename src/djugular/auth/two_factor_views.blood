@@ -391,16 +391,32 @@ priv fn load_pending_2fa() -> Option<PendingTwoFactor> needs { djugular.Web } fa
     .Some(p)
 }
 
-/// Checks per-user dual rate limits (short window + 24-hour cap) for TOTP and recovery codes.
-priv fn check_verify_rate_limit(user_id: i64) -> bool needs { djugular.Configuration } {
+/// The per-user limits (short window + 24-hour cap) on wrong TOTP and recovery codes, as `(key, max, window_secs)`.
+priv fn verify_limits(user_id: i64) -> Vec<(str, u64, u64)> needs { djugular.Configuration } {
     let opts = djugular.Configuration.two_factor()
     let max_short = if opts.max_verify_attempts == 0 { 5 } else { opts.max_verify_attempts }
     let win_short = if opts.verify_window_secs == 0 { 300 } else { opts.verify_window_secs }
     let max_day = if opts.max_daily_attempts == 0 { 25 } else { opts.max_daily_attempts }
-    let (ok_short, _) = djugular.Configuration.rate_limit_take("2fa:short:$user_id", max_short, win_short)
+    [("2fa:short:$user_id", max_short, win_short), ("2fa:day:$user_id", max_day, 86_400u64)]
+}
+
+/// Takes a try from both limits before a code is checked, so a burst of guesses at once can't slip past them.
+/// `false` when either is used up (and then neither is taken).
+priv fn check_verify_rate_limit(user_id: i64) -> bool needs { djugular.Configuration } {
+    let limits = verify_limits(user_id)
+    let (ok_short, _) = djugular.Configuration.rate_limit_take(limits[0].0, limits[0].1, limits[0].2)
     if !ok_short { return false }
-    let (ok_day, _) = djugular.Configuration.rate_limit_take("2fa:day:$user_id", max_day, 86_400)
-    ok_day
+    let (ok_day, _) = djugular.Configuration.rate_limit_take(limits[1].0, limits[1].1, limits[1].2)
+    if !ok_day {
+        djugular.Configuration.rate_limit_refund(limits[0].0, limits[0].2)
+        return false
+    }
+    true
+}
+
+/// Gives back the try a right code took: only wrong codes count, so signing in often never locks anybody out.
+priv fn refund_verify_try(user_id: i64) needs { djugular.Configuration } {
+    for (key, _, win) in verify_limits(user_id) { djugular.Configuration.rate_limit_refund(key, win) }
 }
 
 /// Attempts to verify `typed` as either a confirmed TOTP code (atomic replay prevention + transparent key re-encryption)
@@ -666,6 +682,7 @@ priv fn two_factor_verify_post_view() -> http.Response needs { djugular.Web } fa
 
     if form.clean() is .Some(data) {
         if verify_totp_or_recovery(u.clone(), data.code)? is .Some(method) {
+            refund_verify_try(u.id)
             if is_pending {
                 complete_2fa_login(u, method)?
             } else {
@@ -747,6 +764,7 @@ priv fn two_factor_reauth_post_view() -> http.Response needs { djugular.Web } fa
                 return private(http.Response.bytes(429, resp.body.as_bytes().to_vec()).with_content_type("text/html; charset=utf-8"))
             }
             if verify_totp_or_recovery(u.clone(), data.code ?? "")? is .Some(method) {
+                refund_verify_try(u.id)
                 djugular.session.set(SESS_2FA_AT, "$now_secs")?
                 djugular.session.set(SESS_2FA_METHOD, method)?
                 djugular.session.set(SESS_FRESH_AT, "$now_secs")?
@@ -828,7 +846,8 @@ priv fn two_factor_passkey_delete_view(passkey_id: i64) -> http.Response needs {
     let configured = Social.providers()
     // Checked inside the transaction so two deletes at once can't each think another passkey is left.
     let deleted: i64 = hemorm.atomic(|| {
-        let .Some(fresh_u) = User.objects().filter { x => x.id.eq(u.id) }.first()? else { return 0 }
+        // The user row is locked first, so a concurrent delete or disconnect on PostgreSQL waits its turn and then sees this one.
+        let .Some(fresh_u) = User.objects().filter { x => x.id.eq(u.id) }.select_for_update().first()? else { return 0 }
         let mine = Passkey.objects().filter { p => p.user.eq(fresh_u.key()) }.all()?
         let owned = false
         for p in mine { if p.id == passkey_id { owned = true } }

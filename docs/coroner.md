@@ -34,7 +34,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 
 ## Breadcrumbs, tags, and manual capture
 
-Leave breadcrumbs and tags during a request or background job. On a 500, djugular snapshots them onto the report before unwinding:
+Leave breadcrumbs and tags during a request or background job. On a 500, or a [drip](drip.md) job that fails for good, djugular snapshots them onto the report before unwinding. A request gets a scope of its own; outside one, `djugular.Host` provides `djugular.coroner.JobScope`, which `runworker` clears around each job:
 
 ```blood
 fn check_boathouse(cabin: str) needs { djugular.Configuration, djugular.coroner.Scope, djugular.coroner.Store, djugular.coroner.Scrubber } {
@@ -123,7 +123,26 @@ fn sentry_dsn(raw: djugular.Secret) -> djugular.coroner.SentryOptions {
 }
 ```
 
-`Sentry` is an event exporter only; local `repro`, `verify`, and `show --json` dossiers require `Sqlite` or `Memory`.
+Provide `Sentry` inside the `provide` that holds `Sqlite` and `Capture` (or alone, over the defaults), so it can wrap them:
+
+```blood
+fn serve_with_sentry(dsn: djugular.Secret) needs { djugular.Host, std.tasks.Tasks, http.Client } fails { djugular.Error, sql.Error } {
+    provide {
+        djugular.Config(settings())
+        sql.sqlite.Open("camp.db", readers: 4)
+        hemorm.Sql
+        templatelet.Dir("templates")
+        djugular.coroner.Sqlite("coroner.db", .{ release: "v1.0" })
+        djugular.coroner.Capture
+    } {
+        provide { djugular.coroner.Sentry(sentry_dsn(dsn)), visitors.Server } {
+            djugular.manage()?
+        }
+    }
+}
+```
+
+Reports go to Sentry first. Ones Sentry can't take (a network failure, a bad DSN) are handed, scrubbed, to the `Coroner` inside it, so they aren't lost. Set `forward: true` in `SentryOptions` to hand every report on, so issues are both sent to Sentry and kept for `repro`, `verify`, and `show --json`; those need `Sqlite` or `Memory` underneath. With `Sentry` provided, requests and jobs keep breadcrumbs and `check --deploy` doesn't warn `coroner.disabled`, even with no local store.
 
 ## Testing
 
@@ -139,7 +158,7 @@ test "coroner groups dynamic ids and scrubs secrets" {
         } {
             djugular.Coroner.failed(.{ method: "GET", path: "/incidents/42/", route: .Some("/incidents/{id}/"), error: "row id=42" })
             djugular.Coroner.failed(.{ method: "GET", path: "/incidents/99/", route: .Some("/incidents/{id}/"), error: "row id=99" })
-            let issues = djugular.coroner.issues()
+            let issues = djugular.coroner.issues()?
             assert issues.len() == 1
             assert issues[0].count == 2
         }

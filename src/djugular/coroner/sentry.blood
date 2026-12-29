@@ -8,6 +8,9 @@ pub struct SentryOptions {
     pub release: str = ""
     pub environment: str = "production"
     pub timeout_ms: u64 = 3000
+    /// Also hand every report to the inner `Coroner`, such as `Capture` over `Sqlite`, so it's both sent and kept here.
+    /// Without it, the inner one hears only about reports Sentry couldn't take.
+    pub forward: bool = false
 }
 
 @derive(Eq, Show)
@@ -147,8 +150,10 @@ pub fn send_to_sentry(opts: SentryOptions, ev: EventInput) -> Result<str, str> n
 }
 
 /// `djugular.Coroner` exporter layer forwarding scrubbed reports to Sentry, GlitchTip, or Bugsink.
-/// Never recurses on delivery failure; forwards a scrubbed report to the inner `Coroner` instead.
-pub layer Sentry(opts: SentryOptions): djugular.Coroner needs { djugular.Coroner, djugular.Configuration, Scrubber, http.Client, std.sys.Clock, std.sys.Random } {
+/// Never recurses on delivery failure; forwards a scrubbed report to the inner `Coroner` instead, or every report with
+/// `forward: true`. It also stands in for the inner `Store`, saying it's active, so requests and jobs keep breadcrumbs
+/// for it and `check --deploy` doesn't call error tracking disabled.
+pub layer Sentry(opts: SentryOptions): djugular.Coroner, Store needs { djugular.Coroner, Store, djugular.Configuration, Scrubber, http.Client, std.sys.Clock, std.sys.Random } {
     fn failed(report: djugular.Report) {
         let ev = EventInput {
             source: if !report.source.is_empty() { report.source.clone() } else if !report.method.is_empty() { "http" } else { "internal" }
@@ -166,13 +171,26 @@ pub layer Sentry(opts: SentryOptions): djugular.Coroner needs { djugular.Coroner
         }
         let .Some(after_user) = Scrubber.scrub(ev) else { return }
         let sent = send_to_sentry(opts.clone(), after_user.clone())
-        if sent is .Err(_) {
+        if opts.forward || sent is .Err(_) {
             let clean = scrub_event(after_user)
             djugular.Coroner.failed(djugular.Report {
                 method: clean.method, path: clean.path,
                 route: if clean.route.is_empty() { .None } else { .Some(clean.route) },
                 error: clean.message, source: clean.source, level: level_name(clean.level), culprit: clean.culprit
+                error_kind: clean.error_kind, table: clean.table, release: clean.release, fingerprint: clean.fingerprint
+                context: clean.context
             })
         }
     }
+    fn active() -> bool { true }
+    fn options() -> Options { Store.options() }
+    fn record(ev: EventInput) -> RecordOutcome { Store.record(ev) }
+    fn list_issues(status: str, release: str) -> Result<Vec<Issue>, str> { Store.list_issues(status, release) }
+    fn get_issue(id: i64) -> Option<Issue> { Store.get_issue(id) }
+    fn get_events(issue_id: i64, limit: u64) -> Vec<Event> { Store.get_events(issue_id, limit) }
+    fn get_resolutions(issue_id: i64) -> Vec<ResolutionRecord> { Store.get_resolutions(issue_id) }
+    fn mark_resolved(id: i64, release: str, test_name: str, fix_commit: str, note: str, proven: bool) -> Result<Issue, str> { Store.mark_resolved(id, release, test_name, fix_commit, note, proven) }
+    fn reopen_issue(id: i64) -> Result<Issue, str> { Store.reopen_issue(id) }
+    fn prune_old(days: i64) -> Result<u64, str> { Store.prune_old(days) }
+    fn clear_all() { Store.clear_all() }
 }

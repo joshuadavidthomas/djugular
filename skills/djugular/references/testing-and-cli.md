@@ -104,7 +104,7 @@ blood run -- coroner test-event [--json]
 
 ```sh
 blood run -- runserver [addr:port] [--with-worker] [--queues a,b] [--worker-concurrency N]
-blood run -- runworker [--queues a,b] [--concurrency N] [--once]
+blood run -- runworker [--queues a,b] [--concurrency N] [--once] [--shutdown-timeout 30]
 blood run -- makemigrations [app]
 blood run -- migrate [app] [name]
 blood run -- showmigrations [app]

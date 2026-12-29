@@ -45,7 +45,7 @@ priv fn flight_start<T: std.Json>(base_key: str, tags: [str]) -> FlightStart<T> 
         .None
     } else {
         try { .Some(tagged_wire_key(base_key, tags)?) } catch {
-            e => if Cache.fail_open() { .None } else { fail e }
+            e => if Cache.fail_open() { Cache.outage("tag_gen", base_key, e); .None } else { fail e }
         }
     }
     if eff_opt is .Some(eff) {
@@ -67,7 +67,8 @@ priv fn flight_start<T: std.Json>(base_key: str, tags: [str]) -> FlightStart<T> 
 priv fn flight_store<T: std.Json>(eff_opt: Option<str>, value: T, ttl_secs: u64) needs { Cache } {
     if eff_opt is .Some(eff) {
         let encoded = std.json.encode(value)
-        let _: Option<()> = try Cache.raw_write(eff.clone(), encoded, ttl_secs)
+        let wrote = try Cache.raw_write(eff.clone(), encoded, ttl_secs)
+        if wrote is .Err(e) { Cache.outage("set", eff, e) }
     }
 }
 
@@ -157,7 +158,7 @@ pub fn incr(key: str, delta: i64, ttl_secs: u64) -> i64 needs { Counters } fails
 pub fn get<T: std.Json>(key: str) -> Option<T> needs { Cache } fails { djugular.Error } {
     if Cache.is_disabled() { return .None }
     let raw = try { Cache.raw_read(key)? } catch {
-        e => if Cache.fail_open() { return .None } else { fail e }
+        e => if Cache.fail_open() { Cache.outage("get", key, e); return .None } else { fail e }
     }
     match raw {
         .Some(text) => try_decode_json<T>(text)
@@ -170,7 +171,7 @@ pub fn set<T: std.Json>(key: str, value: T, ttl_secs: u64) needs { Cache } fails
     if Cache.is_disabled() { return }
     let encoded = std.json.encode(value)
     try { Cache.raw_write(key, encoded, ttl_secs)? } catch {
-        e => if !Cache.fail_open() { fail e }
+        e => if Cache.fail_open() { Cache.outage("set", key, e) } else { fail e }
     }
 }
 
@@ -215,7 +216,7 @@ pub fn get_or_set<T: std.Json>(key: str, ttl_secs: u64, compute: || -> T fails E
 pub fn get_tagged<T: std.Json>(key: str, tags: [str]) -> Option<T> needs { Cache } fails { djugular.Error } {
     if Cache.is_disabled() { return .None }
     let eff = try { tagged_wire_key(key, tags)? } catch {
-        e => if Cache.fail_open() { return .None } else { fail e }
+        e => if Cache.fail_open() { Cache.outage("tag_gen", key, e); return .None } else { fail e }
     }
     get<T>(eff)?
 }
@@ -324,7 +325,7 @@ pub fn page(ttl_secs: u64, opts: PageOptions, render: || -> http.Response fails 
     } else {
         let key = page_cache_key(opts.vary)
         try { .Some(tagged_wire_key(key, opts.tags)?) } catch {
-            e => if Cache.fail_open() { .None } else { fail e }
+            e => if Cache.fail_open() { Cache.outage("tag_gen", key, e); .None } else { fail e }
         }
     }
 

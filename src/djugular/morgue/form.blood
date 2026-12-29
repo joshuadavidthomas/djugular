@@ -311,7 +311,7 @@ priv fn render_one_field(
         }
 
         // Default searchable checklist for ManyToMany
-        let choices = match find_owner(app_models, f.to) { .Some(t) => fk_choices_for(t.1)?, .None => [] }
+        let choices = match find_owner(app_models, f.to) { .Some(t) => fk_choices_with(t.1, selected_ids)?, .None => [] }
         let html = render_m2m_checklist(full_name, choices, selected_ids)
         return FormFieldItem { label: lbl, label_tag: templatelet.Safe { html: "<label>${esc(lbl)}:</label>" }, html: templatelet.Safe { html: html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: false, is_checkbox: false }
     }
@@ -352,7 +352,10 @@ priv fn render_one_field(
     }
 
     let fk_choices = if f.kind == .ForeignKey {
-        match find_owner(app_models, f.to) { .Some(t) => fk_choices_for(t.1)?, .None => [] }
+        let keep: Vec<i64> = if is_bound {
+            parse_id_list(post_all(post, full_name))
+        } else if cur_val is .Int { value: tid } && tid > 0 { [tid] } else { [] }
+        match find_owner(app_models, f.to) { .Some(t) => fk_choices_with(t.1, keep)?, .None => [] }
     } else { [] }
     let has_start = row_id > 0 || f.default.is_some()
     let start = if row_id > 0 || f.default.is_some() { intake.format_val(cur_val, f.kind) } else { "" }
@@ -360,8 +363,10 @@ priv fn render_one_field(
     let val = if is_bound { post_last(post, full_name) ?? "" } else { df.start_value() }
     let input_html = if f.options.kind is .Image | .File {
         let acc = if f.options.kind == .Image { " accept=\"image/*\"" } else { "" }
-        let cur_note = if !val.is_empty() { "<div class=\"helptext\">Currently: <code>${esc(val)}</code></div>" } else { "" }
-        "$cur_note<input type=\"file\" name=\"${esc(full_name)}\" id=\"id_${esc(full_name)}\"$acc><input type=\"hidden\" name=\"${esc(full_name)}\" value=\"${esc(val)}\">"
+        // What's stored stays unless a new file is chosen; the browser can't send the old key back.
+        let kept = if row_id > 0 { df.start_value() } else { "" }
+        let cur_note = if !kept.is_empty() { "<div class=\"helptext\">Currently: <code>${esc(kept)}</code></div>" } else { "" }
+        "$cur_note<input type=\"file\" name=\"${esc(full_name)}\" id=\"id_${esc(full_name)}\"$acc>"
     } else {
         df.render_input(val, !errors.is_empty(), prefix)
     }
@@ -387,9 +392,13 @@ priv fn render_m2m_checklist(full_name: str, choices: [(str, str)], selected: [i
         out.push("<label><input type=\"checkbox\" name=\"${esc(full_name)}\" value=\"${esc(c.0)}\"$chk> ${esc(c.1)}</label>")
     }
     if choices.is_empty() { out.push("<span class=\"muted\">None available.</span>") }
-    out.push("</div></div>")
+    // Which boxes this page showed: saving only unticks those, so a link added meanwhile stays.
+    out.push("</div><input type=\"hidden\" name=\"${esc(m2m_shown_key(full_name))}\" value=\"${esc(std.text.join([c.0.clone() for c in choices], ","))}\"></div>")
     out
 }
+
+/// The hidden field a checklist uses to list the ids it showed.
+fn m2m_shown_key(full_name: str) -> str { "_m2m_shown-$full_name" }
 
 priv fn render_autocomplete(full_name: str, url: str, multi: bool, target: hemorm.ModelInfo, selected: [i64]) -> str needs { hemorm.Db } fails { hemorm.Error } {
     let tags = ""
@@ -553,7 +562,8 @@ fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { djugula
     let inline_errors: Vec<(str, Vec<str>)> = []
     let changes: Vec<(str, hemorm.Val)> = []
     let changed_names: Vec<str> = []
-    let m2m_updates: Vec<(hemorm.FieldInfo, Vec<i64>)> = []
+    let m2m_updates: Vec<(hemorm.FieldInfo, Vec<i64>, Option<Vec<i64>>)> = []
+    let uploads: Vec<(hemorm.FieldInfo, djugular.files.Upload)> = []
 
     let fs_specs = resolved_fieldsets(m, ma, readonly_names, added_by, is_add, u.is_superuser)
     let editable_form_fields: Vec<str> = []
@@ -566,6 +576,11 @@ fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { djugula
 
         if f.kind == .ManyToMany {
             let ids = parse_id_list(post_all(post, f.name))
+            // A checklist says which ids it showed; only those can be unticked. (Autocomplete widgets carry every selection.)
+            let shown: Option<Vec<i64>> = match post_last(post, m2m_shown_key(f.name)) {
+                .Some(raw) => .Some(parse_id_list(raw.split(",")))
+                .None => .None
+            }
             let bad = false
             for tid in ids {
                 if !fk_target_visible(app_models, f.to, tid)? { bad = true; break }
@@ -573,13 +588,26 @@ fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { djugula
             if bad {
                 field_errors.push((f.name.clone(), ["Select valid choices. One of the submitted choices is not available."]))
             } else {
-                m2m_updates.push((f.clone(), ids))
+                m2m_updates.push((f.clone(), ids, shown))
+            }
+            continue
+        }
+
+        // File and image fields keep their stored key unless a new file comes with the form.
+        if f.options.kind is .Image | .File {
+            match djugular.Request.file(f.name) {
+                .Some(up) => uploads.push((f.clone(), up))
+                .None => {
+                    let si = stored_index(stored_fields, f.name)
+                    let have = si < full_vals.len() && full_vals[si] is .Text { value } && !value.is_empty()
+                    if !have && !f.optional && !f.options.blank { field_errors.push((f.name.clone(), ["This field is required."])) }
+                }
             }
             continue
         }
 
         let fk_choices: Vec<(str, str)> = if f.kind == .ForeignKey && !autocomplete_names.contains(f.name) {
-            match find_owner(app_models, f.to) { .Some(t) => fk_choices_for(t.1)?, .None => [] }
+            match find_owner(app_models, f.to) { .Some(t) => fk_choices_with(t.1, parse_id_list(post_all(post, f.name)))?, .None => [] }
         } else { [] }
         let df = if f.kind == .ForeignKey && autocomplete_names.contains(f.name) {
             intake.dynamic_field(f.name, .I64, !f.optional && !f.options.blank, intake.Options { label: f.options.label.clone() })
@@ -666,6 +694,32 @@ fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { djugula
         return render_form(e.app, e.slug, id, post, non_field_errors, field_errors, inline_errors)?
     }
 
+    // Store new files only once everything else is valid; a failed save below deletes them again.
+    let saved_keys: Vec<str> = []
+    for pu in uploads {
+        let f = pu.0
+        let allow = if f.options.kind == .Image { "images" } else { "" }
+        let r: Result<str, djugular.Error> = try djugular.files.save("morgue/${e.app}/${e.slug}/${f.name}/", pu.1, .{ allow: allow })
+        let key = match r {
+            .Ok(k) => k
+            .Err(err) => {
+                field_errors.push((f.name.clone(), [upload_problem(f, err)]))
+                continue
+            }
+        }
+        saved_keys.push(key.clone())
+        let si = stored_index(stored_fields, f.name)
+        if si < full_vals.len() {
+            full_vals[si] = .Text { value: key.clone() }
+            changes.push((f.column.clone(), .Text { value: key }))
+            changed_names.push(f.name.clone())
+        }
+    }
+    if !field_errors.is_empty() {
+        forget_uploads(saved_keys)
+        return render_form(e.app, e.slug, id, post, non_field_errors, field_errors, inline_errors)?
+    }
+
     // Atomic save: parent + M2M (preserving hidden links) + inlines + history!
     let saved_id = id
     let saved_repr = ""
@@ -695,7 +749,10 @@ fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { djugula
             let wanted = mu.1
             let visible_before = hemorm.dynamic_m2m_visible_ids(f.link, f.to, saved_id)?
             let to_add = [wid for wid in wanted if !visible_before.contains(wid)]
-            let to_remove = [vid for vid in visible_before if !wanted.contains(vid)]
+            let to_remove = match mu.2 {
+                .Some(shown) => [vid for vid in visible_before if !wanted.contains(vid) && shown.contains(vid)]
+                .None => [vid for vid in visible_before if !wanted.contains(vid)]
+            }
             if !to_add.is_empty() || !to_remove.is_empty() {
                 hemorm.dynamic_m2m_remove(f.link, saved_id, to_remove)?
                 hemorm.dynamic_m2m_add(f.link, saved_id, to_add)?
@@ -717,11 +774,18 @@ fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { djugula
     match res {
         .Ok(_) => ()
         .Err(.IntegrityError { message }) => {
+            forget_uploads(saved_keys)
             return render_form(e.app, e.slug, id, post, ["Could not save: $message"], [], [])?
         }
-        .Err(err) => fail err
+        .Err(err) => {
+            forget_uploads(saved_keys)
+            fail err
+        }
     }
-    if missing_on_save { fail djugular.Error.NotFound }
+    if missing_on_save {
+        forget_uploads(saved_keys)
+        fail djugular.Error.NotFound
+    }
 
     let verb = if is_add { "added" } else { "changed" }
     djugular.messages.success("The ${model_singular(m)} \"$saved_repr\" was $verb successfully.")?
@@ -973,6 +1037,23 @@ priv fn user_password_submit(app_name: str, slug: str, id: i64) -> http.Response
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
+
+/// What a file field says when its upload can't be kept.
+priv fn upload_problem(f: hemorm.FieldInfo, err: djugular.Error) -> str {
+    match err {
+        .BadRequest => if f.options.kind == .Image {
+            "Upload a valid image. The file you uploaded was either not an image, too large, or a corrupted image."
+        } else {
+            "This file can't be uploaded: it's too large or not an allowed type."
+        }
+        _ => "The file couldn't be stored just now. Please try again."
+    }
+}
+
+/// Deletes files stored for a form that then didn't save.
+priv fn forget_uploads(keys: [str]) needs { djugular.files.Storage } {
+    for k in keys { let _: Result<(), djugular.Error> = try djugular.files.delete(k) }
+}
 
 priv fn user_from_vals(stored: [hemorm.FieldInfo], vals: [hemorm.Val]) -> djugular.auth.User {
     let u = djugular.auth.User { username: "" }

@@ -104,7 +104,7 @@ priv fn is_quiet(s: std.sync.Shared<std.sync.Mutex<TestLog>>) -> bool {
     std.sync.Shared.with_mutex<TestLog, bool>(s) { mut st => st.quiet_hours }
 }
 
-layer TestWorker(log: std.sync.Shared<std.sync.Mutex<TestLog>>): Worker needs { hemorm.Db } {
+layer TestWorker(log: std.sync.Shared<std.sync.Mutex<TestLog>>): Worker needs { hemorm.Db, djugular.Configuration, djugular.coroner.Scope } {
     fn perform(raw: RawJob, ctx: Ctx) -> Option<Outcome> fails { djugular.Error, djugular.capillary.Error, hemorm.Error } {
         let decoded = TestCampJob.try_decode(raw)?
         let .Some(job) = decoded else { return .None }
@@ -144,6 +144,9 @@ layer TestWorker(log: std.sync.Shared<std.sync.Mutex<TestLog>>): Worker needs { 
                 if j.discard {
                     .Discard { reason: j.reason }
                 } else {
+                    djugular.coroner.crumb("boathouse", "checking oars before: ${j.reason}")
+                    djugular.coroner.tag("cabin", "pine")
+                    djugular.coroner.extra("dock", "north")
                     fail djugular.Error.Broken { message: j.reason }
                 }
             }
@@ -196,6 +199,12 @@ test "cron parser handles 5-field syntax, steps, ranges, Sunday 0/7, aliases, ti
 
     let chi_off = tz_offset_seconds("America/Chicago")
     assert chi_off == -6 * 3600
+    assert parse_tz_offset("+05:30") == .Some(5 * 3600 + 30 * 60) && parse_tz_offset("-0800") == .Some(-8 * 3600)
+    // A multibyte letter where the digits should be is a parse error, not a trap that ends the worker.
+    for bad in ["+1€", "+1€0", "-€€", "+01:€", "Europe/Zürich", "+99:00", "Mars/Olympus"] {
+        assert parse_tz_offset(bad) is .None
+        assert tz_offset_seconds(bad) == 0
+    }
     let next_chi = nightly.next_after(noon_utc, chi_off) ?? 0
     assert next_chi == noon_utc + 15 * 3600
 
@@ -548,7 +557,7 @@ test "jobs waiting on a held lock_key never starve a free job behind LIMIT" {
     }
 }
 
-test "a stale claim can't finish a job that was reclaimed and claimed again, and reclaim spares a renewed lease" {
+test "a stale claim can't heartbeat, report progress on, or settle a job claimed again, even 70s later on the same attempt" {
     let log = new_log()
     defer drop_log(move log)
     provide { djugular.Host } {
@@ -556,48 +565,170 @@ test "a stale claim can't finish a job that was reclaimed and claimed again, and
             djugular.testing.run_migrations()?
             let id = enqueue(TestExport { cabin_id: 3, week: "stale" })?.id
             let now = djugular.Configuration.now()
-            let claimed = claim_next_due(["reports"], now)?
-            assert claimed is .Some(_)
-            if claimed is .Some(c) {
-                let lease = c.claimed_until ?? now
+            let first = claim_next_due(["reports"], now)?
+            assert first is .Some(_)
+            if first is .Some(a) {
+                assert a.claims == 1
+                let stale = Ctx { id, current_attempt: a.tries, max_tries: 5, snooze_count: 0, timeout: 60, scheduled_at: now, claim: a.claims }
                 let done: Vec<hemorm.Set<JobRecord>> = [JobRecord.fields().state.set("done"), JobRecord.fields().claimed_until.set(.None)]
-                // The admin retried it after its lease ran out, and another worker claimed it on the same attempt number,
-                // with a lease of its own.
-                let other = std.time.Timestamp { ns: lease.ns + 1_500_000_000 }
-                let _ = JobRecord.objects().filter { j => j.id.eq(id) }.update { j => [j.claimed_until.set(.Some(other))] }?
-                let stale_won = settle(c, c.tries, lease, done, .Some(true), now, "mark done")?
-                assert !stale_won
-                let row = JobRecord.objects().filter { j => j.id.eq(id) }.get()?
-                assert row.state == "running" && row.claimed_until == .Some(other)
-                // A heartbeat adds whole seconds, so the claim that made `lease` still holds the job after one.
-                let renewed = std.time.Timestamp { ns: lease.ns + 60 * 1_000_000_000 }
-                let _ = JobRecord.objects().filter { j => j.id.eq(id) }.update { j => [j.claimed_until.set(.Some(renewed))] }?
-                // Reclaim scanned while the lease had run out, but the heartbeat came first: it must leave the job alone.
-                let later = std.time.Timestamp { ns: lease.ns + 1_000_000_000 }
-                assert expire_lease(id, c.tries, later, [JobRecord.fields().state.set("waiting")])? == 0
-                assert expire_lease(id, c.tries + 1, std.time.Timestamp { ns: renewed.ns + 1 }, [JobRecord.fields().state.set("waiting")])? == 0
-                let owner_won = settle(c, c.tries, lease, done, .Some(true), now, "mark done")?
-                assert owner_won
-                assert JobRecord.objects().filter { j => j.id.eq(id) }.get()?.state == "done"
-            }
-            // A heartbeat from an attempt that no longer holds the job changes nothing.
-            let id2 = enqueue(TestExport { cabin_id: 4, week: "stale" })?.id
-            let c2 = claim_next_due(["reports"], djugular.Configuration.now())?
-            assert c2 is .Some(_)
-            if c2 is .Some(c) {
-                let before = c.claimed_until
-                let ghost = Ctx { id: id2, current_attempt: c.tries + 1, max_tries: 5, snooze_count: 0, timeout: 60, scheduled_at: now }
-                ghost.heartbeat()?
-                ghost.progress(50, "ghost")?
-                let row = JobRecord.objects().filter { j => j.id.eq(id2) }.get()?
-                assert row.claimed_until == before && row.progress == 0
-                let mine = Ctx { id: id2, current_attempt: c.tries, max_tries: 5, snooze_count: 0, timeout: 60, scheduled_at: now }
-                mine.heartbeat()?
-                let after = JobRecord.objects().filter { j => j.id.eq(id2) }.get()?.claimed_until ?? now
-                assert lease_mark(after) == lease_mark(before ?? now) && after.ns > (before ?? now).ns
+                // Released without burning the attempt (as an unrouted job is), then claimed again exactly 70s later:
+                // same attempt number, and a lease that differs by whole seconds only.
+                let _ = JobRecord.objects().filter { j => j.id.eq(id) }.update { j => [
+                    j.state.set("waiting"), j.tries.set(a.tries - 1), j.claimed_until.set(.None),
+                ] }?
+                let later = std.time.Timestamp { ns: now.ns + 70 * 1_000_000_000 }
+                let second = claim_next_due(["reports"], later)?
+                assert second is .Some(_)
+                if second is .Some(b) {
+                    assert b.tries == a.tries && b.claims == a.claims + 1
+                    assert (b.claimed_until ?? now).ns - (a.claimed_until ?? now).ns == 70 * 1_000_000_000
+                    // The stale claim changes nothing...
+                    stale.heartbeat()?
+                    stale.progress(50, "ghost")?
+                    assert !settle(a, a.claims, done, .Some(true), later, "mark done")?
+                    assert expire_lease(id, a.claims, std.time.Timestamp { ns: later.ns + 3600 * 1_000_000_000 }, [JobRecord.fields().state.set("waiting")])? == 0
+                    let row = JobRecord.objects().filter { j => j.id.eq(id) }.get()?
+                    assert row.state == "running" && row.claimed_until == b.claimed_until && row.progress == 0 && row.progress_note == ""
+                    // ...while the live one still can.
+                    let mine = Ctx { id, current_attempt: b.tries, max_tries: 5, snooze_count: 0, timeout: 60, scheduled_at: later, claim: b.claims }
+                    mine.progress(40, "mine")?
+                    assert JobRecord.objects().filter { j => j.id.eq(id) }.get()?.progress == 40
+                    assert settle(b, b.claims, done, .Some(true), later, "mark done")?
+                    assert JobRecord.objects().filter { j => j.id.eq(id) }.get()?.state == "done"
+                }
             }
         }
     }
+}
+
+test "heartbeats renew a lease to timeout from now, never stacking it up" {
+    let log = new_log()
+    defer drop_log(move log)
+    provide { djugular.Host } {
+        provide { hemorm.Memory, djugular.Config(drip_settings([])), Database, TestWorker(log), CaptureReports(log) } {
+            djugular.testing.run_migrations()?
+            let id = enqueue(TestExport { cabin_id: 9, week: "beat" })?.id
+            let start = djugular.Configuration.now()
+            let claimed = claim_next_due(["reports"], start)?
+            assert claimed is .Some(_)
+            if claimed is .Some(c) {
+                let ctx = Ctx { id, current_attempt: c.tries, max_tries: 5, snooze_count: 0, timeout: 300, scheduled_at: start, claim: c.claims }
+                for _ in 0..10 { ctx.heartbeat()? }
+                let after = djugular.Configuration.now()
+                let lease = JobRecord.objects().filter { j => j.id.eq(id) }.get()?.claimed_until ?? start
+                // Ten heartbeats of a 300s lease still end about 300s from now, not 3300s.
+                assert lease.ns >= start.ns + 300 * 1_000_000_000 - 1000
+                assert lease.ns <= after.ns + 300 * 1_000_000_000
+                // And the claim still holds it afterwards.
+                assert settle(c, c.claims, [JobRecord.fields().state.set("done")], .Some(true), after, "mark done")?
+            }
+        }
+    }
+}
+
+test "RunAll queues 12 missed ticks as 10 then 2, and a tick that fails to queue isn't used up" {
+    let log = new_log()
+    defer drop_log(move log)
+    let scheds: Vec<Scheduled> = [cron("digest_all", "0 21 * * *", TestDigest { channel: "all" }, .RunAll)]
+    provide { djugular.Host } {
+        provide { hemorm.Memory, djugular.Config(drip_settings(scheds)), TestWorker(log), CaptureReports(log), Database } {
+            djugular.testing.run_migrations()?
+            assert tick_schedules()? == 0
+            let base = ScheduleState.objects().get()?.next_run_at ?? djugular.Configuration.now()
+            // Twelve nightly ticks have come and gone.
+            let first_missed = std.time.Timestamp { ns: base.ns - 12 * 86400 * 1_000_000_000 }
+            let _ = ScheduleState.objects().update { s => [s.next_run_at.set(.Some(first_missed))] }?
+            assert tick_schedules()? == 10
+            // The cursor stops at the first tick it didn't queue...
+            let st = ScheduleState.objects().get()?
+            assert st.next_run_at == .Some(std.time.Timestamp { ns: first_missed.ns + 10 * 86400 * 1_000_000_000 })
+            // ...so the next tick queues the last two, then nothing more until tonight.
+            assert tick_schedules()? == 2
+            assert tick_schedules()? == 0
+            assert ScheduleState.objects().get()?.next_run_at == .Some(base)
+            let when: Vec<i64> = [j.scheduled_at.ns for j in JobRecord.objects().order_by { j => [j.scheduled_at.asc()] }.all()?]
+            assert when.len() == 12
+            for i in 0..12 { assert when[i] == first_missed.ns + i.to_i64() * 86400 * 1_000_000_000 }
+        }
+    }
+}
+
+test "a schedule tick whose job can't be queued leaves its cursor where it was" {
+    let log = new_log()
+    defer drop_log(move log)
+    let scheds: Vec<Scheduled> = [cron("digest_once", "0 21 * * *", TestDigest { channel: "once" }, .RunOnce)]
+    provide { djugular.Host } {
+        provide { hemorm.Memory, djugular.Config(drip_settings(scheds)), TestWorker(log), CaptureReports(log), Database } {
+            djugular.testing.run_migrations()?
+            assert tick_schedules()? == 0
+            let base = ScheduleState.objects().get()?.next_run_at ?? djugular.Configuration.now()
+            let due = std.time.Timestamp { ns: base.ns - 86400 * 1_000_000_000 }
+            let _ = ScheduleState.objects().update { s => [s.next_run_at.set(.Some(due)), s.run_now.set(true)] }?
+            // The jobs table is gone, so queuing fails: the tick and the "Run now" stay for the next try.
+            let _ = hemorm.execute("ALTER TABLE drip_job RENAME TO drip_job_away", [])?
+            let failed = try { let _ = tick_schedules()?; false } catch { _ => true }
+            assert failed
+            let st = ScheduleState.objects().get()?
+            assert st.next_run_at == .Some(due) && st.run_now
+            let _ = hemorm.execute("ALTER TABLE drip_job_away RENAME TO drip_job", [])?
+            // 1 for "Run now", 1 for the missed tick.
+            assert tick_schedules()? == 2
+            let after = ScheduleState.objects().get()?
+            assert after.next_run_at == .Some(base) && !after.run_now
+        }
+    }
+}
+
+test "breadcrumbs, tags and extras left by a failing job go into its Coroner event" {
+    let log = new_log()
+    defer drop_log(move log)
+    provide { djugular.Host } {
+        provide {
+            hemorm.Memory
+            djugular.Config(drip_settings([]))
+            Database
+            TestWorker(log)
+            djugular.coroner.Memory(.{ release: "v1", environment: "test" })
+            djugular.coroner.Capture
+        } {
+            djugular.testing.run_migrations()?
+            let _ = job(TestBoom { reason: "oar snapped" }).max_attempts(1).enqueue()?
+            assert run_next()? == .Failed
+            let found = djugular.coroner.issues()?
+            assert found.len() == 1 && found[0].source == "drip" && found[0].error_kind == "drip.JobFailed"
+            let dossier = djugular.coroner.build_dossier(found[0].id, 5)
+            assert dossier is .Some(_)
+            if dossier is .Some(d) {
+                assert d.untrusted.tags.contains(djugular.coroner.KeyValue { key: "drip.kind", value: Job.kind<TestBoom>() })
+                assert d.untrusted.breadcrumbs.len() == 1 && d.untrusted.breadcrumbs[0].category == "boathouse"
+                assert d.untrusted.tags.contains(djugular.coroner.KeyValue { key: "cabin", value: "pine" })
+                assert d.untrusted.extra.contains(djugular.coroner.KeyValue { key: "dock", value: "north" })
+            }
+        }
+    }
+}
+
+test "shutdown stops waiting for running jobs after --shutdown-timeout" {
+    let done = std.sync.Shared.new(std.sync.Latch.new(1))
+    defer std.sync.Shared.release(move done)
+    // Nothing finishes: the wait gives up once the timeout passes, instead of joining forever.
+    provide { std.sys.Host } {
+        let before = std.sys.Clock.wall()
+        assert !await_shutdown(done, 1)
+        let waited = std.sys.Clock.wall().ns - before.ns
+        assert waited >= 900_000_000 && waited < 5_000_000_000
+    }
+    assert !await_shutdown(done, 0)
+    let msg = shutdown_timed_out(30, ["#7 (camp.Export)", "#9 (camp.Welcome)"])
+    assert msg.contains("30s") && msg.contains("2 job(s) still running") && msg.contains("#7 (camp.Export)")
+    // Once the pool finishes, the wait returns right away.
+    std.sync.Shared.with(done) { l => l.count_down() }
+    assert await_shutdown(done, 30)
+
+    let active: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex(["#1 (a)", "#2 (b)", "#3 (c)"])
+    defer std.sync.Shared.release_mutex(move active)
+    forget_active(active, "#2 (b)")
+    assert active_jobs(active).len() == 2 && !active_jobs(active).contains("#2 (b)")
 }
 
 /// Needs a PostgreSQL with nothing in it worth keeping, as hemorm's tests do.

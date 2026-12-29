@@ -197,6 +197,7 @@ priv fn delete_one_post(app_name: str, slug: str, id: i64) -> http.Response need
     let repr = ""
     let missing = false
     let deleted = false
+    let self_delete = is_user_table(e.admin.model.table) && id == u.id
     hemorm.atomic(|| {
         let plan = collect_delete(u, e, [id])?
         if plan.targets.is_empty() { missing = true; return }
@@ -208,10 +209,12 @@ priv fn delete_one_post(app_name: str, slug: str, id: i64) -> http.Response need
         }
         let n = hemorm.dynamic_delete(e.admin.model, [hemorm.cond_eq("id", .Int { value: id })])?
         if n == 0 { missing = true; return }
-        log_action(u.id, e.app, e.slug, id, repr, FLAG_DELETE, "Deleted.")?
+        // Deleting yourself takes your log entries with you; a new one would point at nobody.
+        if !self_delete { log_action(u.id, e.app, e.slug, id, repr, FLAG_DELETE, "Deleted.")? }
         deleted = true
     })?
     if missing { fail djugular.Error.NotFound }
+    if deleted && self_delete { return gone_yourself(root)? }
     if !deleted {
         return djugular.render_first(model_templates(e.app, e.slug, "delete_confirmation.html"), DeleteOneCtx {
             admin_root: root
@@ -263,6 +266,8 @@ fn handle_delete_selected(u: djugular.auth.User, e: Entry, ids: [i64], confirmed
     let summary: Vec<str> = []
     let kept_ids: Vec<i64> = []
     let deleted: u64 = 0
+    let users = is_user_table(e.admin.model.table)
+    let self_delete = false
     hemorm.atomic(|| {
         let plan = collect_delete(u, e, ids)?
         kept_ids = [t.0 for t in plan.targets]
@@ -273,8 +278,13 @@ fn handle_delete_selected(u: djugular.auth.User, e: Entry, ids: [i64], confirmed
         }
         if kept_ids.is_empty() { return }
         deleted = hemorm.dynamic_delete(e.admin.model, [hemorm.cond_in("id", [.Int { value: id } for id in kept_ids])])?
-        for t in plan.targets { log_action(u.id, e.app, e.slug, t.0, t.1, FLAG_DELETE, "Deleted.")? }
+        // Log entries belong to whoever made them, so deleting yourself takes them all; don't write ones that point at nobody.
+        self_delete = users && kept_ids.contains(u.id)
+        if !self_delete {
+            for t in plan.targets { log_action(u.id, e.app, e.slug, t.0, t.1, FLAG_DELETE, "Deleted.")? }
+        }
     })?
+    if self_delete { return gone_yourself(root)? }
     if !blocked.is_empty() {
         return djugular.render_first(model_templates(e.app, e.slug, "delete_selected_confirmation.html"), DeleteSelectedCtx {
             admin_root: root
@@ -290,4 +300,10 @@ fn handle_delete_selected(u: djugular.auth.User, e: Entry, ids: [i64], confirmed
     }
     djugular.messages.success("Successfully deleted $deleted ${if deleted == 1 { model_singular(e.admin.model) } else { model_plural(e.admin.model) }}.")?
     djugular.redirect(list_url)
+}
+
+/// After staff delete their own account: their session goes too, and they're sent to log in.
+priv fn gone_yourself(root: str) -> http.Response needs { djugular.Web } fails { djugular.Error, hemorm.Error } {
+    djugular.auth.logout()?
+    djugular.redirect("$root/login/")
 }

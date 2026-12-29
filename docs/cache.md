@@ -129,13 +129,13 @@ Every backend is a Blood layer, named by protocol or storage rather than locked 
 | Provide | Backed by | Provides | `needs` |
 |---|---|---|---|
 | `djugular.cache.Memory(.{})` | Bounded in-process LRU (`max_entries: 10_000`, `max_bytes: 64 MB`), TTL, and non-evicting tag table | `Cache`, `Counters` | `Clock` |
-| `djugular.cache.Database(.{})` | Your `hemorm.Db` (add `djugular.cache.app()` to `Settings.apps` for migrations and `morgue` admin) | `Cache`, `Counters` | `hemorm.Db`, `Clock` |
-| `djugular.cache.RespStore("valkey://localhost:6379", .{})` | RESP2/3 over TCP/TLS (`valkey://`, `valkeys://`, `redis://`, `rediss://`; works with Valkey, Redis, Dragonfly, KeyDB, Garnet). Also `RespStore.Secret(env.cache_url, .{})` | `Cache`, `Counters` | `Net`, `Dns`, `Poll`, `Clock`, `Random`, `TlsRoots` |
-| `djugular.cache.Memcached("memcached://localhost:11211", .{})` | Memcached ASCII protocol over TCP with safe key sanitization | `Cache`, `Counters` | `Net`, `Dns`, `Poll`, `Clock` |
-| `djugular.cache.CloudflareKv(.{ account_id, namespace_id, api_token })` | Cloudflare Workers KV REST API (`api_token` is a `djugular.Secret`) | `Cache` only | `http.Client`, `Clock` |
+| `djugular.cache.Database(.{})` | Your `hemorm.Db` (add `djugular.cache.app()` to `Settings.apps` for migrations and `morgue` admin) | `Cache`, `Counters` | `hemorm.Db`, `Clock`, `Coroner` |
+| `djugular.cache.RespStore("valkey://localhost:6379", .{})` | RESP2/3 over TCP/TLS (`valkey://`, `valkeys://`, `redis://`, `rediss://`; works with Valkey, Redis, Dragonfly, KeyDB, Garnet). Also `RespStore.Secret(env.cache_url, .{})` | `Cache`, `Counters` | `Net`, `Dns`, `Poll`, `Clock`, `Random`, `TlsRoots`, `Coroner` |
+| `djugular.cache.Memcached("memcached://localhost:11211", .{})` | Memcached ASCII protocol over TCP with safe key sanitization | `Cache`, `Counters` | `Net`, `Dns`, `Poll`, `Clock`, `Coroner` |
+| `djugular.cache.CloudflareKv(.{ account_id, namespace_id, api_token })` | Cloudflare Workers KV REST API (`api_token` is a `djugular.Secret`) | `Cache` only | `http.Client`, `Clock`, `Coroner` |
 | `djugular.cache.Disabled` | Default no-op layer (`get` misses, `set` does nothing) | `Cache` only | none |
 
-Network and database backends support `fail_open: true` (the default on `fetch`), reporting backend outages through `Coroner` and falling back to recomputing instead of returning a 500.
+Network and database backends support `fail_open: true` (the default on `fetch`), reporting backend outages through `Coroner` and falling back to recomputing instead of returning a 500. Each outage is a `warning` from source `cache` (`djugular.cache.Outage`, grouped by backend and operation), with the key but never the value. `Host` and `Web` provide `Coroner`; in a test without one, provide `djugular.coroner.Disabled`.
 
 ## Observability in `vitals`
 

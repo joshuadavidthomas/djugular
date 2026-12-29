@@ -484,6 +484,18 @@ test "multipart refuses a body without its closing delimiter instead of keeping 
     assert parsed.limit_error is .Some(why) && why.contains("incomplete")
     assert parsed.files.is_empty()
 
+    // Trailing garbage right after `--boundary--` isn't a closing delimiter.
+    let garbage = mp_bytes(["--abc\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nvalue"], [], "\r\n--abc--other")
+    let pg = parse_multipart("multipart/form-data; boundary=abc", garbage.view_of(), 1_000_000, 10)
+    assert pg.limit_error is .Some(why2) && why2.contains("incomplete")
+    assert pg.post.is_empty()
+    // Spaces or tabs, then a line break or the end of the body, are fine.
+    for tail in ["\r\n--abc--", "\r\n--abc--\r\n", "\r\n--abc--  \t\n", "\r\n--abc-- \r\nepilogue"] {
+        let ok = mp_bytes(["--abc\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nvalue"], [], tail)
+        let po = parse_multipart("multipart/form-data; boundary=abc", ok.view_of(), 1_000_000, 10)
+        assert po.limit_error is .None && po.post == [("a", "value")]
+    }
+
     let no_end = mp_bytes(["--$bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nvalue"], [], "")
     assert parse_multipart("multipart/form-data; boundary=$bnd", no_end.view_of(), 1_000_000, 10).limit_error.is_some()
     assert parse_multipart("multipart/form-data", no_end.view_of(), 1_000_000, 10).limit_error.is_some()
@@ -515,6 +527,7 @@ test "text sniffing rejects invalid UTF-8, including a sequence cut off by the e
 priv struct SwapCtl {
     head_fails: bool = false
     swap_after_range: bool = false
+    copy_fails: bool = false
 }
 
 priv layer SwapStore(ctl: std.sync.Shared<std.sync.Mutex<SwapCtl>>): djugular.storage.ObjectStore needs { std.sys.Clock } {
@@ -546,7 +559,13 @@ priv layer SwapStore(ctl: std.sync.Shared<std.sync.Mutex<SwapCtl>>): djugular.st
         djugular.storage.ObjectMeta { modified_ms: 0, ..m }
     }
     fn delete(key: str) fails { djugular.storage.Error } { djugular.storage.mem_delete(box, key)? }
-    fn copy(src: str, dst: str, if_none_match: bool) fails { djugular.storage.Error } { djugular.storage.mem_copy(box, src, dst, if_none_match, std.sys.Clock.wall().ns / 1_000_000)? }
+    fn copy(src: str, dst: str, if_none_match: bool) fails { djugular.storage.Error } {
+        let down = std.sync.Shared.with_mutex<SwapCtl, bool>(ctl) { mut c => c.copy_fails }
+        if down {
+            fail djugular.storage.Error.Unavailable { message: "the bucket is down mid-copy" }
+        }
+        djugular.storage.mem_copy(box, src, dst, if_none_match, std.sys.Clock.wall().ns / 1_000_000)?
+    }
     fn list(prefix: str) -> Vec<djugular.storage.ObjectMeta> fails { djugular.storage.Error } { djugular.storage.mem_list(box, prefix) }
     fn public_url(_key: str) -> Option<str> { .None }
     fn presign_get(_key: str, _opts: djugular.storage.PresignOptions) -> str fails { djugular.storage.Error } { fail djugular.storage.Error.Misconfigured { message: "no" } }
@@ -614,6 +633,21 @@ test "finish_upload rejects an object swapped after it was sniffed, and reports 
             std.sync.Shared.with_mutex(ctl) { mut c => c.head_fails = false }
             assert down.contains("couldn't be reached")
             assert list("pending/", "private")?.len() == 1
+
+            // The store drops out while promoting: still an outage, and the pending upload stays intact for a retry...
+            std.sync.Shared.with_mutex(ctl) { mut c => c.copy_fails = true }
+            let mid = finish_refusal(down_ticket)
+            std.sync.Shared.with_mutex(ctl) { mut c => c.copy_fails = false }
+            assert mid.contains("couldn't be reached")
+            assert list("pending/", "private")?.len() == 1
+            assert list("evidence/videos/", "private")?.len() == 1
+            let pending_key = list("pending/", "private")?[0].key.clone()
+            assert Storage.get("private", pending_key)?.0 == mp4_bytes()
+            // ...which then succeeds and clears it.
+            let retried = finish_upload<TestVideoPolicy>(down_ticket, "counselor-7")?
+            assert retried.mime == "video/mp4"
+            assert list("pending/", "private")?.is_empty()
+            assert list("evidence/videos/", "private")?.len() == 2
         }
     }
 }

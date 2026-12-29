@@ -101,7 +101,7 @@ The login page links to `/accounts/password_reset/`, which asks for an address a
 - **The link goes to the address on the account,** not the one that was typed. Capitals don't matter.
 - **If several people share an address,** each gets a link of their own, with their username in it.
 - **Some people don't get one:** those with `is_active` off, and those who log in with another site and have no password.
-- **An address gets one letter a minute, and five an hour,** so nobody can use the page to fill somebody's inbox.
+- **An address gets one letter a minute, and five an hour** (`Settings.account.lockout.max_email_requests_per_hour`; `0` lifts the hourly cap), so nobody can use the page to fill somebody's inbox.
 
 To write the mail yourself, add these templates. They get `user` and `link`:
 
@@ -272,7 +272,7 @@ fn two_factor_settings() -> djugular.Settings {
 
 How the factors work:
 
-When a user with `user.has_second_step()` signs in with a password or [another site](#log-in-with-another-site), djugular rotates the session into a short-lived pending state (`user()` stays `.None`) and sends them to `/accounts/two_factor/verify/`. Finishing the second step re-checks `is_active` and the password hash, rotates the session key, and records `_auth_2fa_at` and `_auth_fresh_at`.
+When a user with `user.has_second_step()` signs in with a password or [another site](#log-in-with-another-site), djugular rotates the session into a short-lived pending state (`user()` stays `.None`) and sends them to `/accounts/two_factor/verify/`. Finishing the second step re-checks `is_active` and the password hash, rotates the session key, and records `_auth_2fa_at` and `_auth_fresh_at`. Only wrong codes count against `two_factor.max_verify_attempts` (per `verify_window_secs`) and `max_daily_attempts`; a right one is given back, so somebody who signs in often is never locked out.
 
 Authenticator apps (`TotpDevice`) use RFC 6238 HMAC-SHA1 (6 digits, 30s step, ±1 skew), atomic replay prevention (`last_used_step`), per-user short and daily rate limits (5 per 5 minutes and 25 per 24 hours), AES-256-GCM + HKDF encryption at rest (with `Settings.secret_key_fallbacks` rotation), and an offline pure-Blood inline SVG QR code.
 

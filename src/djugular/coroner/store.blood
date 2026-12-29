@@ -8,13 +8,14 @@ pub service Store default Disabled {
     fn active() -> bool
     fn options() -> Options
     fn record(ev: EventInput) -> RecordOutcome
-    fn list_issues(status: str, release: str) -> Vec<Issue>
+    /// Fails with the store's own error, rather than looking empty, when it can't be read.
+    fn list_issues(status: str, release: str) -> Result<Vec<Issue>, str>
     fn get_issue(id: i64) -> Option<Issue>
     fn get_events(issue_id: i64, limit: u64) -> Vec<Event>
     fn get_resolutions(issue_id: i64) -> Vec<ResolutionRecord>
     fn mark_resolved(id: i64, release: str, test_name: str, fix_commit: str, note: str, proven: bool) -> Result<Issue, str>
     fn reopen_issue(id: i64) -> Result<Issue, str>
-    fn prune_old(days: i64) -> u64
+    fn prune_old(days: i64) -> Result<u64, str>
     fn clear_all()
 }
 
@@ -22,23 +23,35 @@ pub layer Disabled: Store {
     fn active() -> bool { false }
     fn options() -> Options { Options {} }
     fn record(_ev: EventInput) -> RecordOutcome { RecordOutcome { kind: "dropped", issue_id: 0, event_id: "", fingerprint: "" } }
-    fn list_issues(_status: str, _release: str) -> Vec<Issue> { [] }
+    fn list_issues(_status: str, _release: str) -> Result<Vec<Issue>, str> { .Ok([]) }
     fn get_issue(_id: i64) -> Option<Issue> { .None }
     fn get_events(_issue_id: i64, _limit: u64) -> Vec<Event> { [] }
     fn get_resolutions(_issue_id: i64) -> Vec<ResolutionRecord> { [] }
     fn mark_resolved(_id: i64, _release: str, _test_name: str, _fix_commit: str, _note: str, _proven: bool) -> Result<Issue, str> { .Err("coroner store is disabled") }
     fn reopen_issue(_id: i64) -> Result<Issue, str> { .Err("coroner store is disabled") }
-    fn prune_old(_days: i64) -> u64 { 0 }
+    fn prune_old(_days: i64) -> Result<u64, str> { .Ok(0) }
     fn clear_all() {}
 }
 
 pub fn is_active() -> bool needs { Store } { Store.active() }
-pub fn issues(status: str = "all", release: str = "") -> Vec<Issue> needs { Store } { Store.list_issues(status, release) }
+/// The issues in the store, newest first. Fails if the store can't be read, rather than looking empty.
+pub fn issues(status: str = "all", release: str = "") -> Vec<Issue> needs { Store } fails { djugular.Error } {
+    match Store.list_issues(status, release) {
+        .Ok(rows) => rows
+        .Err(why) => fail djugular.Error.Broken { message: "coroner: couldn't list issues: $why" }
+    }
+}
 pub fn issue(id: i64) -> Option<Issue> needs { Store } { Store.get_issue(id) }
 pub fn events(issue_id: i64, limit: u64 = 20) -> Vec<Event> needs { Store } { Store.get_events(issue_id, limit) }
 pub fn resolutions(issue_id: i64) -> Vec<ResolutionRecord> needs { Store } { Store.get_resolutions(issue_id) }
 pub fn reopen(id: i64) -> Result<Issue, str> needs { Store } { Store.reopen_issue(id) }
-pub fn prune(days: i64 = 30) -> u64 needs { Store } { Store.prune_old(days) }
+/// Deletes events older than `days`, saying how many. Fails if the store couldn't do it.
+pub fn prune(days: i64 = 30) -> u64 needs { Store } fails { djugular.Error } {
+    match Store.prune_old(days) {
+        .Ok(n) => n
+        .Err(why) => fail djugular.Error.Broken { message: "coroner: couldn't prune events: $why" }
+    }
+}
 pub fn clear() needs { Store } { Store.clear_all() }
 
 /// Captures a manual event into the active `Store` (merging active `Scope` context,
@@ -298,8 +311,8 @@ pub layer Memory(opts: Options): Store needs { std.sys.Clock, std.sys.Random } {
             RecordOutcome { kind, issue_id, event_id: eid.clone(), fingerprint: fp.clone() }
         }
     }
-    fn list_issues(status: str, release: str) -> Vec<Issue> {
-        std.sync.Shared.with_mutex<MemState, Vec<Issue>>(slot) { mut st =>
+    fn list_issues(status: str, release: str) -> Result<Vec<Issue>, str> {
+        .Ok(std.sync.Shared.with_mutex<MemState, Vec<Issue>>(slot) { mut st =>
             let out: Vec<Issue> = []
             for iss in st.issues {
                 if !status.is_empty() && status != "all" && iss.status != status { continue }
@@ -307,7 +320,7 @@ pub layer Memory(opts: Options): Store needs { std.sys.Clock, std.sys.Random } {
                 out.push(iss.clone())
             }
             out
-        }
+        })
     }
     fn get_issue(id: i64) -> Option<Issue> {
         std.sync.Shared.with_mutex<MemState, Option<Issue>>(slot) { mut st =>
@@ -370,9 +383,9 @@ pub layer Memory(opts: Options): Store needs { std.sys.Clock, std.sys.Random } {
             .Err("no coroner issue with id $id")
         }
     }
-    fn prune_old(days: i64) -> u64 {
+    fn prune_old(days: i64) -> Result<u64, str> {
         let cutoff = std.sys.Clock.wall().ns - (days * 86_400 * 1_000_000_000)
-        std.sync.Shared.with_mutex<MemState, u64>(slot) { mut st =>
+        .Ok(std.sync.Shared.with_mutex<MemState, u64>(slot) { mut st =>
             let kept: Vec<Event> = []
             let removed: u64 = 0
             for e in st.events {
@@ -380,7 +393,7 @@ pub layer Memory(opts: Options): Store needs { std.sys.Clock, std.sys.Random } {
             }
             st.events = kept
             removed
-        }
+        })
     }
     fn clear_all() {
         std.sync.Shared.with_mutex<MemState, ()>(slot) { mut st =>
@@ -680,26 +693,29 @@ pub layer Sqlite(path: str, opts: Options): Store needs { std.sys.Fs, std.sys.Cl
             }
         }
     }
-    fn list_issues(status: str, release: str) -> Vec<Issue> {
-        std.sync.Shared.with_mutex<SqliteHolder, Vec<Issue>>(slot) { mut h =>
+    fn list_issues(status: str, release: str) -> Result<Vec<Issue>, str> {
+        std.sync.Shared.with_mutex<SqliteHolder, Result<Vec<Issue>, str>>(slot) { mut h =>
             let out: Vec<Issue> = []
             let taken = take_db(mut h)
             match move taken {
                 .Some(db) => {
                     let rs_res = try db.query("SELECT id, fingerprint, title, culprit, source, level, error_kind, tbl, status, release, resolved_in_release, count, regressed_count, first_seen_ns, last_seen_ns, last_resolution_note, proving_test FROM coroner_issues ORDER BY last_seen_ns DESC, id DESC")
                     put_db(mut h, move db)
-                    if rs_res is .Ok(rs) {
-                        for r in rs.rows {
-                            let iss = decode_issue_row(r)
-                            if !status.is_empty() && status != "all" && iss.status != status { continue }
-                            if !release.is_empty() && iss.release != release { continue }
-                            out.push(iss)
+                    match rs_res {
+                        .Ok(rs) => {
+                            for r in rs.rows {
+                                let iss = decode_issue_row(r)
+                                if !status.is_empty() && status != "all" && iss.status != status { continue }
+                                if !release.is_empty() && iss.release != release { continue }
+                                out.push(iss)
+                            }
+                            .Ok(out)
                         }
+                        .Err(e) => .Err("coroner SQLite query failed: ${std.text.show(e)}")
                     }
                 }
-                .None => ()
+                .None => .Err("coroner SQLite database could not be opened")
             }
-            out
         }
     }
     fn get_issue(id: i64) -> Option<Issue> {
@@ -825,9 +841,9 @@ pub layer Sqlite(path: str, opts: Options): Store needs { std.sys.Fs, std.sys.Cl
             }
         }
     }
-    fn prune_old(days: i64) -> u64 {
+    fn prune_old(days: i64) -> Result<u64, str> {
         let cutoff = std.sys.Clock.wall().ns - (days * 86_400 * 1_000_000_000)
-        std.sync.Shared.with_mutex<SqliteHolder, u64>(slot) { mut h =>
+        std.sync.Shared.with_mutex<SqliteHolder, Result<u64, str>>(slot) { mut h =>
             let taken = take_db(mut h)
             match move taken {
                 .Some(db) => {
@@ -837,11 +853,11 @@ pub layer Sqlite(path: str, opts: Options): Store needs { std.sys.Fs, std.sys.Cl
                     )
                     put_db(mut h, move db)
                     match res {
-                        .Ok(n) => if n < 0 { 0u64 } else { n.to_u64() }
-                        .Err(_) => 0u64
+                        .Ok(n) => .Ok(if n < 0 { 0u64 } else { n.to_u64() })
+                        .Err(e) => .Err("coroner SQLite prune failed: ${std.text.show(e)}")
                     }
                 }
-                .None => 0u64
+                .None => .Err("coroner SQLite database could not be opened")
             }
         }
     }

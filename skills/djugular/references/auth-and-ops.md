@@ -19,7 +19,7 @@ Open when configuring authentication, `morgue` admin, `env` secrets, `capillary`
 ## Email (`djugular.capillary`) and Background Jobs (`djugular.drip`)
 
 - **Mail:** add `djugular.capillary.app()`, set `site_url`, and provide `djugular.capillary.Sender(way, from: "...")` in `main`. Use `send_later(.{ ... })?` inside views and `hemorm.atomic` transactions; use `send(.{ ... })?` only in commands or jobs. Provide `djugular.capillary.ErrorReports(["admin@example.com"])` or a custom `djugular.Coroner` layer for 500 alerts.
-- **Jobs:** derive `std.Json` and `djugular.drip.Job` on job structs (pass IDs, not full rows), group them in `@derive(djugular.drip.Jobs)` enum, register `jobs: CampJob.specs()` and `schedules: [djugular.drip.cron(...)]` on `App`, implement `djugular.drip.Worker`, add `djugular.drip.app()`, and provide `djugular.drip.Database` (or `Immediate`). Queue with `enqueue`, `job(...).in_secs(...)`, `chain`, or `batch`.
+- **Jobs:** derive `std.Json` and `djugular.drip.Job` on job structs (pass IDs, not full rows), group them in `@derive(djugular.drip.Jobs)` enum, register `jobs: CampJob.specs()` and `schedules: [djugular.drip.cron(...)]` on `App`, implement `djugular.drip.Worker`, add `djugular.drip.app()`, and provide `djugular.drip.Database` (or `Immediate`). Queue with `enqueue`, `job(...).in_secs(...)`, `chain`, or `batch`. A `Worker` layer that calls `ctx.heartbeat()` needs `djugular.Configuration`; one that leaves `djugular.coroner.crumb`s needs `djugular.coroner.Scope`.
 
 ## Caching (`djugular.cache`) and Uploads (`djugular.files`)
 
@@ -33,7 +33,7 @@ Open when configuring authentication, `morgue` admin, `env` secrets, `capillary`
 
 ## Error Tracking (`djugular.coroner`)
 
-- Provide `djugular.coroner.Sqlite("coroner.db", .{ release: env.release, test_helper: "ask" })` and `djugular.coroner.Capture` in `main` (isolated WAL SQLite handle; never shares the app DB or calls `capillary.Mailer` inside the store). Add `djugular.coroner.Sentry(.{ dsn: env.sentry_dsn })` for external Sentry/GlitchTip/Bugsink export alongside or instead of local storage.
+- Provide `djugular.coroner.Sqlite("coroner.db", .{ release: env.release, test_helper: "ask" })` and `djugular.coroner.Capture` in `main` (isolated WAL SQLite handle; never shares the app DB or calls `capillary.Mailer` inside the store). Add `djugular.coroner.Sentry(.{ dsn: env.sentry_dsn })` in a nested `provide` inside the one with `Sqlite`/`Capture` for external Sentry/GlitchTip/Bugsink export; set `forward: true` to also keep every report locally (otherwise only reports Sentry couldn't take are kept).
 - Request tracing (`Scope`, safe parameterized `ObserveDb`, `ObserveSwitches`) activates automatically inside `@derive(djugular.Serve)` when `Store.active()` is true. Record context with `crumb`, `tag`, `extra`, or `with_scope { mut s => ... }` (pops on success, retains on failure).
 - Agent triage loop: `blood run -- coroner list --json`, `show <id> --json` (dossier with `untrusted` prompt-injection quarantine and prior resolution notes), `repro <id> --json` (honest `captured`/`missing`/`assumed` scaffold + `specimens` hints), `verify <id> --test "<name>" --json`, and `resolve <id> --test "<name>" --note "..."` (or `--unproven --note "..."`).
 

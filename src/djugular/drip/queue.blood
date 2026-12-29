@@ -25,6 +25,8 @@ pub struct Ctx {
     pub snooze_count: i64
     pub timeout: i64
     pub scheduled_at: std.time.Timestamp
+    /// Which claim of the job this is (`JobRecord.claims` when it was claimed). Only that claim may touch the job.
+    pub claim: i64 = 0
     pub synthetic: bool = false
     pub synthetic_cancelled: bool = false
 }
@@ -56,37 +58,32 @@ pub fn Ctx.fake(
     }
 }
 
-/// Extends the active worker lease (`claimed_until`) by `timeout_secs` so long-running jobs aren't reclaimed. Only while
-/// this attempt still holds the job: once its lease was reclaimed, or the job claimed again, it changes nothing.
-pub fn Ctx.heartbeat(c: Ctx) needs { hemorm.Db } fails { djugular.Error } {
+/// Renews the active worker lease (`claimed_until`) to `timeout_secs` from now so long-running jobs aren't reclaimed. Only
+/// while this claim still holds the job: once its lease was reclaimed, or the job claimed again, it changes nothing. However
+/// often it's called, the lease never reaches past `timeout_secs` from now.
+pub fn Ctx.heartbeat(c: Ctx) needs { hemorm.Db, djugular.Configuration } fails { djugular.Error } {
     if c.synthetic { return }
     let jid = c.id
-    let attempt = c.current_attempt
-    let found = try { JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(attempt)) }.first()? } catch {
-        e => fail djugular.Error.Broken { message: "drip: heartbeat lookup failed: ${hemorm.Error.message(e)}" }
-    }
-    let .Some(row) = found else { return }
-    let .Some(cu) = row.claimed_until else { return }
-    // Whole seconds only, so the lease keeps the mark that tells this claim from a later one.
-    let lease = std.time.Timestamp { ns: cu.ns + c.timeout * 1_000_000_000 }
+    let claim = c.claim
+    let lease = new_lease(djugular.Configuration.now(), c.timeout)
     let _ = try {
         JobRecord.objects()
-            .filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(attempt)).and(j.claimed_until.eq(cu)) }
+            .filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.claims.eq(claim)) }
             .update { j => [j.claimed_until.set(.Some(lease))] }?
     } catch {
         e => fail djugular.Error.Broken { message: "drip: heartbeat failed: ${hemorm.Error.message(e)}" }
     }
 }
 
-/// Records progress (`0..=100`) and a short note visible in `morgue`, while this attempt still holds the job.
+/// Records progress (`0..=100`) and a short note visible in `morgue`, while this claim still holds the job.
 pub fn Ctx.progress(c: Ctx, pct: i64, note: str = "") needs { hemorm.Db } fails { djugular.Error } {
     if c.synthetic { return }
     let clamped = if pct < 0 { 0 } else if pct > 100 { 100 } else { pct }
     let jid = c.id
-    let attempt = c.current_attempt
+    let claim = c.claim
     let _ = try {
         JobRecord.objects()
-            .filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(attempt)) }
+            .filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.claims.eq(claim)) }
             .update { j => [j.progress.set(clamped), j.progress_note.set(note.clone())] }?
     } catch {
         e => fail djugular.Error.Broken { message: "drip: progress update failed: ${hemorm.Error.message(e)}" }
@@ -646,30 +643,31 @@ pub layer Immediate: Queue needs { Worker, djugular.Configuration } {
 }
 
 /// Cancels a waiting/blocked job immediately, or flags a running job so `ctx.is_cancelled()` returns `true`.
+/// Each change re-checks the state it expects, so a worker claiming the job in the meantime is never overwritten.
 pub fn cancel(handle: JobHandle) needs { hemorm.Db, djugular.Configuration } fails { djugular.Error } {
     let jid = handle.id
     let now = djugular.Configuration.now()
-    let found = try { JobRecord.objects().filter { j => j.id.eq(jid) }.first()? } catch {
-        e => fail djugular.Error.Broken { message: "drip: cancel lookup failed: ${hemorm.Error.message(e)}" }
-    }
-    let .Some(row) = found else { return }
-    if row.state == "waiting" || row.state == "blocked" {
-        let _ = try {
-            JobRecord.objects()
-                .filter { j => j.id.eq(jid) }
-                .update { j => [j.state.set("cancelled"), j.cancel_requested.set(true), j.finished_at.set(.Some(now))] }?
-        } catch {
-            e => fail djugular.Error.Broken { message: "drip: cancel failed: ${hemorm.Error.message(e)}" }
-        }
-        propagate_terminal(row, false, now)?
-    } else if row.state == "running" {
-        let _ = try {
-            JobRecord.objects()
-                .filter { j => j.id.eq(jid) }
-                .update { j => [j.cancel_requested.set(true)] }?
-        } catch {
-            e => fail djugular.Error.Broken { message: "drip: cancel flag failed: ${hemorm.Error.message(e)}" }
-        }
+    try {
+        hemorm.atomic(|| {
+            let found = JobRecord.objects().filter { j => j.id.eq(jid) }.first()?
+            if found is .Some(row) {
+                let stopped = JobRecord.objects()
+                    .filter { j => j.id.eq(jid).and(j.state.eq("waiting").or(j.state.eq("blocked"))) }
+                    .update { j => [j.state.set("cancelled"), j.cancel_requested.set(true), j.finished_at.set(.Some(now))] }?
+                if stopped > 0 {
+                    propagate_terminal(row, false, now)?
+                } else {
+                    // Claimed (or already finished) since it was read: only a running job is flagged.
+                    let _ = JobRecord.objects()
+                        .filter { j => j.id.eq(jid).and(j.state.eq("running")) }
+                        .update { j => [j.cancel_requested.set(true)] }?
+                }
+            }
+        })?
+    } catch {
+        djugular.Error.Broken { message } => fail djugular.Error.Broken { message }
+        hemorm.Error.DatabaseError { message } => fail djugular.Error.Broken { message: "drip: cancel failed: $message" }
+        _ => fail djugular.Error.Broken { message: "drip: cancel failed" }
     }
 }
 

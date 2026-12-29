@@ -181,7 +181,7 @@ pub fn incident_with_witnesses() -> djugular.morgue.ModelAdmin {
 | `max_num` | At most this many rows (`0` for no limit) |
 | `stacked` | `false` by default (a table); `true` gives each row its own block |
 
-The parent row, its `ManyToMany` selections and all inline rows save together in one `hemorm.atomic` transaction. Staff only see inlines for models they have `view`, `add`, `change` or `delete` permission on: without `add` permission there are no blank `extra` rows, without `change` permission existing rows are read-only, and without `delete` permission there are no Delete checkboxes.
+The parent row, its `ManyToMany` selections and all inline rows save together in one `hemorm.atomic` transaction. A `ManyToMany` checklist or `ForeignKey` menu offers the first 500 rows plus every row already chosen, and saving only unticks boxes the page showed, so links past the first 500, or added by someone else meanwhile, stay. Staff only see inlines for models they have `view`, `add`, `change` or `delete` permission on: without `add` permission there are no blank `extra` rows, without `change` permission existing rows are read-only, and without `delete` permission there are no Delete checkboxes.
 
 ### Read-only models
 
@@ -197,9 +197,11 @@ pub fn weapon_log_admin() -> djugular.morgue.ModelAdmin {
 }
 ```
 
+A `str` field with `kind: .Image` or `.File` gets a file input. A file sent with the form is saved through `djugular.files.Storage` (store `"default"`, under `morgue/<app>/<model>/<field>/`, 25 MB at most, `.Image` only taking raster images) once everything else on the form is valid, and its key is stored on the row; without one, the stored key stays. A file that's refused or can't be stored is an error on that field, and a file saved for a form that then fails is deleted again.
+
 ## History
 
-The admin records who added, changed or deleted what (and which field names changed, never submitted values or `secret` fields) in `admin_logentry`. Each row's **History** page shows its log, and the admin index shows your recent actions.
+The admin records who added, changed or deleted what (and which field names changed, never submitted values or `secret` fields) in `admin_logentry`. Each row's **History** page shows its log, and the admin index shows your recent actions. Log entries belong to their staff member, so they go when that account is deleted; staff who delete their own account are logged out and sent to the login page.
 
 ## Limit who sees which rows
 

@@ -221,6 +221,38 @@ test "Typed Keys, generation-safe tag invalidation, corrupt JSON recovery, and s
     }
 }
 
+priv layer NoReports: djugular.Coroner { fn failed(_report: djugular.Report) {} }
+
+priv layer OutageLog(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): djugular.Coroner {
+    fn failed(report: djugular.Report) {
+        let line = "${report.source}|${report.error_kind}|${report.culprit}|${report.error}"
+        std.sync.Shared.with_mutex(seen) { mut v => v.push(line.clone()) }
+    }
+}
+
+test "a cache backend that fails reports the outage to Coroner and carries on as a miss" {
+    let clk = new_clock_box()
+    defer drop_clock_box(move clk)
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Host } {
+        // No cache tables: every read and write fails, like a database that's gone away.
+        provide { FakeClock(clk), hemorm.Memory, OutageLog(seen), Database(.{ key_prefix: "camp" }) } {
+            assert ok_val(try get<str>("cabin:7:roster")) == .Some(.None)
+            let wrote = try set("cabin:7:roster", "secret-roster-value", 60)
+            assert wrote is .Ok(_)
+            let got = ok_val(try get_or_set<str>("cabin:8:roster", 60, || -> str { "computed" }))
+            assert got == .Some("computed")
+        }
+    }
+    let lines = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(seen) { mut v => v.clone() }
+    assert lines.len() >= 3
+    assert lines[0].starts_with("cache|djugular.cache.Outage|djugular.cache.get|") && lines[0].contains("cabin:7:roster")
+    assert lines[1].contains("|djugular.cache.set|")
+    // Never the value.
+    for l in lines { assert !l.contains("secret-roster-value") && !l.contains("computed") }
+}
+
 // ── 3. Database backend + migrations + tag invalidation + prune_expired ──────
 
 test "Database backend supports typed keys, tags, atomic counters, and prune_expired" {
@@ -228,7 +260,7 @@ test "Database backend supports typed keys, tags, atomic counters, and prune_exp
     defer drop_clock_box(move clk)
 
     provide { std.sys.Host } {
-        provide { FakeClock(clk), hemorm.Memory, Database(.{ key_prefix: "camp" }) } {
+        provide { FakeClock(clk), hemorm.Memory, NoReports, Database(.{ key_prefix: "camp" }) } {
             let _ = try hemorm.create_tables([CacheEntry.model(), CacheTag.model()])
 
             let k = IncidentCardKey { id: 7 }
@@ -370,7 +402,7 @@ test "RespStore speaks live RESP2/3 over valkey:// loopback TCP" {
             let done_srv = done
             let srv = fork { serve_mock_resp(listener, st_srv, done_srv) }
 
-            provide { RespStore("valkey://127.0.0.1:$port", .{ key_prefix: "t" }) } {
+            provide { NoReports, RespStore("valkey://127.0.0.1:$port", .{ key_prefix: "t" }) } {
                 let _ = try set("greeting", "hello valkey", 60)
                 assert ok_val(try get<str>("greeting")) == .Some(.Some("hello valkey"))
                 assert ok_val(try add("once", "first", 60)) == .Some(true)
@@ -476,7 +508,7 @@ test "Memcached speaks ASCII protocol over memcached:// loopback TCP" {
             let done_srv = done
             let srv = fork { serve_mock_memcached(listener, st_srv, done_srv) }
 
-            provide { Memcached("memcached://127.0.0.1:$port", .{ key_prefix: "mc" }) } {
+            provide { NoReports, Memcached("memcached://127.0.0.1:$port", .{ key_prefix: "mc" }) } {
                 // Whitespace key is safely SHA-256 hashed (no command injection!)
                 let _ = try set("key with spaces\r\nflush_all", "safe", 60)
                 assert ok_val(try get<str>("key with spaces\r\nflush_all")) == .Some(.Some("safe"))
@@ -583,6 +615,7 @@ test "CloudflareKv speaks Workers KV REST API with Secret bearer token" {
             let srv = fork { serve_mock_cf(listener, st_srv, done_srv) }
 
             provide {
+                NoReports
                 CacheLoopbackLookup
                 http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })
                 CloudflareKv(.{
@@ -917,7 +950,7 @@ test "Database cache clear() empties it, and an expired read leaves a fresh writ
     let clk = new_clock_box()
     defer drop_clock_box(move clk)
     provide { std.sys.Host } {
-        provide { FakeClock(clk), hemorm.Memory, Database(.{ key_prefix: "camp" }) } {
+        provide { FakeClock(clk), hemorm.Memory, NoReports, Database(.{ key_prefix: "camp" }) } {
             let _ = try hemorm.create_tables([CacheEntry.model(), CacheTag.model()])
             let _ = try set("cabin:1", "Pine", 60)
             let _ = try set("cabin:2", "Birch", 60)
@@ -1036,7 +1069,7 @@ test "Database cache add, incr and tags are single conditional SQL statements wi
     let clk = new_clock_box()
     defer drop_clock_box(move clk)
     provide { std.sys.Host } {
-        provide { FakeClock(clk), hemorm.Memory, Database(.{ key_prefix: "atom" }) } {
+        provide { FakeClock(clk), hemorm.Memory, NoReports, Database(.{ key_prefix: "atom" }) } {
             let _ = try hemorm.create_tables([CacheEntry.model(), CacheTag.model()])
 
             // `add` takes over an expired row, but never a live one.
@@ -1089,7 +1122,7 @@ test "Database cache on PostgreSQL: migrations, and tags with 64-bit generations
             for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? }
             bloodline.migrate_all(migrations)?
         }
-        provide { hemorm.Postgres(url), Database(.{ key_prefix: "camp" }) } {
+        provide { hemorm.Postgres(url), NoReports, Database(.{ key_prefix: "camp" }) } {
             set_tagged("pg:card", CachedCard { id: 7, title: "Bear at dock" }, 300, ["incidents"])?
             assert get_tagged<CachedCard>("pg:card", ["incidents"])? == .Some(CachedCard { id: 7, title: "Bear at dock" })
             // A generation starts somewhere random in 62 bits, far past what 32 would hold.

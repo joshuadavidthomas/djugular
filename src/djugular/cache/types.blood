@@ -26,6 +26,9 @@ pub service Cache default Disabled {
     fn flight_enter(key: str) -> FlightTicket
     /// Completes in-process singleflight coordination for `key` and wakes waiting fibers.
     fn flight_finish(key: str, ticket_id: u64)
+    /// Hears that the backend failed during `op` on `key` and the cache carried on as a miss, as `fail_open` asks.
+    /// Network and database backends report it to `djugular.Coroner`.
+    fn outage(op: str, key: str, e: djugular.Error)
 }
 
 /// Atomic counter and set-if-absent capability.
@@ -53,6 +56,7 @@ pub layer Disabled: Cache {
     fn clear() fails { djugular.Error } { () }
     fn flight_enter(_key: str) -> FlightTicket { FlightTicket { id: 0, is_leader: true } }
     fn flight_finish(_key: str, _ticket_id: u64) { () }
+    fn outage(_op: str, _key: str, _e: djugular.Error) {}
 }
 
 // ── Options Structs ──────────────────────────────────────────────────────────
@@ -274,4 +278,23 @@ pub fn flight_table_finish(tbl: std.sync.Shared<std.sync.Mutex<FlightTable>>, ke
             }
         }
     }
+}
+
+/// Reports a cache backend outage to `djugular.Coroner` (source `"cache"`). Only the operation, the backend and the key
+/// (cut to 120 bytes) go along, never a cached value. One issue per backend and operation, whichever key it was.
+pub fn report_outage(backend: str, op: str, key: str, e: djugular.Error) needs { djugular.Coroner } {
+    let why = match e {
+        .Broken { message } => message.clone()
+        _ => "the backend refused the request"
+    }
+    djugular.Coroner.failed(djugular.Report {
+        method: ""
+        path: ""
+        error: "cache $backend unavailable during `$op` of `${djugular.truncate_utf8(key, 120)}`; treated as a miss: $why"
+        source: "cache"
+        level: "warning"
+        culprit: "djugular.cache.$op"
+        error_kind: "djugular.cache.Outage"
+        fingerprint: ["djugular.cache.Outage", backend.clone(), op.clone()]
+    })
 }

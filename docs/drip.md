@@ -50,7 +50,7 @@ Pass an id, not a row. The row may change before the job runs.
 | `queue` | `"default"` | Queue name, for filtering workers with `--queues` |
 | `priority` | `0` | Higher runs first |
 | `max_attempts` | `5` | Attempts before the job is marked `failed` and reported |
-| `timeout_secs` | `300` | Worker lease length in seconds; `ctx.heartbeat()` extends it |
+| `timeout_secs` | `300` | Worker lease length in seconds; `ctx.heartbeat()` renews it to `timeout_secs` from now |
 | `unique_secs` | `0` | Deduplicates identical `(kind, payload)` while active or within this window |
 | `unique_active` | `false` | Deduplicates identical `(kind, payload)` while another copy is `waiting` or `running` |
 | `lock_key` | `""` | Template like `"incident:{incident_id}"` (checked against the struct's fields at compile time); at most one job per key runs at once |
@@ -108,7 +108,7 @@ Implement `djugular.drip.Worker` to dispatch decoded jobs. Return `Option<djugul
 Any error raised with `?` retries with backoff up to `max_attempts`, then marks the job `failed` and reports it to `djugular.Coroner`. Jobs run at least once, so write handlers to be idempotent.
 
 ```blood
-pub layer CampWorker: djugular.drip.Worker needs { hemorm.Db, djugular.capillary.Mailer } {
+pub layer CampWorker: djugular.drip.Worker needs { hemorm.Db, djugular.Configuration, djugular.capillary.Mailer, djugular.coroner.Scope } {
     fn perform(raw: djugular.drip.RawJob, ctx: djugular.drip.Ctx) -> Option<djugular.drip.Outcome> fails { djugular.Error, hemorm.Error, djugular.capillary.Error } {
         if CampJob.try_decode(raw)? is .Some(job) {
             return .Some(match job {
@@ -128,6 +128,7 @@ pub layer CampWorker: djugular.drip.Worker needs { hemorm.Db, djugular.capillary
                     .Done
                 }
                 .NightlyHeadCount(_) => {
+                    djugular.coroner.crumb("head_count", "counting cabins")
                     ctx.heartbeat()?
                     ctx.progress(100, "all cabins counted")?
                     let _ = Incident.objects().filter { i => i.status.eq(.Unexplained) }.delete()?
@@ -140,7 +141,9 @@ pub layer CampWorker: djugular.drip.Worker needs { hemorm.Db, djugular.capillary
 }
 ```
 
-`ctx` also exposes `ctx.job_id()`, `ctx.attempt()`, `ctx.max_attempts()`, `ctx.snoozes()`, and `ctx.scheduled_for()`. For multi-app projects, chain each app's `try_decode` inside one `SiteWorker`.
+`ctx` also exposes `ctx.job_id()`, `ctx.attempt()`, `ctx.max_attempts()`, `ctx.snoozes()`, and `ctx.scheduled_for()`. `ctx.heartbeat()`, `ctx.progress()`, and the job's outcome only count while this claim still holds the job: once its lease ran out and another worker claimed it, they change nothing.
+
+Breadcrumbs, tags, and extras a job leaves with `djugular.coroner.crumb`, `tag`, and `extra` go into the [Coroner](coroner.md) report if it fails for good, along with the job's kind, queue, and attempt. With `--concurrency` above 1, jobs running side by side would share them, so they're left out. For multi-app projects, chain each app's `try_decode` inside one `SiteWorker`.
 
 ## Run them
 
@@ -156,6 +159,8 @@ Start workers with:
 ```text
 blood run -- runworker [--queues mail,alerts] [--concurrency 4] [--once] [--shutdown-timeout 30]
 ```
+
+On Control-C, `runworker --concurrency 2` and up waits `--shutdown-timeout` seconds (default `30`) for running jobs to finish, then stops waiting and names the jobs it left; their leases run out and another worker runs them again. With one worker, it stops after the current job.
 
 `runworker` validates your jobs and schedules with `djugular.drip.check()`, claims jobs atomically across any number of worker processes, reclaims leases from crashed workers, prunes old completed jobs (`Settings.drip_retain_days`, default `7`), and stops gracefully on Control-C. [The admin](morgue.md) lists jobs, batches, and schedules with actions to retry failed jobs, cancel waiting jobs, or trigger a schedule immediately.
 
@@ -177,7 +182,7 @@ pub fn app() -> djugular.App {
 }
 ```
 
-Times use standard 5-field cron (or `@hourly`, `@daily`, `@weekly`, `@monthly`) in `Settings.time_zone`. `missed` controls what happens after downtime: `.RunOnce` (default: queue once no matter how many ticks were missed), `.Skip` (jump to the next future tick), or `.RunAll` (catch up missed ticks). Multiple workers deduplicate schedules automatically, and each scheduled job receives its nominal tick time in `ctx.scheduled_for()`.
+Times use standard 5-field cron (or `@hourly`, `@daily`, `@weekly`, `@monthly`) in `Settings.time_zone` (`UTC`, `+05:30`, or a common zone name such as `America/Chicago`; one it can't read counts as UTC). `missed` controls what happens after downtime: `.RunOnce` (default: queue once no matter how many ticks were missed), `.Skip` (jump to the next future tick), or `.RunAll` (catch up missed ticks, up to 10 each tick; the rest follow on the next ones). A tick's jobs are queued in the same transaction that moves the schedule on, so a failed insert never uses up a tick. Multiple workers deduplicate schedules automatically, and each scheduled job receives its nominal tick time in `ctx.scheduled_for()`.
 
 ## Testing
 

@@ -81,7 +81,7 @@ For a single file, `let saved = djugular.files.receive<EvidencePhoto>("photo")?`
 
 Validation errors return `djugular.files.Error` (`Missing`, `TooLarge`, `WrongType`, `InvalidTicket`, `InvalidKey`, `Unavailable`), so views can turn size and type mistakes into form errors instead of 500s.
 
-When a `str` model field has `kind: .Image` or `.File`, [morgue](morgue.md) switches the admin form to `enctype="multipart/form-data"` and renders a file input.
+When a `str` model field has `kind: .Image` or `.File`, [morgue](morgue.md) switches the admin form to `enctype="multipart/form-data"`, renders a file input, and saves an uploaded file with `djugular.files.save` into the `"default"` store, keeping the old key when no new file is sent.
 
 ## URLs and private downloads
 
@@ -135,7 +135,7 @@ fn complete_video_upload(user_id: i64, ticket: str) -> djugular.files.Stored<Evi
 2. The browser `PUT`s the bytes straight to `upload_url`.
 3. `finish_upload<P>` verifies the HMAC ticket, expiry, policy name, and owner, inspects the uploaded object (`head` plus a 4 KB `get_range` magic-byte check), promotes it from `pending/` to its final key with the detected `Content-Type`, and deletes the pending copy.
 
-The browser can `PUT` again until the ticket expires, so `finish_upload` checks the object hasn't changed since it was inspected: it compares `head` before and after the check, copies on S3 only while the ETag still matches (`x-amz-copy-source-if-match`), and compares the promoted copy with what it inspected. A changed object fails with `Error.InvalidTicket` and nothing is promoted. A missing object is `Error.Missing` (`400`); a store that can't be reached is `Error.Unavailable` (`503`), and the pending object is kept for another try.
+The browser can `PUT` again until the ticket expires, so `finish_upload` checks the object hasn't changed since it was inspected: it compares `head` before and after the check, copies on S3 only while the ETag still matches (`x-amz-copy-source-if-match`), and compares the promoted copy with what it inspected. A changed object fails with `Error.InvalidTicket` and nothing is promoted. A missing object is `Error.Missing` (`400`); a store that can't be reached, while checking or while promoting, is `Error.Unavailable` (`503`), and the pending object is kept for another try. Only a rejected file (too large, wrong type, or changed) or a finished promotion deletes it.
 
 ## Configure stores
 
@@ -184,7 +184,7 @@ fn wire_prod(k: str, s: djugular.Secret) -> Vec<(str, djugular.files.StoreConfig
 
 Public URLs percent-encode each part of the key, so `camp photos/bear #1.png` is served at `/media/camp%20photos/bear%20%231.png`. A `HEAD` request gets the same headers as `GET` (`Content-Type`, `Content-Disposition`, `Cache-Control`, `X-Content-Type-Options`), without the body.
 
-Uploads are read with RFC 7578's rules. A quoted `filename="a;b.png"` keeps its `;`, a part with only `filename*=UTF-8''...` (RFC 5987) is still a file, and only a whole delimiter line ends a part, so file bytes that happen to start like the boundary are kept. A body without its closing `--boundary--` is refused rather than saved half-finished.
+Uploads are read with RFC 7578's rules. A quoted `filename="a;b.png"` keeps its `;`, a part with only `filename*=UTF-8''...` (RFC 5987) is still a file, and only a whole delimiter line ends a part, so file bytes that happen to start like the boundary are kept. A body without its closing `--boundary--` is refused rather than saved half-finished, and so is one with anything but spaces, tabs, and a line break after it (`--abc--other`).
 
 Writing a `visibility: .Private` policy to a bucket with `private: false` fails with an error, and writing while `djugular.files.Disabled` (the default on `Host`) is active fails instead of silently dropping files. `/media/*` (in `debug` mode) and `/__files/signed/*` always set `X-Content-Type-Options: nosniff` and force `Content-Disposition: attachment` on anything outside safe raster images (`jpeg`, `png`, `webp`, `gif`, `avif`), so uploaded HTML, SVG, or PDF files never run inline on your origin.
 

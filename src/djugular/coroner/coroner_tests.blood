@@ -103,7 +103,7 @@ test "HTTP 500 groups dynamic IDs, captures safe SQL, row counts, flags, input s
             assert client.get("/incidents/42/?cabin=pine&count=7").status == 500
             assert client.get("/incidents/99/?cabin=cedar&count=3").status == 500
 
-            let list = issues()
+            let list = issues()?
             assert list.len() == 1
             assert list[0].count == 2
             assert list[0].source == "http"
@@ -149,7 +149,7 @@ test "DoesNotExist captures structured error_kind and 0-row fixture hint" {
             djugular.testing.create_tables()?
             let client = djugular.testing.client()
             assert client.get("/missing/404/").status == 500
-            let list = issues()
+            let list = issues()?
             assert list.len() == 1
             assert list[0].error_kind == "hemorm.Error.DoesNotExist"
             let d = build_dossier(list[0].id, 2)
@@ -176,7 +176,7 @@ test "Secret Guard and pattern scrubbers keep secrets out of issues, events, and
             djugular.testing.create_tables()?
             let client = djugular.testing.client()
             assert client.get("/leak/7/?token=$canary").status == 500
-            let list = issues()
+            let list = issues()?
             assert list.len() == 1
             let dossier = build_dossier(list[0].id, 5)
             assert dossier is .Some(_)
@@ -278,7 +278,7 @@ test "isolated Sqlite store persists across reopen and handles atomic ON CONFLIC
             provide { Sqlite(db_path, .{ release: "v1.1", trap_dir: trap_dir.clone() }) } {
                 let recovered = recover_crashed_slots(trap_dir)
                 assert recovered == 1
-                let all = issues()
+                let all = issues()?
                 assert all.len() == 2
                 let found_http = false
                 let found_trap = false
@@ -292,6 +292,32 @@ test "isolated Sqlite store persists across reopen and handles atomic ON CONFLIC
         let _ = try std.sys.Fs.remove(db_path)
         let _ = try std.sys.Fs.remove("$db_path-wal")
         let _ = try std.sys.Fs.remove("$db_path-shm")
+    }
+}
+
+test "a Sqlite store that can't be read says so instead of listing nothing or pruning nothing" {
+    let dir = "/tmp/djugular-coroner-test-broken"
+    let db_path = "$dir/coroner.db"
+    provide { djugular.Host } {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        for f in [db_path.clone(), "$db_path-wal", "$db_path-shm"] { let _ = try std.sys.Fs.remove(f) }
+        provide { djugular.Config(coroner_test_settings("")) } {
+            provide { Sqlite(db_path, .{ release: "v1.0" }) } {
+                let _ = capture(EventInput { source: "http", method: "GET", route: "/x/", message: "boom", release: "v1.0" })
+                assert issues()?.len() == 1
+                // Somebody else drops the tables out from under the store.
+                let other = bsqlite.Database.open_rw(db_path)?
+                let d1 = try other.exec("DROP TABLE coroner_events;")
+                let d2 = try other.exec("DROP TABLE coroner_issues;")
+                bsqlite.Database.close(move other)
+                assert d1 is .Ok(_) && d2 is .Ok(_)
+                let listed = try { let _ = issues()?; "" } catch { djugular.Error.Broken { message } => message.clone(), _ => "other" }
+                assert listed.contains("couldn't list issues")
+                let pruned = try { let _ = prune(30)?; "" } catch { djugular.Error.Broken { message } => message.clone(), _ => "other" }
+                assert pruned.contains("couldn't prune")
+            }
+        }
+        for f in [db_path.clone(), "$db_path-wal", "$db_path-shm"] { let _ = try std.sys.Fs.remove(f) }
     }
 }
 
@@ -347,6 +373,46 @@ test "Sentry DSN parsing and scrubbed envelope formatting" {
                 assert !env_str.contains(canary)
                 assert env_str.contains("[REDACTED]")
             }
+        }
+    }
+}
+
+priv fn sentry_stub() -> http.ClientStubConfig {
+    http.ClientStubConfig {
+        routes: [http.StubRoute { matcher: .Url { url: "https://o1.ingest.sentry.io/api/7/envelope/" }, reply: .Ok { status: 200u16, body: std.bytes.of_str("{}") } }]
+    }
+}
+
+priv fn sentry_opts(forward: bool) -> SentryOptions {
+    SentryOptions { dsn: djugular.Secret.new("https://pub@o1.ingest.sentry.io/7"), forward }
+}
+
+priv fn boat_report() -> djugular.Report {
+    djugular.Report { method: "GET", path: "/boats/", error: "canoe sank", source: "http", error_kind: "djugular.Error.Broken" }
+}
+
+test "Sentry can hand every report on to Capture too, and counts as error tracking on its own" {
+    provide { djugular.Host } {
+        // Forwarding: sent to Sentry and kept in the local store.
+        provide { djugular.Config(coroner_test_settings("")), Memory(.{ release: "v1" }), Capture, http.Client.Stub(sentry_stub()) } {
+            provide { Sentry(sentry_opts(true)) } {
+                djugular.Coroner.failed(boat_report())
+                let kept = issues()?
+                assert kept.len() == 1 && kept[0].error_kind == "djugular.Error.Broken" && kept[0].source == "http"
+            }
+        }
+        // Without it, a report Sentry took isn't kept twice.
+        provide { djugular.Config(coroner_test_settings("")), Memory(.{ release: "v1" }), Capture, http.Client.Stub(sentry_stub()) } {
+            provide { Sentry(sentry_opts(false)) } {
+                djugular.Coroner.failed(boat_report())
+                assert issues()?.is_empty()
+            }
+        }
+        // Sentry with no local store still counts as active, so `check --deploy` doesn't warn `coroner.disabled`
+        // and requests keep breadcrumbs for it.
+        assert !is_active()
+        provide { djugular.Config(coroner_test_settings("")), http.Client.Stub(sentry_stub()) } {
+            provide { Sentry(sentry_opts(false)) } { assert is_active() }
         }
     }
 }
@@ -558,10 +624,10 @@ test "trap slots get names of their own, and a crash slot stays until its issue 
             provide { DroppingStore } { assert recover_crashed_slots(dir) == 0 }
             // The issue wasn't stored, so the evidence is still there.
             assert std.sys.Fs.exists("$dir/slot-w9.json")?
-            assert issues().is_empty()
+            assert issues()?.is_empty()
             assert recover_crashed_slots(dir) == 1
             assert !std.sys.Fs.exists("$dir/slot-w9.json")?
-            assert issues().len() == 1 && issues()[0].culprit == "POST /camp/boats/"
+            assert issues()?.len() == 1 && issues()?[0].culprit == "POST /camp/boats/"
         }
     }
 }

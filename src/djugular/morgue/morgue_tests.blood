@@ -52,6 +52,27 @@ struct Seal {
 struct Hooked { id: i64 = 0, name: str }
 impl hemorm.Hooks for Hooked { fn before_save(mut row: Self) fails { hemorm.Error } { row.name = row.name.trim() } }
 
+@derive(hemorm.Model)
+@hemorm.Model(display: "name", ordering: "name")
+struct Badge {
+    id: i64 = 0
+    @hemorm.Model(max_length: 50) name: str
+}
+
+@derive(hemorm.Model)
+@hemorm.Model(display: "title")
+struct Camper {
+    id: i64 = 0
+    @hemorm.Model(max_length: 100) title: str
+    @hemorm.Model(kind: .Image, blank: true) photo: str = ""
+    badges: hemorm.ManyToMany<Badge> = hemorm.many()
+}
+
+/// Plain admins (no autocomplete), so `badges` is a checklist and `photo` a file input.
+fn kit_app() -> djugular.App {
+    djugular.App { name: "morguekit", models: [Badge.model(), Camper.model()], admin: [.{ model: Badge.model() }, .{ model: Camper.model() }] }
+}
+
 @derive(templatelet.Filter)
 fn note_words(row: templatelet.Value, _args: templatelet.Args) -> templatelet.Value {
     // Also proves secret fields aren't exposed in `row`.
@@ -163,6 +184,54 @@ fn grant(mut u: djugular.auth.User, app_name: str, codename: str) needs { hemorm
     let p = djugular.auth.Permission.objects().filter { x => x.app.eq(app_name).and(x.codename.eq(codename)) }.get()?
     u.permissions.add(p)?
 }
+
+/// Sends a multipart form with one file, as a browser would, with the client's session and a CSRF token.
+fn send_multipart(c: djugular.testing.Client, path: str, fields: [(str, str)], file: (str, str, str, Vec<u8>)) -> http.Response needs { djugular.Website } {
+    let csrf = "multipartcsrftoken0123456789abcd"
+    let bnd = "MorgueTestBoundary"
+    let body: Vec<u8> = []
+    for b in std.bytes.of_str("--$bnd\r\nContent-Disposition: form-data; name=\"csrfmiddlewaretoken\"\r\n\r\n$csrf\r\n") { body.push(b) }
+    for f in fields {
+        for b in std.bytes.of_str("--$bnd\r\nContent-Disposition: form-data; name=\"${f.0}\"\r\n\r\n${f.1}\r\n") { body.push(b) }
+    }
+    for b in std.bytes.of_str("--$bnd\r\nContent-Disposition: form-data; name=\"${file.0}\"; filename=\"${file.1}\"\r\nContent-Type: ${file.2}\r\n\r\n") { body.push(b) }
+    for b in file.3 { body.push(b) }
+    for b in std.bytes.of_str("\r\n--$bnd--\r\n") { body.push(b) }
+    let headers = "Cookie: sessionid=${c.cookie("sessionid") ?? ""}; csrftoken=$csrf\r\nContent-Type: multipart/form-data; boundary=$bnd\r\n"
+    provide { djugular.Serving } {
+        let router = http.compile_app() catch { _ => return http.Response.status(500) }
+        let rx = std.bytes.Bytes.with_capacity(headers.len() + body.len() + 128)
+        rx.push_str("POST ")
+        rx.push_str(path)
+        rx.push_str(" HTTP/1.1\r\nHost: localhost\r\n")
+        rx.push_str(headers)
+        rx.push_str("Content-Length: ")
+        rx.push_u64(body.len())
+        rx.push_str("\r\n\r\n")
+        for b in body { rx.push_byte(b) }
+        let scan: u64 = 0u64
+        match http.next_request(rx.view_of(), mut scan, rx.len()) {
+            .Whole { req: wire } => {
+                let req = http.Request.from_wire(wire, move rx)
+                http.dispatch(router, mut req)
+            }
+            .Refused { status, .. } => http.Response.status(status)
+            .More => http.Response.status(400)
+        }
+    }
+}
+
+fn tiny_png() -> Vec<u8> { [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x0Du8] }
+
+/// The text in `hay` between `start` and the next `end`.
+fn between(hay: str, start: str, end: str) -> str {
+    let at = hay.find(start) ?? return ""
+    let rest = hay[at + start.len()..hay.len()].clone()
+    let stop = rest.find(end) ?? return ""
+    rest[0..stop].clone()
+}
+
+fn pad3(n: i64) -> str { if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" } }
 
 fn check_fails(move settings: djugular.Settings, needle: str) needs { djugular.Host } {
     provide { djugular.Config(move settings), templatelet.Memory([]), note_words.Filter } {
@@ -594,6 +663,93 @@ test "row rules scope admin, preserve hidden M2M links, and block hidden or prot
 
 // ── 6. PostgreSQL end-to-end test (runs when HEMORM_TEST_POSTGRES is set) ───
 
+test "checklists keep links past the first 500 choices, image fields save uploads, and staff can delete themselves" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(office_settings([kit_app()]))
+            hemorm.Memory
+            templatelet.Memory([])
+            note_words.Filter
+            djugular.files.Memory
+            office_visitors.Server
+        } {
+            djugular.testing.create_tables()?
+            let su = make_staff("keeper", "keeper-secret-99", true)?
+            let client = djugular.testing.client()
+            client.login(su)?
+
+            // 501 badges; the camper wears only the last, which falls outside the first 500 choices.
+            let badges: Vec<Badge> = []
+            for n in 1..502 { badges.push(Badge.create(Badge { name: "badge-${pad3(n.to_i64())}" })?) }
+            let last = badges[500].clone()
+            let camper = Camper.create(Camper { title: "Robin" })?
+            camper.badges.add(last)?
+            let url = "/office/morguekit/camper/${camper.id}/change/"
+
+            // The change page shows the attached 501st badge, ticked.
+            let page = body_of(client.get(url))
+            assert page.contains("value=\"${last.id}\" checked")
+            let shown = between(page, "name=\"_m2m_shown-badges\" value=\"", "\"")
+            assert shown.split(",").len() == 501
+
+            // Editing only the title from a page that showed just the first 500 leaves #501 attached.
+            let first_500 = std.text.join(["${b.id}" for b in badges[0..500]], ",")
+            let r = client.post(url, [("title", "Robin Hood"), ("_m2m_shown-badges", first_500), ("_save", "1")])
+            assert r.status == 302
+            let saved = Camper.objects().filter { c => c.id.eq(camper.id) }.get()?
+            assert saved.title == "Robin Hood"
+            assert [b.id for b in saved.badges.all()?] == [last.id]
+
+            // Unticking a box the page showed still removes it.
+            let r2 = client.post(url, [("title", "Robin Hood"), ("_m2m_shown-badges", shown), ("_save", "1")])
+            assert r2.status == 302
+            assert saved.badges.all()?.is_empty()
+
+            // A real PNG through the admin form is stored, and its key saved on the row.
+            let up = send_multipart(client, url, [("title", "Robin Hood"), ("_save", "1")], ("photo", "robin.png", "image/png", tiny_png()))
+            assert up.status == 302
+            let with_photo = Camper.objects().filter { c => c.id.eq(camper.id) }.get()?
+            assert with_photo.photo.starts_with("morgue/morguekit/camper/photo/") && with_photo.photo.ends_with(".png")
+            assert djugular.files.open(with_photo.photo)? == tiny_png()
+            assert body_of(client.get(url)).contains("Currently: <code>${with_photo.photo}</code>")
+
+            // Saving again without a file keeps the stored key.
+            let again = client.post(url, [("title", "Robin of Loxley"), ("_save", "1")])
+            assert again.status == 302
+            let kept = Camper.objects().filter { c => c.id.eq(camper.id) }.get()?
+            assert kept.title == "Robin of Loxley" && kept.photo == with_photo.photo
+
+            // Something that isn't an image is a form error, and nothing changes.
+            let bad = send_multipart(client, url, [("title", "Robin of Sherwood"), ("_save", "1")], ("photo", "robin.png", "image/png", std.bytes.of_str("<html>not a picture</html>")))
+            assert bad.status == 200 && body_of(bad).contains("Upload a valid image")
+            let unchanged = Camper.objects().filter { c => c.id.eq(camper.id) }.get()?
+            assert unchanged.title == "Robin of Loxley" && unchanged.photo == with_photo.photo
+
+            // Staff deleting their own account: no log entry pointing at nobody, and they're logged out.
+            let leaver = make_staff("leaver", "leaver-secret-99", true)?
+            let lc = djugular.testing.client()
+            lc.login(leaver)?
+            let _ = lc.post("/office/morguekit/badge/${badges[0].id}/delete/", [("post", "yes")])
+            assert LogEntry.objects().filter { x => x.user.eq(leaver.key()) }.count()? == 1
+            let gone = lc.post("/office/auth/user/${leaver.id}/delete/", [("post", "yes")])
+            assert gone.status == 302 && gone.header("Location") == .Some("/office/login/")
+            assert !djugular.auth.User.objects().filter { x => x.id.eq(leaver.id) }.exists()?
+            assert LogEntry.objects().filter { x => x.user.eq(leaver.key()) }.count()? == 0
+            let after = lc.get("/office/")
+            assert after.status == 302 && (after.header("Location") ?? "").starts_with("/office/login/")
+
+            // The bulk action does the same when the selection includes yourself.
+            let pair = make_staff("pair", "pair-secret-99", true)?
+            let other = make_staff("other", "other-secret-99", false)?
+            let pc = djugular.testing.client()
+            pc.login(pair)?
+            let bulk = pc.post("/office/auth/user/", [("action", "delete_selected"), ("_selected_action", "${pair.id}"), ("_selected_action", "${other.id}"), ("post", "yes")])
+            assert bulk.status == 302 && bulk.header("Location") == .Some("/office/login/")
+            assert !djugular.auth.User.objects().filter { x => x.id.eq(pair.id).or(x.id.eq(other.id)) }.exists()?
+        }
+    }
+}
+
 test "morgue works on PostgreSQL" {
     provide { djugular.Host } {
         let url = hemorm.test_postgres()?
@@ -646,6 +802,14 @@ test "morgue works on PostgreSQL" {
             let del = client.post("/office/morguetest/casefile/${created.id}/delete/", [("post", "yes")])
             assert del.status == 302 && !CaseFile.objects().filter { c => c.id.eq(created.id) }.exists()?
             assert LogEntry.objects().count()? >= 3
+
+            // Staff can delete their own account on PostgreSQL too: no log entry pointing at the deleted row.
+            let leaver = make_staff("pgleaver", "pg-leaver-99", true)?
+            let lc = djugular.testing.client()
+            lc.login(leaver)?
+            let gone = lc.post("/office/auth/user/${leaver.id}/delete/", [("post", "yes")])
+            assert gone.status == 302 && gone.header("Location") == .Some("/office/login/")
+            assert !djugular.auth.User.objects().filter { x => x.id.eq(leaver.id) }.exists()?
         }
     }
 }

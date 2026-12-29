@@ -317,17 +317,26 @@ pub fn finish_upload<P: Policy>(ticket: str, owner: str = "") -> Stored<P> needs
 
     let final_key = generate_key(spec.folder, spec.naming, t.filename, detected)
     // S3 copies only if the pending object still has the ETag checked above, and records the sniffed type.
+    // A failed promotion is the store's trouble (or an ETag that moved, which a retry sniffs again),
+    // so the pending upload is kept for the visitor to finish later.
     let promoted = try Storage.promote(t.store, t.pending_key, final_key.clone(), meta.etag, detected)
     if promoted is .Err(e) {
-        let _: Option<()> = try Storage.delete(t.store, t.pending_key)
-        fail e
+        fail storage_trouble(e, spec.name)
     }
     // Backends without an ETag check: make sure what landed is what was checked.
     let landed = try Storage.head(t.store, final_key)
     let landed_sample = try Storage.get_range(t.store, final_key, 0, 4096)
     let intact = match (landed, landed_sample) {
         (.Ok(m), .Ok(bytes)) => m.size == meta.size && bytes == sample
-        _ => false
+        // Couldn't read back what landed: drop the copy, keep the pending upload for a retry.
+        (.Err(e), _) => {
+            let _: Option<()> = try Storage.delete(t.store, final_key)
+            fail storage_trouble(e, spec.name)
+        }
+        (_, .Err(e)) => {
+            let _: Option<()> = try Storage.delete(t.store, final_key)
+            fail storage_trouble(e, spec.name)
+        }
     }
     if !intact {
         let _: Option<()> = try Storage.delete(t.store, final_key)

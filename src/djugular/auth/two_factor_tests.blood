@@ -182,6 +182,42 @@ test "TOTP enrollment, inline SVG QR, replay prevention, brute-force 429, and un
     }
 }
 
+test "right 2FA codes don't use up the limit on wrong ones" {
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(tf_settings(false))
+            hemorm.Memory
+            templatelet.Memory([])
+            djugular.capillary.Memory
+            tf_visitors.Server
+        } {
+            djugular.testing.create_tables()?
+            let ripley = create_user("ripley", "ripley@camp.example", "correct horse")?
+            let enroll = djugular.testing.client()
+            enroll.login(ripley.clone())?
+            let secret = extract_secret_from_uri(said(enroll.get("/accounts/two_factor/setup/")))
+            let now_secs = djugular.Configuration.now().ns / 1_000_000_000
+            let codes = extract_recovery_codes(said(enroll.post("/accounts/two_factor/setup/", [("name", "Phone"), ("code", totp_code_at(secret, now_secs)?)])))
+            assert codes.len() == 10
+            // Seven sign-ins with a right code each, past `max_verify_attempts: 5`: every one gets through.
+            for i in 0..7 {
+                let c = djugular.testing.client()
+                let r = c.post("/accounts/login/", [("username", "ripley"), ("password", "correct horse")])
+                assert r.status == 302 && to(r) == "/accounts/two_factor/verify/"
+                let ok = c.post("/accounts/two_factor/verify/", [("code", codes[i].clone())])
+                assert ok.status == 303
+            }
+            // Wrong codes still count: five of them, then 429.
+            let c = djugular.testing.client()
+            let _ = c.post("/accounts/login/", [("username", "ripley"), ("password", "correct horse")])
+            for _ in 0..5 { assert c.post("/accounts/two_factor/verify/", [("code", "000000")]).status == 200 }
+            assert c.post("/accounts/two_factor/verify/", [("code", "000000")]).status == 429
+            // And then even a right one waits.
+            assert c.post("/accounts/two_factor/verify/", [("code", codes[7].clone())]).status == 429
+        }
+    }
+}
+
 test "two-phase login for password and social login, single-use recovery codes, and Bearer 403 fail-closed" {
     let gh = Provider.github("gh-id", djugular.Secret.new("gh-secret"))
     let exchanges: Vec<FakeExchange> = [
