@@ -12,6 +12,8 @@ service Roll {
     fn slow() -> http.Response fails { Error, hemorm.Error }
     @http.get(path: "/ndjson/")
     fn ndjson() -> http.Response fails { Error, hemorm.Error }
+    @http.get(path: "/who/")
+    fn who() -> http.Response fails { Error, hemorm.Error }
 }
 fn counted() -> u64 needs { hemorm.Db } fails { hemorm.Error } { djugular.auth.User.objects().count()? }
 @derive(templatelet.Context)
@@ -29,6 +31,9 @@ layer RollViews: Roll needs { Web, Workers } {
     fn slow() -> http.Response fails { Error, hemorm.Error } { let _: Option<()> = try std.tasks.sleep(std.time.millis(300)); http.Response.ok("sorry") }
     fn ndjson() -> http.Response fails { Error, hemorm.Error } {
         http.Response.ok(long_records()).with_content_type("application/x-ndjson").with_header(djugular.pulse.NDJSON_PULL_HEADER, "1")
+    }
+    fn who() -> http.Response fails { Error, hemorm.Error } {
+        http.Response.ok("ip=${auth_client_ip()}|internal=${Configuration.is_internal_ip(auth_client_ip())}|host=${Request.header("Host") ?? ""}")
     }
 }
 /// One record longer than a pull's 4096 bytes, whose byte 4096 is in the middle of an `é`, and a short one after it.
@@ -182,10 +187,12 @@ fn fetch_then_stop(port: u16, target: str, handle: http.ServerHandle) -> (u16, s
     handle.shutdown()
     got
 }
-fn raw_answer(port: u16, target: str) -> (u16, str) needs { std.sys.Net } {
+fn raw_answer(port: u16, target: str) -> (u16, str) needs { std.sys.Net } { raw_answer_with(port, target, "") }
+/// The same, sending the header lines `extra` too.
+fn raw_answer_with(port: u16, target: str, extra: str) -> (u16, str) needs { std.sys.Net } {
     let got = std.bytes.Bytes.new()
     let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None) ?? return (0, "")
-    let _: Option<()> = try std.sys.Net.send(fd, std.bytes.of_str("GET $target HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+    let _: Option<()> = try std.sys.Net.send(fd, std.bytes.of_str("GET $target HTTP/1.1\r\nHost: localhost\r\n${extra}Connection: close\r\n\r\n"))
     while (std.sys.Net.recv(fd, mut got) ?? 0) > 0 {}
     std.sys.Net.close_quiet(move fd)
     let all = got.view_of().to_vec()
@@ -249,6 +256,67 @@ test "only a whole X-Djugular-Peer field name is taken from a visitor" {
     assert is_peer_field(spaced, 0, spaced.len())
     let longer = std.bytes.of_str("X-Djugular-Peers: 1\r\n")
     assert !is_peer_field(longer, 0, longer.len())
+}
+
+/// What `/who/` says to a plain visitor, one claiming to be `X-Djugular-Peer: 6.6.6.6`, and one that came through a proxy.
+fn who_asks_then_stop(port: u16, handle: http.ServerHandle) -> Vec<str> needs { std.sys.Net } {
+    let got: Vec<str> = []
+    for extra in ["", "X-Djugular-Peer: 6.6.6.6\r\n", "X-Forwarded-For: 127.0.0.1\r\n"] { let (_, body) = raw_answer_with(port, "/who/", extra); got.push(body) }
+    handle.shutdown()
+    got
+}
+
+test "a server on the loopback interface knows its visitors are local, unless a proxy sent them" {
+    provide { Host, Workers, hemorm.Memory, Config(roll_settings()), templatelet.Memory([]), roll_call.Server } {
+        let signals = std.sys.Signals.open([.Usr2])?
+        defer { let _: Option<()> = try signals.close() }
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 0 })?
+        defer handle.release()
+        let port = handle.port()
+        let got = scope {
+            let asking = fork { who_asks_then_stop(port, handle) }
+            let _: Option<()> = provide { Serving } { try serve_on(move server, signals, 2, 8) }
+            std.tasks.Task.join_ok(move asking)
+        }
+        assert got.len() == 3
+        assert got[0] == "ip=127.0.0.1|internal=true|host=localhost"
+        // A visitor's own X-Djugular-Peer is renamed away, and the server says who really asked.
+        assert got[1] == "ip=127.0.0.1|internal=true|host=localhost"
+        // Without trust_proxy_headers, nobody knows who a proxy's visitor is, so they aren't internal.
+        assert got[2] == "ip=|internal=false|host=localhost"
+    }
+}
+
+test "the server's note of a local visitor leaves the rest of the request alone" {
+    let raw = "POST /a/?b=c HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nx-djugular-peer: 6.6.6.6\r\n\r\nhello"
+    let parsed = wire_request(raw)
+    assert parsed.is_some()
+    if parsed is .Some(req) {
+        let r = req
+        let before = r.head.header_count
+        strip_internal_peer_header(mut r)
+        note_local_peer(mut r)
+        assert r.head.header_count == before + 1
+        assert req_header_val(r, "X-Djugular-Peer") == "127.0.0.1"
+        assert req_header_val(r, "X-Stripped-Peer") == "6.6.6.6"
+        assert req_header_val(r, "Host") == "x"
+        let seen = provide { Host, Config(roll_settings()) } { read_request(r) }
+        assert seen.path == "/a/"
+        assert std.text.from_utf8_lossy(seen.body_bytes.clone()) == "hello"
+        assert named(seen.headers, "X-Djugular-Peer") == .Some("127.0.0.1")
+        assert r.header("X-Djugular-Peer") == .Some("127.0.0.1")
+        assert r.header("Content-Length") == .Some("5")
+    }
+    // Only a debug server on the loopback interface, as `runserver` is: in production a proxy might not say who it's for.
+    assert knows_local_peers(.Tcp { addr: http.LOOPBACK, port: 8000 }, true)
+    assert !knows_local_peers(.Tcp { addr: http.LOOPBACK, port: 8000 }, false)
+    assert !knows_local_peers(.Tcp { addr: 0u32, port: 8000 }, true)
+    let proxied = wire_request("GET / HTTP/1.1\r\nHost: x\r\nX-Real-IP: 1.2.3.4\r\n\r\n")
+    if proxied is .Some(req) {
+        let r = req
+        note_local_peer(mut r)
+        assert req_header_val(r, "X-Djugular-Peer") == ""
+    }
 }
 
 test "a signal to stop turns /readyz to 503 while the server still answers, then stops it" {

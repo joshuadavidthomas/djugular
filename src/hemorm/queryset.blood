@@ -29,6 +29,52 @@ pub fn QuerySet.exclude<M, F>(move q: QuerySet<M, F>, by: F -> Q<M>) -> QuerySet
 pub fn QuerySet.order_by<M, F>(move q: QuerySet<M, F>, by: F -> Vec<Order<M>>) -> QuerySet<M, F> { q.query.orders = [o.sort.clone() for o in by(q.f)]; q }
 pub fn QuerySet.limit<M, F>(move q: QuerySet<M, F>, n: u64) -> QuerySet<M, F> { q.query.limit = .Some(n); q }
 pub fn QuerySet.offset<M, F>(move q: QuerySet<M, F>, n: u64) -> QuerySet<M, F> { q.query.offset = n; q }
+/// The order its rows come in, made total for keyset pagination: what `order_by` (or the model's `ordering`) says, then
+/// `id` if that doesn't name it, so no two rows tie. Each is a column and whether it's descending.
+pub fn QuerySet.total_order<M, F>(q: QuerySet<M, F>) -> Vec<(str, bool)> {
+    let order: Vec<(str, bool)> = [(s.column.clone(), s.descending) for s in q.query.orders]
+    let named_id = false
+    for o in order { if o.0 == "id" { named_id = true } }
+    if !named_id { order.push(("id", false)) }
+    order
+}
+
+/// Keeps the rows that come after `key` in `order`, which is [[QuerySet.total_order]] and one value for each of its
+/// columns, and sorts by `order`. With `backwards`, it keeps the rows before `key`, nearest first. This is keyset
+/// pagination: a row that's added or deleted meanwhile doesn't move the rows on the next page.
+pub fn QuerySet.beyond<M, F>(move q: QuerySet<M, F>, order: Vec<(str, bool)>, key: Vec<Val>, backwards: bool) -> QuerySet<M, F> {
+    let ways: Vec<Cond> = []
+    for k in 0..std.num.min(order.len(), key.len()) {
+        // The same up to column `k`, and past it there.
+        let way: Vec<Cond> = [.Compare { column: order[i].0.clone(), how: "=", value: key[i].clone() } for i in 0..k]
+        let greater = order[k].1 == backwards
+        way.push(.Compare { column: order[k].0.clone(), how: if greater { ">" } else { "<" }, value: key[k].clone() })
+        ways.push(.All { of: way })
+    }
+    q.query.wheres.push(.Any { of: ways })
+    q.query.orders = [Sort { column: o.0.clone(), descending: o.1 != backwards } for o in order]
+    q
+}
+
+/// The values of `row` in `columns`, as the database has them, or `.None` if one isn't a column of its table.
+pub fn values_of<M: Model>(row: M, columns: Vec<str>) -> Option<Vec<Val>> {
+    let names = stored<M>()
+    let vals = Model.to_row(row, false)
+    let out: Vec<Val> = []
+    for c in columns {
+        let at: Option<u64> = .None
+        for i in 0..names.len() { if names[i] == c { at = .Some(i) } }
+        let .Some(i) = at else { return .None }
+        // A field that sets its own time says what it has now.
+        let v = match vals[i] {
+            .Now { was } => match was { .Some(t) => Val.Time { value: t }, .None => Val.Null }
+            other => other.clone()
+        }
+        out.push(v)
+    }
+    .Some(out)
+}
+
 /// Django's `[from:to]`, inside what `limit` and `offset` leave already.
 pub fn QuerySet.slice<M, F>(move q: QuerySet<M, F>, from: u64, to: u64) -> QuerySet<M, F> {
     let there = q.query.limit ?? std.u64.MAX

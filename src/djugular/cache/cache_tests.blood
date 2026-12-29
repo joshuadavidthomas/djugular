@@ -683,6 +683,8 @@ service CacheSite {
     fn raw_page() -> http.Response fails { djugular.Error }
     @http.get(path: "/fragment/")
     fn fragment_page() -> http.Response fails { djugular.Error }
+    @http.get(path: "/nonce/")
+    fn nonce_page() -> http.Response fails { djugular.Error }
 }
 
 priv fn raw_body() -> Vec<u8> {
@@ -754,6 +756,39 @@ layer CacheSiteViews: CacheSite needs { djugular.Web, RenderCounter } {
             if djugular.Request.header("HX-Request").is_some() { http.Response.text(200, "<li>row#$n</li>") } else { http.Response.text(200, "<html>list#$n</html>") }
         })?
     }
+    fn nonce_page() -> http.Response fails { djugular.Error } {
+        page(60, .{ etag: true }, || {
+            let n = RenderCounter.next()
+            let nonce = djugular.csp_nonce()
+            http.Response.text(200, "<html><script nonce=\"$nonce\">go($n)</script><style nonce=\"$nonce\"></style></html>").with_content_type("text/html; charset=utf-8")
+        })?
+    }
+}
+
+/// The nonce in a `Content-Security-Policy` header's `'nonce-..'`.
+fn header_nonce(r: http.Response) -> str {
+    let csp = r.header("Content-Security-Policy") ?? ""
+    let at: Option<u64> = try csp.find("'nonce-")
+    let .Some(i) = at else { return "" }
+    let rest = csp[i + 7..csp.len()]
+    let end: Option<u64> = try rest.find("'")
+    match end { .Some(e) => rest[0..e].clone(), .None => "" }
+}
+
+/// Every `nonce="..."` in a page's body, if they're all the same, or `""`.
+fn body_nonce(r: http.Response) -> str {
+    let body = std.text.from_utf8_lossy(r.body.as_bytes().to_vec())
+    let found = ""
+    let parts = body.split("nonce=\"")
+    for k in 1..parts.len() {
+        let part = parts[k].clone()
+        let end: Option<u64> = try part.find("\"")
+        let .Some(e) = end else { return "" }
+        let n = part[0..e].clone()
+        if !found.is_empty() && found != n { return "" }
+        found = n
+    }
+    found
 }
 
 @derive(djugular.Serve)
@@ -787,7 +822,7 @@ test "HTTP page() caches anonymous GET with ETag/304, bypasses Auth/session/Set-
             cache_visitors.Server
         } {
             // 1. Anonymous GET misses, renders #1, returns ETag + Vary
-            let r1 = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nAccept-Language: en\r\n", "")
+            let r1 = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nX-Djugular-Peer: 127.0.0.1\r\nAccept-Language: en\r\n", "")
             assert r1.status == 200u16
             assert std.text.from_utf8_lossy(r1.body.as_bytes().to_vec()) == "render#1"
             let etag = r1.header("ETag") ?? ""
@@ -795,7 +830,7 @@ test "HTTP page() caches anonymous GET with ETag/304, bypasses Auth/session/Set-
             assert r1.header("Vary") == .Some("Accept-Language")
 
             // 2. Second anonymous GET hits cache (still render#1!) and vitals records hit
-            let r2 = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nAccept-Language: en\r\n", "")
+            let r2 = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nX-Djugular-Peer: 127.0.0.1\r\nAccept-Language: en\r\n", "")
             assert r2.status == 200u16
             assert std.text.from_utf8_lossy(r2.body.as_bytes().to_vec()) == "render#1"
             let hist = djugular.Configuration.vitals_history()
@@ -803,20 +838,20 @@ test "HTTP page() caches anonymous GET with ETag/304, bypasses Auth/session/Set-
             assert hist[0].profile.cache_hits() >= 1u64
 
             // 3. Conditional If-None-Match -> 304 Not Modified with preserved ETag
-            let r3 = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nAccept-Language: en\r\nIf-None-Match: $etag\r\n", "")
+            let r3 = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nX-Djugular-Peer: 127.0.0.1\r\nAccept-Language: en\r\nIf-None-Match: $etag\r\n", "")
             assert r3.status == 304u16
             assert r3.header("ETag") == .Some(etag)
             assert r3.body.as_bytes().is_empty()
 
             // 4. Authorization header bypasses cache and gets private Cache-Control
-            let r_auth = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nAccept-Language: en\r\nAuthorization: Bearer tok\r\n", "")
+            let r_auth = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nX-Djugular-Peer: 127.0.0.1\r\nAccept-Language: en\r\nAuthorization: Bearer tok\r\n", "")
             assert std.text.from_utf8_lossy(r_auth.body.as_bytes().to_vec()) == "render#2"
             assert (r_auth.header("Cache-Control") ?? "").contains("private")
 
             // 5. Authenticated session cookie bypasses cache without poisoning anonymous copy
-            let r_sess = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nAccept-Language: en\r\nCookie: session=abc123\r\n", "")
+            let r_sess = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nX-Djugular-Peer: 127.0.0.1\r\nAccept-Language: en\r\nCookie: session=abc123\r\n", "")
             assert std.text.from_utf8_lossy(r_sess.body.as_bytes().to_vec()) == "render#3"
-            let r_anon_still = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nAccept-Language: en\r\n", "")
+            let r_anon_still = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nX-Djugular-Peer: 127.0.0.1\r\nAccept-Language: en\r\n", "")
             assert std.text.from_utf8_lossy(r_anon_still.body.as_bytes().to_vec()) == "render#1"
 
             // 6. Set-Cookie response is NEVER cached
@@ -831,13 +866,84 @@ test "HTTP page() caches anonymous GET with ETag/304, bypasses Auth/session/Set-
 
             // 8. Tag invalidation busts cached stats page
             let _ = try invalidate_tag("stats")
-            let r_fresh = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nAccept-Language: en\r\n", "")
+            let r_fresh = djugular.testing.visit(.Get, "/stats/", "Host: localhost\r\nX-Djugular-Peer: 127.0.0.1\r\nAccept-Language: en\r\n", "")
             assert std.text.from_utf8_lossy(r_fresh.body.as_bytes().to_vec()) != "render#1"
 
             // 9. Repeated query parameter order does not collide (`?a=1&a=2` != `?a=2&a=1`)
             let qa = djugular.testing.visit(.Get, "/stats/?a=1&a=2", "Host: localhost\r\nAccept-Language: en\r\n", "")
             let qb = djugular.testing.visit(.Get, "/stats/?a=2&a=1", "Host: localhost\r\nAccept-Language: en\r\n", "")
             assert std.text.from_utf8_lossy(qa.body.as_bytes().to_vec()) != std.text.from_utf8_lossy(qb.body.as_bytes().to_vec())
+        }
+    }
+}
+
+test "page() gives each answer from the cache the visitor's own CSP nonce, in the body and the header" {
+    let clk = new_clock_box()
+    defer drop_clock_box(move clk)
+    let renders = std.sync.Shared.new_mutex(0i64)
+    defer std.sync.Shared.release_mutex(move renders)
+    let settings = djugular.Settings {
+        apps: []
+        urls: CacheSite.urls()
+        secret_key: "cache-test-secret-0123456789abcdef"
+        debug: true
+        allowed_hosts: ["localhost"]
+        csp: [("default-src", "'self'"), ("script-src", "'self' 'nonce'"), ("style-src", "'self' 'nonce'")]
+    }
+    provide { djugular.Host } {
+        provide { FakeClock(clk), Memory(.{}), djugular.Config(settings), hemorm.Memory, templatelet.Memory([]), RenderCounterBox(renders), cache_visitors.Server } {
+            let first = djugular.testing.visit(.Get, "/nonce/", "Host: localhost\r\n", "")
+            let second = djugular.testing.visit(.Get, "/nonce/", "Host: localhost\r\n", "")
+            let third = djugular.testing.visit(.Get, "/nonce/", "Host: localhost\r\n", "")
+            // The page was drawn once, and the cache answered twice.
+            assert std.text.from_utf8_lossy(first.body.as_bytes().to_vec()).contains("go(1)")
+            assert std.text.from_utf8_lossy(second.body.as_bytes().to_vec()).contains("go(1)")
+            assert std.text.from_utf8_lossy(third.body.as_bytes().to_vec()).contains("go(1)")
+            // Each answer's scripts carry the nonce its own header allows.
+            let nonces = [header_nonce(first), header_nonce(second), header_nonce(third)]
+            assert !nonces[0].is_empty() && body_nonce(first) == nonces[0]
+            assert !nonces[1].is_empty() && body_nonce(second) == nonces[1]
+            assert !nonces[2].is_empty() && body_nonce(third) == nonces[2]
+            assert nonces[0] != nonces[1] && nonces[1] != nonces[2] && nonces[0] != nonces[2]
+            // A page that's different every time has no `ETag`, so no `304` can bring back an old nonce.
+            assert first.header("ETag") is .None && second.header("ETag") is .None
+            let conditional = djugular.testing.visit(.Get, "/nonce/", "Host: localhost\r\nIf-None-Match: *\r\n", "")
+            assert conditional.status == 200u16 && body_nonce(conditional) == header_nonce(conditional)
+        }
+    }
+}
+
+test "Database cache clear() empties it, and an expired read leaves a fresh write alone" {
+    let clk = new_clock_box()
+    defer drop_clock_box(move clk)
+    provide { std.sys.Host } {
+        provide { FakeClock(clk), hemorm.Memory, Database(.{ key_prefix: "camp" }) } {
+            let _ = try hemorm.create_tables([CacheEntry.model(), CacheTag.model()])
+            let _ = try set("cabin:1", "Pine", 60)
+            let _ = try set("cabin:2", "Birch", 60)
+            assert (try Cache.clear()) is .Ok(_)
+            assert ok_val(try get<str>("cabin:1")) == .Some(.None)
+            assert ok_val(try get<str>("cabin:2")) == .Some(.None)
+            assert (try CacheEntry.objects().count()) is .Ok(0u64)
+            // It still works afterwards.
+            let _ = try set("cabin:1", "Cedar", 60)
+            assert ok_val(try get<str>("cabin:1")) == .Some(.Some("Cedar"))
+
+            // A read that finds the row expired deletes it only if it's still expired, so a write that came in between
+            // isn't lost.
+            advance_clock(clk, 120)
+            let row = CacheEntry.objects().first()?
+            assert row is .Some(_)
+            if row is .Some(r) {
+                let rid = r.id
+                let _ = try CacheEntry.objects().filter { c => c.id.eq(rid) }.update { c => [c.expires_at.set(db_now_secs() + 60)] }
+                // The read saw it expired, but by the time it deletes, it's been written again.
+                assert drop_if_expired(rid, db_now_secs()) == 0u64
+                assert ok_val(try get<str>("cabin:1")) == .Some(.Some("Cedar"))
+                // Once it really has expired, it goes.
+                advance_clock(clk, 120)
+                assert drop_if_expired(rid, db_now_secs()) == 1u64
+            }
         }
     }
 }
@@ -993,6 +1099,10 @@ test "Database cache on PostgreSQL: migrations, and tags with 64-bit generations
             assert get_tagged<CachedCard>("pg:card", ["incidents"])? is .None
             set_tagged("pg:card", CachedCard { id: 7, title: "Bear gone" }, 300, ["incidents"])?
             assert get_tagged<CachedCard>("pg:card", ["incidents"])? == .Some(CachedCard { id: 7, title: "Bear gone" })
+            // `clear` empties it on PostgreSQL too.
+            Cache.clear()?
+            assert get_tagged<CachedCard>("pg:card", ["incidents"])? is .None
+            assert CacheEntry.objects().count()? == 0u64
         }
         provide { hemorm.Postgres(url) } { for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? } }
     }

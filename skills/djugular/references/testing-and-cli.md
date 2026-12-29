@@ -54,6 +54,8 @@ provide { djugular.vitals.Profiler } {
 
 Shorthands: `djugular.vitals.assert_queries(max, || { ... })?`, `djugular.vitals.assert_no_n_plus_one(|| { ... })?`, `djugular.vitals.history()`, `djugular.vitals.find(id)`.
 
+The toolbar and `history()` only record visitors in `internal_ips`, and a test client without an address isn't one: use `djugular.testing.client().from_ip("127.0.0.1")`, or send `X-Djugular-Peer: 127.0.0.1` with `djugular.testing.visit`. `X-Forwarded-For` counts only with `trust_proxy_headers: true`, for vitals, `RateLimit`, and lockouts alike.
+
 ## Offline Test Doubles
 
 | Subsystem | Provide / Helper |

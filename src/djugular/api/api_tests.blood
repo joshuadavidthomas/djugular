@@ -47,6 +47,8 @@ pub struct SightingQuery {
     @intake.Schema(min: 0) pub min_screams: Option<i64> = .None
     pub cursor: Option<str> = .None
     @intake.Schema(min: 1, max: 50) pub limit: u64 = 2
+    /// The loudest first, instead of the oldest.
+    pub loudest: bool = false
 }
 
 @derive(Eq, Show, intake.Schema)
@@ -82,7 +84,7 @@ fn show_sighting(row: Sighting) -> SightingOut {
 
 layer SightingApiViews: SightingApi needs { djugular.Web } {
     fn list(q: SightingQuery) -> CursorPage<SightingOut> fails { djugular.Error, hemorm.Error } {
-        let qs = Sighting.objects().order_by { s => [s.id.asc()] }
+        let qs = if q.loudest { Sighting.objects().order_by { s => [s.screams.desc()] } } else { Sighting.objects().order_by { s => [s.id.asc()] } }
         if q.q is .Some(text) { qs = qs.filter { s => s.title.icontains(text) } }
         if q.min_screams is .Some(n) { qs = qs.filter { s => s.screams.gte(n) } }
         cursor_paginate(move qs, q.cursor, q.limit, { s => show_sighting(s) })?
@@ -232,6 +234,47 @@ test "API negotiates JSON, MessagePack, CBOR, 415, and 406 with RFC 9457 errors"
     }
 }
 
+fn sightings_page(target: str) -> CursorPage<SightingOut> needs { djugular.Website } {
+    let r = call_site(.Get, target, API_HOST, [])
+    match intake.read_json<CursorPage<SightingOut>>(std.text.from_utf8_lossy(r.body.as_bytes().to_vec())) {
+        .Right { data } => data
+        .Wrong { .. } => CursorPage<SightingOut> { results: [] }
+    }
+}
+
+fn titles(p: CursorPage<SightingOut>) -> str { std.text.join([s.title.clone() for s in p.results], ",") }
+
+test "cursor pagination doesn't repeat or skip a row when rows are added between pages" {
+    provide { std.sys.Host, hemorm.Memory, djugular.Config(api_test_settings(true)), templatelet.Memory([]), djugular.NoShared, djugular.PrintCoroner, djugular.cache.Disabled, djugular.files.Disabled, djugular.tourniquet.Disabled, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.ribosome.Disabled, djugular.health.Healthy, djugular.coroner.Disabled, djugular.coroner.NoScope, djugular.coroner.IdentityScrubber, api_visitors.Server } {
+        djugular.testing.create_tables()?
+        // Loudest first, and a tie broken by `id`: Dock, Cabin 2, Canoe, Cabin 1.
+        for (title, screams) in [("Cabin 1", 1i64), ("Cabin 2", 4i64), ("Dock", 9i64), ("Canoe", 4i64)] {
+            let _ = Sighting.create(Sighting { title: title.clone(), screams })?
+        }
+        let page1 = sightings_page("/api/sightings/?loudest=true&limit=2")
+        assert titles(page1) == "Dock,Cabin 2"
+        assert page1.previous.is_none()
+
+        // Before page 2, one sighting goes to the front, and one ties with the end of page 1.
+        let _ = Sighting.create(Sighting { title: "Bear", screams: 10 })?
+        let _ = Sighting.create(Sighting { title: "Owl", screams: 4 })?
+
+        // With an offset, page 2 would start with Cabin 2 again. A keyset picks up after it.
+        let page2 = sightings_page("/api/sightings/?loudest=true&limit=2&cursor=${page1.next ?? ""}")
+        assert titles(page2) == "Canoe,Owl"
+        let page3 = sightings_page("/api/sightings/?loudest=true&limit=2&cursor=${page2.next ?? ""}")
+        assert titles(page3) == "Cabin 1"
+        assert page3.next.is_none()
+
+        // Back from page 2 is page 1, and before it now there's the Bear.
+        let back = sightings_page("/api/sightings/?loudest=true&limit=2&cursor=${page2.previous ?? ""}")
+        assert titles(back) == "Dock,Cabin 2"
+        let front = sightings_page("/api/sightings/?loudest=true&limit=2&cursor=${back.previous ?? ""}")
+        assert titles(front) == "Bear"
+        assert front.previous.is_none() && front.next.is_some()
+    }
+}
+
 test "API query structs, cursor & offset pagination, OpenAPI 3.1, Scalar UI, and TypeScript generation" {
     provide { std.sys.Host, hemorm.Memory, djugular.Config(api_test_settings(true)), templatelet.Memory([]), djugular.NoShared, djugular.PrintCoroner, djugular.cache.Disabled, djugular.files.Disabled, djugular.tourniquet.Disabled, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.ribosome.Disabled, djugular.health.Healthy, djugular.coroner.Disabled, djugular.coroner.NoScope, djugular.coroner.IdentityScrubber, api_visitors.Server } {
         djugular.testing.create_tables()?
@@ -264,6 +307,11 @@ test "API query structs, cursor & offset pagination, OpenAPI 3.1, Scalar UI, and
         // Invalid cursor -> 422 Problem Details
         let bad_cur = call_site(.Get, "/api/sightings/?cursor=!!!", API_HOST, [])
         assert bad_cur.status == 422 && bad_cur.content_type == PROBLEM_JSON
+        // So is an offset cursor from before, and one for another order.
+        let old_cur = call_site(.Get, "/api/sightings/?cursor=bzoy", API_HOST, [])
+        assert old_cur.status == 422
+        let other_order = call_site(.Get, "/api/sightings/?loudest=true&cursor=$next_cur", API_HOST, [])
+        assert other_order.status == 422
 
         // Offset pagination
         let off = call_site(.Get, "/api/sightings/paged/", API_HOST, [])
@@ -330,6 +378,22 @@ test "Cors handles preflight OPTIONS and RateLimit returns 429 with CORS headers
         assert blocked.status == 429 && blocked.content_type == PROBLEM_JSON
         assert blocked.header("Retry-After").is_some()
         assert blocked.header("Access-Control-Allow-Origin") == .Some("https://parents.example.com")
+
+        // Each visitor has a bucket of its own. Visitors nobody can place share one, and without `trust_proxy_headers`
+        // saying `X-Forwarded-For` doesn't get a fresh bucket.
+        let robin = call_site(.Get, "/api/alert/", "${API_HOST}X-Djugular-Peer: 198.51.100.7\r\n", [])
+        assert robin.status == 200 && robin.header("X-RateLimit-Remaining") == .Some("1")
+        let sam = call_site(.Get, "/api/alert/", "${API_HOST}X-Djugular-Peer: 198.51.100.8\r\n", [])
+        assert sam.status == 200 && sam.header("X-RateLimit-Remaining") == .Some("1")
+        assert call_site(.Get, "/api/alert/", "${API_HOST}X-Djugular-Peer: 198.51.100.7\r\n", []).status == 200
+        assert call_site(.Get, "/api/alert/", "${API_HOST}X-Djugular-Peer: 198.51.100.7\r\n", []).status == 429
+        assert call_site(.Get, "/api/alert/", "${API_HOST}X-Forwarded-For: 198.51.100.9\r\n", []).status == 429
+        assert call_site(.Get, "/api/alert/", "${API_HOST}X-Real-IP: 198.51.100.10\r\n", []).status == 429
+        // With it, the proxy's word is taken.
+        assert djugular.client_ip(.None, .Some("198.51.100.9, 10.0.0.1"), .None, true) == "198.51.100.9"
+        assert djugular.client_ip(.None, .None, .Some(" 198.51.100.10 "), true) == "198.51.100.10"
+        assert djugular.client_ip(.None, .Some("198.51.100.9"), .Some("198.51.100.10"), false) == ""
+        assert djugular.client_ip(.Some("198.51.100.7"), .Some("198.51.100.9"), .None, true) == "198.51.100.7"
 
         // With debug off, /docs/ is 404 while /openapi.json stays available
         assert call_site(.Get, "/docs/", API_HOST, []).status == 404

@@ -133,13 +133,16 @@ priv fn run_vite_build(opts: Options, ssr: bool) needs { std.sys.Process, std.sy
 
 // ── Live HTTP SSR Client (with graceful CSR fallback) ───────────────────────
 
-/// Posts `page_json` to an Inertia SSR server (`http://127.0.0.1:<port>[/path]`),
-/// parses `{"head": [...], "body": "..."}`, and falls back cleanly to `.None` (CSR) on any error.
+/// Posts `page_json` to an Inertia SSR server (`http://127.0.0.1:<port>[/path]`; with no path, Inertia's own `/render`),
+/// parses `{"head": [...], "body": "..."}`, and falls back to `.None` (CSR) on any error, saying why on stderr.
 pub fn post_ssr_http(url: str, page_json: str) -> Option<(str, str)> needs { std.sys.Net, std.sys.Stdio } {
-    let .Some((host, port, path)) = parse_http_url(url) else {
+    let .Some((host, port, given_path)) = parse_http_url(url) else {
         std.sys.Stdio.eprintln("Inertia SSR warning: invalid SSR URL \"$url\"; falling back to CSR.")
         return .None
     }
+    // `@inertiajs/core`'s SSR server answers at `/render`, and `NOT_FOUND` everywhere else.
+    let path = if given_path == "/" { "/render" } else { given_path }
+    let target = "http://$host:$port$path"
     let ip = if host == "127.0.0.1" || host == "localhost" {
         http.LOOPBACK
     } else {
@@ -148,7 +151,7 @@ pub fn post_ssr_http(url: str, page_json: str) -> Option<(str, str)> needs { std
     }
     let fd_opt: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))
     let .Some(fd) = move fd_opt else {
-        std.sys.Stdio.eprintln("Inertia SSR warning: couldn't connect to $url; falling back to CSR.")
+        std.sys.Stdio.eprintln("Inertia SSR warning: couldn't connect to $target; falling back to CSR.")
         return .None
     }
     let body_bytes = std.bytes.of_str(page_json)
@@ -156,7 +159,7 @@ pub fn post_ssr_http(url: str, page_json: str) -> Option<(str, str)> needs { std
     let sent: Option<()> = try std.sys.Net.send(fd, std.bytes.of_str(req))
     if sent is .None {
         std.sys.Net.close_quiet(move fd)
-        std.sys.Stdio.eprintln("Inertia SSR warning: failed writing to $url; falling back to CSR.")
+        std.sys.Stdio.eprintln("Inertia SSR warning: failed writing to $target; falling back to CSR.")
         return .None
     }
     let buf = std.bytes.Bytes.new()
@@ -167,12 +170,13 @@ pub fn post_ssr_http(url: str, page_json: str) -> Option<(str, str)> needs { std
     let raw = buf.view_of().to_vec()
     let at = std.bytes.find(raw, 0, raw.len(), std.bytes.of_str("\r\n\r\n"))
     if at == raw.len() {
-        std.sys.Stdio.eprintln("Inertia SSR warning: empty response from $url; falling back to CSR.")
+        std.sys.Stdio.eprintln("Inertia SSR warning: empty response from $target; falling back to CSR.")
         return .None
     }
     let head = std.text.from_utf8_lossy(raw[0..at].to_vec())
     if !head.contains(" 200 ") {
-        std.sys.Stdio.eprintln("Inertia SSR warning: non-200 status from $url; falling back to CSR.")
+        let status_line = head.split("\r\n")[0].trim()
+        std.sys.Stdio.eprintln("Inertia SSR warning: \"$status_line\" from $target; falling back to CSR.")
         return .None
     }
     let body_raw = raw[at + 4..raw.len()].to_vec()
@@ -183,12 +187,12 @@ pub fn post_ssr_http(url: str, page_json: str) -> Option<(str, str)> needs { std
     }
     let decoded: Option<str> = try std.text.from_utf8(body_bytes)
     let .Some(body_text) = decoded else {
-        std.sys.Stdio.eprintln("Inertia SSR warning: response from $url is not UTF-8; falling back to CSR.")
+        std.sys.Stdio.eprintln("Inertia SSR warning: response from $target is not UTF-8; falling back to CSR.")
         return .None
     }
     let parsed: Option<std.json.Value> = try std.json.Value.parse(body_text)
     let .Some(val) = parsed else {
-        std.sys.Stdio.eprintln("Inertia SSR warning: invalid JSON from $url; falling back to CSR.")
+        std.sys.Stdio.eprintln("Inertia SSR warning: invalid JSON from $target; falling back to CSR.")
         return .None
     }
     let head_html = match val.get_view("head") {
@@ -207,6 +211,7 @@ pub fn post_ssr_http(url: str, page_json: str) -> Option<(str, str)> needs { std
         _ => ""
     }
     if body_html.is_empty() {
+        std.sys.Stdio.eprintln("Inertia SSR warning: no \"body\" in the answer from $target; falling back to CSR.")
         return .None
     }
     .Some((head_html, body_html))

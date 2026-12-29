@@ -274,6 +274,9 @@ priv struct CachedHttpPage {
     etag: str
     vary: str
     cache_control: str
+    /// The CSP nonce the page was drawn with, if it used one. Each answer from the cache gets the visitor's own nonce in
+    /// its place, so the page's `<script nonce>` matches the `Content-Security-Policy` that goes with it.
+    csp_nonce: str = ""
 }
 
 /// Request headers that switch a view between whole pages and fragments or JSON. They're always part of the key,
@@ -360,7 +363,10 @@ pub fn page(ttl_secs: u64, opts: PageOptions, render: || -> http.Response fails 
     }
 
     let body_bytes = res.body.as_bytes().to_vec()
-    let etag = if opts.etag {
+    // A page with a CSP nonce is different every time it's sent, so it has no `ETag` to answer `304` with: a browser
+    // would keep the old nonce in the page, and take the new one in the header.
+    let nonce = djugular.Request.visit().csp_nonce.clone()
+    let etag = if opts.etag && nonce.is_empty() {
         "\"${std.enc.hex_str(std.crypto.sha256(body_bytes.view_of())[0..12])}\""
     } else {
         ""
@@ -369,7 +375,7 @@ pub fn page(ttl_secs: u64, opts: PageOptions, render: || -> http.Response fails 
 
     // Apply ETag / Vary / Cache-Control, then keep the response exactly as it's sent.
     let out = res
-    if opts.etag && !etag.is_empty() && out.header("ETag") is .None {
+    if !etag.is_empty() && out.header("ETag") is .None {
         out = out.with_header("ETag", etag.clone())
     }
     if !vary_hdr.is_empty() && out.header("Vary") is .None {
@@ -386,6 +392,7 @@ pub fn page(ttl_secs: u64, opts: PageOptions, render: || -> http.Response fails 
         etag: out.header("ETag") ?? ""
         vary: out.header("Vary") ?? ""
         cache_control: out.header("Cache-Control") ?? ""
+        csp_nonce: nonce
     }
     if eff_opt is .Some(eff) {
         let _: Option<()> = try set<CachedHttpPage>(eff, cached, ttl_secs)
@@ -457,12 +464,36 @@ priv fn not_modified_response(etag: str, vary: str, cache_control: str) -> http.
 }
 
 /// The cached response, or `.None` if the entry is damaged and the page should be rendered again.
-priv fn response_from_cached(hit: CachedHttpPage, is_head: bool, use_etag: bool) -> Option<http.Response> needs { djugular.Request } {
+priv fn response_from_cached(hit: CachedHttpPage, is_head: bool, use_etag: bool) -> Option<http.Response> needs { djugular.Request, djugular.Configuration } {
     let decoded: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(hit.body_b64).view_of(), .Standard)
-    let .Some(bytes) = decoded else { return .None }
-    if use_etag && etag_matches_request(hit.etag) {
+    let .Some(stored) = decoded else { return .None }
+    if use_etag && hit.csp_nonce.is_empty() && etag_matches_request(hit.etag) {
         return .Some(not_modified_response(hit.etag, hit.vary, hit.cache_control))
     }
+    let bytes = stored
+    let headers = hit.headers.clone()
+    if !hit.csp_nonce.is_empty() {
+        // This visitor's nonce, which the `Content-Security-Policy` header will name too.
+        let fresh = djugular.csp_nonce()
+        bytes = replace_bytes(bytes, hit.csp_nonce, fresh)
+        headers = headers.replace(hit.csp_nonce, fresh)
+    }
     let body: http.Body = if is_head { .SizedEmpty(bytes.len()) } else { .Bytes(bytes) }
-    .Some(http.Response { status: hit.status, content_type: hit.content_type.clone(), headers: hit.headers.clone(), body })
+    .Some(http.Response { status: hit.status, content_type: hit.content_type.clone(), headers, body })
+}
+
+/// `hay` with every `from` in it changed to `to`, byte for byte, so a body that isn't UTF-8 comes through whole.
+priv fn replace_bytes(hay: Vec<u8>, from: str, to: str) -> Vec<u8> {
+    let needle = std.bytes.of_str(from)
+    if needle.len() == 0 { return hay.clone() }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    loop {
+        let found = std.bytes.find(hay, at, hay.len(), needle)
+        for i in at..found { out.push(hay[i]) }
+        if found == hay.len() { break }
+        for b in std.bytes.of_str(to).view_of() { out.push(b) }
+        at = found + needle.len()
+    }
+    out
 }

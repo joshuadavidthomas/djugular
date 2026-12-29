@@ -121,15 +121,22 @@ pub struct PropMeta {
     pub is_scroll: bool = false
 }
 
-/// A lazy/deferred/optional/once prop value.
-pub struct Prop<T> { priv value: Option<T> = .None }
+/// A lazy/deferred/optional/once prop value. `rescued` means its block failed under `rescue: true`, so it goes out as `null`.
+pub struct Prop<T> { priv value: Option<T> = .None, priv rescued: bool = false }
 
 /// Typed loader handle generated on `{Page}.Props` for each `Prop<T>` field.
 pub struct Loader<T> {
     priv component: str
     priv name: str
     priv when: str
-    priv rescue: bool = false
+    priv once_key: str = ""
+}
+
+/// The loader for a `rescue: true` prop, whose block can fail without failing the page.
+pub struct RescueLoader<T> {
+    priv component: str
+    priv name: str
+    priv when: str
     priv once_key: str = ""
 }
 
@@ -138,6 +145,8 @@ pub struct Sent {
     pub name: str
     pub json: Option<str>
     pub meta: PropMeta = PropMeta {}
+    /// Its block failed under `rescue: true`. It's sent as `null`, and reported.
+    pub rescued: bool = false
 }
 
 /// Compile-time metadata emitted by `{Page}.page()` for `App.pages`, `typescript`, and tests.
@@ -154,7 +163,7 @@ pub struct PageInfo {
     derive_page,
     attrs: PageAttrs,
     outputs: ["default", "struct {T}.Props", "fn {T}.props", "fn {T}.page"],
-    uses: [Loader, loader, now, later, PageInfo, PropMeta, std.Option],
+    uses: [Loader, loader, RescueLoader, rescue_loader, now, later, PageInfo, PropMeta, std.Option],
 )
 pub trait Page {
     fn component() -> str
@@ -162,8 +171,12 @@ pub trait Page {
     fn sent(p: Self) -> Vec<Sent>
 }
 
-pub fn loader<T>(component: str, name: str, when: str, rescue: bool = false, once_key: str = "") -> Loader<T> {
-    Loader { component: component.clone(), name: name.clone(), when: when.clone(), rescue, once_key: once_key.clone() }
+pub fn loader<T>(component: str, name: str, when: str, once_key: str = "") -> Loader<T> {
+    Loader { component: component.clone(), name: name.clone(), when: when.clone(), once_key: once_key.clone() }
+}
+
+pub fn rescue_loader<T>(component: str, name: str, when: str, once_key: str = "") -> RescueLoader<T> {
+    RescueLoader { component: component.clone(), name: name.clone(), when: when.clone(), once_key: once_key.clone() }
 }
 
 pub fn now<T: std.Json>(name: str, value: T, meta: PropMeta = PropMeta {}) -> Sent {
@@ -175,9 +188,10 @@ pub fn later<T: std.Json>(name: str, prop: Prop<T>, meta: PropMeta = PropMeta {}
         name: name.clone()
         json: match prop.value {
             .Some(value) => .Some(std.json.encode(value))
-            .None => .None
+            .None => if prop.rescued { .Some("null") } else { .None }
         }
         meta: meta.clone()
+        rescued: prop.rescued
     }
 }
 
@@ -208,14 +222,27 @@ pub fn Loader.load<T>(l: Loader<T>, make: || -> T fails E, options: LoadOptions 
     Prop { value: .Some(make()?) }
 }
 
-/// Evaluates a fallible closure wrapped as `Option<T>` (e.g. `|| { try load_slow() }`),
-/// keeping the prop omitted on `.None` so a `defer: true, rescue: true` prop doesn't fail the whole page.
+/// Evaluates a fallible closure wrapped as `Option<T>` (e.g. `|| { try load_slow() }`), keeping the prop omitted on `.None`.
 @inline
 pub fn Loader.load_opt<T>(l: Loader<T>, make: || -> Option<T>, options: LoadOptions = LoadOptions {}) -> Prop<T> needs { djugular.Request } {
     if !prop_wanted(l.component, l.name, l.when, l.once_key, options.fresh) {
         return Prop {}
     }
     Prop { value: make() }
+}
+
+/// Evaluates `make` only when the current request will include this prop. The block gives `.None` when it fails, as
+/// `|| { try witnesses_of(incident) }` does, and then the page doesn't fail: the prop goes out as `null`, and `render`
+/// reports it to coroner. (Blood can't catch the failure of a block that's passed in, so the block says so itself.)
+@inline
+pub fn RescueLoader.load<T>(l: RescueLoader<T>, make: || -> Option<T>, options: LoadOptions = LoadOptions {}) -> Prop<T> needs { djugular.Request } {
+    if !prop_wanted(l.component, l.name, l.when, l.once_key, options.fresh) {
+        return Prop {}
+    }
+    match make() {
+        .Some(value) => Prop { value: .Some(value) }
+        .None => Prop { rescued: true }
+    }
 }
 
 priv fn prop_wanted(component: str, name: str, when: str, once_key: str, fresh: bool) -> bool needs { djugular.Request } {
@@ -388,6 +415,7 @@ priv fn render_component(component: str, page_sent: Vec<Sent>, page_encrypt: Opt
             }
         }
         if !include { continue }
+        if item.rescued { report_rescued(component, item.name) }
 
         if item.json is .Some(raw_json) {
             prop_pairs.push("${std.json.encode(item.name)}:$raw_json")
@@ -528,6 +556,18 @@ priv fn render_component(component: str, page_sent: Vec<Sent>, page_encrypt: Opt
         .with_header("Vary", "X-Inertia")
 }
 
+/// Tells coroner that a `rescue: true` prop's block failed, so the page could still be sent.
+priv fn report_rescued(component: str, name: str) needs { djugular.Request, djugular.Configuration, djugular.coroner.Store, djugular.coroner.Scope, djugular.coroner.Scrubber } {
+    let _ = djugular.coroner.capture(djugular.coroner.EventInput {
+        source: "inertia"
+        culprit: "$component.$name"
+        message: "The block for deferred prop `$name` on `$component` failed, so it was sent as null (`rescue: true`)."
+        method: http.method_name(djugular.Request.method())
+        path: djugular.Request.path()
+        tags: [("inertia.prop", name.clone()), ("inertia.component", component.clone())]
+    })
+}
+
 /// Template functions `inertia_head()` and `inertia_body(id="app")` layered onto Inertia layout rendering.
 priv layer InertiaTemplates(ssr_head: str, ssr_body: str, page_json: str): templatelet.Templates needs { templatelet.Templates } {
     fn has(kind: templatelet.Kind, name: str) -> bool {
@@ -549,15 +589,19 @@ priv layer InertiaTemplates(ssr_head: str, ssr_body: str, page_json: str): templ
     ..
 }
 
-/// Escapes `page_json` safely for embedding inside HTML `data-page="..."` (also neutralizing `</script>`).
+/// The markup Inertia v3 boots from: the page as JSON in `<script data-page="app" type="application/json">`, then the empty
+/// element it mounts on.
 pub fn default_body_div(id: str, page_json: str) -> str {
-    let safe = page_json
-        .replace("&", "&amp;")
-        .replace("\"", "&quot;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
     let safe_id = id.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;")
-    "<div id=\"$safe_id\" data-page=\"$safe\"></div>"
+    "<script data-page=\"$safe_id\" type=\"application/json\">${json_in_script(page_json)}</script><div id=\"$safe_id\"></div>"
+}
+
+/// JSON that can sit inside a `<script>` element: no `</script>` or `<!--` can end it early, and the line separators that
+/// older JavaScript treats as line breaks are escaped. `<`, `>` and `&` only occur inside JSON strings, where `\u003c` means
+/// the same.
+pub fn json_in_script(json: str) -> str {
+    json.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+        .replace(std.text.from_scalar(0x2028u32), "\\u2028").replace(std.text.from_scalar(0x2029u32), "\\u2029")
 }
 
 /// Invokes active SSR endpoint via `djugular.vite.Runtime`, falling back cleanly to CSR on `.None`.

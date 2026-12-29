@@ -169,6 +169,24 @@ pub fn ws_handshake(req: http.Request) -> WsHandshake needs { djugular.Configura
     .Accepted { head: http.ResponseHead { status: 101u16, headers } }
 }
 
+/// [[ws_handshake]] for logged-in visitors only: a visitor without a session or an unscoped `Authorization: Bearer` token
+/// gets `401 Unauthorized` instead of `101 Switching Protocols`. The `Origin` check comes first, so a page on another site
+/// can't use a visitor's cookie to find out whether they're logged in.
+pub fn ws_login_required(req: http.Request) -> WsHandshake needs { hemorm.Db, djugular.Configuration } {
+    let checked = ws_handshake(req)
+    if checked is .Rejected { .. } { return checked }
+    let who: Option<Option<djugular.auth.User>> = try ws_user(req)
+    if who is .Some(.Some(_)) { return checked }
+    let response = djugular.api.problem_response(401, "Log in to open this WebSocket.", "").with_header("WWW-Authenticate", "Bearer")
+    .Rejected { response }
+}
+
+/// Who is opening a WebSocket: the user of the session in its cookie, or of an unscoped `Authorization: Bearer` token, as
+/// `djugular.auth.user()` would say in a view.
+pub fn ws_user(req: http.Request) -> Option<djugular.auth.User> needs { hemorm.Db, djugular.Configuration } fails { hemorm.Error } {
+    provide { djugular.Request.Of(djugular.read_request(req)) } { djugular.auth.user()? }
+}
+
 priv fn ws_req_header(req: http.Request, name: str) -> str {
     let at = req.head.headers.off.to_u64()
     let block = std.text.from_utf8_lossy(req.rx.view_of()[at..at + req.head.headers.len.to_u64()].to_vec())
@@ -226,42 +244,91 @@ pub enum WsStep {
     Close
 }
 
-/// Reads from `duplex` into `rx_buf`, decodes one RFC 6455 frame, answers PING with PONG and CLOSE with CLOSE.
+/// The longest message a client may send, in bytes, across all of its fragments.
+pub const WS_MAX_MESSAGE: u64 = 1_048_576
+
+/// Reads from `duplex` into `rx_buf`, and takes the next whole message or control frame out of it: answers PING with PONG
+/// and CLOSE with CLOSE, and puts a message sent in fragments back together. A message longer than [[WS_MAX_MESSAGE]],
+/// an unmasked frame, or fragments out of order close the connection.
 pub fn run_ws_frame_step(move duplex: http.Duplex, mut rx_buf: std.bytes.Bytes) -> (http.Duplex, WsStep) needs { std.sys.Net } {
     let d = move duplex
-    // Try decoding any already-buffered frame first.
-    match http.ws_decode_frame(rx_buf.view_of(), 1_048_576u64) {
-        .Frame { frame, consumed } => {
-            consume_prefix(mut rx_buf, consumed)
-            return handle_decoded_frame(move d, frame)
+    // Try anything already buffered first.
+    let found = take_ws_message(mut rx_buf)
+    if found is .Incomplete {
+        // Non-blocking read from socket.
+        let (d2, flow) = http.Duplex.read(move d, mut rx_buf, 65536u64)
+        d = move d2
+        match flow {
+            .Moved { .. } => found = take_ws_message(mut rx_buf)
+            .Blocked => return (move d, .Continue)
+            .Ended | .Failed { .. } => return (move d, .Close)
         }
-        .TooLarge { .. } | .Malformed => return (move d, .Close)
-        .Incomplete => ()
     }
-    // Non-blocking read from socket.
-    let (d2, flow) = http.Duplex.read(move d, mut rx_buf, 65536u64)
-    d = move d2
-    match flow {
-        .Moved { .. } => {
-            match http.ws_decode_frame(rx_buf.view_of(), 1_048_576u64) {
-                .Frame { frame, consumed } => {
-                    consume_prefix(mut rx_buf, consumed)
-                    handle_decoded_frame(move d, frame)
-                }
-                .TooLarge { .. } | .Malformed => (move d, .Close)
-                .Incomplete => (move d, .Continue)
-            }
+    match found {
+        .Control { frame } => handle_decoded_frame(move d, frame)
+        .Message { opcode, payload } => {
+            if opcode != http.WS_OPCODE_TEXT { return (move d, .Continue) }
+            let text = try { std.text.from_utf8(payload)? } catch { _ => return (move d, .Close) }
+            (move d, .Text { message: text })
         }
-        .Blocked => (move d, .Continue)
-        .Ended | .Failed { .. } => (move d, .Close)
+        .Incomplete => (move d, .Continue)
+        .Bad => (move d, .Close)
     }
 }
 
-priv fn consume_prefix(mut buf: std.bytes.Bytes, n: u64) {
-    if n >= buf.len() { buf.clear(); return }
-    let rest = buf.view_range(n, buf.len()).to_vec()
+/// What [[take_ws_message]] found at the front of the buffer.
+pub enum WsTaken {
+    /// A PING, PONG or CLOSE frame, which may come between the fragments of a message.
+    Control { frame: http.WsFrame }
+    /// A whole TEXT or BINARY message, with its fragments joined.
+    Message { opcode: u8, payload: Vec<u8> }
+    Incomplete
+    /// Not a WebSocket a server should keep talking to.
+    Bad
+}
+
+/// Takes the next control frame or whole message out of `rx_buf`. The fragments of a message that hasn't finished stay
+/// in the buffer until its last one comes, so nothing has to be kept anywhere else; a control frame between them is cut out.
+pub fn take_ws_message(mut rx_buf: std.bytes.Bytes) -> WsTaken {
+    let at: u64 = 0
+    let opcode: u8 = 0
+    let started = false
+    let payload: Vec<u8> = []
+    loop {
+        let view = rx_buf.view_range(at, rx_buf.len())
+        match http.ws_decode_frame(view, WS_MAX_MESSAGE) {
+            .Frame { frame, consumed } => {
+                // RFC 6455 §5.1: every frame from a client is masked.
+                if !frame.masked { return .Bad }
+                if frame.opcode >= 0x08u8 {
+                    cut_range(mut rx_buf, at, at + consumed)
+                    return .Control { frame }
+                }
+                // A message starts with TEXT or BINARY, and only the fragments after that are continuations.
+                let continues = frame.opcode == http.WS_OPCODE_CONTINUATION
+                if continues != started { return .Bad }
+                if !started { opcode = frame.opcode; started = true }
+                if payload.len() + frame.payload.len() > WS_MAX_MESSAGE { return .Bad }
+                payload.push_bytes(frame.payload.view_of())
+                at += consumed
+                if frame.fin {
+                    cut_range(mut rx_buf, 0, at)
+                    return .Message { opcode, payload }
+                }
+            }
+            .Incomplete => return .Incomplete
+            .TooLarge { .. } | .Malformed => return .Bad
+        }
+    }
+}
+
+/// Removes bytes `from..to` of `buf`.
+priv fn cut_range(mut buf: std.bytes.Bytes, from: u64, to: u64) {
+    let rest = buf.view_range(to, buf.len()).to_vec()
+    let head = buf.view_range(0, from).to_vec()
     buf.clear()
-    buf.push_bytes(rest)
+    buf.push_bytes(head.view_of())
+    buf.push_bytes(rest.view_of())
 }
 
 priv fn handle_decoded_frame(move duplex: http.Duplex, frame: http.WsFrame) -> (http.Duplex, WsStep) needs { std.sys.Net } {
@@ -275,10 +342,6 @@ priv fn handle_decoded_frame(move duplex: http.Duplex, frame: http.WsFrame) -> (
         let reply = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [], .None)
         let (d2, _) = write_all_duplex(move d, reply.view_of())
         return (move d2, .Close)
-    }
-    if frame.opcode == http.WS_OPCODE_TEXT {
-        let text = try { std.text.from_utf8(frame.payload)? } catch { _ => return (move d, .Close) }
-        return (move d, .Text { message: text })
     }
     (move d, .Continue)
 }

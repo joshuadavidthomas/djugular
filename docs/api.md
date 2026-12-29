@@ -102,7 +102,7 @@ pub layer IncidentApiViews: IncidentApi needs { djugular.Web } {
 
 [Mount it](views.md#mount-an-app) at a path of its own, such as `/api`.
 
-There's no way to return a `hemorm.Model` directly or ask for every field. `@derive(intake.Schema)` is refused on a model struct. When you add `killer` to `Incident`, nobody can see it until you put it in `IncidentOut` and copy it in `shown`.
+There's no way to return a `hemorm.Model` directly or ask for every field. `@derive(intake.Schema)` is refused on a model struct, with or without relations: both derives write `not_both_hemorm_model_and_intake_schema`, so a struct with both fails to compile with `duplicate_definition`. When you add `killer` to `Incident`, nobody can see it until you put it in `IncidentOut` and copy it in `shown`.
 
 ## Formats
 
@@ -165,10 +165,12 @@ Put filters in a `@http.query_struct` that derives `intake.Schema`. Query parame
 
 | Helper | Returns | When to use |
 |---|---|---|
-| `djugular.api.cursor_paginate(qs, cursor, limit, show)` | `djugular.api.CursorPage<T>` | Default for APIs: stable when new rows arrive, requires a unique ordering |
+| `djugular.api.cursor_paginate(qs, cursor, limit, show)` | `djugular.api.CursorPage<T>` | Default for APIs: a row added or deleted between pages is never repeated or skipped |
 | `djugular.api.paginate(qs, page, limit, show)` | `djugular.api.Page<T>` | Offset pagination when callers need page numbers and total counts |
 
 Both take a mapper closure (`{ i => shown(i) }`) so a `QuerySet` of models can never be returned directly.
+
+`cursor_paginate` is keyset pagination. Its cursors hold the ordering values of the row at the edge of the page, and the next page is the rows after it, so it doesn't count rows the way an offset does. It orders by your `order_by` (or the model's `ordering`), then by `id` if that isn't already there, so no two rows tie. Order by the model's own columns, ones that are never `NULL`. A cursor from another order, or one that's been changed by hand, gets a `422`.
 
 ## When it fails
 
@@ -285,6 +287,8 @@ provide {
     djugular.manage()?
 }
 ```
+
+`RateLimit` counts each visitor's requests separately, by the address worked out as for [vitals](vitals.md#turn-it-on): the address a debug server on `127.0.0.1` knows, or the one a proxy gives with `trust_proxy_headers: true` in `Settings.account.lockout`. Without that, `X-Forwarded-For` and `X-Real-IP` are ignored, so a visitor can't get a fresh allowance by making them up. Visitors whose address isn't known share one allowance, so behind a proxy, turn on `trust_proxy_headers` and have the proxy set `X-Forwarded-For`.
 
 For stricter per-action limits inside a view (such as filing an incident or requesting a token), call `djugular.api.rate_limit("report:${user.id}", max: 10, window_secs: 60)?`.
 

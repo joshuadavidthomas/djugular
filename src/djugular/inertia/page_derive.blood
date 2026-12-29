@@ -178,6 +178,8 @@ priv fn page_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Re
 
     let loader_def = std.meta.declared_use(s, "djugular.inertia.Loader")?
     let loader_fn = std.meta.declared_use(s, "djugular.inertia.loader")?
+    let rescue_def = std.meta.declared_use(s, "djugular.inertia.RescueLoader")?
+    let rescue_fn = std.meta.declared_use(s, "djugular.inertia.rescue_loader")?
     let now_fn = std.meta.declared_use(s, "djugular.inertia.now")?
     let later_fn = std.meta.declared_use(s, "djugular.inertia.later")?
     let info_def = std.meta.declared_use(s, "djugular.inertia.PageInfo")?
@@ -218,14 +220,20 @@ priv fn page_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Re
         }
         if is_prop {
             let inner = inside(s, f.ty)
-            loaders.push(std.meta.StructField { name: name.clone(), ty: std.meta.push_ty(mut b, std.meta.TyNode.Named { def: loader_def, args: [inner] }) })
-            inits.push(std.meta.FieldInit {
-                name: name.clone()
-                value: quote { $(loader_fn)::<$(inner)>($component, $name, $(cf.when), $(cf.rescue), $(cf.once_key)) }
-            })
+            // A `rescue: true` prop gets a loader whose block may fail without failing the page.
+            let handle_def = if cf.rescue { rescue_def } else { loader_def }
+            loaders.push(std.meta.StructField { name: name.clone(), ty: std.meta.push_ty(mut b, std.meta.TyNode.Named { def: handle_def, args: [inner] }) })
+            let init = if cf.rescue {
+                quote { $(rescue_fn)::<$(inner)>($component, $name, $(cf.when), $(cf.once_key)) }
+            } else {
+                quote { $(loader_fn)::<$(inner)>($component, $name, $(cf.when), $(cf.once_key)) }
+            }
+            inits.push(std.meta.FieldInit { name: name.clone(), value: init })
             sent.push(quote { $(later_fn)::<$(inner)>($name, $page.$(f.name), $meta_expr) })
             let mark = if cf.when == "optional" || cf.when == "defer" { "?" } else { "" }
-            types.push("  $name$mark: ${ts_of(s, inner, [], name)?}")
+            // A rescued block sends `null`.
+            let rescued = if cf.rescue { " | null" } else { "" }
+            types.push("  $name$mark: ${ts_of(s, inner, [], name)?}$rescued")
         } else {
             sent.push(quote { $(now_fn)::<$(f.ty)>($name, $page.$(f.name), $meta_expr) })
             types.push("  $name: ${ts_of(s, f.ty, [], name)?}")

@@ -572,6 +572,36 @@ priv fn strip_internal_peer_header(mut req: http.Request) {
     req.rx = out
 }
 
+/// Whether the server can say its visitors are `127.0.0.1`: with `debug` on, on the loopback interface, as `runserver` is.
+/// Blood's server doesn't give a request its socket's peer address, and in production a proxy on the same machine that
+/// doesn't send `X-Forwarded-For` (nginx doesn't, by default) would make every visitor look local: internal for vitals,
+/// and one bucket for login lockouts. So with `debug` off nobody's address is known without `trust_proxy_headers`.
+priv fn knows_local_peers(addr: http.BoundAddr, debug: bool) -> bool {
+    if !debug { return false }
+    match addr { .Tcp { addr, .. } => (addr >> 24) == 127u32, .Unix { .. } => false }
+}
+
+/// Says the visitor is `127.0.0.1`, when [[knows_local_peers]] and no proxy sent the request: one that has
+/// `X-Forwarded-For`, `X-Real-IP` or `Forwarded` came through a proxy, so its visitor could be anywhere, and gets nothing.
+/// The worker owns `rx`, so the header block is copied to its end with an `X-Djugular-Peer` line in front, and the head
+/// points at the copy: appending leaves every other span where it was.
+priv fn note_local_peer(mut req: http.Request) {
+    for name in ["X-Forwarded-For", "X-Real-IP", "Forwarded"] { if req.header(name).is_some() { return } }
+    let at = req.head.headers.off.to_u64()
+    let len = req.head.headers.len.to_u64()
+    let block = req.rx.view_of()[at..at + len].to_vec()
+    let line = std.bytes.of_str("X-Djugular-Peer: 127.0.0.1\r\n")
+    let start = req.rx.len()
+    // Spans are 32-bit.
+    if start + line.len() + len > 0xffff_ffffu64 { return }
+    req.rx.push_bytes(line.view_of())
+    req.rx.push_bytes(block.view_of())
+    req.head.headers = std.bytes.Span { off: start.to_u32(), len: (line.len() + len).to_u32() }
+    req.head.header_count += 1
+    // 0xff: any header may be present, so a lookup reads the block.
+    req.head.header_mask = 0xffu8
+}
+
 /// Whether the header line starting at `i` is named `X-Djugular-Peer`, in any case.
 priv fn is_peer_field(buf: Vec<u8>, i: u64, end: u64) -> bool {
     let needle = std.bytes.of_str("x-djugular-peer")
@@ -588,13 +618,14 @@ priv fn is_peer_field(buf: Vec<u8>, i: u64, end: u64) -> bool {
     j < end && buf[j] == ':'
 }
 
-/// Answers requests until the lane closes.
-priv fn work(lane: Lane, router: std.sync.Shared<http.Router>, pulls: PullStore) needs { http.App } {
+/// Answers requests until the lane closes. `local` says its visitors are this machine ([[knows_local_peers]]).
+priv fn work(lane: Lane, router: std.sync.Shared<http.Router>, pulls: PullStore, local: bool) needs { http.App } {
     loop {
         let next = std.sync.Shared.with<LaneInner, Option<Work>>(lane.inner) { inner => next_one(inner.waiting) }
         let .Some(w) = move next else { break }
         let Work { job, conn, req } = move w
         strip_internal_peer_header(mut req)
+        if local { note_local_peer(mut req) }
         let answer = std.sync.Shared.with(router) { r => http.dispatch(r, mut req) }
         let outcome = answer_to_outcome(move answer, conn, pulls)
         // Whoever asked may have left.
@@ -672,6 +703,21 @@ priv fn stop_after_grace(server: http.ServerHandle, asked: std.sync.Shared<std.s
 priv fn raise(flag: std.sync.Shared<std.sync.Atomic<bool>>) { std.sync.Shared.with(flag) { a => a.store(true, .SeqCst) } }
 priv fn is_set(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool { std.sync.Shared.with<std.sync.Atomic<bool>, bool>(flag) { a => a.load(.SeqCst) } }
 
+/// How many of each task [[serve_on]] runs. Task `0` waits out the grace after a signal to stop, the next `workers` answer
+/// requests, then come the WebSocket tasks and the Vite tunnel tasks.
+@derive(Copy)
+priv struct Tasks { workers: u64, sockets: u64, tunnels: u64, local: bool }
+priv fn Tasks.total(t: Tasks) -> u64 { 1 + t.workers + t.sockets + t.tunnels }
+
+/// Does the job of task number `n` in `tasks`.
+priv fn one_task(tasks: Tasks, n: u64, lane: Lane, router: std.sync.Shared<http.Router>, pulls: PullStore, ws_inbox: WsInbox, tunnel_inbox: TunnelInbox, shutter: http.ServerHandle, asked: std.sync.Shared<std.sync.Atomic<bool>>, stopped: std.sync.Shared<std.sync.Atomic<bool>>) needs { http.App, djugular.pulse.Broker, djugular.pulse.Sockets, std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
+    if n == 0 { return stop_after_grace(shutter, asked, stopped) }
+    let i = n - 1
+    if i < tasks.workers { return work(lane, router, pulls, tasks.local) }
+    if i < tasks.workers + tasks.sockets { return ws_work(ws_inbox) }
+    tunnel_work(tunnel_inbox)
+}
+
 /// `room` is how many requests can wait for a worker. A signal in `signals` other than `SIGHUP` stops the server, after
 /// `/readyz` has answered 503 for a moment.
 pub fn serve_on(move server: http.BoundServer, signals: std.sys.SignalWatcher, workers: u64, room: u64, vite_proxy: Option<str> = .None) needs { http.App, Configuration, http.SseHub, djugular.pulse.Broker, djugular.pulse.Sockets, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
@@ -698,22 +744,19 @@ pub fn serve_on(move server: http.BoundServer, signals: std.sys.SignalWatcher, w
     defer std.sync.Shared.release_atomic(move asked)
     let stopped = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic(move stopped)
-    let has_sockets = !djugular.pulse.Sockets.paths().is_empty()
-    let has_vite = vite_proxy.is_some()
+    let ws_count = if djugular.pulse.Sockets.paths().is_empty() { 0 } else { WS_WORKERS }
+    let tunnel_count = if vite_proxy.is_some() { TUNNEL_WORKERS } else { 0 }
+    let local = knows_local_peers(shutter.addr(), Configuration.debug())
+    let tasks = Tasks { workers, sockets: ws_count, tunnels: tunnel_count, local }
     let failed: Option<std.sys.IoKind> = .None
     let clash: Option<http.RouteConflict> = .None
     scope {
+        // Every task starts from this one `fork`. Blood 0.0.21 refuses to build a second `fork` here (`UseUninit`) once a
+        // socket's layer needs the database, so the task's number says what it does.
         let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        for _ in 0..workers { all.push_linear(fork { work(lane, router, pulls) }) }
-        let ws_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        if has_sockets {
-            for _ in 0..WS_WORKERS { ws_tasks.push_linear(fork { ws_work(ws_inbox) }) }
+        for n in 0..tasks.total() {
+            all.push_linear(fork { one_task(tasks, n, lane, router, pulls, ws_inbox, tunnel_inbox, shutter, asked, stopped) })
         }
-        let tunnel_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        if has_vite {
-            for _ in 0..TUNNEL_WORKERS { tunnel_tasks.push_linear(fork { tunnel_work(tunnel_inbox) }) }
-        }
-        let grace = fork { stop_after_grace(shutter, asked, stopped) }
         let pipe_cfg = http.PipeConfig {
             client: http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
         }
@@ -721,14 +764,11 @@ pub fn serve_on(move server: http.BoundServer, signals: std.sys.SignalWatcher, w
             try { server.run_on_signals(signals)? } catch { std.sys.IoError { kind, .. } => failed = .Some(kind), e => clash = .Some(e) }
         }
         raise(stopped)
-        std.tasks.Task.join_ok(move grace)
         djugular.pulse.Broker.unbind_handle()
         tunnel_inbox.close()
         ws_inbox.close()
         lane.close()
         for t in move all { std.tasks.Task.join_ok(move t) }
-        for t in move ws_tasks { std.tasks.Task.join_ok(move t) }
-        for t in move tunnel_tasks { std.tasks.Task.join_ok(move t) }
     }
     if failed is .Some(kind) { fail std.sys.io(kind, "serve") }
     if move clash is .Some(e) { fail e }

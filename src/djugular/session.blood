@@ -40,24 +40,24 @@ fn hex(bytes: [u8]) -> str {
     out
 }
 
-/// Effective client IP for auth/session tracking: uses `X-Djugular-Peer` (stripped on live network
-/// requests in `server.blood`, so only in-process `Client.from_ip(...)` tests can supply it),
-/// and only reads `X-Forwarded-For` / `X-Real-IP` when `Settings.account.lockout.trust_proxy_headers` is true.
+/// Effective client IP for auth/session tracking, rate limits and vitals: [[client_ip]] of this request's headers.
 pub fn auth_client_ip() -> str needs { Request, Configuration } {
-    if Request.header("X-Djugular-Peer") is .Some(peer) {
-        let p = peer.trim()
-        if !p.is_empty() { return truncate_utf8("$p", 64) }
+    client_ip(Request.header("X-Djugular-Peer"), Request.header("X-Forwarded-For"), Request.header("X-Real-IP"), Configuration.account().lockout.trust_proxy_headers)
+}
+
+/// Who's asking, or `""` when that isn't known, which never counts as an internal address. In order:
+/// - `X-Djugular-Peer`, which only djugular itself sets: the live server, when its listener is on the loopback interface
+///   and no proxy forwarded the request, and the test client's `Client.from_ip(...)`. A visitor's own is renamed away.
+/// - With `trust_proxy_headers`, the first address in `X-Forwarded-For`, then `X-Real-IP`. Without it, they're ignored,
+///   since anybody can send them.
+pub fn client_ip(peer: Option<str>, forwarded_for: Option<str>, real_ip: Option<str>, trust_proxy: bool) -> str {
+    if peer is .Some(p) && !p.trim().is_empty() { return truncate_utf8(p.trim(), 64) }
+    if !trust_proxy { return "" }
+    if forwarded_for is .Some(xff) {
+        let first = xff.split(",")[0].trim()
+        if !first.is_empty() { return truncate_utf8(first, 64) }
     }
-    if Configuration.account().lockout.trust_proxy_headers {
-        if Request.header("X-Forwarded-For") is .Some(xff) {
-            let first = xff.split(",")[0].trim()
-            if !first.is_empty() { return truncate_utf8("$first", 64) }
-        }
-        if Request.header("X-Real-IP") is .Some(xri) {
-            let ip = xri.trim()
-            if !ip.is_empty() { return truncate_utf8("$ip", 64) }
-        }
-    }
+    if real_ip is .Some(xri) && !xri.trim().is_empty() { return truncate_utf8(xri.trim(), 64) }
     ""
 }
 

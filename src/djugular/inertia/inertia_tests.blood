@@ -98,9 +98,10 @@ layer TrailViews: TrailSite needs { djugular.Web, djugular.Inertia } {
     fn show(id: i64) -> http.Response fails { djugular.Error, hemorm.Error } {
         let p = ShowTrail.props()
         let fresh_cabins = djugular.Request.get("fresh") == .Some("1")
+        let lost = djugular.Request.get("lost") == .Some("1")
         render(ShowTrail {
             trail: TrailOut { id, name: "Pine </script> Trail", external_id: 9007199254740993 }
-            witnesses: p.witnesses.load(|| { [WitnessOut { name: "Robin" }] })
+            witnesses: p.witnesses.load(|| { try witnesses_of(lost) })
             cabins: p.cabins.load(|| { ["Birch", "Cedar"] }, LoadOptions { fresh: fresh_cabins })
             badge: "open"
         })?
@@ -126,6 +127,12 @@ layer TrailViews: TrailSite needs { djugular.Web, djugular.Inertia } {
         djugular.auth.logout()?
         djugular.redirect("/trails/1/")
     }
+}
+
+/// The witnesses, unless they're `lost`, when finding them fails as a query would.
+fn witnesses_of(lost: bool) -> Vec<WitnessOut> fails { hemorm.Error } {
+    if lost { fail hemorm.Error.DatabaseError { message: "The witness list fell in the lake." } }
+    [WitnessOut { name: "Robin" }]
 }
 
 @derive(djugular.Serve)
@@ -161,7 +168,11 @@ test "Inertia initial HTML render escapes script tags, emits Vite tags, Vary, an
         let html = if res.body is .Text(t) { t.clone() } else { "" }
         assert html.contains("<script type=\"module\" src=\"/static/build/frontend/app.tsx\"></script>")
         assert !html.contains("Pine </script> Trail")
-        assert html.contains("data-page=\"")
+        // Inertia v3 boots from JSON in a script element, then mounts on the empty element after it.
+        assert html.contains("<script data-page=\"app\" type=\"application/json\">{")
+        assert html.contains("</script><div id=\"app\"></div>")
+        assert html.contains("Pine \\u003c/script\\u003e Trail")
+        assert !html.contains("data-page=\"{")
 
         let page = djugular.testing.inertia(res)?
         assert page.component == "Trails/Show"
@@ -202,6 +213,44 @@ test "Inertia partial reload, once-prop skipping, fresh override, and 409 versio
 
         let forced = djugular.whole_answer(.Get, "/trails/7/?fresh=1", "Host: localhost\r\nX-Inertia: true\r\nX-Inertia-Version: v2\r\nX-Inertia-Except-Once-Props: cabins\r\n", "")
         assert djugular.testing.inertia(forced)?.prop("cabins") is .Some(_)
+    }
+    }
+}
+
+test "json_in_script keeps a page's JSON from ending its script element" {
+    let sep = std.text.from_scalar(0x2028u32)
+    let raw = "{\"a\":\"</script><!-- & ${sep}\"}"
+    let safe = json_in_script(raw)
+    assert !safe.contains("</") && !safe.contains("<!--") && !safe.contains(sep)
+    assert safe == "{\"a\":\"\\u003c/script\\u003e\\u003c!-- \\u0026 \\u2028\"}"
+    // It's still the same JSON.
+    let back = std.json.Value.parse(safe)?
+    assert (back.get("a") ?? std.json.Value.Null).as_str() == .Some("</script><!-- & $sep")
+}
+
+test "a deferred prop with rescue: true that fails is sent as null and reported, and the page still works" {
+    provide { djugular.Host } {
+    provide { hemorm.Memory, djugular.Config(trail_settings()), templatelet.Memory([("app.html", APP_LAYOUT)]), djugular.vite.Fake, Config(layout: "app.html"), djugular.coroner.Memory(.{}), trail_visitors.Server } {
+        djugular.testing.create_tables()?
+        // The first visit doesn't run the block, so nothing fails.
+        let first = djugular.whole_answer(.Get, "/trails/7/?lost=1", "Host: localhost\r\n", "")
+        assert first.status == 200
+        assert djugular.coroner.issues().is_empty()
+
+        // The browser asks for the deferred prop, and its block fails.
+        let asked = "Host: localhost\r\nX-Inertia: true\r\nX-Inertia-Version: test\r\nX-Inertia-Partial-Component: Trails/Show\r\nX-Inertia-Partial-Data: witnesses\r\n"
+        let partial = djugular.whole_answer(.Get, "/trails/7/?lost=1", asked, "")
+        assert partial.status == 200
+        let pp = djugular.testing.inertia(partial)?
+        assert pp.prop("witnesses") == .Some(std.json.Value.Null)
+        assert pp.text("badge") == "open"
+        let found = djugular.coroner.issues()
+        assert found.len() == 1
+        assert found[0].culprit == "Trails/Show.witnesses" && found[0].title.contains("witnesses")
+
+        // When it works, it's the list.
+        let fine = djugular.testing.inertia(djugular.whole_answer(.Get, "/trails/7/", asked, ""))?
+        assert fine.data.encode().contains("\"witnesses\":[{\"name\":\"Robin\"}]")
     }
     }
 }
@@ -343,7 +392,7 @@ test "Unified TypeScript emits export type pages, SharedProps, ts_type String, a
         )
         assert ts.contains("export type FlashMessage =")
         assert ts.contains("export type ShowTrail = {")
-        assert ts.contains("witnesses?: Array<{ name: string }>")
+        assert ts.contains("witnesses?: Array<{ name: string }> | null")
         assert ts.contains("external_id?: string;")
         assert ts.contains("export type SharedProps = SharedCamp & { errors: InertiaErrors };")
         assert ts.contains("export const routes = {")

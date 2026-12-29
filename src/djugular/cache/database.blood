@@ -115,7 +115,7 @@ priv fn db_read_one(k: str, now_s: i64) -> Option<str> needs { hemorm.Db } fails
     match found {
         .Some(row) => {
             if row.expires_at <= now_s {
-                let _: Option<u64> = try CacheEntry.objects().filter { c => c.id.eq(row.id) }.delete()
+                let _ = drop_if_expired(row.id, now_s)
                 .None
             } else {
                 .Some(row.value.clone())
@@ -123,6 +123,13 @@ priv fn db_read_one(k: str, now_s: i64) -> Option<str> needs { hemorm.Db } fails
         }
         .None => .None
     }
+}
+
+/// Deletes row `id` if it's expired at `now_s`, and says how many it deleted. Only if it's still expired: somebody may
+/// have written the key again since it was read, and that write must stay.
+priv fn drop_if_expired(id: i64, now_s: i64) -> u64 needs { hemorm.Db } {
+    let n: Option<u64> = try CacheEntry.objects().filter { c => c.id.eq(id).and(c.expires_at.lte(now_s)) }.delete()
+    n ?? 0
 }
 
 // Writes are single SQL statements that the database applies atomically (`INSERT .. ON CONFLICT .. DO UPDATE`, with
@@ -308,7 +315,8 @@ pub layer Database(opts: DatabaseOptions): Cache, Counters needs { hemorm.Db, st
 
     fn clear() fails { djugular.Error } {
         try {
-            let _ = CacheEntry.objects().delete()?
+            // Tag generations stay: they only go up, so nothing cached under an old one comes back.
+            let _ = CacheEntry.objects().delete_all()?
         } catch { e => fail db_err("clear", e) }
     }
 

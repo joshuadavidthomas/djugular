@@ -58,13 +58,13 @@ layer CampSocketImpl: CampSocket needs { Broker } {
     }
 }
 
-layer LiveSockets: Sockets needs { CampSocket, Broker, djugular.Configuration, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
-    fn paths() -> Vec<str> { ["/ws/camp/"] }
-    fn handshake(_path: str, req: http.Request) -> WsHandshake {
-        ws_handshake(req)
+layer LiveSockets: Sockets needs { CampSocket, Broker, hemorm.Db, djugular.Configuration, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    fn paths() -> Vec<str> { ["/ws/camp/", "/ws/office/"] }
+    fn handshake(path: str, req: http.Request) -> WsHandshake {
+        if path == "/ws/office/" { ws_login_required(req) } else { ws_handshake(req) }
     }
     fn serve(path: str, conn_id: u64, move duplex: http.Duplex) -> Option<http.Duplex> {
-        if path == "/ws/camp/" {
+        if path == "/ws/camp/" || path == "/ws/office/" {
             CampSocket.serve_duplex(move duplex, conn_id)
             return .None
         }
@@ -113,7 +113,7 @@ fn realtime_settings() -> djugular.Settings {
         sockets: [CampSocket.spec("/ws/camp/")]
     }
     djugular.Settings {
-        apps: [app]
+        apps: [djugular.auth.app(), djugular.api.app(), app]
         urls: RealtimeApi.urls()
         secret_key: "realtime-test-secret"
         debug: true
@@ -345,14 +345,20 @@ test "live TCP server streams SSE via SseHub + replay and NDJSON via Outcome.Pul
 test "live TCP server handles WebSocket Upgrade, Origin 403, typed frames, validation 422, and PING/CLOSE" {
     provide { djugular.Host, djugular.Workers, hemorm.Memory, djugular.Config(realtime_settings()), templatelet.Memory([]) } {
         provide { http.SseHub.Memory(http.SseHubConfig {}), MemoryBroker(), CampSocketImpl, LiveSockets, realtime_visitors.Server } {
+            djugular.testing.create_tables()?
+            let robin = djugular.auth.create_user("robin", "r@example.com", "correct horse")?
+            let token = djugular.api.create_token(robin, "office socket")?
             let signals = std.sys.Signals.open([.Usr2])?
             defer { let _: Option<()> = try signals.close() }
             let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 0 })?
             defer handle.release()
             let port = handle.port()
 
-            let (rejected_403, upgraded_101, got_welcome, got_pong_msg, got_checkin, got_validation_422, got_ws_pong) = scope {
+            let (rejected_403, anonymous_401, logged_in_101, upgraded_101, got_welcome, got_pong_msg, got_checkin, got_validation_422, got_ws_pong, got_fragmented) = scope {
                 let client = fork {
+                    let r401 = false
+                    let a101 = false
+                    let frag_ok = false
                     let r403 = false
                     let u101 = false
                     let w_ok = false
@@ -368,6 +374,29 @@ test "live TCP server handles WebSocket Upgrade, Origin 403, typed frames, valid
                         let resp = tcp_read_until(bad_fd, "origin not allowed", 100)
                         r403 = resp.contains("403 Forbidden") && !resp.contains("101")
                         std.sys.Net.close_quiet(move bad_fd)
+                    }
+
+                    // 1b. A socket for logged-in visitors turns away somebody without a session or token with 401, before 101.
+                    let office = "GET /ws/office/ HTTP/1.1\r\nHost: camp.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    if tcp_connect(port) is .Some(anon_fd) {
+                        let _: Option<()> = try std.sys.Net.send(anon_fd, std.bytes.of_str("$office\r\n"))
+                        let resp = tcp_read_until(anon_fd, "Log in", 100)
+                        r401 = resp.contains("401 Unauthorized") && !resp.contains("101 Switching")
+                        std.sys.Net.close_quiet(move anon_fd)
+                    }
+                    // A wrong token is nobody either.
+                    if tcp_connect(port) is .Some(bad_tok_fd) {
+                        let _: Option<()> = try std.sys.Net.send(bad_tok_fd, std.bytes.of_str("${office}Authorization: Bearer nope\r\n\r\n"))
+                        let resp = tcp_read_until(bad_tok_fd, "Log in", 100)
+                        r401 = r401 && resp.contains("401 Unauthorized") && !resp.contains("101 Switching")
+                        std.sys.Net.close_quiet(move bad_tok_fd)
+                    }
+                    // With a token, the same socket opens.
+                    if tcp_connect(port) is .Some(auth_fd) {
+                        let _: Option<()> = try std.sys.Net.send(auth_fd, std.bytes.of_str("${office}Authorization: Bearer $token\r\n\r\n"))
+                        let resp = tcp_read_until(auth_fd, "\r\n\r\n", 100)
+                        a101 = resp.contains("101 Switching Protocols")
+                        std.sys.Net.close_quiet(move auth_fd)
                     }
 
                     // 2. Valid RFC 6455 upgrade succeeds with 101 and runs CampSocket over Duplex!
@@ -428,6 +457,21 @@ test "live TCP server handles WebSocket Upgrade, Origin 403, typed frames, valid
                                 v422 = f3.opcode == http.WS_OPCODE_TEXT && txt3.contains("\"status\":422") && txt3.contains("campers")
                             }
 
+                            // A message in two fragments, with a PING between them, is one message.
+                            let first_half = http.ws_encode_frame(false, http.WS_OPCODE_TEXT, std.bytes.of_str("{\"type\":"), .Some(mask))
+                            let between = http.ws_encode_frame(true, http.WS_OPCODE_PING, std.bytes.of_str("mid"), .Some(mask))
+                            let second_half = http.ws_encode_frame(true, http.WS_OPCODE_CONTINUATION, std.bytes.of_str("\"Ping\"}"), .Some(mask))
+                            let _: Option<()> = try std.sys.Net.send(ws_fd, first_half.view_of())
+                            let _: Option<()> = try std.sys.Net.send(ws_fd, between.view_of())
+                            let _: Option<()> = try std.sys.Net.send(ws_fd, second_half.view_of())
+                            let pong_mid = false
+                            if tcp_read_ws_frame(ws_fd, mut ws_buf, 100) is .Some(fm) {
+                                pong_mid = fm.opcode == http.WS_OPCODE_PONG && std.text.from_utf8_lossy(fm.payload) == "mid"
+                            }
+                            if tcp_read_ws_frame(ws_fd, mut ws_buf, 100) is .Some(ff) {
+                                frag_ok = pong_mid && ff.opcode == http.WS_OPCODE_TEXT && std.text.from_utf8_lossy(ff.payload).contains("\"type\":\"Pong\"")
+                            }
+
                             // Send RFC 6455 PING control frame -> receive PONG!
                             let ctrl_ping = http.ws_encode_frame(true, http.WS_OPCODE_PING, std.bytes.of_str("hi"), .Some(mask))
                             let _: Option<()> = try std.sys.Net.send(ws_fd, ctrl_ping.view_of())
@@ -443,19 +487,60 @@ test "live TCP server handles WebSocket Upgrade, Origin 403, typed frames, valid
                     }
 
                     handle.shutdown()
-                    (r403, u101, w_ok, p_ok, c_ok, v422, kp_ok)
+                    (r403, r401, a101, u101, w_ok, p_ok, c_ok, v422, kp_ok, frag_ok)
                 }
                 let _: Option<()> = provide { djugular.Serving } { try djugular.serve_on(move server, signals, 2, 16) }
                 std.tasks.Task.join_ok(move client)
             }
 
             assert rejected_403
+            assert anonymous_401
+            assert logged_in_101
             assert upgraded_101
             assert got_welcome
             assert got_pong_msg
             assert got_checkin
             assert got_validation_422
             assert got_ws_pong
+            assert got_fragmented
         }
     }
+}
+
+fn ws_bytes(frames: Vec<std.bytes.Bytes>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for f in frames { out.push_bytes(f.view_of()) }
+    out
+}
+
+test "take_ws_message joins fragments, waits for the last one, and refuses what RFC 6455 forbids" {
+    let mask: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let first = http.ws_encode_frame(false, http.WS_OPCODE_TEXT, std.bytes.of_str("caf"), .Some(mask))
+    let middle = http.ws_encode_frame(false, http.WS_OPCODE_CONTINUATION, [0xC3u8], .Some(mask))
+    let last = http.ws_encode_frame(true, http.WS_OPCODE_CONTINUATION, [0xA9u8], .Some(mask))
+
+    // Until the last fragment comes, nothing is taken and nothing is lost.
+    let buf = ws_bytes([first.clone(), middle.clone()])
+    let held = buf.len()
+    assert take_ws_message(mut buf) is .Incomplete
+    assert buf.len() == held
+    buf.push_bytes(last.view_of())
+    match take_ws_message(mut buf) {
+        .Message { opcode, payload } => assert opcode == http.WS_OPCODE_TEXT && std.text.from_utf8_lossy(payload) == "café"
+        _ => assert false
+    }
+    assert buf.len() == 0
+
+    // A continuation with nothing to continue, a new message before the last one ends, and an unmasked frame.
+    let stray = ws_bytes([last.clone()])
+    assert take_ws_message(mut stray) is .Bad
+    let restarted = ws_bytes([first.clone(), first.clone()])
+    assert take_ws_message(mut restarted) is .Bad
+    let unmasked = ws_bytes([http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str("hi"), .None)])
+    assert take_ws_message(mut unmasked) is .Bad
+
+    // Fragments that add up to more than the limit close the connection.
+    let big: Vec<u8> = [0x61u8 for _ in 0..WS_MAX_MESSAGE]
+    let over = ws_bytes([http.ws_encode_frame(false, http.WS_OPCODE_TEXT, big, .Some(mask)), last.clone()])
+    assert take_ws_message(mut over) is .Bad
 }

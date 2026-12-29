@@ -127,6 +127,9 @@ fn vitals_settings(debug: bool) -> djugular.Settings {
     }
 }
 
+/// A visit from this machine, as djugular's server says it when `runserver` hears one.
+const HERE: str = "Host: localhost\r\nX-Djugular-Peer: 127.0.0.1\r\n"
+
 fn seed_incidents() needs { hemorm.Db } fails { hemorm.Error } {
     let r1 = VitalsReporter.create(VitalsReporter { name: "Robin" })?
     let r2 = VitalsReporter.create(VitalsReporter { name: "Sam" })?
@@ -199,7 +202,7 @@ test "vitals enforces debug + internal_ips gate, additive redaction, toolbar inj
             djugular.testing.create_tables()?
             seed_incidents()?
 
-            let resp = djugular.testing.visit(.Get, "/page/?secret_note=hidden123&ok=yes", "Host: localhost\r\nAuthorization: Bearer topsecret\r\n")
+            let resp = djugular.testing.visit(.Get, "/page/?secret_note=hidden123&ok=yes", "${HERE}Authorization: Bearer topsecret\r\n")
             assert resp.status == 200u16
             assert resp.header("Server-Timing").is_some()
             let vid = resp.header("X-Vitals-Id") ?? ""
@@ -209,13 +212,13 @@ test "vitals enforces debug + internal_ips gate, additive redaction, toolbar inj
             assert html.contains("<h1>Camp İİİ</h1>\n<!-- djugular-vitals -->") && html.ends_with("</body></html>")
 
             // Dashboard lists /page/, scrubs secrets, and NEVER records /__vitals/ itself!
-            let dash = djugular.testing.visit(.Get, "/__vitals/", "Host: localhost\r\n")
+            let dash = djugular.testing.visit(.Get, "/__vitals/", HERE)
             assert dash.status == 200u16
             let dash_html = std.text.from_utf8_lossy(dash.body.as_bytes().to_vec())
             assert dash_html.contains("/page/")
             assert history().len() == 1
 
-            let detail = djugular.testing.visit(.Get, "/__vitals/$vid", "Host: localhost\r\n")
+            let detail = djugular.testing.visit(.Get, "/__vitals/$vid", HERE)
             assert detail.status == 200u16
             let detail_html = std.text.from_utf8_lossy(detail.body.as_bytes().to_vec())
             assert detail_html.contains("[REDACTED]")
@@ -232,10 +235,20 @@ test "vitals enforces debug + internal_ips gate, additive redaction, toolbar inj
             assert !ext_html.contains("id=\"djugular-vitals\"")
             assert c_ext.get("/__vitals/").status == 404u16
             assert history().len() == 1
+
+            // 3. A visitor nobody can place isn't internal, and saying it's from 127.0.0.1 doesn't make it so.
+            for headers in ["Host: localhost\r\n", "Host: localhost\r\nX-Forwarded-For: 127.0.0.1\r\n", "Host: localhost\r\nX-Real-IP: 127.0.0.1\r\n"] {
+                let unknown = djugular.testing.visit(.Get, "/page/", headers)
+                assert unknown.status == 200u16
+                assert unknown.header("X-Vitals-Id").is_none()
+                assert !std.text.from_utf8_lossy(unknown.body.as_bytes().to_vec()).contains("id=\"djugular-vitals\"")
+                assert djugular.testing.visit(.Get, "/__vitals/", headers).status == 404u16
+            }
+            assert history().len() == 1
         }
     }
 
-    // 3. debug: false + internal IP -> completely disabled!
+    // 4. debug: false + internal IP -> completely disabled!
     provide { djugular.Host } {
         provide {
             hemorm.Memory
@@ -248,7 +261,7 @@ test "vitals enforces debug + internal_ips gate, additive redaction, toolbar inj
             djugular.testing.create_tables()?
             seed_incidents()?
 
-            let c = djugular.testing.client()
+            let c = djugular.testing.client().from_ip("127.0.0.1")
             let resp = c.get("/page/")
             assert resp.status == 200u16
             assert resp.header("Server-Timing").is_none()
@@ -280,11 +293,11 @@ test "vitals isolates concurrent requests, records redirects/JSON/drip jobs in H
             let id_three: u64 = 0
             scope {
                 let t1 = fork {
-                    let r = djugular.testing.visit(.Get, "/one/", "Host: localhost\r\n")
+                    let r = djugular.testing.visit(.Get, "/one/", HERE)
                     std.num.parse_u64(r.header("X-Vitals-Id") ?? "0") ?? 0u64
                 }
                 let t2 = fork {
-                    let r = djugular.testing.visit(.Get, "/three/", "Host: localhost\r\n")
+                    let r = djugular.testing.visit(.Get, "/three/", HERE)
                     std.num.parse_u64(r.header("X-Vitals-Id") ?? "0") ?? 0u64
                 }
                 id_one = std.tasks.Task.join_ok(move t1)
@@ -297,7 +310,7 @@ test "vitals isolates concurrent requests, records redirects/JSON/drip jobs in H
             assert rec_three.profile.queries.len() == 4
 
             // 2. 302 redirect + Drip job & JSON API land in History without HTML injection.
-            let c = djugular.testing.client()
+            let c = djugular.testing.client().from_ip("127.0.0.1")
             let redir = c.post("/go/", [("password", "hunter2")])
             assert redir.status == 302u16
             assert redir.header("Server-Timing").is_some()

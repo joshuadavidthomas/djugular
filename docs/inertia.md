@@ -178,7 +178,7 @@ fn kiosk(incident: Incident) -> http.Response needs { djugular.Web, djugular.Ine
 
 A layout is an ordinary template. It has `page`, so `<title>{{ page.props.incident.title }}</title>` works, and whatever you [give every template](middleware.md#give-every-template-a-value). To give it something the browser shouldn't get, add `layout_data: [templatelet.entry("name", value)]`. `render` also takes a `status`.
 
-If your scripts look for an element that isn't called `app`, name it with `{{ inertia_body(id="camp") }}`.
+`inertia_body()` writes what Inertia v3 starts from: the page as JSON in `<script data-page="app" type="application/json">`, with `<`, `>` and `&` escaped so nothing in a prop can end the script, then the empty `<div id="app"></div>` it draws in. With SSR on, it writes what the SSR server drew instead. If your scripts look for an element that isn't called `app`, name it with `{{ inertia_body(id="camp") }}`, and pass the same `id` to `createInertiaApp`.
 
 ## Run it
 
@@ -242,7 +242,7 @@ fn file(incident: Incident) -> http.Response needs { djugular.Web, djugular.Iner
     let props = IncidentFile.props()
     djugular.inertia.render(IncidentFile {
         incident: shown(incident)
-        witnesses: props.witnesses.load(|| { witnesses_of(incident)? })?
+        witnesses: props.witnesses.load(|| { try witnesses_of(incident) })
     })?
 }
 
@@ -260,14 +260,14 @@ With `defer`, the page shows without its witnesses, and the browser asks for the
 </Deferred>
 ```
 
-Some of them take a while to find.
+Some of them take a while to find, and the search can fail. With `rescue: true`, the block gives an `Option`, so `try` goes before what can fail. When it gives `.None`, `witnesses` is sent as `null`, the failure is reported to [coroner](coroner.md) with the prop's name, and the rest of the page still works. Without `rescue`, the block fails the way the view does, and `?` goes after `load(..)`.
 
 These say when a prop is sent. Use one at most:
 
 | Option | When |
 |---|---|
 | None | With the page. When the browser asks for other props, it's left out |
-| `defer: true` | Right after the page shows. Props with the same `group: "slow"` are asked for together. With `rescue: true`, an error in the block is reported and the rest of the page still works |
+| `defer: true` | Right after the page shows. Props with the same `group: "slow"` are asked for together. With `rescue: true`, a block that gives `.None` sends `null`, is reported, and the rest of the page still works |
 | `optional: true` | Only when the component asks, such as with `<WhenVisible>` |
 | `always: true` | Every time, even when the browser asked for other props |
 
@@ -428,9 +428,9 @@ When a view fails, Inertia shows the answer in a box over the page. With `debug`
 
 ## Draw the first page on the server
 
-Without this, a first visit is an empty page until the scripts have loaded. Turn on SSR in `djugular.vite.Options` with `ssr: .Managed { entry: "frontend/ssr.tsx" }` (in dev, managed Vite serves `/__inertia_ssr` with HMR; in production, `blood run -- build` runs `vite build --ssr` and `runserver` supervises the SSR worker on `127.0.0.1`). If you run Node or Bun SSR in a separate process or container, pass `ssr: .External { url: "http://127.0.0.1:13714" }`.
+Without this, a first visit is an empty page until the scripts have loaded. Turn on SSR in `djugular.vite.Options` with `ssr: .Managed { entry: "frontend/ssr.tsx" }` (in dev, managed Vite serves `/__inertia_ssr` with HMR; in production, `blood run -- build` runs `vite build --ssr` and `runserver` supervises the SSR worker on `127.0.0.1`). If you run Node or Bun SSR in a separate process or container, pass `ssr: .External { url: "http://127.0.0.1:13714" }`. djugular posts each page to `/render` there, where Inertia's SSR server listens, unless the URL names another path.
 
-If the SSR server is unreachable or errors, djugular logs it and falls back to client-side rendering.
+If the SSR server is unreachable, answers with an error, or sends something that isn't a rendered page, djugular prints why on stderr and falls back to client-side rendering.
 
 > [!IMPORTANT]
 > Keep external SSR bound to `127.0.0.1`. Without it, a Node SSR server answers to the whole network.

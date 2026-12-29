@@ -140,44 +140,125 @@ pub fn paginate<M: hemorm.Model, F, T>(move qs: hemorm.QuerySet<M, F>, page: u64
     Page { count: total, next, previous, results }
 }
 
-/// Opaque cursor pagination over a `hemorm.QuerySet`, fetching `limit + 1` rows to detect `next` without `COUNT(*)`.
+/// Keyset pagination over a `hemorm.QuerySet`, mapping each row through `show`. The cursor holds the ordering values of
+/// the row at the edge of the page (with `id` as the tie-breaker), not a count of rows, so a row added or deleted between
+/// requests can't repeat or skip one. It fetches `limit + 1` rows to know whether there's more, without `COUNT(*)`.
 @inline
 pub fn cursor_paginate<M: hemorm.Model, F, T>(move qs: hemorm.QuerySet<M, F>, cursor: Option<str>, limit: u64, show: |M| -> T) -> CursorPage<T> needs { hemorm.Db } fails { djugular.Error, hemorm.Error } {
     let size = if limit == 0 { 25u64 } else { limit }
-    let start: u64 = match cursor {
-        .Some(raw) if !raw.is_empty() => decode_cursor(raw)?
-        _ => 0u64
+    let order = qs.total_order()
+    let columns: Vec<str> = [o.0.clone() for o in order]
+    let at: Option<Cursor> = match cursor {
+        .Some(raw) if !raw.is_empty() => .Some(decode_cursor(raw, order.len())?)
+        _ => .None
     }
-    let fetched = qs.limit(size + 1).offset(start).all()?
+    let backwards = match at { .Some(c) => c.backwards, .None => false }
+    let q = move qs
+    if at is .Some(c) { q = q.beyond(order, c.key, c.backwards) }
+    let fetched = q.limit(size + 1).all()?
     let has_more = fetched.len() > size
     let take = if has_more { size } else { fetched.len() }
-    let results: Vec<T> = []
-    for i in 0..take { results.push(show(fetched[i])) }
-    let next: Option<str> = if has_more { .Some(encode_cursor(start + size)) } else { .None }
-    let previous: Option<str> = if start > 0 { .Some(encode_cursor(if start > size { start - size } else { 0u64 })) } else { .None }
+    let rows: Vec<M> = []
+    for r in move fetched { if rows.len() < take { rows.push(r) } }
+    // Going back, the nearest row came first.
+    if backwards { rows.reverse() }
+
+    let next: Option<str> = .None
+    let previous: Option<str> = .None
+    if rows.is_empty() {
+        // Past the end, or before the start: the way back is from the cursor itself.
+        if at is .Some(c) {
+            if c.backwards { next = .Some(encode_cursor(false, c.key)) } else { previous = .Some(encode_cursor(true, c.key)) }
+        }
+    } else {
+        let first = edge_key(rows[0], columns)?
+        let last = edge_key(rows[rows.len() - 1], columns)?
+        if backwards {
+            if has_more { previous = .Some(encode_cursor(true, first)) }
+            next = .Some(encode_cursor(false, last))
+        } else {
+            if has_more { next = .Some(encode_cursor(false, last)) }
+            if at.is_some() { previous = .Some(encode_cursor(true, first)) }
+        }
+    }
+    let results: Vec<T> = [show(r) for r in rows]
     CursorPage { next, previous, results }
 }
 
-priv fn encode_cursor(offset: u64) -> str {
-    let raw = "o:$offset"
-    let bs: Vec<u8> = []
-    for i in 0..raw.len() { bs.push(raw.byte(i)) }
-    std.enc.base64_str(bs, .UrlNoPad)
+/// Where a page starts or ends: the direction to go from there, and the ordering values of the row at the edge.
+pub struct Cursor { pub backwards: bool, pub key: Vec<hemorm.Val> }
+
+/// The ordering values of `row`, for a cursor.
+pub fn edge_key<M: hemorm.Model>(row: M, columns: Vec<str>) -> Vec<hemorm.Val> fails { djugular.Error } {
+    let .Some(key) = hemorm.values_of(row, columns) else {
+        fail djugular.Error.Broken { message: "`cursor_paginate` can only order by the model's own columns: ${std.text.join(columns, ", ")}." }
+    }
+    for i in 0..key.len() {
+        if key[i] is .Null { fail djugular.Error.Broken { message: "`cursor_paginate` can't page past a row whose `${columns[i]}` is NULL. Order by columns that always have a value." } }
+    }
+    key
 }
 
-priv fn decode_cursor(token: str) -> u64 fails { djugular.Error } {
-    let raw: Vec<u8> = []
-    for i in 0..token.len() { raw.push(token.byte(i)) }
-    let decoded = try { std.enc.base64_decode_vec(raw, .UrlNoPad)? } catch {
-        _ => fail djugular.Error.Validation { errors: [intake.Wrong { field: "cursor", code: "invalid_cursor", message: "Invalid pagination cursor." }] }
+/// Writes a cursor: `k1`, `n` for the rows after the key or `p` for those before it, then each value as its kind, its
+/// length in bytes, `:` and itself, in URL-safe base64.
+pub fn encode_cursor(backwards: bool, key: Vec<hemorm.Val>) -> str {
+    let out = if backwards { "k1p" } else { "k1n" }
+    for v in key {
+        let (kind, text) = match v {
+            .Int { value } => ("i", "$value")
+            .Text { value } => ("t", value.clone())
+            .Bool { value } => ("b", if value { "1" } else { "0" })
+            .Float { value } => ("f", "${std.f64.to_bits(value)}")
+            .Time { value } => ("s", "${value.ns}")
+            _ => ("z", "")
+        }
+        out.push("$kind${text.len()}:$text")
     }
-    let text = try { std.text.from_utf8(decoded)? } catch {
-        _ => fail djugular.Error.Validation { errors: [intake.Wrong { field: "cursor", code: "invalid_cursor", message: "Invalid pagination cursor." }] }
+    std.enc.base64_str(std.bytes.of_str(out).view_of().to_vec(), .UrlNoPad)
+}
+
+/// Reads a cursor that [[encode_cursor]] wrote for an order of `columns` columns. Anything else, including a cursor
+/// from another order or one that's been changed by hand, is a `422`.
+pub fn decode_cursor(token: str, columns: u64) -> Cursor fails { djugular.Error } {
+    let raw = try { std.enc.base64_decode_vec(std.bytes.of_str(token).view_of().to_vec(), .UrlNoPad)? } catch { _ => fail bad_cursor() }
+    if raw.len() < 3 || raw[0] != 'k' || raw[1] != '1' || (raw[2] != 'n' && raw[2] != 'p') { fail bad_cursor() }
+    let key: Vec<hemorm.Val> = []
+    let at: u64 = 3
+    while at < raw.len() {
+        let kind = raw[at]
+        at += 1
+        // Bytes, so a cursor cut in the middle of a letter can't stop the program.
+        let colon = std.bytes.find(raw, at, raw.len(), std.bytes.of_str(":"))
+        if colon == raw.len() { fail bad_cursor() }
+        let len_text = try { std.text.from_utf8(raw[at..colon].to_vec())? } catch { _ => fail bad_cursor() }
+        let parsed_len: Option<u64> = try std.num.parse_u64(len_text)
+        let .Some(n) = parsed_len else { fail bad_cursor() }
+        let start = colon + 1
+        if n > raw.len() - start { fail bad_cursor() }
+        let text = try { std.text.from_utf8(raw[start..start + n].to_vec())? } catch { _ => fail bad_cursor() }
+        at = start + n
+        key.push(cursor_value(kind, text) ?? fail bad_cursor())
     }
-    let stripped: Option<str> = try text.strip_prefix("o:")
-    let .Some(num_str) = stripped else {
-        fail djugular.Error.Validation { errors: [intake.Wrong { field: "cursor", code: "invalid_cursor", message: "Invalid pagination cursor." }] }
+    if key.len() != columns { fail bad_cursor() }
+    Cursor { backwards: raw[2] == 'p', key }
+}
+
+/// One value of a cursor, from its kind and text.
+priv fn cursor_value(kind: u8, text: str) -> Option<hemorm.Val> {
+    if kind == 't' { return .Some(.Text { value: text.clone() }) }
+    if kind == 'b' && (text == "0" || text == "1") { return .Some(.Bool { value: text == "1" }) }
+    if kind == 'f' {
+        let bits: Option<u64> = try std.num.parse_u64(text)
+        return match bits { .Some(b) => .Some(.Float { value: std.f64.from_bits(b) }), .None => .None }
     }
-    let parsed: Option<u64> = try std.num.parse_u64(num_str)
-    parsed ?? fail djugular.Error.Validation { errors: [intake.Wrong { field: "cursor", code: "invalid_cursor", message: "Invalid pagination cursor." }] }
+    if kind != 'i' && kind != 's' { return .None }
+    let n: Option<i64> = try std.num.parse_i64(text)
+    match n {
+        .Some(v) => .Some(if kind == 'i' { hemorm.Val.Int { value: v } } else { hemorm.Val.Time { value: std.time.Timestamp { ns: v } } })
+        .None => .None
+    }
+}
+
+priv fn bad_cursor() -> djugular.Error {
+    djugular.Error.Validation { errors: [intake.Wrong { field: "cursor", code: "invalid_cursor", message: "Invalid pagination cursor." }] }
 }

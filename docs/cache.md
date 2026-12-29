@@ -120,6 +120,8 @@ htmx requests (`HX-Request`, `HX-Boosted`, `HX-Target`, `HX-History-Restore-Requ
 
 `HEAD` requests never overwrite a cached `GET` body. When `etag: true` (the default), matching `If-None-Match` requests answer `304 Not Modified` with the preserved `ETag` header.
 
+A page that uses a [CSP nonce](middleware.md) (`{{ csp_nonce }}`, or `vite_head` with a `'nonce'` in `Settings.csp`) can still be cached. Each answer from the cache gets the visitor's own fresh nonce, in its `<script nonce>` and in the `Content-Security-Policy` header alike. Such a page differs every time, so it has no `ETag` and never answers `304`.
+
 ## Backends
 
 Every backend is a Blood layer, named by protocol or storage rather than locked to one vendor:
