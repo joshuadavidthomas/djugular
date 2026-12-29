@@ -4,7 +4,7 @@ bloodbank is backups. It copies your SQLite database somewhere else, a second or
 
 This is for [SQLite](sqlite.md). Whoever runs your PostgreSQL server should have backups of their own.
 
-## Turn them on
+## Set it up
 
 `djugular.bloodbank` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.bloodbank", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`, and `Dep { name: "djugular.storage", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` for the `djugular.storage.Bucket` it copies to.
 

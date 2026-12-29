@@ -1,8 +1,8 @@
 # Environment and secrets
 
-Keep passwords, API keys, and anything that changes from one machine to the next out of your code. Declare what the site needs in a Blood struct so djugular validates every variable in one pass, writes a [Varlock](https://varlock.dev) `@env-spec` `.env.schema` without exposing live values, and blocks secrets from leaking into responses, error reports, or `vitals` traces.
+Keep passwords, API keys and anything that changes from one computer to the next out of your code. Say what your site needs in a Blood struct, and djugular checks every variable at once when the site starts. It writes a [Varlock](https://varlock.dev) `.env.schema` that people and agents can read without seeing a secret, and stops secrets from leaking into pages, error reports or the [debug toolbar](vitals.md).
 
-All of it is in `djugular.env`, a package that `djugular` is built on, so it can read the environment before anything else starts. There's nothing to add to `deps`. It fails with its own `djugular.env.Error`, so a `main` that reads the environment lists it beside `djugular.Error`:
+`djugular.env` comes with `djugular`, which is built on it so it can read the environment before anything else starts. There's nothing to add to `deps`. It fails with `djugular.env.Error`, so a `main` that reads the environment lists that beside `djugular.Error`:
 
 | Variant | When |
 |---|---|
@@ -30,7 +30,7 @@ pub struct CampEnv {
     @djugular.env.Env(min_length: 32, doc: "Signs sessions and cookies")
     pub secret_key: djugular.env.Secret
 
-    @djugular.env.Env(kind: .Url, dev_default: "sqlite://src/camp/camp.db", required_in: "production,staging", doc: "Database URL")
+    @djugular.env.Env(kind: .Url, dev_default: "sqlite://camp.db", required_in: "production,staging", doc: "Database URL")
     pub database_url: djugular.env.Secret
 
     @djugular.env.Env(doc: "Stripe API key")
@@ -50,13 +50,13 @@ pub struct CampEnv {
 }
 ```
 
-Every variable falls into one of three categories:
+Every variable is one of three kinds:
 
-| Category | Declaration | Behavior |
+| Kind | Declared as | What happens |
 |---|---|---|
-| Secret | `djugular.env.Secret` or `Option<djugular.env.Secret>` | `Show` and `std.Json` emit `"[REDACTED]"`. Unwrap with `.expose()`. Registered with the Secret Guard and never exported to TypeScript. |
-| Server config | Plain `str`, `bool`, `i64`, `u64`, `f64`, `Vec<str>`, `Option<T>`, or unit enum | Validated at startup, never scanned as a secret, and never exported to browser TypeScript. |
-| Public (browser-safe) | Plain field with `@djugular.env.Env(public: true)` | Safe for templates, Inertia props, and frontend TypeScript export (`--ts`). Cannot be placed on a `Secret` field or interpolate a `Secret` variable. |
+| Secret | `djugular.env.Secret` or `Option<djugular.env.Secret>` | `Show` and `std.Json` write `"[REDACTED]"`. Unwrap it with `.expose()`. [Secret Guard](#secret-guard) watches for it, and it's never written to TypeScript |
+| Server setting | A plain `str`, `bool`, `i64`, `u64`, `f64`, `Vec<str>`, `Option<T>` or unit enum | Checked at startup. It isn't treated as a secret, and isn't written to TypeScript either |
+| Public | A plain field with `@djugular.env.Env(public: true)` | Safe for templates, Inertia props and the browser's TypeScript (`env schema --ts`). A `Secret` can't be public, and a public value can't include one |
 
 ### Field attributes
 
@@ -75,23 +75,23 @@ Struct-level `@djugular.env.Env(env_flag: "APP_ENV")` names the variable that se
 
 ## `djugular.env.Secret`
 
-`djugular.env.Secret` wraps a `str` so it cannot slip into output by accident:
+`djugular.env.Secret` wraps a `str` so it can't be printed by accident:
 
 - Formatting or interpolating `"$secret"` writes `"[REDACTED]"`.
 - Encoding with `std.json.encode(secret)` writes `"[REDACTED]"`.
 - Comparing two `Secret` values with `==` runs in constant time.
-- Calling `secret.expose()` returns the underlying `str`, giving you one greppable word (`grep expose`) wherever a credential reaches a driver or header.
+- `secret.expose()` gives you the `str`. It's the one word to search for to find every place a secret reaches a driver or a header.
 
-## Wire into `main`
+## Read it in `main`
 
-Handle `env` CLI commands before loading secrets or opening the database, then pass `env.secrets()` into `djugular.Settings`:
+Let `djugular.env.manage` answer the [`env` commands](#commands) before you read any secrets or open the database. Then read the environment, and give `env.secrets()` to `djugular.Settings`:
 
 ```blood
 @derive(djugular.env.Env)
 struct AppEnvConfig {
     @djugular.env.Env(min_length: 32)
     pub secret_key: djugular.env.Secret
-    @djugular.env.Env(dev_default: "sqlite://src/camp/camp.db")
+    @djugular.env.Env(dev_default: "sqlite://camp.db")
     pub database_url: djugular.env.Secret
     pub debug: bool = false
     @djugular.env.Env(public: true)
@@ -122,11 +122,11 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.env.Error
 }
 ```
 
-Pass individual values or `Secret`s into the layers that need them (such as `StripeApi(env.stripe_api_key, env.public_site_name)`) rather than handing the whole `Env` struct to every view.
+Give each layer only the values it needs, such as `StripeApi(env.stripe_api_key, env.public_site_name)`, rather than the whole struct.
 
-### Cross-field validation
+### Check one variable against another
 
-Use `djugular.env.read_with<T>` to fold deployment rules, such as forbidding SQLite or `DEBUG=true` in production, into the same single-pass error report:
+`djugular.env.read_with<T>` adds your own rules, such as no SQLite and no `DEBUG=true` in production, to the same list of problems:
 
 ```blood
 pub fn load_camp_env() -> CampEnv needs { djugular.Host } fails { djugular.env.Error } {
@@ -143,71 +143,71 @@ pub fn load_camp_env() -> CampEnv needs { djugular.Host } fails { djugular.env.E
 }
 ```
 
-## File layering, resolvers, and Varlock interop
+## Where values come from
 
-`djugular.env.read<T>()` loads values from lowest to highest precedence:
+`djugular.env.read<T>()` reads these in order, and a later one wins over an earlier one:
 
 1. Struct defaults (and `dev_default` in `development` or `test`) and `.env.schema` defaults
 2. `.env`
 3. `.env.<env>` (for example `.env.production` or `.env.development`, chosen by `env_flag`)
 4. `.env.local` (gitignored; skipped when `APP_ENV` is `production` or `test`, when `CI=true`, or when the file starts with `# @disable=forEnv(<env>)`)
-5. Process OS environment variables (always win)
+5. The real environment, which always wins
 
-Values in `.env*` files support Varlock-compatible expressions. Only the winning layer is evaluated, and expressions are never evaluated from OS environment variables:
+Values in `.env` files can be expressions, written as Varlock writes them. Only the value that wins is worked out, and a value from the real environment is never treated as an expression:
 
 | Expression | What it does |
 |---|---|
-| `${OTHER_VAR}` | Interpolates another resolved variable. Detects cycles and rejects non-secret or `public: true` fields that interpolate a `Secret`. |
-| `file("/run/secrets/db_url")` | Reads the file and trims trailing whitespace and newlines. |
-| `if(forEnv(production), "", "sqlite://camp.db")` | Picks a value based on the active environment. |
-| `exec("op read op://camp/prod/db")` | Runs a command and trims stdout. Off by default in `djugular.env.read<T>()` (which does not need `std.sys.Process`); opt in with `djugular.env.read_options<T>(.{ allow_exec: true })`. |
+| `${OTHER_VAR}` | Another variable's value. A loop is an error, and so is a `Secret` inside a value that isn't one |
+| `file("/run/secrets/db_url")` | What's in the file, without the spaces and line breaks at the end |
+| `if(forEnv(production), "", "sqlite://camp.db")` | One value or another, depending on `APP_ENV` |
+| `exec("op read op://camp/prod/db")` | What a command prints, trimmed. `djugular.env.read<T>()` doesn't run commands, so it doesn't need `std.sys.Process`. To allow them, use `djugular.env.read_options<T>(.{ allow_exec: true })` |
 
-Because OS variables win without re-running lower-layer resolvers, the same app runs under the upstream [Varlock](https://varlock.dev) CLI:
+Since the real environment wins, and isn't worked out again, the same site runs under [Varlock](https://varlock.dev)'s own command:
 
 ```sh
-APP_ENV=production varlock run -- blood run src/camp -- runserver
+APP_ENV=production varlock run -- blood run -- runserver
 ```
 
-## Runtime Secret Guard
+## Secret Guard
 
-Whenever `Settings.env_secrets` is set, Secret Guard runs by default.
+Once `Settings.env_secrets` has your secrets, Secret Guard is on.
 
-Response and header scanning (`prevent_leaks: true`) checks buffered text responses (`text/*`, JSON, Problem Details, Inertia, XML) and response headers (`Location`, `Set-Cookie`, and others) for every registered secret. It extracts embedded passwords from `kind: .Url` secrets (such as `postgres://user:PASS@host/db`) and checks URL-encoded, JSON-escaped, and HTML-escaped forms. Values shorter than `min_secret_len` (default `12`) are ignored, and booleans, numbers, and enums are never registered, avoiding false-positive 500s and reflected-input guessing oracles. Binary and static responses (`image/*`, `video/*`, `audio/*`, `font/*`, `application/octet-stream`, `application/pdf`) are skipped.
+- **Pages and headers** (`prevent_leaks: true`). Every text answer (`text/*`, JSON, Problem Details, Inertia and XML) and its headers, such as `Location` and `Set-Cookie`, are checked for each secret, as it is and URL-encoded, JSON-escaped or HTML-escaped. For a `kind: .Url` secret, such as `postgres://user:PASS@host/db`, the password in it is checked too. Images, video, audio, fonts, PDFs and `application/octet-stream` aren't checked.
+- **What isn't a secret.** Values shorter than `min_secret_len` (`12` unless you say) are left out, and so are booleans, numbers and enums. A short value would turn up in ordinary pages by chance, and a visitor could find it out by typing guesses into a form and watching for the error.
+- **What happens.** With `debug` off, the page is swapped for a plain 500, and a report names the variable, never the value. With `debug` on, you get a "Secret leak blocked" page that names it.
+- **Reports** (`redact_logs: true`). Secrets are taken out of `Coroner` reports, [the autopsy](views.md#stop-early) and [vitals](vitals.md) traces.
 
-When a leak is caught in production (`debug: false`), djugular replaces the response with a generic 500 and files a redacted `Report` naming only the leaked variable. In development (`debug: true`), it shows a **Secret leak blocked** page naming the variable without printing its value.
-
-Diagnostic redaction (`redact_logs: true`) scrubs registered secrets from 500 error `Coroner` reports, debug autopsy pages, and `djugular.vitals` profiler traces.
-
-Configure `Settings.secret_guard` when a route needs an exemption, such as a page that displays a newly minted API key once:
+If a page has to show a secret, such as a new API key shown once, leave its path out with `Settings.secret_guard`:
 
 ```blood
-let guard = djugular.env.SecretGuard {
-    prevent_leaks: true
-    redact_logs: true
-    min_secret_len: 12
-    exempt_paths: ["/accounts/tokens/new/"]
+fn camp_secret_guard() -> djugular.env.SecretGuard {
+    djugular.env.SecretGuard {
+        prevent_leaks: true
+        redact_logs: true
+        min_secret_len: 12
+        exempt_paths: ["/accounts/tokens/new/"]
+    }
 }
-let _ = guard.min_secret_len
 ```
 
-## CLI commands and AI-agent workflow
+## Commands
 
-Because `djugular.env.manage<CampEnv>()` runs before `djugular.env.read()`, all `env` commands work on a fresh checkout or broken environment without live secrets:
+`djugular.env.manage<CampEnv>()` runs before `djugular.env.read()`, so the `env` commands work in a fresh checkout, or with the environment broken, and without any secrets:
 
 ```sh
-blood run src/camp -- env schema                         # write Varlock @env-spec .env.schema
-blood run src/camp -- env schema --check                 # CI: fail if .env.schema drifted from struct
-blood run src/camp -- env schema --ts web/src/env.d.ts   # emit TypeScript interface for public: true vars only
-blood run src/camp -- env check                          # validate current env and print masked status table
-blood run src/camp -- env check --json                   # same masked status as JSON on stdout
-blood run src/camp -- env scan                           # statically scan templates/ and frontend/ for secret names
+blood run -- env schema                         # write .env.schema, in Varlock's @env-spec format
+blood run -- env schema --check                 # for CI: fail if .env.schema doesn't match the struct
+blood run -- env schema --ts web/src/env.d.ts   # write a TypeScript interface of the public: true variables
+blood run -- env check                          # check the environment, and print each variable with secrets masked
+blood run -- env check --json                   # the same, as JSON
+blood run -- env scan                           # look through templates/ and frontend/ for the names of secrets
 ```
 
-Commit `.env.schema` and keep `.env.local` out of git. Humans and AI agents can read `.env.schema` and run `env check`, `env schema --check`, and `env scan` to inspect names, types, docs, and status without seeing live credentials. `env schema` and `env scan` never evaluate `file(...)` or `exec(...)` resolvers.
+Commit `.env.schema`, and keep `.env.local` out of git. People and agents can read `.env.schema`, and run `env check`, `env schema --check` and `env scan`, to see each variable's name, type, description and whether it's set, without seeing a secret. `env schema` and `env scan` never run `file(...)` or `exec(...)`.
 
-## Testing with `djugular.env.Sources`
+## Test it
 
-Use `djugular.env.Sources` and `djugular.env.read_from<T>` to test environment loading, precedence, resolvers, and validation errors in memory, without touching disk, process environment variables, or live vaults:
+`djugular.env.Sources` holds `.env` files, other files and environment variables in memory, and `djugular.env.read_from<T>` reads from it, so a test can check which value wins, what `file(...)` gives and what's missing, without the disk, the real environment or a vault:
 
 ```blood
 @derive(djugular.env.Env)
@@ -232,6 +232,6 @@ test "in-memory env loading" {
 }
 ```
 
-## Single-variable shortcut
+## Read one variable
 
-For one-off scripts or quick lookups, `djugular.env.get("SECRET_KEY")?` reads the OS environment and falls back to `.env`.
+For a quick script, `djugular.env.get("SECRET_KEY")?` reads one variable from the environment, or else from `.env`.

@@ -145,7 +145,7 @@ blood run -- tourniquet night_swimming staff on       # mode="targeted", staff=t
 
 Unknown flag keys exit nonzero so a typo during an incident never silently succeeds.
 
-## In tests
+## Test it
 
 Use `djugular.tourniquet.Rules(...)` to run the same production evaluator in memory with no database setup (including kill precedence, staff targeting, and monotonic percentage rollouts), or provide `AllOn` / `AllOff`:
 

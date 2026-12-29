@@ -35,7 +35,17 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-`djugular.auth.Defaults` is no [other sites to log in with](#log-in-with-another-site), no [second step](#ask-for-a-second-step), the default [account hook](#sign-up-passwordless-email-lockout-and-account-lifecycle), no [Bearer tokens](api.md#turn-it-on), and the default [settings](#settings): `NoSignInProviders`, `NoSecondStep`, `DefaultAccountHook`, `NoBearerTokens` and `DefaultConfig`. [`djugular.auth.social.Enabled`](social.md) and [`djugular.auth.mfa.Enabled`](mfa.md) go on top of the first two in the same `provide`, as `Configured` does on the last. To swap the others, list them one by one and replace the one you want. Views that mount `Accounts` (and [the admin](morgue.md), which needs `djugular.morgue.Registry` as well) need those services too, so write them next to `djugular.Web`:
+`djugular.auth.Defaults` is five layers in one:
+
+| Layer | Says | To change it |
+|---|---|---|
+| `NoSignInProviders` | Nobody [logs in with another site](#log-in-with-another-site) | Provide [`djugular.auth.social.Enabled`](social.md) after `Defaults` |
+| `NoSecondStep` | Nobody has a [second step](#ask-for-a-second-step) | Provide [`djugular.auth.mfa.Enabled`](mfa.md) after `Defaults` |
+| `DefaultAccountHook` | Nothing extra happens when people sign up, log in or leave | List the other four, and your own [account hook](#security-alerts-and-account-hooks) |
+| `NoBearerTokens` | No request gets in with a token | List the other four, and [`djugular.api.Tokens`](api.md#set-it-up) |
+| `DefaultConfig` | The default [settings](#settings) | Provide `djugular.auth.Configured(..)` after `Defaults`, as above |
+
+The views that mount `Accounts` need those services, and so does [the admin](morgue.md), with `djugular.morgue.Registry` as well. Write them next to `djugular.Web`:
 
 ```blood
 @derive(djugular.Serve)
@@ -44,7 +54,7 @@ fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugul
 }
 ```
 
-`djugular.auth.Middleware` runs on every request, after CSRF. It reads Bearer tokens, enforces [impersonation](#view-the-site-as-another-user-staff-impersonation), adds its banner, and gives templates `user` and `impersonation`. `runserver` and `check` refuse to start without it. `djugular.auth.Letters` writes the mail the account pages leave for [capillary](capillary.md), such as password resets and security alerts.
+`djugular.auth.Middleware` runs on every request, after CSRF. It reads Bearer tokens, enforces [impersonation](#view-the-site-as-another-user), adds its banner, and gives templates `user` and `impersonation`. `runserver` and `check` refuse to start without it. `djugular.auth.Letters` writes the mail the account pages leave for [capillary](capillary.md), such as password resets and security alerts.
 
 `djugular.auth.manage()` answers `migrate` (and then makes [permissions](#permissions) for new models), `createsuperuser`, `changepassword` and `unlock`, and checks the account settings before `runserver` and `check`. [`djugular.auth.mfa.manage()`](mfa.md#set-it-up) answers `reset2fa`.
 
@@ -58,7 +68,7 @@ Auth's settings are its own, not `djugular.Settings`. `djugular.auth.Defaults` h
 | `password_reset_timeout` | `3600` | How long a link to [reset a password](#forgotten-passwords) works. An hour, in seconds |
 | `confirm_email` | `false` | Nobody can log in before they've [confirmed their address](#confirm-an-email-address) |
 | `admin_second_step` | `false` | Staff need a [second step](#ask-for-a-second-step) for the admin, from [`djugular.auth.mfa`](mfa.md) |
-| `account` | `AccountOptions {}` | Signup, email login, lockout, impersonation and security alerts. See [account lifecycle](#sign-up-passwordless-email-lockout-and-account-lifecycle) |
+| `account` | `AccountOptions {}` | Signup, email login, lockout, impersonation and security alerts. See [signing up](#let-people-sign-up) |
 
 Anything that asks who's logged in reads them, so its `needs` names `djugular.auth.Config` next to `djugular.Web`, as `visitors` above does. A test provides `djugular.auth.Defaults`, and `Configured` beside it to change them.
 
@@ -100,7 +110,7 @@ Mount `djugular.auth.Accounts` at `/accounts`, as [the tutorial](tutorial.md#put
 | `registration/magic_verify.html` | `form`, `has_link_token`, `account_label`, and `next` |
 | `registration/reauth.html` | `form`, `next`, `has_password`, `can_email_reauth`, and `reauth_email_url`. See [prove it again](#ask-for-a-second-step) |
 | `registration/sessions.html` | `sessions` (`SessionInfo`: `id`, `is_current`, `device`, `ip_address`, `created_at`, `last_seen_at`, `revoke_url`) |
-| `registration/tokens.html` | `tokens` (`TokenInfo`), `scopes`, `created_token` (shown once), `default_lifetime_days`, and `max_lifetime_days`. The page is there with [`djugular.api.Tokens`](api.md#turn-it-on) provided and `enabled` on in [`djugular.api.TokenOptions`](api.md#scoped-personal-access-tokens) |
+| `registration/tokens.html` | `tokens` (`TokenInfo`), `scopes`, `created_token` (shown once), `default_lifetime_days`, and `max_lifetime_days`. The page is there with [`djugular.api.Tokens`](api.md#set-it-up) provided and `enabled` on in [`djugular.api.TokenOptions`](api.md#scoped-personal-access-tokens) |
 | `registration/email_change.html` | `form` and `current_email` |
 | `registration/delete_account.html` | `form` and `username` |
 | `registration/logged_out.html` | |
@@ -165,7 +175,7 @@ Django keeps these in `registration/`, next to the pages. Here all mail is in `e
 
 ## Log in with another site
 
-[`djugular.auth.social`](social.md) lets people log in with GitHub, Google, GitLab, Microsoft, Apple, or any OpenID Connect provider. It's a package of its own: provide `djugular.auth.social.Enabled` beside `djugular.auth.Defaults`, and the login and signup pages get a button for each provider. Auth asks it through `djugular.auth.SignInProviders`, whose `offered()` gives the buttons and `usable(user)` how many linked accounts somebody could still log in with.
+With [`djugular.auth.social`](social.md), people can log in with GitHub, Google, GitLab, Microsoft, Apple or any OpenID Connect provider. Provide `djugular.auth.social.Enabled` after `djugular.auth.Defaults`, and the login and signup pages get a button for each provider. Auth asks about them through `djugular.auth.SignInProviders`: `offered()` gives the buttons, and `usable(user)` says how many linked accounts somebody could still log in with.
 
 ## Confirm an email address
 
@@ -232,11 +242,11 @@ Set `admin_second_step: true` in auth's [settings](#settings) to require `second
 
 When somebody without a second step must prove who they are again, `fresh_auth_required` sends them to `/accounts/reauth/`, for their password, or a 6-digit code mailed to them (`POST /accounts/reauth/email/`) if they have no password. Somebody with one goes to [their second step's page](mfa.md#pages) instead.
 
-Every login ends with `djugular.auth.begin_login(user, next)`: the login page's, a [magic link's](#sign-up-passwordless-email-lockout-and-account-lifecycle), [another site's](#log-in-with-another-site), and the admin's. Somebody with a second step isn't logged in yet: the session waits for it, and they're sent to take it. To write a second step of your own, `djugular.auth.pending_login(max_age_secs)?`, `finish_login(user, method)?` and `second_step_passed(method)?` are what `djugular.auth.mfa` uses.
+Every login ends with `djugular.auth.begin_login(user, next)`: the login page's, [an email login's](#log-in-by-email), [another site's](#log-in-with-another-site), and the admin's. Somebody with a second step isn't logged in yet: the session waits for it, and they're sent to take it. To write a second step of your own, `djugular.auth.pending_login(max_age_secs)?`, `finish_login(user, method)?` and `second_step_passed(method)?` are what `djugular.auth.mfa` uses.
 
-## Sign up, passwordless email, lockout, and account lifecycle
+## Let people sign up
 
-Configure self-service signup, passwordless magic links and 6-digit email codes, brute-force lockout, and account lifecycle through `account` in auth's [settings](#settings):
+Signing up, logging in by email, lockouts and security alerts are all set in `account`, in auth's [settings](#settings):
 
 ```blood
 fn account_options() -> djugular.auth.Options {
@@ -258,17 +268,45 @@ fn account_options() -> djugular.auth.Options {
 }
 ```
 
-Self-service signup lives at `/accounts/signup/`. `SignupMode` is `.Closed` (default), `.Password`, `.Passkey`, or `.PasswordAndPasskey`. The passkey modes need [`djugular.auth.mfa`](mfa.md#how-the-factors-work), which makes the account and its passkey; `check()` stops `runserver` without it.
+The signup page is `/accounts/signup/`. `signup` is a `SignupMode`: `.Closed` (the default), `.Password`, `.Passkey` or `.PasswordAndPasskey`. The passkey modes need [`djugular.auth.mfa`](mfa.md#how-the-factors-work), which makes the account and its passkey together. Without it, `runserver` doesn't start.
 
-Magic links and 6-digit email codes live at `/accounts/magic/`. `EmailLoginMode` is `.Disabled` (default), `.LinkOnly`, `.CodeOnly`, or `.LinkAndCode`. Only a single active account whose `confirmed_email` matches gets mail; unknown, unconfirmed, or shared addresses see the same "Check your email" page. Opening the link (`GET /accounts/magic/verify/?token=...`) redirects to a clean URL and shows the account name on a CSRF-protected `POST` confirmation button so email scanners never consume it and login CSRF is blocked. The 6-digit code is stored as a keyed HMAC-SHA256 bound to the requesting browser (up to 5 attempts). Completing email login always goes through `begin_login`, so users with 2FA still pass their second step. Passwordless users without a second step can also [reauthenticate](#ask-for-a-second-step) with an email code on `/accounts/reauth/`.
+## Log in by email
 
-Database brute-force lockout (`account.lockout`) is on by default for password login, `/admin/login/`, password reset, signup, and magic-link requests, with progressive per-account cooldowns (counting unknown usernames the same way and never blocking passkeys). Set `trust_proxy_headers: true` in `djugular.Settings` behind a reverse proxy (or use `client.from_ip(...)` in tests) to add per-IP flood caps. Inspect or clear lockouts with `djugular.auth.is_locked_out(username, ip)?`, `djugular.auth.unlock_user(username)?`, `djugular.auth.unlock_ip(ip)?`, `morgue`'s superuser-only `AuthLockout` view, or `blood run -- unlock --user <name> | --ip <ip> | --all`.
+With `email_login` on, people can ask for a link or a 6-digit code at `/accounts/magic/` instead of typing a password. `EmailLoginMode` is `.Disabled` (the default), `.LinkOnly`, `.CodeOnly` or `.LinkAndCode`.
 
-Active sessions live at `/accounts/sessions/`. `Session` keeps indexed `user_id`, `ip_address`, `user_agent`, `created_at`, and throttled `last_seen_at` (updated at most once per `djugular.Settings.session_touch_secs`, without extending expiry). Users can inspect active devices, revoke one session (`POST /accounts/sessions/revoke/{id}/`), or sign out all other devices (`POST /accounts/sessions/revoke_others/`). In code, `djugular.auth.active_sessions(user)? -> Vec<djugular.auth.SessionInfo>` returns summaries without session keys or payloads, and `djugular.auth.revoke_session(user, id)? -> bool` revokes one.
+- **Only one account gets the mail:** the single active account whose `confirmed_email` matches. An address that's unknown, unconfirmed or shared gets the same "Check your email" page, and no mail.
+- **Opening the link doesn't log anybody in.** `/accounts/magic/verify/?token=...` moves to a clean address and shows the account's name with a button to press, so a mail program that opens every link can't use it up, and another site can't log a visitor in as somebody else.
+- **A code works only in the browser that asked for it,** for five tries. It's kept as a keyed HMAC-SHA256, never as the code.
+- **A second step still counts.** Logging in by email ends with `begin_login`, like [every other login](#ask-for-a-second-step).
 
-Email change (`/accounts/email/change/`) and account deletion (`/accounts/delete/`) both require `fresh_auth_required(300)`. Email change reuses `change_email` and `/accounts/confirm_email/{token}/`, rejecting addresses already confirmed on another account, alerting the old address, and invalidating open magic-link tokens once confirmed. Account deletion requires typing the username, refuses deleting the last active superuser, removes all sessions and credentials, and logs out.
+Somebody without a password or a second step can [prove who they are again](#ask-for-a-second-step) with a code sent to them, at `/accounts/reauth/`.
 
-When `Accounts` is mounted and `security_alerts: true` (the default), djugular sends post-commit `capillary` alerts (`email/security_alert.txt` and `_subject.txt`) on password change or reset, email change, 2FA changes, token creation or rotation, and account deletion. Provide a `djugular.auth.AccountHook` layer to check invite codes, create app profiles atomically on signup, authorize impersonation (`before_impersonate`), block or clean up deletes, or record `AuthEvent` audit logs (passwords and CSRF tokens are stripped from `req.extra`):
+## Lock out password guessers
+
+`account.lockout` is on by default. It counts wrong passwords on the login pages, `/admin/login/`, password resets, signups and email login requests, and makes each account wait longer after each run of them. A username that doesn't exist is counted the same way, so the wait doesn't give away who has an account. Passkeys are never locked out.
+
+Behind a reverse proxy, set `trust_proxy_headers: true` in your [settings](project.md#settings), and it limits each visitor's address too. In a test, `client.from_ip(..)` gives the client an address.
+
+To see or lift a lockout, use `djugular.auth.is_locked_out(username, ip)?`, `djugular.auth.unlock_user(username)?` or `djugular.auth.unlock_ip(ip)?`, the superuser-only `AuthLockout` page in [the admin](morgue.md), or `blood run -- unlock --user <name>` (or `--ip <ip>`, or `--all`).
+
+## See where you're logged in
+
+`/accounts/sessions/` lists the devices somebody is logged in on. They can log one out (`POST /accounts/sessions/revoke/{id}/`) or all the others (`POST /accounts/sessions/revoke_others/`).
+
+Each `djugular.Session` keeps its `user_id`, `ip_address`, `user_agent`, `created_at` and `last_seen_at`. `last_seen_at` is updated at most once every `session_touch_secs` in your [settings](project.md#settings), and doesn't make the session last longer. In code, `djugular.auth.active_sessions(user)?` gives `djugular.auth.SessionInfo`s, without session keys or what's in them, and `djugular.auth.revoke_session(user, id)?` logs one out.
+
+## Change an address or close an account
+
+`/accounts/email/change/` and `/accounts/delete/` both ask people to prove who they are again (`fresh_auth_required(300)`).
+
+- **Changing an address** works like [`change_email`](#confirm-an-email-address). An address already confirmed on another account is refused, the old address is told, and open email login links stop working once the new one is confirmed.
+- **Closing an account** asks for the username to be typed out. It refuses to delete the last active superuser. It removes every session and credential, and logs the person out.
+
+## Security alerts and account hooks
+
+With `Accounts` mounted and `security_alerts: true` (the default), djugular mails somebody when their password is changed or reset, their address changes, a second step is added or removed, a token is made or rotated, or their account is deleted. The mail goes through [capillary](capillary.md) once the change is saved, written with `email/security_alert.txt` and `email/security_alert_subject.txt`.
+
+To check invite codes, make a profile when somebody signs up, decide who may [view the site as somebody else](#view-the-site-as-another-user), block or tidy up a deletion, or keep an audit log of `AuthEvent`s, provide a `djugular.auth.AccountHook` layer of your own instead of `DefaultAccountHook`. Passwords and CSRF tokens are taken out of `req.extra` before it sees them:
 
 ```blood
 pub layer CampAccountHook: djugular.auth.AccountHook needs { djugular.hemorm.Db } {
@@ -287,9 +325,9 @@ pub layer CampAccountHook: djugular.auth.AccountHook needs { djugular.hemorm.Db 
 }
 ```
 
-## View the site as another user (staff impersonation)
+## View the site as another user
 
-Support staff can inspect the site as a user from [morgue](morgue.md) (`POST /admin/auth/user/{id}/impersonate/`) or via `djugular.auth.start_impersonation(target, reason)?` when opted in through `account.impersonation` in auth's [settings](#settings):
+When somebody writes in to say the noticeboard looks wrong, staff can see the site as that person does. Turn it on with `account.impersonation` in auth's [settings](#settings). Then start from the user's page in [the admin](morgue.md) (`POST /admin/auth/user/{id}/impersonate/`), or call `djugular.auth.start_impersonation(target, reason)?`:
 
 ```blood
 fn impersonation_options() -> djugular.auth.Options {
@@ -308,13 +346,14 @@ fn impersonation_options() -> djugular.auth.Options {
 }
 ```
 
-Only superusers may impersonate by default. Setting `require_superuser: false` allows active staff with `auth.impersonate_user`, who still cannot impersonate staff, superusers, or anyone holding permissions the actor lacks. Nobody can impersonate a superuser, an inactive user, or themselves, and impersonations cannot be nested.
+- **Who may do it.** By default, only superusers. With `require_superuser: false`, active staff with `auth.impersonate_user` may too, but not as staff, a superuser, or anybody with a permission they don't have themselves. Nobody can view the site as a superuser, an inactive user or themselves, or start a second impersonation inside the first.
+- **What they can do.** With `read_only: true` (the default), every `POST`, `PUT`, `PATCH` and `DELETE` gets a `403`, except `POST /accounts/impersonate/stop/` and `POST /accounts/logout/`. `allow_writes: true` offers an "Allow writes" button, and pressing it is recorded in `ImpersonationLog`. Even then, `/admin/*` and the account pages for passwords, addresses, second steps, linked accounts, tokens, sessions and deletion answer `403`, and so do `fresh_auth_required()` and `second_step_required()`.
+- **Who djugular thinks is asking.** `djugular.auth.user()` is the user being viewed, so views and [rules around the database](hemorm.md#show-people-only-whats-theirs) show exactly what they'd see. `djugular.auth.real_user()` is the staff member, and `djugular.auth.is_impersonating()` says whether it's happening. Every request checks again that the staff member is active, has the same password and the permission, and hasn't run past `max_duration_secs`.
+- **What's kept.** Starting and stopping each write an `ImpersonationLog` row, which nobody can change, and only superusers can read in the admin.
 
-With `read_only: true` (the default), mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) answer `403` except `POST /accounts/impersonate/stop/` and `POST /accounts/logout/`. Set `allow_writes: true` to offer an explicit per-session "Allow writes" opt-in recorded on `ImpersonationLog`. Even when writes are allowed, `/admin/*` and sensitive account routes (`/accounts/password_change/`, `/email/change/`, `/two_factor/*`, `/connections/*`, `/tokens/*`, `/sessions/*`, `/delete/`) return `403`, and `fresh_auth_required()` and `second_step_required()` fail closed with `403`.
+Templates get `impersonation` (`active`, `actor_username`, `target_username`, `read_only` and `stop_url`). With `auto_banner: true` (the default), full HTML pages get a banner across the top with a Stop button, which works with your [Content Security Policy](middleware.md#content-security-policy). Inertia, htmx, JSON and redirects don't get one.
 
-During impersonation, `djugular.auth.user()` returns the impersonated user so views and row-level `djugular.hemorm.Db` layers see their exact perspective, `djugular.auth.real_user()` returns the staff actor, and `djugular.auth.is_impersonating()` reports whether impersonation is active. Every request re-checks the actor's active status, password hash, permission, and deadline, ending impersonation if expired or revoked. Starting and stopping write an immutable `ImpersonationLog` row (read-only, superuser-only in `morgue`).
-
-Templates receive `impersonation` (`active`, `actor_username`, `target_username`, `read_only`, `stop_url`), and `auto_banner: true` (default) injects a CSP-safe top banner with a CSRF-protected Stop button into full HTML responses (skipping Inertia, htmx, JSON, and redirects). Stopping (`POST /accounts/impersonate/stop/` or `djugular.auth.stop_impersonation()?`) clears target session state, restores the actor's session with a rotated key (without refreshing freshness), and stamps `ImpersonationLog.ended_at`.
+Pressing Stop, or `djugular.auth.stop_impersonation()?`, throws away the borrowed session, gives the staff member theirs back under a new key, and fills in `ImpersonationLog.ended_at`. It doesn't count as proving who they are again.
 
 ## Make a user
 

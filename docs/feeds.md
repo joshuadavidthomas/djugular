@@ -1,8 +1,8 @@
 # Feeds and sitemaps
 
-Feed readers and search engines shouldn't have to scrape your HTML. `djugular.feeds` turns plain Blood structs into RSS 2.0, Atom 1.0, JSON Feed 1.1, XML sitemaps, and `robots.txt` responses. Every helper is pure, needs no extra services, and sets `Content-Type`, `ETag`, and `Last-Modified` headers for you.
+Parents want to know what happened at camp without visiting the site, and search engines want to know which pages there are. `djugular.feeds` turns plain Blood structs into RSS 2.0, Atom 1.0, JSON Feed 1.1, XML sitemaps and `robots.txt`. None of it needs a service of its own, and each answer gets its `Content-Type`, `ETag` and `Last-Modified` headers.
 
-`djugular.feeds` is a package of its own, so add `Dep { name: "djugular.feeds", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+`djugular.feeds` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.feeds", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
 
 ## Feeds
 

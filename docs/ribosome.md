@@ -163,7 +163,7 @@ blood run -- compilemessages --check
 
 `makemessages` extracts strings from `Setup.messages`, parsed `.html` template ASTs, and model `label`/`help_text` metadata instead of regex-scanning `.blood` files. Model labels and help text land in the `.po` files for translators, but `intake` forms and `morgue` don't look them up at runtime yet, so they still show the source text. Before `runserver` and `check`, `djugular.ribosome.manage()` runs `djugular.ribosome.check()` to catch misconfigured languages, conflicting singular/plural keys across enums, and missing production `.mo` files for non-default languages.
 
-## Testing
+## Test it
 
 Provide `djugular.ribosome.Configured(..)` and `djugular.ribosome.Memory([("es", po_source)])` in tests, with no files on disk:
 

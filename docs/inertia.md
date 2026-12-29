@@ -138,7 +138,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-`Urls` needs `djugular.inertia.Web` as well. `visitors` names the services in it, because `@derive(djugular.Serve)` can't see inside a bundle from another package:
+`Urls` needs `djugular.inertia.Web` as well. `@derive(djugular.Serve)` can't see inside a bundle from another package, so `visitors` names the services in it one by one:
 
 ```blood
 layer InertiaUrls: Site needs { djugular.Web, djugular.inertia.Web } {
@@ -222,7 +222,7 @@ export const routes = {
 };
 ```
 
-`djugular.vite.manage()` writes the same file before `runserver` with `debug` on, and in `build`. The `typescript` command itself comes with [`djugular.api`](api.md#turn-it-on): add it to `deps` and let `djugular.api.manage()` run it.
+`djugular.vite.manage()` writes the same file before `runserver` with `debug` on, and in `build`. The `typescript` command itself comes with [`djugular.api`](api.md#set-it-up): add it to `deps` and let `djugular.api.manage()` run it.
 
 Rename a field or URL parameter in Blood and TypeScript flags every component that used the old name. Use `blood run -- typescript --check` in CI to fail if the generated file is stale.
 

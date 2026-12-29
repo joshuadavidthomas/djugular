@@ -6,7 +6,7 @@ Keep the answer to something slow. Typed keys check their placeholders at compil
 
 `djugular.cache` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.cache", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
 
-Provide a [backend](#backends) in `main`, and `djugular.cache.Fragments` after your templates if they use [`{% cache %}`](#cache-parts-of-a-template). `djugular.Web` doesn't include the cache, so a view that uses it lists `djugular.cache.Cache` in `needs`, and so does the function with `@derive(djugular.Serve)`. Provide `djugular.cache.WatchCache` inside that function, so [vitals](#observability-in-vitals) sees each request's cache operations:
+Provide a [backend](#backends) in `main`, and `djugular.cache.Fragments` after your templates if they use [`{% cache %}`](#cache-parts-of-a-template). `djugular.Web` doesn't include the cache, so a view that uses it lists `djugular.cache.Cache` in `needs`, and so does the function with `@derive(djugular.Serve)`. Provide `djugular.cache.WatchCache` inside that function, so [vitals](#see-it-in-vitals) sees each request's cache operations:
 
 ```blood
 @derive(djugular.Serve)
@@ -62,7 +62,7 @@ fn cached_card(id: i64) -> IncidentCard needs { djugular.hemorm.Db, djugular.cac
 }
 ```
 
-Concurrent misses for the same key and tag generation coalesce in process, so the loader runs once and every waiting request shares the result. Tag generations are read before the loader runs and seeded with a non-zero nonce so an eviction or restart cannot resurrect stale data. If cached JSON fails to decode after a deploy, `fetch` treats it as a miss and recomputes instead of throwing a 500.
+When several requests miss the same key at once, the loader runs once and they all get its answer. A tag's generation is read before the loader runs, and a new one starts from a number made from the clock, never 0, so an eviction or a restart can't bring stale data back. If what's cached can't be read after a deploy, `fetch` counts it as a miss and works it out again, instead of failing with a 500.
 
 After a write commits, call `djugular.cache.invalidate_tags(IncidentCardKey { id })?` or `djugular.cache.invalidate_tag("incidents")?`. Invalidation bumps a generation counter in O(1) and never scans keys.
 
@@ -99,9 +99,9 @@ fn forget() needs { djugular.cache.Cache } fails { djugular.Error } {
 }
 ```
 
-## Atomic counters and locks (`Counters`)
+## Counters and locks
 
-Atomic `add` (set-if-absent) and `incr` live on a separate service, `djugular.cache.Counters`. Backends that guarantee atomicity (`Memory`, `Database`, `RespStore`, `Memcached`) provide both `Cache` and `Counters`. Eventually-consistent or no-op backends (`CloudflareKv`, `Disabled`) provide only `Cache`, so trying to use an atomic lock or counter on them fails to compile:
+`add`, which sets a key only if it isn't there, and `incr` are on a service of their own, `djugular.cache.Counters`, because not every backend can do them safely. `Memory`, `Database`, `RespStore` and `Memcached` provide both `Cache` and `Counters`. `CloudflareKv` and `Disabled` provide only `Cache`, so a lock or counter on them doesn't compile:
 
 ```blood
 @derive(djugular.cache.Key)
@@ -167,6 +167,6 @@ Every backend is a Blood layer, named by protocol or storage rather than locked 
 
 Network and database backends support `fail_open: true` (the default on `fetch`), reporting backend outages through `Coroner` and falling back to recomputing instead of returning a 500. Each outage is a `warning` from source `cache` (`djugular.cache.Outage`, grouped by backend and operation), with the key but never the value. `Host` provides `Coroner` (`djugular.PrintCoroner`); in a test without `Host`, provide `djugular.PrintCoroner`.
 
-## Observability in `vitals`
+## See it in vitals
 
 `djugular.cache.WatchCache` records every cache operation (`get` hit or miss, `set`, `delete`, `invalidate_tag`, `page`) into the request's `djugular.telemetry.Telemetry`. When [vitals](vitals.md) is active (`Monitor`, or `Profiler` in a test), they show up in `Profile.cache_ops` alongside SQL queries and templates. Each request gets its own telemetry, so `WatchCache` goes inside the function with `@derive(djugular.Serve)`, as in [Set it up](#set-it-up). In a test, provide it beside `djugular.vitals.Profiler`.

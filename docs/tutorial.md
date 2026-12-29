@@ -1,10 +1,10 @@
 # Tutorial: a summer camp
 
-Welcome to Camp Redwater. The lake is lovely and the campers are all accounted for. The counselors are another matter. You're the third this summer. See [examples/camp](../examples/camp) for a complete runnable Camp Redwater project in this repo.
+Welcome to Camp Redwater. The lake is lovely and the campers are all accounted for. The counselors are another matter. You're the third this summer.
 
 Management would like things written down. You'll build the incident log: counselors log in, file reports and edit their own. An incident goes on the public noticeboard once somebody has explained it, and until then it didn't happen.
 
-This uses most of djugular, and each step links to the page with the details.
+This uses most of djugular, and each step links to the page with the details. [examples/camp](../examples/camp) is a finished Camp Redwater you can run, if you'd like to see where it ends up.
 
 It assumes you've written a little Blood. If you haven't, `blood guide language` is a good start.
 
@@ -15,7 +15,7 @@ blood new camp
 cd camp
 ```
 
-Then add djugular to `package.blood`, with `djugular.morgue` and `djugular.files` next to it for [the admin](morgue.md#turn-it-on), and `djugular.capillary` to [send mail](capillary.md#set-it-up). There's nothing to add yet, so this step gets written when there is.
+Then list what it uses in `deps`, in `package.blood`: `djugular`, `djugular.auth` for logins, `djugular.morgue` and `djugular.files` for [the admin](morgue.md#set-it-up), `djugular.capillary` to [send mail](capillary.md#set-it-up), and Blood's own `http`, `sql` and `sql.sqlite`. [examples/camp/package.blood](../examples/camp/package.blood) has the whole list, with what each one is allowed to do. djugular isn't published as a package yet, so that example is a member of this repository's workspace, and yours can be too until it is.
 
 A djugular project is an ordinary Blood program. Here is where things will go:
 
@@ -308,7 +308,7 @@ namespace camp.migrations
 pub fn all() -> Vec<djugular.bloodline.Migration> { [] }
 ```
 
-`Urls` is your root `urls.py`. Each function puts one app's views at its address. The account pages ask for the services `djugular.auth` lets you change: social login, its hooks, and Bearer tokens. `main` gives them the defaults. The admin asks for `djugular.morgue.Registry`, the models it shows, which `main` gives it too.
+`Urls` is your root `urls.py`. Each function puts one app's views at its address. The account pages ask for the parts of `djugular.auth` you can swap: other sites to log in with, a second step, the account hook, Bearer tokens and auth's settings. They send mail too, so they ask for `djugular.capillary.Mailer`. `main` gives them all the defaults. The admin asks for `djugular.morgue.Registry`, the models it shows, which `main` gives it too.
 
 Every request goes through one function, which passes it on to those URLs:
 
@@ -358,7 +358,15 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.env.Error
 }
 ```
 
-`sql.sqlite.Open` and `djugular.hemorm.Sql` open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it. The account pages can [reset a forgotten password](auth.md#forgotten-passwords), so they need a way to send mail. `.Console` prints it, which will do until you have real counselors, and `Draining` sends what the pages leave for it while the site runs. `djugular.auth.Defaults` is no social login, no hooks and no Bearer tokens. `djugular.auth.Middleware` tells every page who is logged in, and `djugular.auth.Letters` writes the password reset mail. `djugular.Workers` lets the site answer several visitors at once, and `visitors.Server` is the site itself, made from `visitors`. `djugular.morgue.Registered(admins())` is what the admin shows, and `djugular.morgue.manage()` checks [it](morgue.md#add-a-model) before `runserver`, and `djugular.auth.manage()` adds `createsuperuser` and the other [account commands](auth.md#set-it-up). More in [project](project.md).
+What `main` provides:
+
+- `sql.sqlite.Open` and `djugular.hemorm.Sql` open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it.
+- `djugular.capillary.Sender` is how mail goes out, since the account pages can [reset a forgotten password](auth.md#forgotten-passwords). `.Console` prints it, which will do until you have real counselors. `Draining` sends what the pages leave for it while the site runs.
+- `djugular.auth.Defaults` is no other sites to log in with, no second step and no Bearer tokens. `djugular.auth.Middleware` tells every page who is logged in, and `djugular.auth.Letters` writes the password reset mail.
+- `djugular.morgue.Registered(admins())` is what the admin shows.
+- `djugular.Workers` lets the site answer several visitors at once, and `visitors.Server` is the site itself, made from `visitors`.
+
+Before `djugular.manage()` runs the command you gave, each package gets a turn. `djugular.morgue.manage()` checks [the admin](morgue.md#add-a-model) before `runserver`, and `djugular.auth.manage()` adds `createsuperuser` and the other [account commands](auth.md#set-it-up). More in [project](project.md).
 
 ## Run it
 

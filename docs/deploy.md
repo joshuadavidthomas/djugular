@@ -1,15 +1,17 @@
 # Deployment
 
-`djugular.deploy` gets a site from a local checkout to a live server without hand-writing boilerplate or locking into one host. It follows the [`django-simple-deploy`](https://django-simple-deploy.readthedocs.io/) plugin model: every target (`vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`, `cloudflare-workers`, or your own layer) declares read-only probes and returns a `DeployPlan`, while one engine handles git checks, 3-way SHA-256 file reconciliation, stdin-only secret delivery, log redaction, and health checks.
+Camp Redwater runs on one computer in the office, and the office floods. `djugular.deploy` writes the configuration to run your site somewhere else, and runs the commands that put it there.
+
+It works like [`django-simple-deploy`](https://django-simple-deploy.readthedocs.io/)'s plugins. Each target (`vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`, `cloudflare-workers`, or a layer of your own) looks at your project without changing anything, and returns a `DeployPlan`. One engine carries out every plan: it checks git, writes files without overwriting your edits, sends secrets on stdin, keeps them out of the log, and checks that the site came up.
 
 > [!WARNING]
-> **Experimental scaffolding.** Every built-in target generates configs and runs provider CLIs, and the plans are covered by offline tests, but none has been verified end to end in a live cloud deployment yet. Read what `deploy init` writes (and `deploy up --dry-run`) before pointing it at production. See [current limitations](#current-limitations).
+> **Experimental scaffolding.** Every built-in target writes configuration and runs its provider's command-line tools, and the plans are tested offline, but none has been tried end to end in a live cloud yet. Read what `deploy init` writes, and what `deploy up --dry-run` would do, before you point it at production. See [current limitations](#current-limitations).
 
-`djugular.deploy`, `djugular.lambda`, `djugular.edge`, and [`djugular.bloodbank`](bloodbank.md) are packages of their own, next to `djugular`. Add the ones your site uses to `deps` in its `package.blood`, for example `Dep { name: "djugular.deploy", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }`.
+`djugular.deploy`, [`djugular.lambda`](#aws-lambda-djugularlambda), [`djugular.edge`](#cloudflare-workers-djugularedge) and [`djugular.bloodbank`](bloodbank.md) are packages of their own, next to `djugular`. Add the ones your site uses to `deps` in its `package.blood`, such as `Dep { name: "djugular.deploy", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }`.
 
-## Describe your deployment (`Manifest`)
+## Describe your deployment
 
-Describe how your project deploys as plain Blood data and hook `djugular.deploy.manage(manifest)` into `main` right beside `djugular.env.manage<E>()`:
+A `djugular.deploy.Manifest` says how your site runs, as plain Blood data. `djugular.deploy.manage(manifest)` goes in `main`, next to `djugular.env.manage<E>()`:
 
 ```blood
 @derive(djugular.env.Env)
@@ -23,7 +25,6 @@ pub struct CampEnv {
 pub fn camp_manifest() -> djugular.deploy.Manifest {
     djugular.deploy.Manifest {
         app: "camp-redwater"
-        package_dir: "src/camp"
         domain: .Some("camp.example.com")
         location: .Some("iad")
         db: .Sqlite { path: "/data/camp.db", backups: true }
@@ -33,7 +34,7 @@ pub fn camp_manifest() -> djugular.deploy.Manifest {
 }
 ```
 
-Run `djugular.env.manage` and `djugular.deploy.manage` before loading production secrets or opening SQLite, so `deploy list`, `doctor`, `init`, and `diff` work on a laptop with no production credentials. Once `Config` is provided, call `djugular.deploy.check_manifest(manifest)` so `Manifest` and `Settings` stay in sync. `djugular.Host` doesn't include deploy targets, so list `djugular.deploy.Platforms` in `needs`; `main` then wires the built-in targets (`djugular.deploy.Builtins`) for you:
+Call both before you read production secrets or open SQLite, so `deploy list`, `doctor`, `init` and `diff` work on a laptop without production credentials. Once `Config` is provided, `djugular.deploy.check_manifest(manifest)` checks that the `Manifest` and your `Settings` agree. List `djugular.deploy.Platforms` in `main`'s `needs`. Unless you provide [your own](#write-a-platform-plugin), it's `djugular.deploy.Builtins`, the targets below:
 
 ```blood
 pub fn deploy_main() needs { djugular.Host, djugular.Workers, djugular.deploy.Platforms } fails { djugular.Error, djugular.env.Error } {
@@ -43,12 +44,12 @@ pub fn deploy_main() needs { djugular.Host, djugular.Workers, djugular.deploy.Pl
 }
 ```
 
-### Manifest fields
+### What a manifest has
 
 | Field | Default | Meaning |
 |---|---|---|
 | `app` | required | Short slug for containers, systemd units, and provider apps (e.g. `"camp-redwater"`). |
-| `package_dir` | `"."` | Blood package folder inside the workspace (e.g. `"src/camp"`). |
+| `package_dir` | `"."` | The Blood package's folder, if the site is one package in a workspace, such as `"src/camp"`. |
 | `entry` | `"main"` | What `blood build` compiles: `"main"` builds `package_dir`'s `main`; set a qualified function such as `"camp.lambda_main"` (or a `.blood` file) to build another entry. A bare name like `"lambda_main"` is refused, since the namespace is unknown. |
 | `domain` | `.None` | Public hostname (overridable via `--domain`). |
 | `location` | `.None` | Provider region or datacenter code, e.g. `"iad"`, `"ord"`, `"nbg1"` (overridable via `--location`). |
@@ -60,7 +61,7 @@ pub fn deploy_main() needs { djugular.Host, djugular.Workers, djugular.deploy.Pl
 | `with_ribosome` | `false` | Run the built binary's `compilemessages` while building the image (`main` has to call [`djugular.ribosome.manage()`](ribosome.md#set-it-up)). |
 | `health_live_path` | `"/healthz"` | Exact liveness probe path. |
 | `health_ready_path` | `"/readyz"` | Exact readiness probe path. |
-| `env_schema` | `.None` | Pass `Some(MyEnv.schema())` so plugins know every required secret and public variable without reading live values. |
+| `env_schema` | `.None` | `.Some(MyEnv.schema())`, so targets know every secret and public variable the site needs without reading their values. |
 | `options` | `[]` | Plugin-specific `(key, value)` pairs (also settable on the CLI via `--set key=value`), such as `vite_out_dir`, `upload_dirs` (`vps`), `ssh_user`, `registry_user`, `gcp_project`, or `arch` (`lambda`). |
 
 ## Commands
@@ -75,7 +76,7 @@ blood run -- deploy env push fly --env-file .env.prod
 blood run -- deploy up fly --dry-run
 blood run -- deploy up fly
 blood run -- deploy verify fly
-blood run -- deploy embed --templates src/camp/templates --out src/camp/embedded_assets.blood
+blood run -- deploy embed --templates templates --out embedded_assets.blood
 ```
 
 | Command | What it does |
@@ -89,16 +90,16 @@ blood run -- deploy embed --templates src/camp/templates --out src/camp/embedded
 | `deploy verify <target> [--url https://...]` | Checks the live readiness endpoint, retrying for up to 30 seconds while the service comes up. Plain `http://` is accepted only for loopback hosts (`127.0.0.1`, `localhost`, `[::1]`); anything else must be `https://`. |
 | `deploy embed [--templates dir] [--static dir] [--locale dir] [--out path] [--namespace ns]` | Packs templates, static bytes, and `.po` catalogs into one Blood module for diskless images and serverless bundles. |
 
-### Safe file ownership (3-way SHA-256 reconciliation)
+### Your edits are kept
 
-Every generated file is recorded in `.djugular/deploy.state.json` by its SHA-256 digest, with no comment markers so strict JSON and TOML files work the same way. On each later `init` or `up`, the engine compares three states:
+`.djugular/deploy.state.json` keeps the SHA-256 of every file the engine writes. Nothing is added to the files themselves, so strict JSON and TOML work the same as anything else. On each later `init` or `up`, it compares what's on disk with what it would write and what it wrote last time:
 
-1. Absent on disk: create the file.
-2. Disk matches proposed: do nothing.
-3. Disk matches the last generated hash: update in place.
-4. Disk differs from both: refuse with a conflict error so manual edits are never overwritten unless you pass `--overwrite-modified`.
+1. Not on disk: it writes the file.
+2. The same as what it would write: it leaves it alone.
+3. The same as what it wrote last time: it updates it.
+4. Different from both: it stops with a conflict, so your edits are never overwritten, unless you pass `--overwrite-modified`.
 
-Paths are checked against traversal (`..`, absolute paths, and backslashes are rejected). File modes are reconciled too: an executable such as `deploy/build-wasm.sh` is set back to `0755` on every run if its mode drifted, even when its content didn't change, and a failing `chmod` stops the deploy. Keep `.djugular/` in `.gitignore` so deploy logs and local state stay out of git.
+A path with `..` or a backslash, or one that starts at `/`, is refused. File modes are reconciled too: an executable such as `deploy/build-wasm.sh` is set back to `0755` on every run if its mode drifted, even when its content didn't change, and a failing `chmod` stops the deploy. Keep `.djugular/` in `.gitignore` so deploy logs and local state stay out of git.
 
 ## Built-in platforms
 
@@ -129,9 +130,9 @@ Targets reject incompatible topologies during `doctor` and `init`. For example, 
 - **`deploy embed`** writes a Blood module, but `static.blood` doesn't serve its embedded static files yet.
 - **Cloudflare Workers** (`cloudflare-workers`) host bindings and the `djugular_fetch` export aren't wired for a production `wrangler deploy`.
 
-## Health checks (`/healthz` and `/readyz`)
+## Health checks
 
-`@derive(djugular.Serve)` handles liveness and readiness probes before `allowed_hosts`, `ssl_redirect`, upload limits, CSRF, and authentication. Matching is exact path only, so `/healthz-extra` still goes through normal middleware.
+`@derive(djugular.Serve)` answers `/healthz` (is it running?) and `/readyz` (can it take visitors?) before `allowed_hosts`, `ssl_redirect`, upload limits, CSRF and logins. Only the exact path counts, so `/healthz-extra` goes through everything as usual.
 
 Configure paths and caching in `Settings.health`:
 
@@ -149,9 +150,9 @@ fn camp_health_options() -> djugular.HealthOptions {
 
 `GET /healthz` runs no database queries and answers `200 OK` with `{"status":"ok"}` and `Cache-Control: no-store`.
 
-`GET /readyz` immediately answers `503 Service Unavailable` while the server is draining on `SIGTERM`. Otherwise it caches its result for `cache_ms` (default 2 seconds) so public probes cannot flood the database, pings `djugular.hemorm.Db` when `check_db` is true, and runs the `djugular.health.Readiness` service. The public body is always `{"status":"ok"}` or `{"status":"unavailable"}`; detailed reasons go to `Coroner` and never leak to unauthenticated callers.
+`GET /readyz` answers `503 Service Unavailable` at once while the server is shutting down after a `SIGTERM`. Otherwise it asks the database (with `check_db: true`) and the `djugular.health.Readiness` service, and keeps the answer for `cache_ms` (2 seconds unless you say), so anybody calling it can't flood the database. The body is only ever `{"status":"ok"}` or `{"status":"unavailable"}`. What went wrong goes to `Coroner`, not to whoever asked.
 
-Add custom readiness checks (for `drip` queue lag, cache reachability, or storage) by wrapping `djugular.health.Readiness` (default `djugular.health.Healthy` on `djugular.Host` and `djugular.Web`):
+To check more, such as how far behind [drip](drip.md) is, or whether the cache or storage answers, wrap `djugular.health.Readiness`. `djugular.Host` and `djugular.Web` come with `djugular.health.Healthy`, which has nothing to add:
 
 ```blood
 pub layer CacheReadiness: djugular.health.Readiness needs { djugular.health.Readiness, djugular.cache.Cache } {
@@ -163,9 +164,9 @@ pub layer CacheReadiness: djugular.health.Readiness needs { djugular.health.Read
 }
 ```
 
-## Single-binary supervision (`runserver --with-worker`)
+## Run everything in one process
 
-On a VPS or single container, one binary can supervise HTTP, `drip` background jobs, `capillary` mail, and whatever `main` gives it as `djugular.Background`, such as [`djugular.bloodbank.Copying`](bloodbank.md) copying SQLite, together. The workers are [`djugular.drip.Alongside(djugular.drip.worker_options())`](drip.md#run-them), a `djugular.Background` too: put `Copying` before it in `main`, so it copies what the last jobs wrote.
+On a VPS or in one container, `runserver --with-worker` serves the site, runs [drip](drip.md)'s jobs and sends [capillary](capillary.md)'s mail, along with whatever `main` gives it as a `djugular.Background`, such as [`djugular.bloodbank.Copying`](bloodbank.md) copying SQLite. The workers are [`djugular.drip.Alongside(djugular.drip.worker_options())`](drip.md#run-them), a `djugular.Background` too: put `Copying` before it in `main`, so it copies what the last jobs wrote.
 
 ```sh
 blood run -- runserver 0.0.0.0:8080 --with-worker
@@ -178,9 +179,9 @@ On `SIGINT` or `SIGTERM`, djugular shuts down in order:
 2. Signals `capillary` mail loops to stop, then `djugular.Background`: `Alongside` stops its `drip` workers and waits for active jobs to finish.
 3. Then the `djugular.Background` beneath it stops, so `bloodbank` copies the final WAL changes written by draining jobs before the process exits.
 
-## Cold-boot SQLite restore (`bloodbank.restore_if_missing`)
+## Restore SQLite before it opens
 
-Never open SQLite before restoring: `sql.sqlite.Open` creates an empty file before the `provide` body runs. Place `djugular.bloodbank.Backups(path, opts)` before `sql.sqlite.Open` (with `djugular.bloodbank.Copying` after it), or call `djugular.bloodbank.restore_if_missing(path, opts)` before `provide`:
+Restore before you open SQLite: `sql.sqlite.Open` makes an empty file before the `provide` body runs. Place `djugular.bloodbank.Backups(path, opts)` before `sql.sqlite.Open` (with `djugular.bloodbank.Copying` after it), or call `djugular.bloodbank.restore_if_missing(path, opts)` before `provide`:
 
 ```blood
 pub fn restore_before_open(db_path: str, bucket: djugular.storage.Bucket) needs { djugular.Host, djugular.Workers } fails { djugular.Error } {
@@ -198,7 +199,7 @@ blood run -- transfusion /data/camp.db --if-missing
 
 ## AWS Lambda (`djugular.lambda`)
 
-For Tier 3 serverless, compile a Lambda entrypoint binary named `bootstrap` and call `djugular.lambda.serve()` instead of `runserver`:
+For Lambda, build an entry point into a binary named `bootstrap`, and call `djugular.lambda.serve()` instead of `runserver`:
 
 ```blood
 pub fn lambda_main() needs { djugular.Host, djugular.Workers, djugular.Website } fails { djugular.Error } {
@@ -212,19 +213,19 @@ It preserves `rawPath` and `rawQueryString` (including repeated query parameters
 
 `lambda` refuses native SQLite and in-process `drip` workers. Use PostgreSQL and run migrations as a separate release step, never on cold start.
 
-`deploy env push lambda` stores each secret as an SSM `SecureString` named `/<app>/<NAME>`, piping the value on stdin to `aws ssm put-parameter --value file:///dev/stdin` so it never appears in any process's arguments. CloudFormation can't resolve `ssm-secure` references in Lambda environment variables, so `template.yaml` gives the function read access (`SSMParameterReadPolicy`) and each parameter's name as `<NAME>_SSM_PARAMETER`, not its value. `djugular.lambda` doesn't fetch SSM parameters yet: read them at startup (for example with the AWS Parameters and Secrets Lambda Extension) before `read_env`.
+`deploy env push lambda` stores each secret as an SSM `SecureString` named `/<app>/<NAME>`, piping the value on stdin to `aws ssm put-parameter --value file:///dev/stdin` so it never appears in any process's arguments. CloudFormation can't resolve `ssm-secure` references in Lambda environment variables, so `template.yaml` gives the function read access (`SSMParameterReadPolicy`) and each parameter's name as `<NAME>_SSM_PARAMETER`, not its value. `djugular.lambda` doesn't fetch SSM parameters yet: read them at startup, such as with the AWS Parameters and Secrets Lambda Extension, before `djugular.env.read()`.
 
-## Build-time asset embedding (`deploy embed`)
+## Build files into the binary (`deploy embed`)
 
-Generate a self-contained Blood module from your templates, collected static files, and compiled translations so Lambda bundles or minimal containers need no runtime filesystem:
+`deploy embed` writes your templates, static files and translations into a Blood module, for a Lambda bundle or a container without files of its own:
 
 ```sh
 blood run -- deploy embed \
-  --templates src/camp/templates \
-  --static src/camp/staticfiles \
+  --templates templates \
+  --static staticfiles \
   --locale locale \
   --namespace camp.assets \
-  --out src/camp/embedded_assets.blood
+  --out embedded_assets.blood
 ```
 
 > [!NOTE]
@@ -243,12 +244,12 @@ fn build_embedded_source() -> str {
 }
 ```
 
-## Cloudflare Workers Wasm (`djugular.edge`) — Experimental Scaffolding
+## Cloudflare Workers (`djugular.edge`)
 
 > [!WARNING]
-> **Experimental scaffolding:** `djugular.edge` compiles against `wasm32-unknown-unknown` with zero POSIX/SQLite imports and runs offline tests through `djugular.edge.MemoryBindings`, and `deploy init cloudflare-workers` generates starter `wrangler.jsonc`, `worker/index.ts`, and `deploy/build-wasm.sh` files. Live Cloudflare Workers JSPI host bindings and the `djugular_fetch` cdylib export are not yet wired end-to-end for production `wrangler deploy`. Use `cloudflare-containers` for live deployments on Cloudflare.
+> **Experimental scaffolding.** `djugular.edge` builds for `wasm32-unknown-unknown` and passes its offline tests with `djugular.edge.MemoryBindings`, and `deploy init cloudflare-workers` writes a starting `wrangler.jsonc`, `worker/index.ts` and `deploy/build-wasm.sh`. The Worker's JSPI bindings and the `djugular_fetch` export aren't wired up for a production `wrangler deploy` yet. To run a site on Cloudflare today, use `cloudflare-containers`.
 
-For Tier 4 edge WebAssembly isolates, `djugular.edge` replaces POSIX and WASI runtime layers with host-imported Worker bindings (`djugular.edge.Bindings`), so the compiled `wasm32-unknown-unknown` module has zero POSIX filesystem or SQLite imports:
+On Cloudflare Workers, a site is WebAssembly in an isolate, with no files and no SQLite. `djugular.edge` swaps the layers that would need them for the Worker's bindings (`djugular.edge.Bindings`), so the `wasm32-unknown-unknown` module imports nothing from POSIX or SQLite:
 
 | Layer or function | Role |
 |---|---|
@@ -267,11 +268,11 @@ pub fn edge_request(req_json: str) -> str needs { djugular.Website } fails { dju
 ```
 
 > [!NOTE]
-> Linking a `wasm32-unknown-unknown` cdylib (`--emit cdylib`) requires `wasm-ld` (`brew install lld` or `BLOOD_WASM_LD`). Bridging async JS Worker bindings (`D1`, `KV`, `R2`, `fetch`) into synchronous Wasm imports uses WebAssembly JSPI in the generated `worker/index.ts` shim. If you need native SQLite, Argon2id password hashing without tight isolate CPU limits, interactive SQL transactions, or SSE/WebSockets on Cloudflare's network, use `cloudflare-containers` instead.
+> Linking the module (`--emit cdylib`) needs `wasm-ld` (`brew install lld`, or set `BLOOD_WASM_LD`). The Worker's bindings (`D1`, `KV`, `R2` and `fetch`) are asynchronous in JavaScript, and the generated `worker/index.ts` uses WebAssembly JSPI to let the module wait for them. For SQLite, Argon2id password hashing without an isolate's CPU limits, SQL transactions, or SSE and WebSockets on Cloudflare's network, use `cloudflare-containers`.
 
-## Writing a custom platform plugin
+## Write a platform plugin
 
-Third-party plugins (like `django-simple-deploy`'s `dsd-*` packages) are Blood layers wrapping `djugular.deploy.Platforms`. Because plugins are layers, they accept typed configuration arguments and chain onto `djugular.deploy.Builtins`:
+A plugin, like one of `django-simple-deploy`'s `dsd-*` packages, is a layer around `djugular.deploy.Platforms`. It can take arguments of its own, and passes any target it doesn't know on to the layer beneath it, such as `djugular.deploy.Builtins`:
 
 ```blood
 pub layer HetznerBox(server_type: str): djugular.deploy.Platforms needs { djugular.deploy.Platforms } {
@@ -324,7 +325,7 @@ pub layer HetznerBox(server_type: str): djugular.deploy.Platforms needs { djugul
 }
 ```
 
-Register your plugin layer in `main` around `djugular.deploy.manage(manifest)`:
+Provide it in `main`, around `djugular.deploy.manage(manifest)`:
 
 ```blood
 pub fn main_with_hetzner() needs { djugular.Host, djugular.Workers, djugular.deploy.Platforms } fails { djugular.Error } {
@@ -334,9 +335,9 @@ pub fn main_with_hetzner() needs { djugular.Host, djugular.Workers, djugular.dep
 }
 ```
 
-## Testing plugins and plans in memory
+## Test a plugin
 
-Planning, file reconciliation, and step execution are all testable without touching disk or spawning subprocesses:
+Planning, writing files and running steps can all be tested without the disk or running a command:
 
 ```blood
 test "hetzner plan and 3-way reconciliation" {
@@ -360,4 +361,4 @@ test "hetzner plan and 3-way reconciliation" {
 }
 ```
 
-`djugular.deploy.run_plan_in_memory(plan, secrets)` runs a `DeployPlan` against an in-memory runner, checks stdin secret delivery, and returns every recorded step and redacted log line so you can assert no secret value ever appears in arguments or logs.
+`djugular.deploy.run_plan_in_memory(plan, secrets)` runs a `DeployPlan` without running anything, and gives back every step and log line, so a test can check that no secret turns up in a command's arguments or the log.

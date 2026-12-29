@@ -40,11 +40,11 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.env.Error
 }
 ```
 
-`djugular.Host` is the computer it runs on: files, the network, the clock and random numbers. `djugular.Workers` lets it do [several things at once](#answer-several-visitors-at-once).
+`djugular.Host` is the computer it runs on: files, the network, the clock and random numbers. `djugular.Workers` lets it do [several things at once](#answer-several-visitors-at-once). `djugular.env` reads [the environment](#settings-from-the-environment).
 
 `visitors.Server` is your site. It comes from [`visitors`](views.md#mount-an-app), the function that answers everybody who comes to it. If you leave it out, the program doesn't compile.
 
-Users ([auth](auth.md#set-it-up)), the admin ([morgue](morgue.md#turn-it-on)), [uploaded files](files.md#set-it-up), [sending mail](capillary.md#set-it-up) and the rest are packages of their own, next to `djugular`, each added to `deps` in `package.blood`. A package with commands or startup checks has a `manage()` of its own that goes before `djugular.manage()`, as `djugular.morgue.manage()` and `djugular.auth.manage()` do here.
+Users ([auth](auth.md#set-it-up)), the admin ([morgue](morgue.md#set-it-up)), [uploaded files](files.md#set-it-up), [sending mail](capillary.md#set-it-up) and the rest are packages of their own, next to `djugular`, each added to `deps` in `package.blood`. A package with commands or startup checks has a `manage()` of its own that goes before `djugular.manage()`, as `djugular.morgue.manage()` and `djugular.auth.manage()` do here.
 
 ## Settings from the environment
 
@@ -57,7 +57,7 @@ SECRET_KEY=only-for-development-0123456789abcdef
 DEBUG=true
 ```
 
-- **The real environment wins** over `.env` files, so a server or [`varlock run`](env.md#file-layering-resolvers-and-varlock-interop) doesn't need `.env.local`.
+- **The real environment wins** over `.env` files, so a server or [`varlock run`](env.md#where-values-come-from) doesn't need `.env.local`.
 - **Secrets stay wrapped in `djugular.env.Secret`**, so `Show` and JSON always print `"[REDACTED]"`. Passing `env.secrets()` to `Settings.env_secrets` turns on Secret Guard across responses, error reports, and `vitals`.
 - **A field without a default is required.** If any are missing or wrong, the program stops before it starts and lists them all without echoing secret values.
 - **Types and rules are checked.** Fields can be `djugular.env.Secret`, `str`, `bool`, `i64`, `u64`, `f64`, `Option<T>`, `Vec<str>`, or a unit enum, with `kind`, `min_length`, `min`, `max`, `dev_default`, `required_in`, and `public: true`.
@@ -76,13 +76,16 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `apps` | | Every app, as in `INSTALLED_APPS` |
 | `urls` | | The project's URLs, as in `ROOT_URLCONF`, such as `Site.urls()` |
 | `secret_key` | | Signs sessions and tokens. Keep it out of your code. Changing it logs everybody out. `runserver` stops if it's empty |
-| `env_secrets`, `secret_guard` | `[]`, on | Registered live secrets (`env.secrets()`) and [Secret Guard](env.md#runtime-secret-guard) options for response leak blocking and report/trace redaction |
+| `secret_key_fallbacks` | `[]` | Old secret keys, still accepted for [authenticator app secrets and recovery codes](mfa.md#how-the-factors-work) while you change `secret_key` |
+| `env_secrets`, `secret_guard` | `[]`, on | Your secrets, from `env.secrets()`, and the options for [Secret Guard](env.md#secret-guard), which keeps them out of pages and reports |
 | `debug` | `false` | Show [the autopsy](views.md#stop-early) when a view fails, read templates again on every request, and serve static files straight from `static_dirs` without hashing them |
 | `allowed_hosts` | `[]` | The names your site answers to. `.example.com` is every name that ends in it, and `*` is any name. With `debug` on and none listed, it answers to your own computer |
 | `workers` | `8` | How many requests can be answered [at the same moment](#answer-several-visitors-at-once) |
 | `https` | `false` | Set this once people reach your site over HTTPS. Cookies are then never sent without it, and [forms](middleware.md#csrf) have to come from the `https://` version |
 | `static_url`, `static_dirs`, `static_root` | `/static/`, `["static"]`, `staticfiles` | See [static files](#static-files) |
 | `media_url` | `/media/` | Where public [uploads](files.md#configure-stores) from local and in-memory stores are linked (and served in `debug` mode) |
+| `max_upload_bytes`, `max_upload_files` | `26214400`, `20` | The most a `multipart/form-data` request may send, in bytes (25 MB) and in [files](files.md) |
+| `health` | `HealthOptions {}` | The paths and checks of [`/healthz` and `/readyz`](deploy.md#health-checks) |
 | `session_cookie_age` | `1209600` | Two weeks, in seconds |
 | `session_touch_secs` | `300` | How often a logged-in session's `last_seen_at` is updated, in seconds. `0` never updates it |
 | `x_frame_options`, `ssl_redirect`, `hsts_seconds` | `DENY`, `false`, `0` | See [security headers](middleware.md#security-headers) |
@@ -90,7 +93,7 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `csrf_exempt`, `csrf_trusted_origins` | `[]` | Paths that don't need a [CSRF token](middleware.md#csrf), and other sites that may post to yours |
 | `time_zone` | `UTC` | Time zone for [schedules](drip.md#run-jobs-on-a-schedule) |
 | `internal_ips` | `["127.0.0.1", "::1"]` | Who counts as this machine with `debug` on, such as for [the debug toolbar](vitals.md) |
-| `trust_proxy_headers` | `false` | Believe a reverse proxy's `X-Forwarded-For` and `X-Real-IP` about who the visitor is, for [vitals](vitals.md#turn-it-on), [`RateLimit`](api.md#cors-and-rate-limiting) and [login lockouts](auth.md#sign-up-passwordless-email-lockout-and-account-lifecycle). Without it they're ignored, since anybody can send them |
+| `trust_proxy_headers` | `false` | Believe a reverse proxy's `X-Forwarded-For` and `X-Real-IP` about who the visitor is, for [vitals](vitals.md#set-it-up), [`RateLimit`](api.md#cors-and-rate-limiting) and [login lockouts](auth.md#lock-out-password-guessers). Without it they're ignored, since anybody can send them |
 | `site_url` | | Your site's address, such as `https://camp.example.com`. Links in [mail](capillary.md#set-it-up) start with it. If your site sends mail, `runserver` stops when it's empty, unless `debug` is on |
 
 What Django puts in settings as a class name, you provide:
@@ -142,7 +145,7 @@ What [the admin](morgue.md#add-a-model) shows of it goes in `main`, in `djugular
 | `dumpdata`, `loaddata`, `flush` | Save rows as JSON, load them, or delete them all |
 | `runworker` | Runs [background tasks](drip.md), and queues the ones on a schedule. Run by `djugular.drip.manage()` |
 | `tourniquet` | Controls [feature flags](tourniquet.md) (`status [--json]`, `sync`, `kill`, `unkill`, `on`, `off`, `percent`, `staff`). Run by `djugular.tourniquet.manage(specs)` |
-| `coroner` | Error dossiers, test scaffolds, and proof-carrying resolution (`list`, `show`, `repro`, `verify`, `resolve`, `reopen`, `prune`, `test-event`). See [error tracking](coroner.md). Run by `djugular.coroner.manage()` |
+| `coroner` | Lists and shows [errors](coroner.md), writes a test to reproduce one, and marks it fixed once the test proves it (`list`, `show`, `repro`, `verify`, `resolve`, `reopen`, `prune`, `test-event`). Run by `djugular.coroner.manage()` |
 | `clearsessions` | Removes old sessions |
 | `typescript` | Writes `frontend/djugular.ts` with [API clients](api.md#typescript-client), typed route helpers, and what other packages add, such as [Inertia page types](inertia.md#typescript) (`--check` fails if stale). Run by `djugular.api.manage()` |
 | `makemessages`, `compilemessages` | Extract and compile [translations](ribosome.md). Run by `djugular.ribosome.manage()` |
@@ -205,7 +208,12 @@ If you want nginx, Caddy, or a bucket (S3, R2) to serve your static files direct
 
 ## Build scripts and styles with Vite
 
-Plain files in `static/` need no building. For TypeScript, React, Vue, Svelte or Tailwind, use `djugular.vite`, a package of its own, next to `djugular`: add `Dep { name: "djugular.vite", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`. In `main`, provide `djugular.vite.Assets(..)` and `djugular.vite.Dev` after it, and let `djugular.vite.manage()` go before `djugular.manage()`. Then load your entry with `vite_head`:
+Plain files in `static/` need no building. For TypeScript, React, Vue, Svelte or Tailwind, there's `djugular.vite`, a package of its own, next to `djugular`:
+
+1. Add `Dep { name: "djugular.vite", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+2. In `main`, provide `djugular.vite.Assets(..)`, and `djugular.vite.Dev` after it.
+3. Let `djugular.vite.manage()` go before `djugular.manage()`.
+4. Load your entry in a template with `vite_head`:
 
 ```html
 {{ vite_head("frontend/app.tsx") }}
@@ -251,4 +259,4 @@ blood build camp.main -o camp-site
 
 Unlike Django's, `runserver` is the real server; there's no Gunicorn to add. Put Caddy or nginx in front for HTTPS (Blood's TLS hasn't been audited), set `https: true` in [settings](#settings), and run the binary under systemd or a container restart policy so it comes back if a crash stops the process. On Control-C or `SIGTERM`, `runserver` stops taking new requests, finishes in-flight work, and flushes pending mail.
 
-For generated platform configs (`vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`, `cloudflare-workers`), `/healthz` and `/readyz` probes, `runserver --with-worker`, cold-boot SQLite restores, and asset embedding, see [Deployment](deploy.md).
+[Deployment](deploy.md) writes the configuration for `vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run` and `cloudflare-workers`, and covers the `/healthz` and `/readyz` probes, `runserver --with-worker`, restoring SQLite before it opens, and building files into the binary.

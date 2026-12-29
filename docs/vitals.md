@@ -1,11 +1,11 @@
 # Debug toolbar and profiler
 
-vitals is a server-side debug toolbar, request inspector, and test query profiler. Check it while a page is alive, browse past JSON and redirect responses at `/__vitals/`, and read the same panels on [the autopsy](views.md#stop-early) when a view fails. It measures your server, not browser Core Web Vitals.
+vitals is a debug toolbar, a list of recent requests, and a query profiler for tests. Check a page's vitals while it's still alive, look back at JSON answers and redirects at `/__vitals/`, and read the same panels on [the autopsy](views.md#stop-early) when a view fails. It measures your server, not the browser's Core Web Vitals.
 
 > [!CAUTION]
 > vitals shows SQL queries, headers, and session keys. It runs only when `debug` is on **and** the visitor's peer address is in `internal_ips` (`["127.0.0.1", "::1"]` by default). Never turn on `debug` for a site other people can reach.
 
-## Turn it on
+## Set it up
 
 `djugular.vitals` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.vitals", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
 
@@ -31,7 +31,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-It goes with [coroner](coroner.md)'s `Capture`, in either order. Pass `djugular.vitals.Monitor(.{})` for the defaults (`history: 50`, `slow_query_ms: 50`, `capture_params: false`). `also_redact` only adds fields; built-in redaction for passwords, tokens, cookies, authorization headers, and `@djugular.hemorm.Model(secret: true)` fields stays on. Query parameter values stay hidden unless you set `capture_params: true`, while duplicate and N+1 grouping work from hashed params either way.
+It works with [coroner](coroner.md)'s `Capture`, in either order. `djugular.vitals.Monitor(.{})` has the defaults: `history: 50`, `slow_query_ms: 50` and `capture_params: false`. `also_redact` adds fields to hide. Passwords, tokens, cookies, `Authorization` headers and `@djugular.hemorm.Model(secret: true)` fields are always hidden. The values in queries are hidden too, unless you set `capture_params: true`. Finding duplicate and N+1 queries works either way, from a hash of the values.
 
 When `debug` is off or the visitor is outside `internal_ips`, vitals does nothing. No trace is allocated, no wrapper runs, no diagnostic header or HTML is added, and `/__vitals/` answers `404`.
 
@@ -72,7 +72,7 @@ fn bylines_slow() -> Vec<str> needs { djugular.hemorm.Db, djugular.telemetry.Tel
 }
 ```
 
-Even without a span, vitals flags repeated primary-key lookups by table (`auth_user queried by id 4 times, consider .select_related(...)`). Call `djugular.vitals.span("name", || { ... })` or `djugular.vitals.note("cache", "miss")` to label queries and add entries to the Pulse waterfall. Both need `djugular.telemetry.Telemetry`, which every view has in `djugular.Web` (name it with the [`djugular.telemetry` dep](coroner.md#breadcrumbs-tags-and-manual-capture)), and do nothing when no trace is kept.
+Even without a span, vitals points out the same table looked up by id again and again (`auth_user queried by id 4 times, consider .select_related(...)`). `djugular.vitals.span("name", || { ... })` and `djugular.vitals.note("cache", "miss")` label queries, and add to the Pulse panel's waterfall. Both do nothing when no trace is kept. They need `djugular.telemetry.Telemetry`, which a view has in `djugular.Web`. To name it in a `needs` of your own, as below, add `Dep { name: "djugular.telemetry", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }` to `deps`.
 
 Load the rows together with [`select_related`](hemorm.md#follow-a-foreign-key) so one query answers the loop:
 
@@ -91,7 +91,7 @@ fn bylines() -> Vec<str> needs { djugular.hemorm.Db, djugular.telemetry.Telemetr
 
 ## Assert query budgets in tests
 
-Provide `djugular.vitals.Profiler` in a test alongside `djugular.hemorm.Memory` and `djugular.templatelet.Memory` to catch N+1 regressions. It's `djugular.telemetry.Recording`, which keeps a trace of everything, with `djugular.telemetry.WatchDb` and `djugular.telemetry.WatchTemplates` recording into it:
+To make sure an N+1 query doesn't come back, provide `djugular.vitals.Profiler` in a test, beside `djugular.hemorm.Memory` and `djugular.templatelet.Memory`. It's `djugular.telemetry.Recording`, which keeps a trace of everything, with `djugular.telemetry.WatchDb` and `djugular.telemetry.WatchTemplates` writing to it:
 
 ```blood
 fn check_bylines() needs { djugular.hemorm.Db, djugular.templatelet.Templates, std.sys.Clock } fails { djugular.Error, djugular.hemorm.Error } {
@@ -109,12 +109,12 @@ fn check_bylines() needs { djugular.hemorm.Db, djugular.templatelet.Templates, s
 
 | Helper | What it does |
 |---|---|
-| `djugular.vitals.capture(\|\| { ... })?` | Runs the block and returns `(value, Profile)` of what it did. Fails if `Profiler` wasn't provided, preventing false-zero passes. |
-| `djugular.vitals.profile(\|\| { try { ... } })?` | Runs an infallible block and returns `(value, Profile)`, keeping the profile even if an inner call fails. |
-| `prof.over_budget(budget)` | Returns `Option<BudgetViolation>` without failing, for negative tests. |
-| `djugular.vitals.assert_queries(max, \|\| { ... })?` | Asserts the block runs at most `max` queries. |
-| `djugular.vitals.assert_no_n_plus_one(\|\| { ... })?` | Asserts no SQL fingerprint ran two or more times. |
-| `djugular.vitals.history()` and `djugular.vitals.find(id)` | Reads the requests `Monitor` kept (matched by the `X-Vitals-Id` header) without scraping HTML. They need `djugular.vitals.History`, which `Monitor` provides. |
+| `djugular.vitals.capture(\|\| { ... })?` | Runs the block and returns `(value, Profile)` of what it did. Fails if `Profiler` wasn't provided, so a test can't pass by counting nothing |
+| `djugular.vitals.profile(\|\| { try { ... } })?` | Runs a block that can't fail and returns `(value, Profile)`, so the profile is kept even if a call inside fails |
+| `prof.over_budget(budget)` | Returns `Option<BudgetViolation>` without failing, for a test that expects one |
+| `djugular.vitals.assert_queries(max, \|\| { ... })?` | Fails if the block runs more than `max` queries |
+| `djugular.vitals.assert_no_n_plus_one(\|\| { ... })?` | Fails if any query ran more than once, with the same or different values |
+| `djugular.vitals.history()` and `djugular.vitals.find(id)` | Read the requests `Monitor` kept, found by the `X-Vitals-Id` header, without reading the toolbar's HTML. They need `djugular.vitals.History`, which `Monitor` provides |
 
 Both the toolbar and test budgets count queries the same way:
 

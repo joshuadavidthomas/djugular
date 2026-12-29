@@ -1,12 +1,12 @@
 # Log in with another site
 
-`djugular.auth.social` lets people log in with GitHub, Google, GitLab, Microsoft, Apple, or any OpenID Connect provider, and link those accounts to the one they have. It's a package of its own, on top of [`djugular.auth`](auth.md).
+Some counselors would rather not remember another password. `djugular.auth.social` lets people log in with GitHub, Google, GitLab, Microsoft, Apple or any OpenID Connect provider, and link those accounts to the one they have. It's a package of its own, on top of [`djugular.auth`](auth.md).
 
 ## Set it up
 
 1. Add `Dep { name: "djugular.auth.social", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`, next to `djugular.auth`.
 2. Add `djugular.auth.social.app()` to `apps` in your settings, after `djugular.auth.app()`. It has the table for linked accounts and the page that lists them.
-3. Provide `djugular.auth.social.Live([...])` with your providers, `djugular.auth.social.Enabled` and `djugular.auth.social.DefaultHook` in `main`, beside `djugular.auth.Defaults`, and an `http.Client` for them to talk to the providers with.
+3. Provide `djugular.auth.social.Live([...])` with your providers, then `djugular.auth.social.Enabled` and `djugular.auth.social.DefaultHook`, in `main` after `djugular.auth.Defaults`. They need an `http.Client` to talk to the providers with.
 4. [Mount](views.md#mount-an-app) `djugular.auth.social.Social` at `/accounts/social` with `djugular.auth.social.SocialViews`, next to `djugular.auth.Accounts` at `/accounts`.
 
 ```blood
@@ -21,7 +21,7 @@ fn camp_providers(github_id: str, github_secret: djugular.env.Secret, sso_id: st
 }
 ```
 
-`Enabled` goes on top of `djugular.auth.Defaults`' `NoSignInProviders` in the same `provide`, and tells auth's login and signup pages which buttons to show. The views that mount `Social` need its services too:
+`Enabled` takes the place of the `NoSignInProviders` in [`djugular.auth.Defaults`](auth.md#set-it-up), and tells auth's login and signup pages which buttons to show. The views that mount `Social` need its services as well as auth's:
 
 ```blood
 @derive(djugular.Views)
@@ -42,9 +42,9 @@ layer Urls: Site needs { djugular.Web, djugular.auth.SignInProviders, djugular.a
 }
 ```
 
-The built-in presets all take a [`djugular.env.Secret`](env.md#djugularsecret), so Secret Guard keeps client secrets out of responses and logs:
+Each provider takes its client secret as a [`djugular.env.Secret`](env.md#djugularenvsecret), so [Secret Guard](env.md#secret-guard) keeps it out of responses and logs:
 
-| Preset | Protocol and notes |
+| Provider | How it works |
 |---|---|
 | `Provider.github(id, secret)` | OAuth2 using numeric user IDs and primary verified emails from `/user/emails` |
 | `Provider.google(id, secret)` | OpenID Connect (`https://accounts.google.com`) |
@@ -53,7 +53,7 @@ The built-in presets all take a [`djugular.env.Secret`](env.md#djugularsecret), 
 | `Provider.apple(service_id, team_id, key_id, private_key)` | OpenID Connect with ES256 client-secret JWTs and a `POST -> 303 -> GET` `form_post` handoff so `SameSite=Lax` sessions survive |
 | `Provider.oidc(name, issuer, id, secret)` | Any OpenID Connect provider with lazy `/.well-known/openid-configuration` discovery and JWKS verification (`RS256`/`RS384`/`RS512`, `PS256`, `ES256`/`ES384`, `EdDSA`) |
 
-Register `/accounts/social/{provider}/callback/` as the callback URL with your provider (for example, `https://camp.example.com/accounts/social/github/callback/`). Set `site_url` when running behind a proxy so callback URLs never trust an arbitrary `Host` header.
+Give each provider `/accounts/social/{provider}/callback/` as the callback URL, such as `https://camp.example.com/accounts/social/github/callback/`. Behind a proxy, set `site_url` in your [settings](project.md#settings), so the callback URL doesn't come from whatever `Host` header a visitor sends.
 
 | URL | What it does |
 |---|---|
@@ -63,15 +63,18 @@ Register `/accounts/social/{provider}/callback/` as the callback URL with your p
 | `POST /accounts/social/{provider}/connect/` | Links another account to whoever's logged in |
 | `POST /accounts/social/{provider}/disconnect/{id}/` | Unlinks one |
 
-A login from another site ends like any other, with [`djugular.auth.begin_login`](auth.md#login-pages): somebody with a [second step](mfa.md) takes it before they're logged in.
+A login from another site ends like any other, with [`djugular.auth.begin_login`](auth.md#ask-for-a-second-step): somebody with a [second step](mfa.md) takes it before they're logged in.
 
-## Policy and account matching
+## Who gets in
 
-Every provider starts fail-closed. A new `(provider, issuer, provider_uid)` creates an active `User` with an unusable password (`!user.has_usable_password()`). If the email already belongs to an existing `User`, djugular refuses to auto-link and asks the user to sign in the old way first and connect the provider on `/accounts/social/`. Unverified emails never claim an account: `User.email` and `confirmed_email` are only set from a provider-verified address.
+- **Somebody new gets a new account.** The first time a `(provider, issuer, uid)` logs in, djugular makes an active `User` with no usable password (`user.has_usable_password()` is `false`).
+- **An address that's taken isn't linked by itself.** If another site's address already belongs to a `User`, djugular asks the person to log in the usual way first, and link the other site from `/accounts/social/`.
+- **Only a verified address counts.** `User.email` and `confirmed_email` are set only from an address the provider says it checked.
+- **Nobody locks themselves out.** On `/accounts/social/`, people see their linked `SocialAccount`s, and can't unlink the last way they have in until they set a password or link another site. `/accounts/password_change/` doesn't ask somebody without a password for their old one.
 
-On `/accounts/social/`, users see their linked `SocialAccount` rows and cannot disconnect their last remaining login method until they set a password (on `/accounts/password_change/`, which skips the old-password prompt for passwordless accounts) or connect another provider. Login starts with a CSRF-protected `POST /accounts/social/{provider}/` using PKCE (`S256`), a single-use session-bound `state` (10-minute TTL, up to 5 open tabs, consumed before exchanging the code), OIDC `nonce`, `iss`/`aud`/`azp`/`exp`/`iat` checks, and local-only `next` validation.
+Logging in starts with a `POST` to `/accounts/social/{provider}/`, with a CSRF token. djugular uses PKCE (`S256`) and a `state` that works once, for ten minutes, in the session that asked, with up to five tabs at a time. It checks OpenID Connect's `nonce`, `iss`, `aud`, `azp`, `exp` and `iat`, and only sends people on to a `next` on your own site.
 
-Per-provider builder options:
+### Provider options
 
 | Option | What it does |
 |---|---|
@@ -80,13 +83,13 @@ Per-provider builder options:
 | `.allow_signup(false)` | Reject unknown accounts (existing or pre-provisioned users only) |
 | `.allowed_domains(["campredwater.org"])` | Case-insensitive domain match for signup, login, and linking (needs a verified email unless `.trust_unverified_email(true)` is set) |
 | `.link_verified_email(true)` | Opt-in for trusted corporate SSO issuers to link pre-provisioned users on first verified sign-in. It links an account only if its email is confirmed, or if it has never been used: no password, no second step, and no past sign-in |
-| `.store_tokens(true)` | Off by default; encrypts `access_token` and `refresh_token` at rest with AES-256-GCM (HKDF-SHA256 from `secret_key`, versioned, AAD bound to `provider + issuer + uid`), decrypted via `djugular.auth.social.social_access_token(account)?`. A later sign-in that comes back without a `refresh_token` keeps the stored one, and a sign-in fails rather than storing tokens it couldn't encrypt |
+| `.store_tokens(true)` | Keeps the provider's `access_token` and `refresh_token`, encrypted with AES-256-GCM under a key made from `secret_key`, for `djugular.auth.social.social_access_token(account)?` to read. Off by default. A later sign-in without a `refresh_token` keeps the stored one, and a sign-in fails rather than store tokens it couldn't encrypt |
 
 The admin shows linked accounts once you add `djugular.auth.social.admins()` to what you [register](morgue.md#set-it-up).
 
-## Provision profiles and enforce custom rules
+## Do something when people log in
 
-Provide your own `djugular.auth.social.Hook` layer instead of `DefaultHook` to create app profiles, read provider claims (`identity.claims: std.json.Value`), sync roles, or reject sign-ins with `djugular.Error.PermissionDenied`. All three hooks run inside `djugular.hemorm.atomic` before the session is rotated, so a failure rolls back the `User` and `SocialAccount`:
+To make a profile, read what the provider says about somebody (`identity.claims`, a `std.json.Value`), copy their roles, or turn them away with `djugular.Error.PermissionDenied`, provide a `djugular.auth.social.Hook` of your own instead of `DefaultHook`. Each of its three functions runs inside `djugular.hemorm.atomic`, before the session gets its new key, so if one fails, the new `User` and `SocialAccount` aren't saved either:
 
 ```blood
 pub layer CampSocialHook: djugular.auth.social.Hook needs { djugular.hemorm.Db } {
@@ -98,9 +101,9 @@ pub layer CampSocialHook: djugular.auth.social.Hook needs { djugular.hemorm.Db }
 }
 ```
 
-## Test social login offline
+## Test it
 
-Swap `Live` for `djugular.auth.social.Fake(providers, exchanges)` in tests to run the full HTTP routes, CSRF, state, single-use authorization codes, PKCE `S256` verification, domain and signup policies, account matching, lockout guard, and `Hook` without network access:
+In a test, provide `djugular.auth.social.Fake(providers, exchanges)` instead of `Live`. Everything else runs as it does for real, from the pages, CSRF, `state` and PKCE to the provider options, account matching, lockouts and your `Hook`, without the network. Each `FakeExchange` is what one provider answers for one code:
 
 ```blood
 fn fake_github() -> djugular.auth.social.FakeExchange {

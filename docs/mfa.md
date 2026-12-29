@@ -1,13 +1,13 @@
-# A second step: authenticator apps and passkeys
+# Two-factor auth and passkeys
 
-`djugular.auth.mfa` gives people a second step to take when they log in: an authenticator app (TOTP), a passkey (WebAuthn), or one of ten recovery codes. It's a package of its own, on top of [`djugular.auth`](auth.md), which keeps the [guards](auth.md#ask-for-a-second-step) that insist on one.
+A password can be guessed, and the camp's have been. `djugular.auth.mfa` gives people a second step to take when they log in: an authenticator app (TOTP), a passkey (WebAuthn), or one of ten recovery codes. It's a package of its own, on top of [`djugular.auth`](auth.md), whose [`second_step_required` and `fresh_auth_required`](auth.md#ask-for-a-second-step) insist on one.
 
 ## Set it up
 
 1. Add `Dep { name: "djugular.auth.mfa", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`, next to `djugular.auth`.
 2. Add `djugular.auth.mfa.app()` to `apps` in your settings, after `djugular.auth.app()`. It has the tables for devices, passkeys and recovery codes, their pages' plain templates, and `/static/auth/passkeys.js`.
-3. Provide `djugular.auth.mfa.Enabled` and `djugular.auth.mfa.DefaultConfig` (or `Configured(...)`, below) in `main`, beside `djugular.auth.Defaults`, and let `djugular.auth.mfa.manage()` answer `reset2fa`.
-4. [Mount](views.md#mount-an-app) `djugular.auth.mfa.TwoFactor` at `/accounts/two_factor` with `djugular.auth.mfa.TwoFactorViews`, next to `djugular.auth.Accounts` at `/accounts`. They mail a security alert when somebody adds or removes a factor, so they need [a way to send mail](capillary.md#set-it-up).
+3. Provide `djugular.auth.mfa.DefaultConfig` (or `Configured(...)`, [below](#settings)) and `djugular.auth.mfa.Enabled` in `main`, after `djugular.auth.Defaults`, and let `djugular.auth.mfa.manage()` answer `reset2fa`.
+4. [Mount](views.md#mount-an-app) `djugular.auth.mfa.TwoFactor` at `/accounts/two_factor` with `djugular.auth.mfa.TwoFactorViews`, next to `djugular.auth.Accounts` at `/accounts`. Its pages mail a [security alert](auth.md#security-alerts-and-account-hooks) when somebody adds or removes a factor, so they need [a way to send mail](capillary.md#set-it-up).
 
 ```blood
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
@@ -36,7 +36,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-`Enabled` goes on top of `djugular.auth.Defaults`' `NoSecondStep` in the same `provide`. It tells auth where the second step's pages are, and whether somebody has one, so [`second_step_required`](auth.md#ask-for-a-second-step), the login pages and [the admin](morgue.md) all ask it. The views that mount `TwoFactor` need its settings too:
+`Enabled` takes the place of the `NoSecondStep` in [`djugular.auth.Defaults`](auth.md#set-it-up). It tells auth where the second step's pages are, and whether somebody has one, so [`second_step_required`](auth.md#ask-for-a-second-step), the login pages and [the admin](morgue.md) all ask it. The views that mount `TwoFactor` need its settings as well as auth's:
 
 ```blood
 @derive(djugular.Views)
@@ -64,7 +64,7 @@ fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugul
 
 ## Settings
 
-The second step's settings are its own. `djugular.auth.mfa.DefaultConfig` has the defaults, and `djugular.auth.mfa.Configured(...)` instead of it says otherwise. It takes a `djugular.auth.mfa.Options`:
+`djugular.auth.mfa.DefaultConfig` has the defaults, and `djugular.auth.mfa.Configured(...)` in its place says otherwise. It takes a `djugular.auth.mfa.Options`:
 
 | Field | Default | What it does |
 |---|---|---|
@@ -91,20 +91,36 @@ Somebody without a second step who's asked to prove who they are again goes to a
 
 ## How the factors work
 
-When a user with `user.has_second_step()` signs in with a password, a magic link, or [another site](social.md), [`djugular.auth.begin_login`](auth.md#login-pages) rotates the session into a short-lived pending state (`user()` stays `.None`) and sends them to `/accounts/two_factor/verify/`. Finishing the second step re-checks `is_active` and the password hash, rotates the session key, and records when they took it. Only wrong codes count against `max_verify_attempts` (per `verify_window_secs`) and `max_daily_attempts`; a right one is given back, so somebody who signs in often is never locked out.
+When somebody with `user.has_second_step()` logs in with a password, [by email](auth.md#log-in-by-email) or with [another site](social.md), [`djugular.auth.begin_login`](auth.md#ask-for-a-second-step) doesn't log them in yet. The session gets a new key and waits, for up to `pending_ttl_secs`, while they're sent to `/accounts/two_factor/verify/`. Until then, `djugular.auth.user()` is `.None`. Finishing checks again that they're active and still have the same password, gives the session another new key, and notes when they took the step.
 
-Authenticator apps (`TotpDevice`) use RFC 6238 HMAC-SHA1 (6 digits, 30s step, ±1 skew), atomic replay prevention (`last_used_step`), per-user short and daily rate limits, AES-256-GCM + HKDF encryption at rest (with `Settings.secret_key_fallbacks` rotation), and an offline pure-Blood inline SVG QR code.
+Only wrong codes count against `max_verify_attempts` and `max_daily_attempts`. A right one gives a try back, so somebody who logs in often is never locked out.
 
-Passkeys (`Passkey`) implement WebAuthn Level 2 registration and assertion (`ES256`, `EdDSA`, `RS256`, purpose-bound single-use challenges, `origin`, `rpIdHash`, `UP`/`UV`, and atomic `sign_count` clone detection supporting synced `0/0` passkeys) with a CSP-safe static script (`/static/auth/passkeys.js`). When `allow_passkey_login: true` (the default), `/accounts/login/` and `/admin/login/` support browser Conditional UI (`autocomplete="username webauthn"` using stateless HMAC-signed challenges so anonymous page loads never write DB sessions or break multiple open tabs) and a "Sign in with a passkey" button that satisfies `second_step_required()`. Users can rename passkeys (`POST /accounts/two_factor/passkey/rename/{id}/`) and see synced/device-bound badges and `last_used_at` on `/accounts/two_factor/`.
+### Authenticator apps
 
-With `signup: .Passkey` or `.PasswordAndPasskey` in auth's [account settings](auth.md#sign-up-passwordless-email-lockout-and-account-lifecycle), `/accounts/signup/` can make an account with a passkey and no password (`POST /accounts/two_factor/passkey/signup/begin/` -> `/finish/`). It generates a random 16-byte WebAuthn `user_handle`, writes no rows if the visitor cancels, and on `/finish/` atomically creates the passwordless `User`, `Passkey`, and ten single-use recovery codes.
+A `TotpDevice` gives RFC 6238 codes: HMAC-SHA1, six digits, a new one every 30 seconds, and the ones either side of it accepted. Each code works once (`last_used_step`), and each user has their own short and daily limits. The device's secret is encrypted with AES-256-GCM, under a key from `secret_key` that `Settings.secret_key_fallbacks` lets you rotate. The setup page draws its QR code itself, as an SVG, without fetching anything.
 
-Recovery codes (`RecoveryCode`) are ten 80-bit Crockford Base32 codes (`XXXX-XXXX-XXXX-XXXX`, normalizing `O -> 0` and `I`/`L -> 1`), stored as keyed HMAC-SHA256 and spent atomically. Deleting a user's last confirmed device wipes all remaining recovery codes in the same transaction. Somebody without a usable password, a linked provider, or email login can't remove their only passkey, since it's their only way in. `passkeys.js` shows the recovery codes from a new passkey and waits for "I have saved these codes" before moving on. Enrolling, adding, deleting, or regenerating factors requires fresh authentication (and a fresh second step if a device already exists) and invalidates the user's other sessions.
+### Passkeys
 
-`djugular.auth.mfa.admins()` shows `TotpDevice` and `Passkey` in [the admin](morgue.md), read-only. To rescue a locked-out user (or sole superuser), run `blood run -- reset2fa <username>`, or call `djugular.auth.mfa.reset_two_factor(user)?`, which removes their factors, sessions and API tokens.
+A `Passkey` is WebAuthn Level 2, with `ES256`, `EdDSA` or `RS256` keys. Each challenge is for one purpose and works once, and djugular checks the `origin`, the `rpIdHash`, and whether the user was present and verified. A `sign_count` that goes backwards means a cloned key. Synced passkeys, which always count `0`, still work. The pages use `/static/auth/passkeys.js`, which works under a strict [Content Security Policy](middleware.md#content-security-policy).
 
-## Test it offline
+With `allow_passkey_login: true` (the default), `/accounts/login/` and `/admin/login/` offer passkeys in the browser's autofill (`autocomplete="username webauthn"`) and on a "Sign in with a passkey" button, and either one counts as the second step. The autofill challenge is signed rather than saved, so opening a login page writes no session, and several tabs can be open at once. People can rename a passkey (`POST /accounts/two_factor/passkey/rename/{id}/`), and `/accounts/two_factor/` shows which are synced and when each was last used.
 
-- `djugular.auth.mfa.totp_code_at(secret_b32, unix_secs)? -> str` generates deterministic RFC 6238 TOTP codes.
-- `djugular.auth.mfa.FakeAuthenticator.new(rp_id, origin)` acts as an offline P-256 WebAuthn authenticator (`create(options_json)`, `get(options_json)`, with configurable `uv`, `origin`, `sign_count`, and `counts`).
-- `djugular.auth.login_client(mut client, user)?` logs in without a second step taken (so `second_step_required()` redirects); `djugular.auth.mfa.login_2fa_client(mut client, user)?` logs in with it taken, and fresh.
+With `signup: .Passkey` or `.PasswordAndPasskey` in auth's [account settings](auth.md#let-people-sign-up), `/accounts/signup/` can make an account with a passkey and no password (`POST /accounts/two_factor/passkey/signup/begin/`, then `/finish/`). It picks a random 16-byte WebAuthn `user_handle`, and writes nothing if the visitor gives up. `/finish/` makes the `User`, the `Passkey` and ten recovery codes together.
+
+### Recovery codes
+
+A `RecoveryCode` is one of ten, each 80 random bits written as `XXXX-XXXX-XXXX-XXXX` in Crockford Base32, so `O` is read as `0`, and `I` and `L` as `1`. They're kept as keyed HMAC-SHA256s, and each works once. `passkeys.js` shows the codes for a new passkey, and waits for "I have saved these codes" before moving on.
+
+### Add and remove factors
+
+Adding or removing a factor, or making new codes, asks people to prove who they are again, and to take their second step again if they have one. It logs out their other sessions. Removing the last confirmed device removes the recovery codes with it. Somebody with no usable password, linked site or email login can't remove their only passkey, since it's their only way in.
+
+`djugular.auth.mfa.admins()` shows `TotpDevice` and `Passkey` in [the admin](morgue.md#whats-already-in-the-admin), read-only. To rescue somebody who's locked out, the only superuser included, run `blood run -- reset2fa <username>`, or call `djugular.auth.mfa.reset_two_factor(user)?`. It removes their factors, sessions and API tokens.
+
+## Test it
+
+None of these needs the network:
+
+- `djugular.auth.mfa.totp_code_at(secret_b32, unix_secs)? -> str` gives the code an authenticator app would show at that moment.
+- `djugular.auth.mfa.FakeAuthenticator.new(rp_id, origin)` is a P-256 passkey. `create(options_json)` and `get(options_json)` answer the pages, and `uv`, `origin`, `sign_count` and `counts` can be set to try what goes wrong.
+- `djugular.auth.login_client(mut client, user)?` logs a test client in without a second step taken, so `second_step_required()` sends it to take one. `djugular.auth.mfa.login_2fa_client(mut client, user)?` logs it in with the step taken, just now.

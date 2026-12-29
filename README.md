@@ -7,7 +7,7 @@ An arteries included web framework written in [Blood](https://blood-lang.org).
 > [!WARNING]
 > **djugular is an experiment. It's written entirely by agents, and probably won't be maintained. Don't use it in production.**
 >
-> It's early pre-alpha. The framework packages in [the docs](docs/README.md) are built (with `cloudflare-workers` edge Wasm marked experimental scaffolding), and any of it can change, with no backward compatibility.
+> It's early pre-alpha. Everything in [the docs](docs/README.md) is built, though the [deploy targets](docs/deploy.md#current-limitations) haven't been tried against a live cloud and the Cloudflare Workers one is only scaffolding. Any of it can change, with no backward compatibility.
 >
 > [Blood](https://github.com/anomalyco/blood) is early pre-alpha too. Its ownership checker has known gaps, and its cryptography and TLS are unaudited.
 
@@ -125,7 +125,7 @@ blood run -- runserver
 
 ## Try it
 
-[examples/camp](examples/camp) is a small Camp Redwater that uses only what's built: models, migrations, queries, templates, forms, views, logins, mail and the admin. You need [Blood](https://blood-lang.org) 0.0.21. From the top of this repository:
+[examples/camp](examples/camp) is a small Camp Redwater you can run: models, migrations, queries, templates, forms, views, logins, mail, the admin, error tracking and a WebSocket. You need [Blood](https://blood-lang.org) 0.0.21. From the top of this repository:
 
 ```sh
 blood run examples/camp -- migrate && \
@@ -143,7 +143,7 @@ It's a strange way to spend a week in 2026: steering agents through something fa
 
 Instead of `settings.py` strings and signals firing behind your back, everything is a Blood layer wired in `main`. Swap SQLite for Postgres, SMTP for an in-memory mailbox, or S3 for local disk in one place; forget to provide something a view needs and the program doesn't compile. Queries, relations, forms, API schemas, feature flags, cache keys and translations are checked at build time, and an unloaded relation in a template fails loudly instead of firing a query per row.
 
-Somewhere along the way the joke acquired a full stack: a staff-only admin ([morgue](docs/morgue.md)), continuous Litestream-format SQLite backups ([bloodbank](docs/bloodbank.md), restored with `transfusion`), background jobs ([drip](docs/drip.md)), email ([capillary](docs/capillary.md)), feature flags ([tourniquet](docs/tourniquet.md)), a query profiler ([vitals](docs/vitals.md)), [passkeys](docs/mfa.md) and [social auth](docs/social.md), Inertia with Vite, OpenAPI and generated TypeScript clients, real-time sockets, and a deploy CLI (experimental: its eight targets generate configs but haven't been verified in live cloud deployments yet). `runserver` is a single native binary.
+Somewhere along the way the joke acquired a full stack: a staff-only admin ([morgue](docs/morgue.md)), continuous Litestream-format SQLite backups ([bloodbank](docs/bloodbank.md), restored with `transfusion`), background jobs ([drip](docs/drip.md)), email ([capillary](docs/capillary.md)), feature flags ([tourniquet](docs/tourniquet.md)), a query profiler ([vitals](docs/vitals.md)), error tracking ([coroner](docs/coroner.md)), translation ([ribosome](docs/ribosome.md)), [passkeys](docs/mfa.md) and [social auth](docs/social.md), [Inertia with Vite](docs/inertia.md), [OpenAPI and generated TypeScript clients](docs/api.md), [Server-Sent Events and WebSockets](docs/pulse.md), and a [deploy CLI](docs/deploy.md) (experimental: its eight targets generate configs but haven't been verified in live cloud deployments yet). `runserver` is a single native binary.
 
 Read [the docs](docs/README.md) for the full inventory, or start at [coming from Django](docs/README.md#coming-from-django).
 

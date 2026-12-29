@@ -1,10 +1,10 @@
 # Real-time and streaming
 
-pulse is real-time updates: Server-Sent Events (`Topic<T>`), finite NDJSON streams (`StreamWriter<T>`), and typed WebSockets (`@derive(djugular.pulse.Socket)`), backed by a shareable pub/sub `djugular.pulse.Broker`.
+pulse keeps a page up to date while somebody watches it: Server-Sent Events (`Topic<T>`), NDJSON streams with an end (`StreamWriter<T>`), and typed WebSockets (`@derive(djugular.pulse.Socket)`). They share one `djugular.pulse.Broker`, which passes each message on to whoever's listening.
 
 ## Live updates with Server-Sent Events
 
-Define an `djugular.intake.Schema` enum for your events, publish after a transaction commits, and stream from an SSE route once auth passes:
+Write your events as an enum that derives `djugular.intake.Schema`. Publish one once the transaction that caused it has committed, and visitors who are allowed to see it get it from an SSE route:
 
 ```blood
 @derive(djugular.intake.Schema)
@@ -26,18 +26,18 @@ fn announce(incident: Incident) needs { djugular.Web, djugular.pulse.Broker } fa
 }
 ```
 
-SSE streams resume from `Last-Event-ID`, send keepalive comments automatically, and drop cleanly when the browser disconnects. Because browser `EventSource` cannot send `Authorization` headers, browser SSE routes use sessions with `Origin` checks.
+A stream picks up where it left off from `Last-Event-ID`, sends a comment now and then so the connection stays open, and ends when the browser goes away. A browser's `EventSource` can't send an `Authorization` header, so SSE routes use the session, and check `Origin`.
 
 ## Stream rows as NDJSON
 
-For finite streams such as exports, write records to a `djugular.pulse.StreamWriter<T>` inside `djugular.pulse.ndjson_stream`. Each record becomes one `application/x-ndjson` line.
+For a stream with an end, such as an export, write records to a `djugular.pulse.StreamWriter<T>` inside `djugular.pulse.ndjson_stream`. Each record is one line of `application/x-ndjson`.
 
 > [!NOTE]
-> `StreamWriter` currently collects every line and sends the body once `ndjson_stream` returns, so the whole export is held in memory and the client sees nothing until the last row. Incremental chunked flushing isn't wired yet; page large exports instead.
+> `StreamWriter` keeps every line, and sends them all once `ndjson_stream` returns. The whole export is held in memory, and the client sees nothing until the last row. Sending lines as they're written isn't built yet, so split a large export into pages.
 
 ## WebSockets
 
-WebSockets derive `djugular.pulse.Socket` on their own service, keeping long-lived connections separate from regular views:
+A WebSocket is a service of its own that derives `djugular.pulse.Socket`, apart from your views, since a connection stays open:
 
 ```blood
 @derive(djugular.intake.Schema)
@@ -98,11 +98,11 @@ layer CampSockets: djugular.pulse.Sockets needs { CounselorSocket, djugular.puls
 The handshake runs before `101 Switching Protocols`, so a rejected client gets a real HTTP answer:
 
 - `djugular.pulse.ws_handshake(req)` checks the upgrade headers (`400`) and, when the browser sends cookies, that `Origin` is the site's own or in `csrf_trusted_origins` (`403`).
-- `djugular.pulse.ws_login_required(req)` does the same, then turns away a visitor without a session or an unscoped `Authorization: Bearer` token with `401`. `djugular.pulse.ws_user(req)` says who they are, for a check of your own. Both need `djugular.auth.BearerTokens`, and a token only gets in with [`djugular.api.Tokens`](api.md#turn-it-on) provided.
+- `djugular.pulse.ws_login_required(req)` does the same, then turns away a visitor without a session or an unscoped `Authorization: Bearer` token with `401`. `djugular.pulse.ws_user(req)` says who they are, for a check of your own. Both need `djugular.auth.BearerTokens`, and a token only gets in with [`djugular.api.Tokens`](api.md#set-it-up) provided.
 
 Messages can arrive in fragments, which djugular puts back together. A message longer than `djugular.pulse.WS_MAX_MESSAGE` (1 MiB), or an unmasked frame, closes the connection.
 
-## Wire it up
+## Set it up
 
 `djugular.pulse` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.pulse", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
 
@@ -113,7 +113,7 @@ Messages can arrive in fragments, which djugular puts back together. A message l
 - [`djugular.auth`'s layers](auth.md#set-it-up), since `ws_login_required` and `ws_user` read the session and Bearer tokens through them.
 - Your socket layers, and the `Sockets` layer that lists them. A site with SSE and no WebSockets provides `djugular.pulse.NoSockets` instead.
 - `djugular.pulse.Live`, which hands the server's WebSocket upgrades to `Sockets` and its SSE streams to the broker. It comes after them.
-- `djugular.pulse.Registered(..)` with your streams and sockets, so [`blood run -- typescript`](api.md#typescript-client) (from [`djugular.api`](api.md#turn-it-on)) emits typed `EventSource` subscriptions and `TypedSocket<In, Out>` wrappers alongside your REST client, and `inspect` lists them.
+- `djugular.pulse.Registered(..)` with your streams and sockets, so [`blood run -- typescript`](api.md#typescript-client) (from [`djugular.api`](api.md#set-it-up)) emits typed `EventSource` subscriptions and `TypedSocket<In, Out>` wrappers alongside your REST client, and `inspect` lists them.
 
 ```blood
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error, std.sys.IoError } {

@@ -1,14 +1,16 @@
 # Error tracking
 
-coroner is error tracking built for debugging and agents. It catches 500s, failed [drip](drip.md) jobs, gave-up [capillary](capillary.md) mail, [cache](cache.md) outages, and failed `/readyz` checks, groups them by fingerprint in an isolated SQLite file, hands an agent a scrubbed JSON dossier, scaffolds a `blood test`, and refuses to mark a bug proven fixed until a test reproduces the original fingerprint and passes on the current tree.
+coroner is error tracking. Something always goes wrong at camp, and coroner writes down what, where, and how often. It catches 500s, [drip](drip.md) jobs that fail for good, [capillary](capillary.md) mail it gave up on, [cache](cache.md) outages and failed `/readyz` checks, and groups each kind by its fingerprint in a SQLite file of its own.
 
-If you already use Sentry, GlitchTip, or Bugsink, swap in `djugular.coroner.Sentry` instead (or alongside it).
+From there it's built for whoever does the debugging, person or agent. `coroner show` gives a scrubbed JSON report of an issue, `coroner repro` writes a `blood test` to start from, and `coroner resolve` won't call a bug fixed until a test fails the same way on the commit that crashed and passes on yours.
 
-## Turn it on
+If you already use Sentry, GlitchTip or Bugsink, [send reports there](#send-reports-to-sentry-glitchtip-or-bugsink) instead, or as well.
+
+## Set it up
 
 `djugular.coroner` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.coroner", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
 
-Provide `djugular.coroner.Sqlite` (its own WAL SQLite file, separate from your app database so a locked or down `camp.db` never blocks error recording), `djugular.coroner.IdentityScrubber`, and `djugular.coroner.Capture` before `visitors.Server` in `main`, and let `djugular.coroner.manage()` run the `coroner` command before `djugular.manage()`:
+Provide `djugular.coroner.Sqlite`, `djugular.coroner.IdentityScrubber` and `djugular.coroner.Capture` before `visitors.Server` in `main`, and let `djugular.coroner.manage()` go before `djugular.manage()`, so it can run the `coroner` command. `Sqlite` keeps its own file, apart from your site's database, so a locked `camp.db` never stops an error being written down:
 
 ```blood
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
@@ -29,21 +31,23 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-`djugular.coroner.manage()` runs `coroner ...` and says it did, so `main` stops there. Before `runserver`, it files the crashes that the last run's trap slots recorded (see `trap_dir` below).
+`djugular.coroner.manage()` runs `coroner ...` and says it did, so `main` stops there. Before `runserver`, it files the [crashes the last run left behind](#what-gets-captured).
 
 | Provide | What happens |
 |---|---|
-| `djugular.coroner.Sqlite("coroner.db", .{ ... })` | Stores issues, releases, events, and resolution proofs in an isolated WAL SQLite database (tables are created automatically) |
-| `djugular.coroner.Memory(.{ ... })` | Synchronous in-memory store for tests |
+| `djugular.coroner.Sqlite("coroner.db", .{ ... })` | Keeps issues, releases, events and the proof that each was fixed in a SQLite file of its own, which makes its own tables |
+| `djugular.coroner.Memory(.{ ... })` | Keeps them in memory, for [tests](#test-it) |
 | `djugular.coroner.Disabled` | The default: stores nothing |
 | `djugular.coroner.IdentityScrubber` | The `Scrubber` that changes nothing. Secret Guard still runs. Stack your own on it (below) |
-| `djugular.coroner.Capture` | Bridges `djugular.Coroner` reports into `Store`, falling back to scrubbed stderr if storage fails. It's a `djugular.Observer` too, so it has every request watched for the error context below |
+| `djugular.coroner.Capture` | Hands each `djugular.Coroner` report to the `Store`, or prints it, scrubbed, if that fails. It's a `djugular.Observer` too, so it watches every request for [the context](#what-gets-captured) to go with an error |
 
 Without coroner, djugular reports through `djugular.PrintCoroner`, which prints each report to stderr.
 
-## Breadcrumbs, tags, and manual capture
+## Breadcrumbs and tags
 
-Leave breadcrumbs and tags during a request or background job. On a 500, or a [drip](drip.md) job that fails for good, djugular snapshots them onto the report before unwinding. They go on `djugular.telemetry.Telemetry`: a request `Capture` watches gets one of its own, and outside a request `djugular.Host` provides `djugular.telemetry.JobTelemetry`, which `runworker` clears around each job. `djugular.telemetry` is a package of its own, beneath `djugular`, so add `Dep { name: "djugular.telemetry", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }` to `deps` to name it:
+Leave breadcrumbs and tags as a request or a job goes along. On a 500, or a [drip](drip.md) job that fails for good, they go on the report. They're kept in `djugular.telemetry.Telemetry`: each request `Capture` watches gets one of its own, and outside a request `djugular.Host` provides `djugular.telemetry.JobTelemetry`, which `runworker` empties around each job.
+
+A view has `Telemetry` in `djugular.Web`. To name it in a `needs` of your own, as below, add `Dep { name: "djugular.telemetry", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }` to `deps` too:
 
 ```blood
 fn check_boathouse(cabin: str) needs { djugular.Configuration, djugular.telemetry.Telemetry, djugular.coroner.Store, djugular.coroner.Scrubber } {
@@ -59,7 +63,7 @@ fn check_boathouse(cabin: str) needs { djugular.Configuration, djugular.telemetr
 }
 ```
 
-Use `djugular.coroner.with_scope` to attach temporary breadcrumbs and tags around a block. Even when the block fails with `?`, its scoped context stays attached to the captured failure:
+`djugular.coroner.with_scope` keeps breadcrumbs and tags for one block. If the block fails, they stay on the report:
 
 ```blood
 fn run_headcount(count: i64) -> i64 needs { djugular.telemetry.Telemetry } fails { djugular.Error } {
@@ -72,23 +76,23 @@ fn run_headcount(count: i64) -> i64 needs { djugular.telemetry.Telemetry } fails
 }
 ```
 
-Stack a custom `djugular.coroner.Scrubber` layer (`needs { djugular.coroner.Scrubber }`) after `IdentityScrubber` and before `Capture` to drop noisy events or redact app-specific fields before storage. Secret Guard always runs *after* your scrubber and *before* fingerprinting, persistence, or stderr fallback.
+To drop reports you don't want, or take out fields of your own before anything is kept, write a `djugular.coroner.Scrubber` layer that `needs { djugular.coroner.Scrubber }`, and provide it after `IdentityScrubber` and before `Capture`. [Secret Guard](env.md#secret-guard) runs after your scrubber, and before the report is fingerprinted, kept or printed.
 
 ## What gets captured
 
-With `Capture` provided, `@derive(djugular.Serve)` runs a cheap per-request recorder (bounded last-N ring buffer):
+With `Capture` provided, `@derive(djugular.Serve)` keeps a short record of each request, and puts it on the report if the request fails:
 
-- Structured error identity (`source`, `error_kind`, `table`, `culprit`, `release`) so `djugular.hemorm.Error.DoesNotExist` and dynamic paths like `/incidents/42/` and `/incidents/99/` group cleanly instead of splintering.
-- Last-N parameterized SQL queries, **including the failing query** and each query's row count (e.g. `SELECT ... FROM camp_incident WHERE id = ? -> 0 rows`), never storing bind values or raw SQL literals.
-- Value-free input shape (query, form, and path parameter names, presence, empty vs non-empty, byte length, and whether a value parses as an integer), never storing raw input values.
-- [Feature flags](tourniquet.md) the request checked with `is_on`, `require`, or `active_exposed` (`flag -> bool`), active `ribosome` locale, user role flags (`authenticated`, `is_staff`, `is_superuser`, never passwords or session keys), and exact `std.sys.Clock` timestamp.
+- What failed (`source`, `error_kind`, `table`, `culprit` and `release`), so a `djugular.hemorm.Error.DoesNotExist` at `/incidents/42/` and another at `/incidents/99/` are one issue, not two.
+- The last few SQL queries, the one that failed included, with how many rows each gave, such as `SELECT ... FROM camp_incident WHERE id = ? -> 0 rows`. The values in them are never kept.
+- The shape of what was sent: the names of query, form and path parameters, whether each was empty, how long it was, and whether it was a number. The values are never kept.
+- The [feature flags](tourniquet.md) the request checked, and how each came out, the [language](ribosome.md), whether the visitor was logged in, staff or a superuser (never their password or session key), and the time on `std.sys.Clock`.
 - Breadcrumbs, tags, and extra entries from `djugular.telemetry.Telemetry`.
 
-Blood traps (such as out-of-bounds indexing or division by zero) end the process immediately and cannot be caught in-process. `coroner` keeps small on-disk worker slots when `trap_dir` is set so the next `runserver` boot (through `djugular.coroner.manage()`) detects uncleared slots and files a `fatal` issue naming the method and route that was in flight.
+A Blood trap, such as an index out of range or a division by zero, ends the process at once, and nothing in it can catch that. With `trap_dir` set, coroner keeps a small file for each worker saying what it's doing. The next time `runserver` starts, `djugular.coroner.manage()` finds the ones that were never cleared, and files a `fatal` issue naming the method and route each was answering.
 
-## Agent dossier and triage CLI
+## Commands
 
-Every operational command supports `--json` on stdout for scripts and agents:
+The commands that read issues take `--json`, for scripts and agents:
 
 ```sh
 blood run -- coroner list [--status open|resolved|all] [--release <r>] [--json]
@@ -102,25 +106,25 @@ blood run -- coroner prune [--days 30]
 blood run -- coroner test-event
 ```
 
-`coroner show <id> --json` returns one self-contained dossier: issue metadata, release history, prior resolution notes and proving test names (so a regression tells the next agent what was supposed to prevent it), SQL trail with row counts, input shape, active flags, and breadcrumbs. Attacker-controlled request strings (`path`, `message`, `extra`) live under an explicit `untrusted` section so agents treat them as data rather than instructions.
+`coroner show <id> --json` gives everything about one issue: when and in which releases it happened, how it was fixed before and which test proved it (so whoever sees it come back knows what was meant to stop it), the SQL with row counts, the shape of what was sent, the flags and the breadcrumbs. Anything a visitor could have written, such as `path`, `message` and `extra`, is under `untrusted`, so an agent reads it as data and not as instructions.
 
-Releases are ordered by when `coroner` first saw them (not alphabetical comparison). Resolving an issue in `v1.0` keeps delayed events from `v1.0` quiet during a rolling deploy, and reopens the issue as a regression only when a strictly newer release fires it.
+Releases are in the order coroner first saw them, not alphabetical order. An issue resolved in `v1.0` stays resolved while late reports from `v1.0` trickle in during a rolling deploy, and opens again only when a newer release has it.
 
-## Honest repro scaffolds and proof-carrying resolution
+## Prove a fix
 
-`coroner repro <id>` emits a `blood test` scaffold wired with the captured clock, flags, locale, user role, and `specimens.tray()` hints inferred from zero-row queries. Because a crash can depend on database state or POST payloads that were never stored for privacy, the scaffold always lists what was `captured`, what is `missing`, and what it `assumed` rather than pretending every generated test reproduces the crash out of the box.
+`coroner repro <id>` writes the start of a `blood test`, with the clock, flags, language and kind of user from the report, and [specimens](specimens.md) for the queries that found no rows. A crash can depend on rows or a form that were never kept, so the test lists what was `captured`, what's `missing` and what it `assumed`. It won't reproduce every crash as it stands.
 
-To close the loop, run `coroner verify <id> --test "<test name>" --json` or `coroner resolve <id> --test "<test name>"`:
+Once your test fails for the right reason, run `coroner verify <id> --test "<test name>" --json`, or `coroner resolve <id> --test "<test name>"`:
 
-1. When the issue's release is a git commit SHA, `coroner` runs the candidate test in a temporary detached worktree at that commit and checks that it fails with the issue's **exact fingerprint** (catching empty-DB 404s or unrelated 500s).
-2. It runs the same test on the current working tree and checks that it passes.
-3. It reports one verdict: `fixed`, `reproduced`, `different_failure`, `not_reproduced`, or `inconclusive`. `coroner resolve --test` only marks the issue resolved when the verdict is `fixed` (use `--unproven --note "..."` for races or third-party outages).
+1. If the issue's release is a git commit, coroner checks that commit out in a temporary worktree, runs the test there, and checks that it fails with the issue's exact fingerprint. A 404 from an empty database, or some other 500, doesn't count.
+2. It runs the same test on your working tree, and checks that it passes.
+3. It gives one verdict: `fixed`, `reproduced`, `different_failure`, `not_reproduced` or `inconclusive`. `coroner resolve --test` marks the issue resolved only when it's `fixed`. For a race, or somebody else's outage, use `--unproven --note "..."`.
 
 `--test` names exactly one test, by its whole name (`blood test --exact`): a name that picks no test, or several, is `inconclusive`, so another test's failure can never be credited to yours. Keep the test in a `*_tests.blood` file. `coroner` copies that file into the old commit's worktree, and refuses (`inconclusive`) when the file can't be found or copied, or when it isn't a test file, since copying source code would carry the fix back into the commit that crashed. When the working tree has uncommitted changes, the resolution's `fix_commit` ends in `-dirty`, because the fix isn't in that commit yet.
 
-## Export to Sentry, GlitchTip, or Bugsink
+## Send reports to Sentry, GlitchTip or Bugsink
 
-Provide `djugular.coroner.Sentry` to forward scrubbed `Coroner` reports as standard Sentry Envelope payloads over `http.Client`:
+`djugular.coroner.Sentry` sends each scrubbed report as a Sentry envelope, over `http.Client`:
 
 ```blood
 fn sentry_dsn(raw: djugular.env.Secret) -> djugular.coroner.SentryOptions {
@@ -155,9 +159,9 @@ fn serve_with_sentry(dsn: djugular.env.Secret) needs { djugular.Host, std.tasks.
 
 Reports go to Sentry first. Ones Sentry can't take (a network failure, a bad DSN) are handed, scrubbed, to the `Coroner` inside it, so they aren't lost. Set `forward: true` in `SentryOptions` to hand every report on, so issues are both sent to Sentry and kept for `repro`, `verify`, and `show --json`; those need `Sqlite` or `Memory` underneath. Requests keep breadcrumbs while `Capture` watches them; jobs always do.
 
-## Testing
+## Test it
 
-Provide `djugular.coroner.Memory`, `djugular.coroner.IdentityScrubber`, and `djugular.coroner.Capture` in tests for synchronous, zero-disk capture:
+In a test, provide `djugular.coroner.Memory`, `djugular.coroner.IdentityScrubber` and `djugular.coroner.Capture`. Reports are kept at once, in memory:
 
 ```blood
 test "coroner groups dynamic ids and scrubs secrets" {

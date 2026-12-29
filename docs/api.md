@@ -2,11 +2,14 @@
 
 Some of the people asking about Camp Redwater are programs. A view for them takes a struct and gives one back, and djugular handles the wire format, validation, errors, OpenAPI document and TypeScript client.
 
-## Turn it on
+## Set it up
 
-A view that takes and gives back schema structs is part of `djugular` itself, and so are [the formats](#formats), `djugular.check`, and [Problem Details](#when-it-fails). The rest of this page is `djugular.api`, a package of its own, next to `djugular`: pagination, Bearer tokens and scopes, `rate_limit`, the OpenAPI document, and the `typescript` command. Add `Dep { name: "djugular.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+Views that take and return schema structs come with `djugular`, and so do [the formats](#formats), `djugular.check` and [Problem Details](#when-it-fails). Pagination, Bearer tokens and scopes, `rate_limit`, the OpenAPI document and the `typescript` command are in `djugular.api`, a package of its own, next to `djugular`.
 
-Add `djugular.api.app()` to `apps` in your [settings](project.md#settings) for the table tokens are kept in, provide `djugular.api.Tokens`, its [token settings](#scoped-expiring-personal-access-tokens-pats) and `djugular.api.Docs` before `visitors.Server` in `main`, and let `djugular.api.manage()` run the `typescript` command before `djugular.manage()`:
+1. Add `Dep { name: "djugular.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+2. Add `djugular.api.app()` to `apps` in your [settings](project.md#settings). It has the table tokens are kept in.
+3. Provide `djugular.api.Tokens`, its [token settings](#scoped-personal-access-tokens) and `djugular.api.Docs` before `visitors.Server` in `main`.
+4. Let `djugular.api.manage()` go before `djugular.manage()`, so it can run `typescript`.
 
 ```blood
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
@@ -35,11 +38,13 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 
 | Provide | What happens |
 |---|---|
-| `djugular.api.Tokens` | Lets in requests that carry an `Authorization: Bearer` token, and keeps the tokens [`/accounts/tokens/`](#scoped-expiring-personal-access-tokens-pats) makes. It's a `djugular.auth.BearerTokens`. Without it, the default `djugular.auth.NoBearerTokens` lets no token in |
-| `djugular.api.Configured(options)` or `djugular.api.DefaultConfig` | The [token settings](#scoped-expiring-personal-access-tokens-pats) `Tokens` reads. `DefaultConfig` leaves `/accounts/tokens/` off |
+| `djugular.api.Tokens` | Lets in requests that carry an `Authorization: Bearer` token, and keeps the tokens [`/accounts/tokens/`](#scoped-personal-access-tokens) makes. It's a `djugular.auth.BearerTokens`. Without it, the default `djugular.auth.NoBearerTokens` lets no token in |
+| `djugular.api.Configured(options)` or `djugular.api.DefaultConfig` | The [token settings](#scoped-personal-access-tokens) `Tokens` reads. `DefaultConfig` leaves `/accounts/tokens/` off |
 | `djugular.api.Docs` | Serves [`/openapi.json`](#describe-it-and-generate-clients), and `/docs/` while `debug` is on. It's a `djugular.Observer`, so it answers before CSRF and your views |
 
-`djugular.api.manage()` runs `typescript` and says it did, so `main` stops there. Before `runserver` and `check`, `djugular.api.check_tokens()` stops it if the token settings don't add up: `enabled` on without `djugular.api.app()` or `Tokens`, a scope key that's invalid or listed twice, or a `default_lifetime_days` longer than `max_lifetime_days`. [`djugular.auth.Middleware`](auth.md#set-it-up) is what reads the token on each request. `Tokens` takes the place of `NoBearerTokens`, so list [`djugular.auth.Defaults`](auth.md#set-it-up)' other four (`NoSignInProviders`, `NoSecondStep`, `DefaultAccountHook` and `DefaultConfig`) instead of the bundle. In a test, provide `djugular.api.Tokens` and its settings before `visitors.Server` too, for requests with a token to get in.
+`djugular.api.manage()` runs `typescript` and says it did, so `main` stops there. Before `runserver` and `check`, `djugular.api.check_tokens()` stops the site if the token settings don't add up: `enabled` on without `djugular.api.app()` or `Tokens`, a scope key that's invalid or listed twice, or a `default_lifetime_days` longer than `max_lifetime_days`.
+
+[`djugular.auth.Middleware`](auth.md#set-it-up) reads the token on each request. `Tokens` takes the place of `NoBearerTokens`, one of the five layers in [`djugular.auth.Defaults`](auth.md#set-it-up), so `main` above lists the other four (`NoSignInProviders`, `NoSecondStep`, `DefaultAccountHook` and `DefaultConfig`) instead of the bundle. A test that sends a token provides `djugular.api.Tokens` and its settings before `visitors.Server` too.
 
 ## Write one
 
@@ -141,7 +146,7 @@ pub layer IncidentApiViews: IncidentApi needs { djugular.Web, djugular.auth.Conf
 
 [Mount it](views.md#mount-an-app) at a path of its own, such as `/api`.
 
-There's no way to return a `djugular.hemorm.Model` directly or ask for every field. `@derive(djugular.intake.Schema)` is refused on a model struct, with or without relations: both derives write `not_both_hemorm_model_and_intake_schema`, so a struct with both fails to compile with `duplicate_definition`. When you add `killer` to `Incident`, nobody can see it until you put it in `IncidentOut` and copy it in `shown`.
+A view can't return a `djugular.hemorm.Model` directly, or ask for every field. A struct can't derive both `djugular.hemorm.Model` and `djugular.intake.Schema`: it fails to compile with `duplicate_definition`. When you add `killer` to `Incident`, nobody can see it until you put it in `IncidentOut` and copy it in `shown`.
 
 ## Formats
 
@@ -191,7 +196,7 @@ Use `djugular.intake.read_msgpack<T>(bytes)` and `djugular.intake.read_cbor<T>(b
 
 `djugular.intake.Schema` shares its field rules with [forms](intake.md#define-a-form): `min_length`, `max_length`, `min`, `max`, `kind` and `pattern`. A field can be another schema struct, a tagged enum, or a `Vec` of them.
 
-Validation runs in a single pass and reports **every** mistake at once, with dotted paths (`witnesses.2.email`) and machine-readable codes:
+Validation runs in a single pass and reports every mistake at once, with dotted paths (`witnesses.2.email`) and machine-readable codes:
 
 1. **Field and type checks** run during decode, along with any pure cross-field rule in `impl djugular.intake.Check` (when `check: true` is set).
 2. **Database or request checks** run inside the view with `djugular.check(|mut errors| { ... })?`, which fails with a `422` if any error was added.
@@ -200,7 +205,7 @@ By the time your view reaches its business logic, the input is valid.
 
 ## Filtering and pagination
 
-Put filters in a `@http.query_struct` that derives `djugular.intake.Schema`. Query parameters coerce strings cleanly (`true`/`false`, numbers, optional values) and validate with the same rules as request bodies. Apply them to your `hemorm` query explicitly, and whitelist sort keys in a `match` with a unique tie-breaker such as `i.id.desc()`.
+Put filters in a `@http.query_struct` that derives `djugular.intake.Schema`. Query parameters are read from text (`true`/`false`, numbers, optional values) and validate with the same rules as request bodies. Apply them to your `hemorm` query explicitly, and whitelist sort keys in a `match` with a unique tie-breaker such as `i.id.desc()`.
 
 | Helper | Returns | When to use |
 |---|---|---|
@@ -213,7 +218,7 @@ Both take a mapper closure (`{ i => shown(i) }`) so a `QuerySet` of models can n
 
 ## When it fails
 
-Fail with a `djugular.Error`, [as in any view](views.md#stop-early). Because the view returns schema data, djugular formats the error as **RFC 9457 Problem Details** (`application/problem+json`, or the negotiated wire format):
+Fail with a `djugular.Error`, [as in any view](views.md#stop-early). Because the view returns schema data, djugular formats the error as RFC 9457 Problem Details (`application/problem+json`, or the negotiated wire format):
 
 ```json
 {
@@ -243,7 +248,7 @@ With `debug` on, `detail` says what happened. An address that no view matches is
 
 ## Say who is asking
 
-`djugular.api.login_required()?` gives you the user, or answers `401`. It accepts either, with [`Tokens`](#turn-it-on) provided. Like everything that asks who's logged in, it reads [auth's settings](auth.md#settings), so a view that calls it names `djugular.auth.Config` next to `djugular.Web`:
+`djugular.api.login_required()?` gives you the user, or answers `401`. With [`Tokens`](#set-it-up) provided, it accepts either of these. Like everything that asks who's logged in, it reads [auth's settings](auth.md#settings), so a view that calls it names `djugular.auth.Config` next to `djugular.Web`:
 
 | From | How |
 |---|---|
@@ -252,7 +257,7 @@ With `debug` on, `detail` says what happened. An address that no view matches is
 
 Bearer tokens are only for API routes; `/admin/*` and browser `/accounts/*` pages answer `403` to `Authorization: Bearer`.
 
-### Scoped, expiring Personal Access Tokens (PATs)
+### Scoped personal access tokens
 
 Declare your API's scopes as a unit enum with `@derive(djugular.api.Scopes)` (checked for duplicate and valid keys at compile time) and register them in the token settings, a `djugular.api.TokenOptions` that `main` provides with `djugular.api.Configured(token_options())`:
 
@@ -276,7 +281,7 @@ fn token_options() -> djugular.api.TokenOptions {
 }
 ```
 
-Issue a scoped, expiring PAT in code (passing a slice of enum variants) or let users create, rotate, and revoke their own PATs from `/accounts/tokens/` (fresh-auth gated, showing the raw `dj_...` secret once):
+A personal access token has scopes and an expiry date. Make one in code, passing the scopes it gets, or let people make, rotate and revoke their own at `/accounts/tokens/`. That page asks them to [prove who they are again](auth.md#ask-for-a-second-step) first, and shows the `dj_...` secret once:
 
 ```blood
 fn new_pat(user: djugular.auth.User) -> str needs { djugular.Web, djugular.auth.Config, djugular.api.Config } fails { djugular.Error, djugular.hemorm.Error } {
@@ -284,7 +289,7 @@ fn new_pat(user: djugular.auth.User) -> str needs { djugular.Web, djugular.auth.
 }
 ```
 
-Enforce scopes inside API views. Scoped tokens fail closed (`403` RFC 9457 Problem Details with `WWW-Authenticate: Bearer error="insufficient_scope"`) on missing scopes and on unscoped `login_required()` endpoints:
+Check scopes inside API views. A token without the scope gets a `403` Problem Details answer with `WWW-Authenticate: Bearer error="insufficient_scope"`, and so does a scoped token on a view that only calls `login_required()`:
 
 ```blood
 fn write_incident_user() -> djugular.auth.User needs { djugular.Web, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
@@ -305,9 +310,9 @@ fn write_incident_user() -> djugular.auth.User needs { djugular.Web, djugular.au
 | `require_scope(Scope.X)?` | Accepts browser sessions and Bearer tokens holding `Scope.X` (`require_token_scope` rejects browser sessions; `require_all_scopes` requires every listed scope) |
 | `has_scope(Scope.X)?` | Returns `true` for browser sessions, or checks granted scopes on a Bearer token |
 | `rotate_token(user, token_id)?` | Atomically revokes an existing token and mints a replacement with the same name, scopes, and expiry |
-| `user_tokens(user)?` | Lists `djugular.auth.TokenInfo` summaries without hashes (`revoke_user_token`, `revoke_all_tokens`, and `prune_expired_tokens` manage lifecycle; password reset and `reset2fa` revoke all PATs) |
+| `user_tokens(user)?` | Lists `djugular.auth.TokenInfo` summaries without hashes. `revoke_user_token`, `revoke_all_tokens` and `prune_expired_tokens` clear them out, and a password reset or `reset2fa` revokes all of them |
 
-The older unscoped `djugular.api.create_token(user, name)?` stays available for internal scripts and is rejected on `require_scope(...)` endpoints unless `allow_unscoped_legacy: true` in the token settings. In [morgue](morgue.md#whats-already-in-the-admin), `djugular.morgue.api_admins()` shows `ApiToken` read-only with a bulk **Revoke selected** action.
+`djugular.api.create_token(user, name)?` makes a token with no scopes, for your own scripts. `require_scope(...)` turns it away unless `allow_unscoped_legacy: true` is in the token settings. In [the admin](morgue.md#whats-already-in-the-admin), `djugular.morgue.api_admins()` shows `ApiToken` read-only, with a **Revoke selected** action.
 
 [Permissions](auth.md#permissions) work the same way for both session and Bearer users. To require authentication for an entire mounted API before any request body is parsed, check `djugular.api.login_required()` or `djugular.api.require_scope(...)` inside the mount handler in `Urls` or in `visitors`.
 
@@ -330,7 +335,7 @@ provide {
 }
 ```
 
-`RateLimit` counts each visitor's requests separately, by the address worked out as for [vitals](vitals.md#turn-it-on): the address a debug server on `127.0.0.1` knows, or the one a proxy gives with `trust_proxy_headers: true` in your [settings](project.md#settings). Without that, `X-Forwarded-For` and `X-Real-IP` are ignored, so a visitor can't get a fresh allowance by making them up. Visitors whose address isn't known share one allowance, so behind a proxy, turn on `trust_proxy_headers` and have the proxy set `X-Forwarded-For`.
+`RateLimit` counts each visitor's requests separately, by the address worked out as for [vitals](vitals.md#set-it-up): the address a debug server on `127.0.0.1` knows, or the one a proxy gives with `trust_proxy_headers: true` in your [settings](project.md#settings). Without that, `X-Forwarded-For` and `X-Real-IP` are ignored, so a visitor can't get a fresh allowance by making them up. Visitors whose address isn't known share one allowance, so behind a proxy, turn on `trust_proxy_headers` and have the proxy set `X-Forwarded-For`.
 
 For stricter per-action limits inside a view (such as filing an incident or requesting a token), call `djugular.api.rate_limit("report:${user.id}", max: 10, window_secs: 60)?`.
 
@@ -338,13 +343,13 @@ See [Middleware](middleware.md#let-other-sites-in) for CORS details.
 
 ## Streaming and WebSockets
 
-Ordinary views run on djugular's 8-worker pool, which is built for short request/response work. Server-Sent Events run off that pool on Blood's `http.SseHub`, so open `EventSource` tabs don't hold a worker. WebSockets run on a separate fixed pool of 16 tasks, one per open connection, so at most 16 are served at once ([details](pulse.md#wire-it-up)). NDJSON exports are built in full before the response is sent, not flushed row by row ([details](pulse.md#stream-rows-as-ndjson)).
+[pulse](pulse.md) has typed Server-Sent Events (`Topic<T>`), NDJSON streams (`StreamWriter<T>`) and WebSockets (`@derive(djugular.pulse.Socket)`), with typed clients from `blood run -- typescript`.
 
-- **[pulse](pulse.md)**, real-time and streaming: typed Server-Sent Events (`Topic<T>`), NDJSON streams (`StreamWriter<T>`), and WebSockets (`@derive(djugular.pulse.Socket)`), with typed clients from `blood run -- typescript`.
+Ordinary views run on djugular's pool of 8 workers, which is built for short requests. Server-Sent Events run off that pool on Blood's `http.SseHub`, so an open `EventSource` tab doesn't hold a worker. WebSockets run on a separate pool of 16 tasks, one per open connection, so at most 16 are served at once ([more](pulse.md#set-it-up)). NDJSON exports are built in full before the response is sent, not sent row by row ([more](pulse.md#stream-rows-as-ndjson)).
 
 ## Describe it and generate clients
 
-Provide [`djugular.api.Docs`](#turn-it-on) in `main`:
+Provide [`djugular.api.Docs`](#set-it-up) in `main`:
 
 - **`/openapi.json`** serves an OpenAPI 3.1 document built from your mounted services and compile-time `djugular.intake.Schema` definitions, including field constraints, discriminated unions and RFC 9457 error shapes.
 - **`/docs/`** shows an interactive Scalar UI when `debug` is on.
@@ -355,9 +360,9 @@ Provide [`djugular.api.Docs`](#turn-it-on) in `main`:
 blood run -- typescript
 ```
 
-`djugular.api.manage()` runs it. `typescript` emits TypeScript types and a typed client (covering `fetch` endpoints and structured Problem Details errors) directly from your registered services. Rename a field in Blood and TypeScript flags every caller.
+`djugular.api.manage()` runs it. It writes TypeScript types and a typed client, with a `fetch` call for each endpoint and typed Problem Details errors, from your mounted services. Rename a field in Blood and TypeScript flags every caller.
 
-Packages beside djugular add to the same file through `djugular.Extras`: `djugular.pulse.Registered` adds [typed SSE subscriptions and WebSocket clients](pulse.md#wire-it-up), and `djugular.inertia.Registered` adds [Inertia page types](inertia.md#typescript). A layer of your own can add more, with a `djugular.TypescriptPart`, using `djugular.ts_type` for a schema's TypeScript type.
+Packages beside djugular add to the same file through `djugular.Extras`: `djugular.pulse.Registered` adds [typed SSE subscriptions and WebSocket clients](pulse.md#set-it-up), and `djugular.inertia.Registered` adds [Inertia page types](inertia.md#typescript). A layer of your own can add more, with a `djugular.TypescriptPart`, using `djugular.ts_type` for a schema's TypeScript type.
 
 JavaScript can't represent integers above `9,007,199,254,740,991` (`2^53 - 1`) without precision loss. Annotate large 64-bit IDs with `@djugular.intake.Schema(ts_type: .String)` to emit and serialize them as strings.
 

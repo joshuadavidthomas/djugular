@@ -1,6 +1,6 @@
 # Background tasks
 
-drip is background tasks and scheduled jobs. A task is work to do after the response, such as making a report or calling another site, and drip gets through them reliably with retries, locks, workflows, and cron schedules. For a single message there's [`send_later`](capillary.md), which needs none of this.
+drip is background tasks and scheduled jobs. A task is work to do after the response, such as making a report or calling another site. drip keeps at it, with retries, locks, workflows and cron schedules. For a single message there's [`send_later`](capillary.md), which needs none of this.
 
 ## Declare jobs
 
@@ -76,7 +76,7 @@ fn alert_soon(incident_id: i64) needs { djugular.drip.Queue, djugular.telemetry.
 }
 ```
 
-Queuing needs `djugular.telemetry.Telemetry` as well as the queue, so [the debug toolbar](vitals.md) lists the jobs a request queued; a view has it in `djugular.Web`. Enqueue returns a `JobHandle` with `id` and `deduplicated`. Queue a job inside `djugular.hemorm.atomic` with `djugular.drip.Database`, and it's committed or rolled back with your transaction.
+Queuing needs `djugular.telemetry.Telemetry` as well as the queue, so [the debug toolbar](vitals.md) can list the jobs a request queued. A view has it in `djugular.Web`. To name it in a `needs` of your own, as above, add `Dep { name: "djugular.telemetry", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }` to `deps`. Enqueue returns a `JobHandle` with `id` and `deduplicated`. Queue a job inside `djugular.hemorm.atomic` with `djugular.drip.Database`, and it's committed or rolled back with your transaction.
 
 Chain dependent steps with `djugular.drip.chain`, or fan out and wait with `djugular.drip.batch`. The whole workflow saves atomically:
 
@@ -188,7 +188,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 | `djugular.drip.Database` | Jobs wait in your database (inside `djugular.hemorm.atomic`) until `runworker` runs them |
 | `djugular.drip.Immediate` | Jobs run synchronously right away, for quick local development (does not defer to transaction commit) |
 | `djugular.drip.Registered(setup)` | The jobs (`CampJob.specs()`, for startup checks), schedules, and `retain_days` (default `7`; `0` keeps finished jobs) the workers know about |
-| `djugular.drip.Alongside(djugular.drip.worker_options())` | Runs workers inside `runserver` when it's given `--with-worker`. See [single-binary supervision](deploy.md#single-binary-supervision-runserver---with-worker) |
+| `djugular.drip.Alongside(djugular.drip.worker_options())` | Runs workers inside `runserver` when it's given `--with-worker`. See [running everything in one process](deploy.md#run-everything-in-one-process) |
 
 `djugular.drip.manage()` runs `runworker` and says it did, so `main` stops there. Before `runserver`, it checks your jobs and schedules, and that `--with-worker` has `Alongside` and drip's tables to work with.
 
@@ -220,9 +220,9 @@ pub fn scheduled_jobs() -> djugular.drip.Setup {
 
 Times use standard 5-field cron (or `@hourly`, `@daily`, `@weekly`, `@monthly`) in `Settings.time_zone` (`UTC`, `+05:30`, or a common zone name such as `America/Chicago`; one it can't read counts as UTC). `missed` controls what happens after downtime: `.RunOnce` (default: queue once no matter how many ticks were missed), `.Skip` (jump to the next future tick), or `.RunAll` (catch up missed ticks, up to 10 each tick; the rest follow on the next ones). A tick's jobs are queued in the same transaction that moves the schedule on, so a failed insert never uses up a tick. Multiple workers deduplicate schedules automatically, and each scheduled job receives its nominal tick time in `ctx.scheduled_for()`.
 
-## Testing
+## Test it
 
-Use `djugular.drip.Database` with `djugular.hemorm.Memory` for transactional, deterministic tests. A test gets no service defaults, so provide `djugular.drip.Registered(...)` (with the schedules you want ticked) beside your worker:
+Provide `djugular.drip.Database` with `djugular.hemorm.Memory`, and jobs wait in the test's own database until you run them. A test gets no service defaults, so provide `djugular.drip.Registered(...)` (with the schedules you want ticked) beside your worker:
 
 | Helper | What it does |
 |---|---|

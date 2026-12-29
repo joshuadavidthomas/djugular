@@ -57,7 +57,7 @@ test "strangers are sent to log in" {
 }
 ```
 
-`client.post(path, [("title", "Lights under the lake")])` sends a form, with a CSRF token. `djugular.auth.login_client(mut client, user)?` skips the login page, and `djugular.auth.mfa.login_2fa_client(mut client, user)?` the second step too. `client.keep(name, value)` gives the client a cookie. With `debug` off (the default in `Settings`), `Config` indexes `static_dirs` on first static access so tests exercise hashed static URLs without starting `runserver`. With `debug` on, templates calling `static(...)` check `static_dirs` on disk.
+`client.post(path, [("title", "Lights under the lake")])` sends a form, with a CSRF token. `djugular.auth.login_client(mut client, user)?` skips the login page, and `djugular.auth.mfa.login_2fa_client(mut client, user)?` the second step too. `client.keep(name, value)` gives the client a cookie. With `debug` off, the default, `static(...)` gives hashed addresses, as it does in production: `Config` looks through `static_dirs` the first time a test asks, without `runserver`. With `debug` on, it checks `static_dirs` on disk.
 
 For a React, Vue or Svelte page, [`djugular.inertia.read_page`](inertia.md#test-it) reads its props.
 
@@ -91,7 +91,7 @@ test "new counselors get a welcome" {
 }
 ```
 
-A function that sends mail says so in its `needs`. A test that forgets to provide a mailer doesn't compile, so no test sends real mail by accident. `djugular.capillary.Memory`, `outbox()` and `djugular.capillary.deliver_mail()` come with the `djugular.capillary` package, so a test that looks at mail needs it in `test_deps` or `deps`.
+A function that sends mail says so in its `needs`. A test that forgets to provide a mailer doesn't compile, so no test sends real mail by accident. A test that looks at mail needs `djugular.capillary` in `deps` or `test_deps`.
 
 What a view sends with `send_later` waits in the database, and in a test there's no `runserver` to send it. Do its rounds yourself. `deliver_mail` asks the `LetterBuilder` to write the account pages' letters, so provide `djugular.auth.Letters` (or `djugular.capillary.NoLetters`):
 

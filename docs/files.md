@@ -33,7 +33,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 
 Reading what was sent doesn't need the package. `djugular.Request.file("photo")` and `djugular.Request.files("photo")` give `djugular.Upload`s, which come with `djugular` itself, so a multipart form's text fields and CSRF token work either way.
 
-## Upload policies (`@derive(djugular.files.Policy)`)
+## Upload policies
 
 Declare each kind of upload as a struct with `@derive(djugular.files.Policy)`. Folder prefix, byte limit, allowed types, visibility, naming, and store live in one place and are checked at compile time:
 
@@ -137,9 +137,9 @@ With `djugular.files.Links` provided after your templates, they use `file_url`:
 
 Both `S3` (SigV4 query signing) and `Dir` / `Memory` (HMAC-SHA256 signed `/__files/signed/...` URLs using `Settings.secret_key`) enforce expiring private links (`djugular.files.Serve` answers the local ones), so local development and tests match production.
 
-## Direct-to-bucket uploads (`begin_upload` → `finish_upload`)
+## Upload straight to the bucket
 
-For large files such as video that shouldn't pass through your app server, use the two-step upload flow with the same `@derive(djugular.files.Policy)` policy:
+A large file, such as a video, doesn't have to pass through your site. `begin_upload` gives the browser somewhere to send it, and `finish_upload` checks it against the same policy afterwards:
 
 ```blood
 @derive(djugular.files.Policy)
@@ -219,7 +219,7 @@ Uploads are read with RFC 7578's rules. A quoted `filename="a;b.png"` keeps its 
 
 Writing a `visibility: .Private` policy to a bucket with `private: false` fails with an error, and writing while `djugular.files.Disabled` (for a site that keeps no files) is provided fails instead of silently dropping files. Public files `Serve` answers under `media_url` (in `debug` mode) and at `/__files/signed/*` always set `X-Content-Type-Options: nosniff` and force `Content-Disposition: attachment` on anything outside safe raster images (`jpeg`, `png`, `webp`, `gif`, `avif`), so uploaded HTML, SVG, or PDF files never run inline on your origin.
 
-## Shared `djugular.storage` service
+## `djugular.storage`
 
 `djugular.storage` is a package of its own, which both `djugular.files` and [bloodbank](bloodbank.md) are built on (`ObjectStore`, `Bucket`, `Local`, `S3`, `Memory`, `Disabled`, SigV4 header and query signing, range reads, conditional `If-None-Match` puts, prefix listing, and S3 multipart uploads).
 
