@@ -147,15 +147,19 @@ pub fn migrate_all(apps: Vec<App>) needs { hemorm.Db } fails { Error, hemorm.Err
 priv const PG_MIGRATION_LOCK_KEY: i64 = 7216944019
 
 /// Acquires an exclusive migration lock so two servers cannot apply migrations concurrently.
-/// Uses `pg_try_advisory_lock` on PostgreSQL and a single-row lock table (`djugular_migration_lock`) on SQLite.
+///
+/// On SQLite that's a lock table (`djugular_migration_lock`), which `--force-unlock` clears after a crash. On PostgreSQL
+/// hemorm's queries can each go to a different pooled connection, so a session's advisory lock could be taken on one and
+/// never let go on another. Instead each migration takes `pg_advisory_xact_lock` inside its own transaction, which ends
+/// with it whatever happens (see [[run]]). Here it only looks whether another process is in the middle of one.
 pub fn acquire_migration_lock() needs { hemorm.Db } fails { Error, hemorm.Error } {
     match hemorm.dialect()? {
         .Postgres => {
-            let rows = hemorm.raw_rows("SELECT pg_try_advisory_lock(?)", [hemorm.value(PG_MIGRATION_LOCK_KEY)])?
-            let got = if !rows.is_empty() && !rows[0].is_empty() {
-                hemorm.Column.from_val<bool>(rows[0][0]) ?? false
-            } else { false }
-            if !got {
+            let free = hemorm.atomic(|| {
+                let rows = hemorm.raw_rows("SELECT pg_try_advisory_xact_lock(?)", [hemorm.value(PG_MIGRATION_LOCK_KEY)])?
+                !rows.is_empty() && !rows[0].is_empty() && (hemorm.Column.from_val<bool>(rows[0][0]) ?? false)
+            })?
+            if !free {
                 fail stop("Another process is currently running migrations. Wait for it to finish and try again.")
             }
         }
@@ -177,12 +181,10 @@ pub fn acquire_migration_lock() needs { hemorm.Db } fails { Error, hemorm.Error 
     }
 }
 
-/// Releases the active migration lock.
+/// Releases the active migration lock. PostgreSQL's ends with each migration's transaction, so there's nothing to do.
 pub fn release_migration_lock() needs { hemorm.Db } fails { hemorm.Error } {
     match hemorm.dialect()? {
-        .Postgres => {
-            let _ = hemorm.raw_rows("SELECT pg_advisory_unlock(?)", [hemorm.value(PG_MIGRATION_LOCK_KEY)])?
-        }
+        .Postgres => ()
         .Sqlite => {
             let _ = hemorm.execute("DROP TABLE IF EXISTS \"djugular_migration_lock\"", [])?
         }
@@ -304,8 +306,17 @@ priv fn run(m: Migration, sql: Vec<str>, after: State, kind: hemorm.Dialect, app
     for s in sql { if s.starts_with("DROP TABLE") { remade = true } }
     if kind == .Sqlite && remade { let _ = hemorm.execute("PRAGMA foreign_keys = OFF", [])? }
     defer { if kind == .Sqlite && remade { let _: Option<u64> = try hemorm.execute("PRAGMA foreign_keys = ON", []) } }
+    // Inside someone else's `hemorm.atomic` the `OFF` does nothing, and `DROP TABLE` would quietly take every row that points
+    // at the table with it. So it has to have worked before anything runs.
+    if kind == .Sqlite && remade && keys_on()? { fail stop("${m.title()} has to make a table again, and SQLite can only do that safely outside a transaction. Inside one it can't turn foreign keys off, so dropping the table would delete the rows that point at it. Run the migration outside `hemorm.atomic`. Nothing was changed") }
     try {
         hemorm.atomic(|| {
+            if kind == .Postgres {
+                // Waits for another process's migration to finish, then makes sure it wasn't this one.
+                let _ = hemorm.raw_rows("SELECT pg_advisory_xact_lock(?)", [hemorm.value(PG_MIGRATION_LOCK_KEY)])?
+                let there = Applied.objects().filter { a => a.app.eq(m.app).and(a.name.eq(m.name)) }.exists()?
+                if there == applied { fail hemorm.Error.Refused { message: "another process ${if applied { "applied" } else { "undid" }} ${m.title()} while this one waited. Run migrate again" } }
+            }
             for s in sql { let _ = hemorm.execute(s, [])? }
             if kind == .Sqlite && !sql.is_empty() { check_keys(after)? }
             if applied { let _ = Applied.create(Applied { app: m.app.clone(), name: m.name.clone() })? } else {
@@ -313,9 +324,17 @@ priv fn run(m: Migration, sql: Vec<str>, after: State, kind: hemorm.Dialect, app
             }
         })?
     } catch {
-        hemorm.Error.DatabaseError { message } | hemorm.Error.IntegrityError { message } => fail stop("${m.title()} failed, and nothing it did was kept: $message")
+        hemorm.Error.DatabaseError { message } | hemorm.Error.IntegrityError { message } | hemorm.Error.Refused { message } => fail stop("${m.title()} failed, and nothing it did was kept: $message")
         e => fail e
     }
+}
+
+/// Whether SQLite is checking foreign keys right now.
+priv fn keys_on() -> bool needs { hemorm.Db } fails { hemorm.Error } {
+    let rows = hemorm.raw_rows("PRAGMA foreign_keys", [])?
+    if rows.is_empty() || rows[0].is_empty() { return true }
+    let v = hemorm.Column.from_val<i64>(rows[0][0])?
+    v != 0
 }
 
 /// With foreign keys off, SQLite doesn't mind one that points nowhere. We do, and it could be in any app.

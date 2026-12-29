@@ -264,6 +264,10 @@ priv fn s3_finished(r: http.ClientResponse, want: str, what: str) fails { Error 
     if !text.contains("<$want") {
         fail Error.Unavailable { message: "the bucket's answer didn't say it could $what (no `<$want>`)" }
     }
+    // An answer cut off in the middle hasn't said it finished either.
+    if !text.contains("</$want>") {
+        fail Error.Unavailable { message: "the bucket's answer was cut off before it said it could $what (no `</$want>`)" }
+    }
 }
 
 /// Checks a `CopyObject` answer.
@@ -353,6 +357,11 @@ pub fn s3_list(b: Bucket, prefix: str) -> Vec<ObjectMeta> needs { http.Client, s
         let r = s3_ask(b, S3Ask { method: .Get, query })?
         if r.status != 200 { fail s3_refusal(r) }
         let xml = s3_text(r)
+        // Something that isn't a whole listing, such as an `<Error>` or one cut off, isn't an empty one.
+        if s3_error_body(xml) || !xml.contains("<ListBucketResult") || !xml.contains("</ListBucketResult>") {
+            let code = match s3_element(xml, "Code", 0) { .Some((c, _)) => " (it said $c)", .None => "" }
+            fail Error.Unavailable { message: "the bucket's list of `$prefix` wasn't a whole listing$code" }
+        }
         let at: u64 = 0
         while s3_element(xml, "Contents", at) is .Some((one, end)) {
             at = end
@@ -368,6 +377,8 @@ pub fn s3_list(b: Bucket, prefix: str) -> Vec<ObjectMeta> needs { http.Client, s
             })
         }
         more = match s3_element(xml, "NextContinuationToken", 0) { .Some((t, _)) => .Some(t), .None => .None }
+        let truncated = match s3_element(xml, "IsTruncated", 0) { .Some((t, _)) => t.trim() == "true", .None => false }
+        if truncated && more is .None { fail Error.Unavailable { message: "the bucket's list of `$prefix` goes on, but it didn't say where" } }
         if more is .None { break }
     }
     found
@@ -396,6 +407,12 @@ pub fn s3_put_part(b: Bucket, mut session: MultipartSession, data: Vec<u8>) need
 }
 
 pub fn s3_complete_multipart(b: Bucket, session: MultipartSession) needs { http.Client, std.sys.Clock } fails { Error } {
+    s3_complete_multipart_with(b, session, false)?
+}
+
+/// With `if_none_match`, sends `If-None-Match: *`, so the bucket puts the file together only if nothing is at its key
+/// yet: `Error.AlreadyExists` if something is. A bucket that can't promise that fails rather than overwrite.
+pub fn s3_complete_multipart_with(b: Bucket, session: MultipartSession, if_none_match: bool) needs { http.Client, std.sys.Clock } fails { Error } {
     let parts = ""
     for i in 0..session.etags.len() {
         parts.push("<Part><PartNumber>${i + 1}</PartNumber><ETag>${session.etags[i].replace("&", "&amp;")}</ETag></Part>")
@@ -404,8 +421,10 @@ pub fn s3_complete_multipart(b: Bucket, session: MultipartSession) needs { http.
         method: .Post
         key: session.key.clone()
         query: [("uploadId", session.upload_id.clone())]
+        headers: if if_none_match { [("if-none-match", "*")].to_vec() } else { [] }
         body: std.bytes.of_str("<CompleteMultipartUpload>$parts</CompleteMultipartUpload>")
     })?
+    s3_no_conditional(r, if_none_match, session.key)?
     s3_assembled(r)?
 }
 

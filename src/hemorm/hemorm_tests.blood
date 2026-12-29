@@ -771,7 +771,7 @@ test "a file keeps its rows" {
 ///     HEMORM_TEST_POSTGRES=postgres://postgres:postgres@localhost:5432/hemorm_test blood test src/hemorm
 test "PostgreSQL agrees" {
     provide { std.sys.Host } {
-        let url = std.sys.Env.var("HEMORM_TEST_POSTGRES") ?? ""
+        let url = test_postgres()?
         if url.is_empty() { return }
         provide { Postgres(url) } {
             fresh()?
@@ -993,6 +993,40 @@ pub struct LedgerEntry {
     pub meta: Json
 }
 
+/// Every digit, and the zeros at the end, as they went in.
+fn decimals_come_back_as_they_went_in() needs { Db, std.sys.Random } fails { Error } {
+    create_tables([LedgerEntry.model()])?
+    let all: Vec<str> = ["19.90", "12345678901234567.89", "12345678901234567890.123456789", "-0.0010", "100"]
+    for a in all {
+        let amount = Decimal.parse(a) ?? fail Error.DatabaseError { message: "$a isn't a decimal" }
+        let _ = LedgerEntry.create(LedgerEntry { external_id: Uuid.v4(), logged_on: Date { year: 2026, month: 12, day: 28 }, amount, meta: Json { raw: "{}" } })?
+    }
+    let back = [e.amount.as_str() for e in LedgerEntry.objects().order_by { e => [e.id.asc()] }.all()?]
+    assert std.text.join(back, " ") == std.text.join(all, " ")
+}
+
+test "a decimal keeps all its digits on SQLite" {
+    provide { std.sys.Host } {
+        provide { Memory } {
+            decimals_come_back_as_they_went_in()?
+            assert LedgerEntry.objects().filter { e => e.amount.eq(Decimal { value: "19.90" }) }.count()? == 1
+            // Kept as text, which SQLite never turns into a float.
+            let kinds: Vec<str> = []
+            for r in raw_rows("SELECT DISTINCT typeof(amount) FROM ${quoted(LedgerEntry.model().table)}", [])? { kinds.push(Column.from_val<str>(r[0])?) }
+            assert kinds == ["text"]
+        }
+    }
+}
+
+/// Needs a PostgreSQL with nothing in it worth keeping.
+test "a decimal keeps all its digits on PostgreSQL" {
+    provide { std.sys.Host } {
+        let url = test_postgres()?
+        if url.is_empty() { return }
+        provide { Postgres(url) } { fresh()?; decimals_come_back_as_they_went_in()? }
+    }
+}
+
 test "extra column types: Date, Decimal, Json, and Uuid round-trip, specimens, and SQL types" {
     provide { std.sys.Host } {
         provide { Memory } {
@@ -1020,7 +1054,7 @@ test "extra column types: Date, Decimal, Json, and Uuid round-trip, specimens, a
             let m = LedgerEntry.model()
             assert column_type(m.fields[1], .Postgres) == "uuid" && column_type(m.fields[1], .Sqlite) == "varchar(36)"
             assert column_type(m.fields[2], .Postgres) == "date" && column_type(m.fields[2], .Sqlite) == "date"
-            assert column_type(m.fields[3], .Postgres) == "numeric" && column_type(m.fields[3], .Sqlite) == "decimal"
+            assert column_type(m.fields[3], .Postgres) == "numeric" && column_type(m.fields[3], .Sqlite) == "text"
             assert column_type(m.fields[4], .Postgres) == "jsonb" && column_type(m.fields[4], .Sqlite) == "text"
         }
     }

@@ -88,7 +88,7 @@ Full copies: 8
 ./camp-site transfusion before.db --at "2026-12-24 21:39"
 ```
 
-The time is in UTC, like the ones from `backups`. Leave out `--at` for the newest copy. `transfusion` (`restore` also works as an alias) never writes over a file, so you can look through `before.db` while the site runs.
+The time is in UTC, like the ones from `backups`. Leave out `--at` for the newest copy. `transfusion` (`restore` also works as an alias) never writes over a file, so you can look through `before.db` while the site runs. With `--if-missing`, a file that's there already is left as it is, and `transfusion` does nothing, with `--at` or without it.
 
 To use it as your database, stop the site first. Then move the old files out of the way, and put the new one in their place:
 
@@ -112,6 +112,7 @@ Start the site, and it copies this one from now on. The backups from before are 
 | The place can't be reached, and there's no `camp.db` | Your program stops, instead of starting an empty camp on top of a real one |
 | `camp.db` is there, but empty, and the copies aren't | Your program stops, and asks you to move it out of the way |
 | Another site copies to the same place | The first one notices within a minute, stops copying, and says so. Its older copies are still there |
+| A copy in the middle is missing | `transfusion` and the fetch on a new computer stop, and say which change is missing, instead of putting back the older part without a word. `--at` can still go back to before the gap |
 
 ## Use Litestream instead
 

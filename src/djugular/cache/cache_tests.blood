@@ -971,3 +971,29 @@ test "Database cache add, incr and tags are single conditional SQL statements wi
         }
     }
 }
+
+/// Needs a PostgreSQL with nothing in it worth keeping, as hemorm's tests do.
+test "Database cache on PostgreSQL: migrations, and tags with 64-bit generations" {
+    provide { std.sys.Host } {
+        let url = hemorm.test_postgres()?
+        if url.is_empty() { return }
+        let a = app()
+        let migrations: Vec<bloodline.App> = [bloodline.App { name: a.name.clone(), installed: a.installed, models: a.models.clone(), migrations: a.migrations.clone() }]
+        provide { hemorm.Postgres(url) } {
+            for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? }
+            bloodline.migrate_all(migrations)?
+        }
+        provide { hemorm.Postgres(url), Database(.{ key_prefix: "camp" }) } {
+            set_tagged("pg:card", CachedCard { id: 7, title: "Bear at dock" }, 300, ["incidents"])?
+            assert get_tagged<CachedCard>("pg:card", ["incidents"])? == .Some(CachedCard { id: 7, title: "Bear at dock" })
+            // A generation starts somewhere random in 62 bits, far past what 32 would hold.
+            let most = hemorm.raw_rows("SELECT MAX(generation) FROM cache_tags", [])?
+            assert hemorm.Column.from_val<i64>(most[0][0])? > 2_147_483_647
+            invalidate_tag("incidents")?
+            assert get_tagged<CachedCard>("pg:card", ["incidents"])? is .None
+            set_tagged("pg:card", CachedCard { id: 7, title: "Bear gone" }, 300, ["incidents"])?
+            assert get_tagged<CachedCard>("pg:card", ["incidents"])? == .Some(CachedCard { id: 7, title: "Bear gone" })
+        }
+        provide { hemorm.Postgres(url) } { for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? } }
+    }
+}

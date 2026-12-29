@@ -8,9 +8,10 @@ fn everything(shelf: Shelf) -> Vec<Vec<Deposit>> needs { std.sys.Fs, http.Client
     known
 }
 
-/// The files to put together, up to change `upto`. If some are missing, it stops before the gap. Empty if there's no
-/// whole copy to start from.
-fn plan(known: Vec<Vec<Deposit>>, upto: u64) -> Vec<Deposit> {
+/// The files to put together, up to change `upto`. Empty if there's no whole copy to start from. Merged files can stop
+/// it a little before `upto`, when the one that goes on from there goes past it. But a change that no file has, with
+/// more after it, is a gap: putting back what comes before it would quietly leave out everything after.
+fn plan(known: Vec<Vec<Deposit>>, upto: u64) -> Vec<Deposit> fails { Trouble } {
     let base: Option<Deposit> = .None
     for d in known[WHOLE] { if d.max <= upto && (base is .None || base is .Some(b) && d.max > b.max) { base = .Some(d) } }
     let .Some(whole) = base else { return [] }
@@ -24,6 +25,15 @@ fn plan(known: Vec<Vec<Deposit>>, upto: u64) -> Vec<Deposit> {
         out.push(d)
         at = d.max
     }
+    let later = false
+    let covered = false
+    for level in 0u64..WHOLE {
+        for d in known[level] {
+            if d.max > at && d.max <= upto { later = true }
+            if d.min <= at + 1 && d.max > at { covered = true }
+        }
+    }
+    if later && !covered { fail Trouble.Stuck { why: "change ${at + 1} is missing from the copies, so the changes after it can't be put back. The newest that can be is change $at, from before the gap: use `transfusion --at` with a time before it" } }
     out
 }
 
@@ -46,20 +56,38 @@ fn last_by(shelf: Shelf, known: Vec<Vec<Deposit>>, ms: i64) -> Option<u64> needs
     found
 }
 
-/// Puts `files` together at `path`, where there can't be a file yet. Answers when the last one was made.
+/// Puts `files` together at `path`, where there can't be a file yet. Answers when the last one was made. They're put
+/// together in a file of their own next to it, which nothing else could have made, and which goes if anything fails.
 fn rebuild(shelf: Shelf, files: Vec<Deposit>, path: str) -> i64 needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
-    let part = "$path.restoring"
-    let ms = try { build_part(shelf, files, part)? } catch { t => { let _: Option<()> = try std.sys.Fs.remove(part); fail t } }
-    // It took a while, so look again.
-    if !(std.sys.Fs.exists(path) catch { e => fail disk(e) }) { std.sys.Fs.rename(part, path) catch { e => fail disk(e) }; return ms }
+    let (part, fd) = new_part(path)?
+    let built = try build_part(shelf, files, fd)
+    std.sys.Fs.close_quiet(move fd)
+    let ms = match built { .Ok(ms) => ms, .Err(t) => { let _: Option<()> = try std.sys.Fs.remove(part); fail t } }
+    // A link can't write over a file, so somebody who made `path` in the meantime keeps theirs.
+    let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str(part), std.path.OsPath.from_str(path))
     let _: Option<()> = try std.sys.Fs.remove(part)
-    fail Trouble.Stuck { why: "somebody has made $path in the meantime" }
+    match linked {
+        .Ok(_) => ms
+        .Err(e) => if e.kind is .Exists { fail Trouble.Stuck { why: "somebody has made $path in the meantime" } } else { fail disk(e) }
+    }
 }
 
-priv fn build_part(shelf: Shelf, files: Vec<Deposit>, part: str) -> i64 needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+/// A new, empty file next to `path`, with a name nobody else has.
+priv fn new_part(path: str) -> (str, std.os.Fd) needs { std.sys.Fs } fails { Trouble } {
+    for _ in 0..8 {
+        let (pid, seed) = std.sys.Fs.temp_seed(path)
+        let part = "$path.restoring-${hex16(seed ^ pid.to_i64().to_u64())}"
+        let opened = try std.sys.Fs.open(part, .ReadWriteCreateNew)
+        match opened {
+            .Ok(fd) => return (part, fd)
+            .Err(e) => if e.kind is .Exists { continue } else { fail disk(e) }
+        }
+    }
+    fail Trouble.Away { why: "couldn't find a free name next to $path to put the copy together in" }
+}
+
+priv fn build_part(shelf: Shelf, files: Vec<Deposit>, fd: std.os.Fd) -> i64 needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
     let crc = Crc.new()
-    let fd = std.sys.Fs.open(part, .ReadWriteCreateTrunc) catch { e => fail disk(e) }
-    defer std.sys.Fs.close_quiet(move fd)
     let at: u64 = 0
     let last: Option<Head> = .None
     let raw: Vec<u8> = []

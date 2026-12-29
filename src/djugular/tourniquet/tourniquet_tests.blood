@@ -313,3 +313,31 @@ test "HTTP require returns 404 when off, 200 when on, exposed filters internal f
         }
     }
 }
+
+/// Needs a PostgreSQL with nothing in it worth keeping, as hemorm's tests do.
+test "tourniquet on PostgreSQL: migrations and turning a flag on, off and killing it" {
+    provide { djugular.Host } {
+        let url = hemorm.test_postgres()?
+        if url.is_empty() { return }
+        provide { hemorm.Postgres(url) } { for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? } }
+        provide { std.sys.Stdio.Capture, hemorm.Postgres(url) } {
+            migrate_tourniquet()?
+            provide { djugular.Config(test_settings([djugular.auth.app(), app(Flags.specs<CampFlag>())])), Database } {
+                let anon = Context.anonymous("a1")
+                command(["sync"])?
+                assert FlagRule.objects().count()? == 4
+                assert !is_on_for(CampFlag.NightSwimming, anon)?
+                command(["night_swimming", "on"])?
+                assert decide(CampFlag.NightSwimming, anon)? == Decision { enabled: true, reason: .ForceOn }
+                command(["night_swimming", "kill"])?
+                assert decide(CampFlag.NightSwimming, anon)? == Decision { enabled: false, reason: .Killed }
+                command(["night_swimming", "unkill"])?
+                command(["night_swimming", "off"])?
+                assert !is_on_for(CampFlag.NightSwimming, anon)?
+                command(["cabin.radio", "percent", "35"])?
+                assert FlagRule.objects().filter { r => r.key.eq("cabin.radio") }.get()?.percent == 35
+            }
+        }
+        provide { hemorm.Postgres(url) } { for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? } }
+    }
+}

@@ -90,6 +90,36 @@ test "local conditional writes never overwrite an existing object" {
     }
 }
 
+test "an exclusive local multipart upload never replaces an object that's there" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("djugular-local-mp-new")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+
+        // Two uploads of one backup file at once.
+        let a = local_begin_multipart(root, false, "camp.db/ltx/9/one.ltx")?
+        let b = local_begin_multipart(root, false, "camp.db/ltx/9/one.ltx")?
+        local_put_part(root, false, mut a, std.bytes.of_str("from-a"))?
+        local_put_part(root, false, mut b, std.bytes.of_str("from-b, longer"))?
+        local_complete_multipart_new(root, false, a, 1_700_000_000_000)?
+        assert local_text(root, "camp.db/ltx/9/one.ltx")? == "from-a"
+        assert local_head(root, false, "camp.db/ltx/9/one.ltx")?.modified_ms == 1_700_000_000_000
+        // The second is refused, and the first stays as it was.
+        assert (try local_complete_multipart_new(root, false, b, 0)) is .Err(Error.AlreadyExists)
+        assert local_text(root, "camp.db/ltx/9/one.ltx")? == "from-a"
+        // Its upload is still there until it's dropped.
+        assert std.sys.Fs.exists("$root/$LOCAL_MULTIPART_DIR/${b.upload_id}")?
+        local_abort_multipart(root, b)
+        assert !std.sys.Fs.exists("$root/$LOCAL_MULTIPART_DIR/${b.upload_id}")? && !std.sys.Fs.exists("$root/$LOCAL_MULTIPART_DIR/${a.upload_id}")?
+        assert [m.key.clone() for m in local_list(root, false, "")?] == ["camp.db/ltx/9/one.ltx"]
+        // The plain one still replaces.
+        let c = local_begin_multipart(root, false, "camp.db/ltx/9/one.ltx")?
+        local_put_part(root, false, mut c, std.bytes.of_str("from-c"))?
+        local_complete_multipart(root, false, c, 0)?
+        assert local_text(root, "camp.db/ltx/9/one.ltx")? == "from-c"
+    }
+}
+
 test "public URLs percent-encode each key segment and keep the slashes" {
     assert url_path("notes/a b#1?.txt") == "notes/a%20b%231%3F.txt"
     assert url_path("plain/key.png") == "plain/key.png"
@@ -238,4 +268,72 @@ test "S3 copy_with sends x-amz-copy-source-if-match and replaces Content-Type" {
     assert lines[0].contains("content-type=image/png")
     assert lines[0].contains("if-none-match=*")
     assert !lines[1].contains("x-amz-metadata-directive")
+}
+
+test "S3 CopyObject and CompleteMultipartUpload answers cut off before their closing tag don't count" {
+    let st = scripted([
+        (200u16, "<?xml version=\"1.0\"?>\n<CopyObjectResult><ETag>\"abc\"</ETag>")
+        (200u16, "<CompleteMultipartUploadResult><ETag>\"x-2\"</ETag>")
+    ])
+    defer std.sync.Shared.release_mutex(move st)
+    provide { std.sys.Host } {
+        provide { FakeS3Client(st) } {
+            let b = fake_bucket()
+            assert (try s3_copy(b, "pending/1", "final/1", true)) is .Err(Error.Unavailable { message }) && message.contains("</CopyObjectResult>")
+            let session = MultipartSession { key: "backups/a.ltx", upload_id: "u1", etags: ["\"e1\""] }
+            assert (try s3_complete_multipart(b, session)) is .Err(Error.Unavailable { message }) && message.contains("</CompleteMultipartUploadResult>")
+        }
+    }
+}
+
+test "S3 CompleteMultipartUpload can refuse to replace an object, and never quietly does" {
+    let st = scripted([
+        (200u16, "<CompleteMultipartUploadResult><ETag>\"x-1\"</ETag></CompleteMultipartUploadResult>")
+        (412u16, "<Error><Code>PreconditionFailed</Code></Error>")
+        (501u16, "<Error><Code>NotImplemented</Code></Error>")
+        (200u16, "<CompleteMultipartUploadResult><ETag>\"x-1\"</ETag></CompleteMultipartUploadResult>")
+    ])
+    defer std.sync.Shared.release_mutex(move st)
+    provide { std.sys.Host } {
+        provide { FakeS3Client(st) } {
+            let b = fake_bucket()
+            let session = MultipartSession { key: "backups/a.ltx", upload_id: "u1", etags: ["\"e1\""] }
+            s3_complete_multipart_with(b, session, true)?
+            assert (try s3_complete_multipart_with(b, session, true)) is .Err(Error.AlreadyExists)
+            assert (try s3_complete_multipart_with(b, session, true)) is .Err(Error.Misconfigured { message }) && message.contains("If-None-Match")
+            s3_complete_multipart(b, session)?
+        }
+    }
+    let lines = seen(st)
+    assert lines.len() == 4
+    assert lines[0].starts_with("POST /camp/backups/a.ltx") && lines[0].contains("if-none-match=*")
+    assert lines[1].contains("if-none-match=*") && lines[2].contains("if-none-match=*")
+    assert !lines[3].contains("if-none-match")
+}
+
+test "an S3 list has to be a whole ListBucketResult, not an error or half of one" {
+    let st = scripted([
+        (200u16, "<?xml version=\"1.0\"?>\n<Error><Code>InternalError</Code></Error>")
+        (200u16, "<?xml version=\"1.0\"?>\n<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Contents><Key>b/1</Key><Size>3</Size></Contents>")
+        (200u16, "")
+        (200u16, "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>b/1</Key><Size>3</Size></Contents></ListBucketResult>")
+        (200u16, "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>false</IsTruncated></ListBucketResult>")
+        (200u16, "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>t2</NextContinuationToken><Contents><Key>b/1</Key><Size>3</Size><ETag>\"e1\"</ETag></Contents></ListBucketResult>")
+        (200u16, "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>b/2</Key><Size>5</Size><LastModified>2026-12-23T12:00:00.000Z</LastModified></Contents></ListBucketResult>")
+    ])
+    defer std.sync.Shared.release_mutex(move st)
+    provide { std.sys.Host } {
+        provide { FakeS3Client(st) } {
+            let b = fake_bucket()
+            assert (try s3_list(b, "b/")) is .Err(Error.Unavailable { message }) && message.contains("InternalError")
+            assert (try s3_list(b, "b/")) is .Err(Error.Unavailable { message }) && message.contains("wasn't a whole listing")
+            assert (try s3_list(b, "b/")) is .Err(Error.Unavailable { .. })
+            assert (try s3_list(b, "b/")) is .Err(Error.Unavailable { message }) && message.contains("didn't say where")
+            // An empty one is fine.
+            assert s3_list(b, "b/")?.is_empty()
+            let two = s3_list(b, "b/")?
+            assert [m.key.clone() for m in two] == ["b/1", "b/2"] && two[0].size == 3 && two[1].size == 5 && two[1].modified_ms > 0
+        }
+    }
+    assert seen(st).len() == 7
 }

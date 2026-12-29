@@ -171,9 +171,9 @@ pub fn restore_before_open(db_path: str, bucket: djugular.storage.Bucket) needs 
 }
 ```
 
-`restore_if_missing` restores into a temporary file, fsyncs, and renames atomically. It refuses to boot if `db_path` already exists as a blank database while real backups exist in the bucket (catching accidental `Open`-before-restore ordering), and it fails closed on network, auth, or corrupt-backup errors so a bucket outage can never boot an empty database and overwrite good backups.
+`restore_if_missing` restores into a temporary file of its own beside `db_path`, fsyncs, and links it into place, which never writes over a file that appeared meanwhile. If a copy in the middle of the backups is missing, it fails rather than restore the older part before the gap. It refuses to boot if `db_path` already exists as a blank database while real backups exist in the bucket (catching accidental `Open`-before-restore ordering), and it fails closed on network, auth, or corrupt-backup errors so a bucket outage can never boot an empty database and overwrite good backups.
 
-For standalone CLI restores in entrypoint scripts, `transfusion` accepts `--if-missing`:
+For standalone CLI restores in entrypoint scripts, `transfusion` accepts `--if-missing`, which does nothing if the file is there already (also with `--at`):
 
 ```sh
 blood run -- transfusion /data/camp.db --if-missing

@@ -154,21 +154,38 @@ fn Shelf.add_piece(s: Shelf, mut u: Upload, bytes: Vec<u8>) needs { std.sys.Fs, 
     }
 }
 
+/// Puts a big file together. Like [[Shelf.put]], it never writes over a file that's there: two copiers that both
+/// started the same file can't replace each other's.
 fn Shelf.finish_upload(s: Shelf, u: Upload) needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    let taken = false
     match s.place {
         .Nowhere => ()
-        .Folder(f) => djugular.storage.local_complete_multipart(f, true, u.session, u.d.ms) catch { e => fail from_storage(e) }
+        .Folder(f) => {
+            try { djugular.storage.local_complete_multipart_new(f, true, u.session, u.d.ms)? } catch {
+                djugular.storage.Error.AlreadyExists => taken = true
+                e => fail from_storage(e)
+            }
+        }
         .S3(b) => {
-            try { djugular.storage.s3_complete_multipart(b, u.session)? } catch {
+            try { djugular.storage.s3_complete_multipart_with(b, u.session, true)? } catch {
+                djugular.storage.Error.AlreadyExists => taken = true
                 djugular.storage.Error.NotFound => {
                     // If we asked before and never heard back, it may be done already.
-                    for d in s.list(u.d.level)? { if d.min == u.d.min && d.max == u.d.max && d.size == u.session.sent { return } }
+                    if s.uploaded(u)? { return }
                     fail Trouble.Away { why: "one of the copies was gone when we came for it" }
                 }
                 e => fail from_storage(e)
             }
         }
     }
+    // The one that's there could be ours, from an answer that never came back.
+    if taken && !s.uploaded(u)? { fail Trouble.Taken }
+}
+
+/// Whether the file an upload was making is there, and as big as what was sent.
+priv fn Shelf.uploaded(s: Shelf, u: Upload) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    for d in s.list(u.d.level)? { if d.min == u.d.min && d.max == u.d.max && d.size == u.session.sent { return true } }
+    false
 }
 
 /// Gives up on a big file. If this fails too, there's nothing else to do about it.

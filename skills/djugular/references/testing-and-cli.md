@@ -116,7 +116,7 @@ blood run -- sendtestemail <address>
 blood run -- collectstatic [--clear] [--dry-run]
 blood run -- build [--collectstatic]
 blood run -- backups
-blood run -- transfusion <file> [--at <utc> | --if-missing]
+blood run -- transfusion <file> [--at <utc>] [--if-missing]
 blood run -- tourniquet <flag> kill | unkill | on | off | default | percent <0-100> | staff <on|off>
 blood run -- deploy init | diff | env push | up | verify | embed ...
 ```

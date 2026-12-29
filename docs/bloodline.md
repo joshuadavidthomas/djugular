@@ -43,7 +43,7 @@ These options work as in Django:
 | Command | Options |
 |---|---|
 | `makemigrations` | App names, `--check`, `--dry-run`, `--empty`, `--merge`, `--name`, `--noinput` |
-| `migrate` | `--fake`, `--plan`, `--force-unlock` (migrations take an exclusive lock automatically—`pg_try_advisory_lock` on PostgreSQL, `djugular_migration_lock` on SQLite—so two servers can't migrate concurrently) |
+| `migrate` | `--fake`, `--plan`, `--force-unlock` (migrations take an exclusive lock automatically, so two servers can't migrate concurrently. On PostgreSQL each migration takes `pg_advisory_xact_lock` in its own transaction, so the lock ends with it and can't be left behind. On SQLite it's the `djugular_migration_lock` table, which `--force-unlock` clears after a crash) |
 | `sqlmigrate` | `--backwards` |
 
 `makemigrations` asks when it can't tell:
@@ -56,6 +56,8 @@ With `--noinput` it doesn't ask. A rename becomes a removal and an addition, and
 Only what changes a table makes a migration. A new default, label or choice doesn't.
 
 Each migration runs in a transaction. If any of it fails, none of it is kept, and the ones before it stay.
+
+On SQLite, run `migrate` (or `bloodline.migrate_all`) outside `hemorm.atomic`. Some changes make a table again, which needs foreign keys turned off, and SQLite won't turn them off inside a transaction. Rather than let `DROP TABLE` delete the rows that point at the table, such a migration stops before it changes anything.
 
 ## Read a migration
 

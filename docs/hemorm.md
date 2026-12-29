@@ -43,7 +43,7 @@ When you add or change a model, [make a migration](bloodline.md).
 | `bool` | Boolean |
 | `std.time.Timestamp` | Date and time |
 | `hemorm.Date` | Calendar date (`YYYY-MM-DD`, `date` column) |
-| `hemorm.Decimal` | Exact base-10 decimal (`decimal` on SQLite, `numeric` on PostgreSQL) |
+| `hemorm.Decimal` | Exact base-10 decimal, every digit kept as written, trailing zeros too (`text` on SQLite, `numeric` on PostgreSQL). SQLite compares and sorts it as text |
 | `hemorm.Json` | Validated JSON document (`text` on SQLite, `jsonb` on PostgreSQL) |
 | `hemorm.Uuid` | Canonical lowercase RFC 4122 UUID (`varchar(36)` on SQLite, `uuid` on PostgreSQL) |
 | An enum that derives `hemorm.Choices` | The name, as text. This is Django's `choices` |

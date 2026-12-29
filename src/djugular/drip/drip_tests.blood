@@ -599,3 +599,30 @@ test "a stale claim can't finish a job that was reclaimed and claimed again, and
         }
     }
 }
+
+/// Needs a PostgreSQL with nothing in it worth keeping, as hemorm's tests do.
+test "drip on PostgreSQL: migrations, 64-bit counters, enqueue and claim" {
+    let log = new_log()
+    defer drop_log(move log)
+    provide { djugular.Host } {
+        let url = hemorm.test_postgres()?
+        if url.is_empty() { return }
+        provide { hemorm.Postgres(url) } { for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? } }
+        provide { hemorm.Postgres(url), djugular.Config(drip_settings([])), Database, TestWorker(log), CaptureReports(log) } {
+            djugular.testing.run_migrations()?
+            // The models hold these as `i64`, and so does the table.
+            for (table, column) in [("drip_job", "priority"), ("drip_job", "progress"), ("drip_job", "batch_id"), ("drip_batch", "total")] {
+                let kind = hemorm.raw_rows("SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?", [hemorm.value(table), hemorm.value(column)])?
+                assert kind.len() == 1 && hemorm.Column.from_val<str>(kind[0][0])? == "bigint"
+            }
+            let big = job(TestWelcome { user_id: 5 }).queue("mail").priority(3_000_000_000).enqueue()?
+            let small = job(TestWelcome { user_id: 6 }).queue("mail").priority(1).enqueue()?
+            assert !big.deduplicated && !small.deduplicated
+            let claimed = claim_next_due(["mail"], djugular.Configuration.now())?
+            assert claimed is .Some(c) && c.id == big.id && c.tries == 1 && c.priority == 3_000_000_000
+            assert run_next(["mail"])? == .Done
+            assert ran_list(log) == ["welcome:6"]
+        }
+        provide { hemorm.Postgres(url) } { for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = hemorm.execute(sql, [])? } }
+    }
+}

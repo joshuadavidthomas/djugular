@@ -243,6 +243,16 @@ pub fn local_put_part(dir: str, require_exists: bool, mut session: MultipartSess
 }
 
 pub fn local_complete_multipart(dir: str, require_exists: bool, session: MultipartSession, modified_ms: i64) needs { std.sys.Fs } fails { Error } {
+    local_finish_multipart(dir, require_exists, session, modified_ms, false)?
+}
+
+/// Like [[local_complete_multipart]], but publishes with a hard link, which the operating system refuses if the key is
+/// taken already: `Error.AlreadyExists`, and the object that's there stays as it was. The upload stays too, for an abort.
+pub fn local_complete_multipart_new(dir: str, require_exists: bool, session: MultipartSession, modified_ms: i64) needs { std.sys.Fs } fails { Error } {
+    local_finish_multipart(dir, require_exists, session, modified_ms, true)?
+}
+
+priv fn local_finish_multipart(dir: str, require_exists: bool, session: MultipartSession, modified_ms: i64, only_new: bool) needs { std.sys.Fs } fails { Error } {
     local_root_ready(dir, require_exists)?
     let full = local_full_path(dir, session.key)?
     let staged = local_staging(dir, session)?
@@ -256,8 +266,16 @@ pub fn local_complete_multipart(dir: str, require_exists: bool, session: Multipa
         }
         let par = local_parent(full)
         if !par.is_empty() { std.sys.Fs.make_dir_all(par)? }
-        std.sys.Fs.rename(from, full)?
     } catch { e => fail local_io(e) }
+    if only_new {
+        let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(full))
+        if linked is .Err(e) {
+            if e.kind is .Exists { fail Error.AlreadyExists }
+            fail Error.Unavailable { message: "couldn't publish ${full} without overwriting (${e.kind.message()}); this folder's disk must support hard links for conditional writes" }
+        }
+    } else {
+        std.sys.Fs.rename(from, full) catch { e => fail local_io(e) }
+    }
     let _: Option<()> = try std.sys.Fs.remove_tree(staged)
 }
 

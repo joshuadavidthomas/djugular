@@ -109,13 +109,19 @@ test "what to put together, and where to stop" {
     known[2] = [made(2, 2, 11, 0)]
     known[1] = [made(1, 2, 6, 0), made(1, 7, 11, 0), made(1, 12, 15, 0)]
     known[0] = [made(0, 14, 14, 0), made(0, 15, 15, 0), made(0, 16, 16, 0), made(0, 18, 18, 0), made(0, RUN + 1, RUN + 1, 0), made(0, RUN + 3, RUN + 3, 0)]
-    assert plan(known, 0).is_empty()
-    assert std.text.join(["${d.level}:${d.max}" for d in plan(known, 11)], " ") == "9:1 2:11"
-    assert std.text.join(["${d.level}:${d.max}" for d in plan(known, 16)], " ") == "9:1 2:11 1:15 0:16"
-    // 17 is missing, so 18 can't be reached.
-    assert std.text.join(["${d.level}:${d.max}" for d in plan(known, 18)], " ") == "9:1 2:11 1:15 0:16"
-    assert std.text.join(["${d.level}:${d.max}" for d in plan(known, 20)], " ") == "9:20"
-    assert plan(known, std.u64.MAX).len() == 2 && plan(known, std.u64.MAX)[1].max == RUN + 1
+    assert plan(known, 0)?.is_empty()
+    assert std.text.join(["${d.level}:${d.max}" for d in plan(known, 11)?], " ") == "9:1 2:11"
+    // 12 to 14 are in the merged file that goes on to 15, so it stops a little before 14. That isn't a gap.
+    assert std.text.join(["${d.level}:${d.max}" for d in plan(known, 14)?], " ") == "9:1 2:11"
+    assert std.text.join(["${d.level}:${d.max}" for d in plan(known, 16)?], " ") == "9:1 2:11 1:15 0:16"
+    // 17 is missing, so 18 can't be reached, and stopping at 16 would leave it out without a word.
+    assert (try plan(known, 18)) is .Err(Trouble.Stuck { why }) && why.starts_with("change 17 is missing from the copies")
+    assert std.text.join(["${d.level}:${d.max}" for d in plan(known, 20)?], " ") == "9:20"
+    // So is RUN + 2, after the newest whole copy.
+    assert (try plan(known, std.u64.MAX)) is .Err(Trouble.Stuck { why }) && why.starts_with("change ${RUN + 2} is missing")
+    assert plan(known, RUN + 1)?.len() == 2 && plan(known, RUN + 1)?[1].max == RUN + 1
+    known[0].push(made(0, RUN + 2, RUN + 2, 0))
+    assert plan(known, std.u64.MAX)?.len() == 4 && plan(known, std.u64.MAX)?[3].max == RUN + 3
 }
 
 /// The site's side of a test: `sql` through hemorm.
@@ -191,7 +197,7 @@ fn a_few_days(seed: u64, dir: str) needs { hemorm.Db, std.sys.Host, http.Client 
         now += 5000
     }
     let known = everything(shelf)?
-    let files = plan(known, std.u64.MAX)
+    let files = plan(known, std.u64.MAX)?
     let _ = rebuild(shelf, files, "$dir/newest.db")?
     assert all_of("$dir/newest.db")? == seen[seen.len() - 1].2
     // The time in a file is when it was changed, so the newest copy by then has to be the same as what was seen then.
@@ -204,7 +210,7 @@ fn a_few_days(seed: u64, dir: str) needs { hemorm.Db, std.sys.Host, http.Client 
         let upto = last_by(shelf, known, when)?
         let .Some(n) = upto else { fail damaged() }
         let to = "$dir/back-$i.db"
-        let ms = rebuild(shelf, plan(known, n), to)?
+        let ms = rebuild(shelf, plan(known, n)?, to)?
         tried += 1
         // In the last hour it's exact. Before that it can be a little older.
         if age <= HOUR { assert all_of(to)? == want }
@@ -310,6 +316,100 @@ test "going back" {
     }
 }
 
+/// The names in `dir` that start with `start`, in order.
+fn named_like(dir: str, start: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { if e.name.starts_with(start) { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+
+test "a restore puts the copy together beside its own name, and leaves anything called .restoring alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        provide { std.sys.Stdio.Capture } {
+            in_a_folder(|dir| {
+                std.sys.Fs.create_dir("$dir/vault")?
+                let w = Wanted { path: "$dir/camp.db", shelf: Shelf { place: .Folder("$dir/vault"), name: "camp.db" }, keep_days: 7 }
+                a_short_day(w.path, w.shelf, ["bell", "lights", "cabin"])?
+                std.sys.write_text("$dir/c.db.restoring", "somebody's notes")?
+                assert restored(w, ["$dir/c.db"]) == "" && all_of("$dir/c.db")? == all_of(w.path)?
+                assert std.sys.Fs.read_text("$dir/c.db.restoring")? == "somebody's notes"
+                assert named_like(dir, "c.db")? == ["c.db", "c.db.restoring"]
+
+                // `--if-missing` with `--at` leaves a database that's there as it is.
+                assert restored(w, ["$dir/c.db", "--at", "2026-12-23 12:00", "--if-missing"]) == ""
+                assert all_of("$dir/c.db")?.contains("cabin")
+                // And fetches one that isn't, as it was then.
+                assert restored(w, ["--if-missing", "$dir/then.db", "--at", "2026-12-23 12:00:02"]) == ""
+                assert all_of("$dir/then.db")?.contains("lights") && !all_of("$dir/then.db")?.contains("cabin")
+                // Without `--if-missing` it still never writes over one.
+                assert restored(w, ["$dir/c.db", "--at", "2026-12-23 12:00"]).contains("never writes over")
+                // Half of one isn't there, but can't be fetched over either.
+                std.sys.write_text("$dir/half.db-wal", "")?
+                assert restored(w, ["$dir/half.db", "--at", "2026-12-23 12:00", "--if-missing"]).contains("half.db isn't there, but $dir/half.db-wal is")
+                assert !std.sys.Fs.exists("$dir/half.db")?
+            })?
+        }
+    }
+}
+
+test "a gap in the copies stops a restore, instead of putting back less" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        provide { std.sys.Stdio.Capture } {
+            in_a_folder(|dir| {
+                std.sys.Fs.create_dir("$dir/vault")?
+                let w = Wanted { path: "$dir/camp.db", shelf: Shelf { place: .Folder("$dir/vault"), name: "camp.db" }, keep_days: 7 }
+                a_short_day(w.path, w.shelf, ["bell", "lights", "cabin", "lake", "fire"])?
+                let files = plan(everything(w.shelf)?, std.u64.MAX)?
+                assert files.len() >= 3
+                // Every file with the first changes after the whole copy in it is lost, and later ones are still there.
+                let lost = files[1]
+                for level in 0u64..WHOLE { for d in w.shelf.list(level)? { if d.min <= lost.max && d.max >= lost.min { w.shelf.remove(d)? } } }
+                let later: u64 = 0
+                for level in 0u64..WHOLE { for d in w.shelf.list(level)? { if d.max > lost.max { later += 1 } } }
+                assert later > 0
+                let gap = "change ${files[0].max + 1} is missing from the copies"
+
+                std.sys.write_text("$dir/back.db.restoring", "somebody's notes")?
+                assert restored(w, ["$dir/back.db"]).starts_with(gap)
+                assert named_like(dir, "back.db")? == ["back.db.restoring"] && std.sys.Fs.read_text("$dir/back.db.restoring")? == "somebody's notes"
+                assert restored(w, ["$dir/back.db", "--if-missing"]).starts_with(gap) && named_like(dir, "back.db")? == ["back.db.restoring"]
+                // Starting without the database is stopped too, rather than starting with an old one.
+                for end in ["", "-wal", "-shm", "-bloodbank"] { let _: Option<()> = try std.sys.Fs.remove("${w.path}$end") }
+                let started = try restore_if_missing(w.path, BackupOptions { to: w.shelf.place.clone() })
+                assert message(started).contains(gap) && named_like(dir, "camp.db")?.is_empty()
+                // Before the gap, it can still go back.
+                assert restored(w, ["$dir/early.db", "--at", "2026-12-23 12:00"]) == "" && !all_of("$dir/early.db")?.contains("bell")
+            })?
+        }
+    }
+}
+
+test "two uploads of the same copy can't replace each other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        in_a_folder(|dir| {
+            std.sys.Fs.create_dir("$dir/vault")?
+            let shelf = Shelf { place: .Folder("$dir/vault"), name: "camp.db" }
+            let d = Deposit { level: WHOLE, min: 1, max: 7, size: 0, ms: NOON }
+            let a = shelf.start_upload(d)?
+            let b = shelf.start_upload(d)?
+            shelf.add_piece(mut a, std.bytes.of_str("the first copy"))?
+            shelf.add_piece(mut b, std.bytes.of_str("another copy, a longer one"))?
+            shelf.finish_upload(a)?
+            assert (try shelf.finish_upload(b)) is .Err(Trouble.Taken)
+            shelf.drop_upload(b)
+            assert std.text.from_utf8_lossy(shelf.read(d, 0, 100)?) == "the first copy"
+            // One just as long can't be told from ours, which was there first. It still isn't written over.
+            let c = shelf.start_upload(d)?
+            shelf.add_piece(mut c, std.bytes.of_str("THE FIRST COPY"))?
+            let _: Option<()> = try shelf.finish_upload(c)
+            shelf.drop_upload(c)
+            assert std.text.from_utf8_lossy(shelf.read(d, 0, 100)?) == "the first copy"
+            assert [(x.min, x.max) for x in shelf.list(WHOLE)?] == [(1, 7)]
+        })?
+    }
+}
+
 /// One that's too big to send at once, to a place that comes and goes.
 fn a_big_camp(dir: str) needs { hemorm.Db, std.sys.Host, http.Client } fails { hemorm.Error, bsqlite.Error, Trouble, std.sys.IoError } {
     let path = "$dir/camp.db"
@@ -339,7 +439,7 @@ fn a_big_camp(dir: str) needs { hemorm.Db, std.sys.Host, http.Client } fails { h
     }
     assert steps > 2 && gone == 3
     tick_until_done(mut c, mut l, NOON + SECOND)?
-    let _ = rebuild(shelf, plan(everything(shelf)?, std.u64.MAX), "$dir/back.db")?
+    let _ = rebuild(shelf, plan(everything(shelf)?, std.u64.MAX)?, "$dir/back.db")?
     assert all_of("$dir/back.db")? == all_of(path)?
 
     // The place is away for so long that we let go of the log. SQLite can start it again, and nothing's lost.
@@ -352,7 +452,7 @@ fn a_big_camp(dir: str) needs { hemorm.Db, std.sys.Host, http.Client } fails { h
     let whole = newest(shelf.list(WHOLE)?)
     while c.tick(mut l, NOON + 3 * SECOND)? {}
     assert newest(shelf.list(WHOLE)?) > whole
-    let _ = rebuild(shelf, plan(everything(shelf)?, std.u64.MAX), "$dir/again.db")?
+    let _ = rebuild(shelf, plan(everything(shelf)?, std.u64.MAX)?, "$dir/again.db")?
     assert all_of("$dir/again.db")? == all_of(path)?
 
     // Another site starts to use the same place.
@@ -393,7 +493,7 @@ test "copying until the site stops" {
                 write("CREATE TABLE line (id INTEGER PRIMARY KEY, note TEXT)")?
                 until_the_end(w)?
                 assert hemorm.raw_rows("PRAGMA wal_autocheckpoint", [])? == [[hemorm.Val.Int(1000)]]
-                let _ = rebuild(w.shelf, plan(everything(w.shelf)?, std.u64.MAX), "$dir/back.db")?
+                let _ = rebuild(w.shelf, plan(everything(w.shelf)?, std.u64.MAX)?, "$dir/back.db")?
                 assert all_of("$dir/back.db")? == all_of(w.path)? && all_of(w.path)?.contains("last")
             }
         })?
@@ -429,7 +529,7 @@ fn odd_moments(dir: str) needs { hemorm.Db, std.sys.Host, http.Client } fails { 
     write("INSERT INTO line (note) VALUES ('in the new log')")?
     tick_until_done(mut c, mut l, NOON + 97 * SECOND)?
     assert shelf.list(WHOLE)?.len() == 1
-    let _ = rebuild(shelf, plan(everything(shelf)?, std.u64.MAX), "$dir/back.db")?
+    let _ = rebuild(shelf, plan(everything(shelf)?, std.u64.MAX)?, "$dir/back.db")?
     assert all_of("$dir/back.db")? == all_of(path)?
 
     // While somebody is reading, it can't be started again, and nobody has to wait long to find out.
