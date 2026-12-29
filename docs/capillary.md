@@ -25,10 +25,10 @@ A message that was taken can still bounce, or land in spam.
 
 ## Set it up
 
-1. `djugular.capillary` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.capillary", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`. What a message is, `Mailer`, `send`, `send_later`, `template`, `app()` and `Memory` come with `djugular`, so views and tests can write mail without it. The package has what sends it: `Sender`, `Draining`, `ErrorReports` and `sendtestemail`.
+1. `djugular.capillary` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.capillary", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`. It has all of mail: what a message is, `Mailer`, `send`, `send_later`, `template`, `app()`, `Memory`, and what sends it: `Sender`, `Draining`, `ErrorReports` and `sendtestemail`.
 2. Add `djugular.capillary.app()` to `apps` in your [settings](project.md#settings). It has the table where messages wait.
 3. Set `site_url` to your site's address, such as `https://camp.example.com`. Links in mail start with it. With `debug` on you can leave it out, and they go to your own computer.
-4. Provide `djugular.capillary.Sender` in `main`, and tell it which way your mail goes and who it's from. `djugular.capillary.Draining` sends what `send_later` saved while `runserver` serves the site, and the letters from [`ErrorReports`](#hear-about-errors). Without those, provide `djugular.capillary.NoErrorReports`. Call `djugular.capillary.manage()` before `djugular.manage()`: it runs `sendtestemail`, and checks `site_url` before `runserver` and `check`:
+4. Provide `djugular.capillary.Sender` in `main`, and tell it which way your mail goes and who it's from. `djugular.capillary.Draining` sends what `send_later` saved while `runserver` serves the site, and the letters from [`ErrorReports`](#hear-about-errors). Without those, provide `djugular.capillary.NoErrorReports`. Some letters are written only when they're sent, such as [the account pages'](auth.md#forgotten-passwords), so `Draining` asks a `djugular.capillary.LetterBuilder` for them: provide `djugular.auth.Letters` with [`djugular.auth`](auth.md#set-it-up), or `djugular.capillary.NoLetters` without it. Call `djugular.capillary.manage()` before `djugular.manage()`: it runs `sendtestemail`, and checks `site_url` before `runserver` and `check`:
 
 ```blood
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
@@ -43,6 +43,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.capillary.Sender(way, from: "Camp Redwater <office@example.com>")
         djugular.capillary.Draining
         djugular.capillary.NoErrorReports
+        djugular.capillary.NoLetters
         visitors.Server
     } {
         if djugular.capillary.manage()? { return }
@@ -178,6 +179,7 @@ provide {
     djugular.capillary.Sender(way, from: "Camp Redwater <office@example.com>")
     djugular.capillary.Draining
     djugular.capillary.ErrorReports(["robin@example.com"])
+    djugular.capillary.NoLetters
     visitors.Server
 } {
     if djugular.capillary.manage()? { return }

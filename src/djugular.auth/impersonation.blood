@@ -115,10 +115,7 @@ priv fn resolve_impersonation() -> ImpResolution needs { djugular.Request, djugu
             djugular.session.flush()?
         }
         let v = djugular.Request.visit()
-        v.user_known = false
-        v.user = .None
-        v.perms_known = false
-        v.perms = []
+        forget_user(mut v)
         djugular.Request.keep(v)
         return .Terminated
     }
@@ -163,7 +160,7 @@ pub fn is_impersonating() -> bool needs { djugular.Request, djugular.hemorm.Db, 
 /// Starts an audited impersonation session viewing the site as `target`.
 /// Checks authorization, fresh 2FA (when configured), `AccountHook.before_impersonate`, rotates the session key,
 /// isolates target state from the actor's session, and records an immutable `ImpersonationLog`.
-pub fn start_impersonation(target: User, reason: str, allow_writes: bool = false, return_to: str = "/admin/") -> ImpersonationLog needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+pub fn start_impersonation(target: User, reason: str, allow_writes: bool = false, return_to: str = "/admin/") -> ImpersonationLog needs { djugular.Web, AccountHook } fails { djugular.Error, djugular.hemorm.Error } {
     if is_bearer_request() { fail djugular.Error.PermissionDenied }
     if is_impersonating()? { fail djugular.Error.PermissionDenied }
 
@@ -229,10 +226,7 @@ pub fn start_impersonation(target: User, reason: str, allow_writes: bool = false
 
     let v = djugular.Request.visit()
     v.renew = true
-    v.user_known = true
-    v.user = .Some(target.clone())
-    v.perms_known = false
-    v.perms = []
+    remember_user(mut v, .Some(target.clone()))
     djugular.Request.keep(v)
     let _ = djugular.Request.csrf(djugular.Configuration.new_secret())
 
@@ -273,10 +267,7 @@ pub fn stop_impersonation() -> Option<User> needs { djugular.Request, djugular.h
         }
         let v = djugular.Request.visit()
         v.renew = true
-        v.user_known = true
-        v.user = .Some(actor.clone())
-        v.perms_known = false
-        v.perms = []
+        remember_user(mut v, .Some(actor.clone()))
         djugular.Request.keep(v)
         let _ = djugular.Request.csrf(djugular.Configuration.new_secret())
         emit_auth_event(.ImpersonationStopped { log_id, actor_id: actor.id })
@@ -287,10 +278,10 @@ pub fn stop_impersonation() -> Option<User> needs { djugular.Request, djugular.h
 
 // ── Central intercept & HTML exit banner injection ──────────────────────────
 
-/// Called from `djugular.intercept` BEFORE views run:
+/// Called by [[Middleware]] BEFORE views run:
 /// - Auto-terminates expired/revoked impersonations cleanly without running the view
 /// - Enforces `read_only` blocking on mutating HTTP requests (except `/impersonate/stop/` and `/logout/`)
-pub fn impersonation_intercept(req: http.Request) -> Option<http.Response> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration, AccountHook } {
+pub fn impersonation_intercept() -> Option<http.Response> needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration, AccountHook } {
     if !djugular.Configuration.account().impersonation.enabled { return .None }
     if is_bearer_request() { return .None }
     let res = try { resolve_impersonation()? } catch { _ => return .Some(http.Response.text(503, "Unable to verify impersonation session.")) }
@@ -299,7 +290,7 @@ pub fn impersonation_intercept(req: http.Request) -> Option<http.Response> needs
         .Terminated => .Some(http.Response.text(403, "Impersonation session ended or expired."))
         .Active { state } => {
             let path = djugular.Request.path()
-            let method = req.method()
+            let method = djugular.Request.method()
             let is_safe = method is .Get | .Head | .Options
             if state.read_only && !is_safe {
                 let is_exit = path.ends_with("/impersonate/stop/") || path.ends_with("/logout/")
@@ -357,7 +348,7 @@ priv fn html_esc(s: str) -> str {
 
 /// Injects a CSP-safe top exit banner into full `text/html` 200 responses while impersonating
 /// (skips Inertia XHR, htmx partials, JSON, redirects, and non-HTML responses).
-pub fn inject_impersonation_banner(move res: http.Response, _req: http.Request) -> http.Response needs { djugular.Web } {
+pub fn inject_impersonation_banner(move res: http.Response) -> http.Response needs { djugular.Request, djugular.hemorm.Db, djugular.Configuration } {
     let opts = djugular.Configuration.account().impersonation
     if !opts.enabled || !opts.auto_banner { return res }
     if res.status != 200u16 { return res }
@@ -409,7 +400,7 @@ pub fn inject_impersonation_banner(move res: http.Response, _req: http.Request) 
     out
 }
 
-priv fn impersonate_stop_view() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn impersonate_stop_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let return_to = djugular.session.get(SESS_IMP_RETURN_TO)? ?? "/admin/"
     let safe_ret = own_address(.Some(return_to))
     let _ = stop_impersonation()?
@@ -429,14 +420,14 @@ struct TokensPage {
     create_url: str
 }
 
-priv fn ensure_tokens_page_available() needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn ensure_tokens_page_available() needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     if is_bearer_request() || is_impersonating()? { fail djugular.Error.PermissionDenied }
     if !djugular.Configuration.account().tokens.enabled || !djugular.Configuration.has_app("api") || !BearerTokens.installed() {
         fail djugular.Error.NotFound
     }
 }
 
-priv fn render_tokens_page(u: User, base: str, created_token: str, err: str) -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn render_tokens_page(u: User, base: str, created_token: str, err: str) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let opts = djugular.Configuration.account().tokens
     let list = BearerTokens.list(u, base)?
     private(djugular.render("registration/tokens.html", TokensPage {
@@ -450,14 +441,14 @@ priv fn render_tokens_page(u: User, base: str, created_token: str, err: str) -> 
     })?)
 }
 
-priv fn tokens_list_view() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn tokens_list_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     ensure_tokens_page_available()?
     let u = login_required()?
     let base = mount_root_from_path("/tokens/")
     render_tokens_page(u, base, "", "")?
 }
 
-priv fn tokens_create_view(with_mail: bool) -> http.Response needs { djugular.Web, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn tokens_create_view(with_mail: bool) -> http.Response needs { djugular.auth.Web, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
     ensure_tokens_page_available()?
     let u = fresh_auth_required(300)?
     let base = mount_root_from_path("/tokens/")
@@ -502,13 +493,13 @@ priv fn tokens_create_view(with_mail: bool) -> http.Response needs { djugular.We
     }
 }
 
-priv fn tokens_create_nomail_view() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn tokens_create_nomail_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     provide { djugular.capillary.Memory } {
         tokens_create_view(false)?
     }
 }
 
-priv fn tokens_rotate_view(id: i64, with_mail: bool) -> http.Response needs { djugular.Web, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn tokens_rotate_view(id: i64, with_mail: bool) -> http.Response needs { djugular.auth.Web, djugular.capillary.Mailer } fails { djugular.Error, djugular.hemorm.Error } {
     ensure_tokens_page_available()?
     let u = fresh_auth_required(300)?
     let base = mount_root_from_path("/tokens/rotate/$id/")
@@ -534,13 +525,13 @@ priv fn tokens_rotate_view(id: i64, with_mail: bool) -> http.Response needs { dj
     }
 }
 
-priv fn tokens_rotate_nomail_view(id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn tokens_rotate_nomail_view(id: i64) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     provide { djugular.capillary.Memory } {
         tokens_rotate_view(id, false)?
     }
 }
 
-priv fn tokens_revoke_view(id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn tokens_revoke_view(id: i64) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     ensure_tokens_page_available()?
     let u = login_required()?
     let base = mount_root_from_path("/tokens/revoke/$id/")

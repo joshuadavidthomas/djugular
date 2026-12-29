@@ -11,8 +11,9 @@ pub struct Incoming {
     pub raw_body: str = ""
     pub body_bytes: Vec<u8> = []
     pub headers: Vec<(str, str)> = []
-    /// Who's asking, when that's known already.
-    signed_in: Option<djugular.auth.User> = .None
+    /// What's known about the visitor already, as [[Visit]]'s `kept` has it, such as who a test logs in with
+    /// `djugular.auth.as_user`.
+    pub kept: Vec<(str, Vec<djugular.hemorm.Val>)> = []
 }
 
 pub fn read_request(req: http.Request) -> Incoming needs { Configuration } {
@@ -139,7 +140,8 @@ pub service Request {
 }
 
 // Blood builds a layer only when its setup is plain function calls.
-priv fn new_note(r: Incoming) -> std.sync.Shared<std.sync.Mutex<Note>> { std.sync.Shared.new_mutex(Note { visit: Visit { user_known: r.signed_in.is_some(), user: r.signed_in.clone() } }) }
+priv fn new_note(r: Incoming) -> std.sync.Shared<std.sync.Mutex<Note>> { std.sync.Shared.new_mutex(Note { visit: Visit { kept: r.kept.clone() } }) }
+priv fn note_again(v: Visiting) -> std.sync.Shared<std.sync.Mutex<Note>> { std.sync.Shared.new_mutex(Note { htmx: v.htmx, secret: v.csrf.clone(), visit: v.visit.clone() }) }
 priv fn drop_note(move note: std.sync.Shared<std.sync.Mutex<Note>>) { std.sync.Shared.release_mutex(move note) }
 priv fn noted(note: std.sync.Shared<std.sync.Mutex<Note>>, yes: bool) -> bool {
     std.sync.Shared.with_mutex(note) { mut n =>
@@ -159,10 +161,10 @@ struct Note { htmx: bool = false, secret: str = "", visit: Visit = Visit {} }
 
 priv fn visit_of(note: std.sync.Shared<std.sync.Mutex<Note>>) -> Visit { std.sync.Shared.with_mutex(note) { mut n => n.visit.clone() } }
 priv fn keep_visit(note: std.sync.Shared<std.sync.Mutex<Note>>, visit: Visit) { std.sync.Shared.with_mutex(note) { mut n => n.visit = visit.clone() } }
-/// The request, with who's asking if that's been worked out.
+/// The request, with what's been worked out about the visitor.
 priv fn with_user(r: Incoming, visit: Visit) -> Incoming {
     let r = r.clone()
-    if visit.user is .Some(u) { r.signed_in = .Some(u.clone()) }
+    r.kept = visit.kept.clone()
     r
 }
 
@@ -184,6 +186,55 @@ pub layer Request.Of(move r: Incoming): Request {
     fn csrf(secret: str) -> str { noted_secret(note, secret) }
 }
 
+/// The request again, as [[Middleware]] is given it. [[visiting]] reads it back, with whatever the middleware changed.
+pub layer Request.Again(v: Visiting): Request {
+    let note: std.sync.Shared<std.sync.Mutex<Note>> = note_again(v)
+    defer drop_note(move note)
+    fn method() -> http.Method { v.incoming.method }
+    fn path() -> str { v.incoming.path.clone() }
+    fn get(name: str) -> Option<str> { last_of(v.incoming.query, name) }
+    fn get_all(name: str) -> Vec<str> { [q.1.clone() for q in v.incoming.query if q.0 == name] }
+    fn post() -> Vec<(str, str)> { v.incoming.post.clone() }
+    fn raw_body() -> str { v.incoming.raw_body.clone() }
+    fn header(name: str) -> Option<str> { named(v.incoming.headers, name) }
+    fn cookie(name: str) -> Option<str> { http.Cookie.get(named(v.incoming.headers, "Cookie") ?? "", name) }
+    fn incoming() -> Incoming { with_user(v.incoming, visit_of(note)) }
+    fn visit() -> Visit { visit_of(note) }
+    fn keep(visit: Visit) { keep_visit(note, visit) }
+    fn varies(yes: bool) -> bool { noted(note, yes) }
+    fn csrf(secret: str) -> str { noted_secret(note, secret) }
+}
+
+/// The request, as djugular gives it to [[Middleware]]: what was asked, without its body, and what's known about the
+/// visitor so far.
+pub struct Visiting {
+    pub incoming: Incoming
+    pub visit: Visit
+    /// The CSRF secret this page uses, if it has one yet.
+    pub csrf: str = ""
+    /// Whether the answer depends on htmx.
+    pub htmx: bool = false
+}
+
+/// The request as it is now. In [[Middleware]], inside `provide { djugular.Request.Again(visiting) }`, it's what to
+/// give back.
+pub fn visiting() -> Visiting needs { Request } {
+    let inc = Request.incoming()
+    Visiting {
+        incoming: Incoming { method: inc.method, path: inc.path.clone(), query: inc.query.clone(), headers: inc.headers.clone(), kept: inc.kept.clone() }
+        visit: Request.visit()
+        csrf: Request.csrf("")
+        htmx: Request.varies(false)
+    }
+}
+
+/// Keeps what [[Middleware]] worked out about the visitor.
+priv fn absorb(v: Visiting) needs { Request } {
+    Request.keep(v.visit)
+    let _ = Request.csrf(v.csrf)
+    if v.htmx { let _ = Request.varies(true) }
+}
+
 /// A visit to `/`, for code that runs outside of a request.
 pub layer Request.Empty: Request {
     fn method() -> http.Method { .Get }
@@ -197,7 +248,7 @@ pub layer Request.Empty: Request {
     fn incoming() -> Incoming { Incoming {} }
     fn varies(_yes: bool) -> bool { false }
     fn csrf(secret: str) -> str { secret.clone() }
-    fn visit() -> Visit { Visit { loaded: true, user_known: true } }
+    fn visit() -> Visit { Visit { loaded: true } }
     fn keep(_visit: Visit) { () }
 }
 

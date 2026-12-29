@@ -60,11 +60,46 @@ The rest of Django's standard middleware is built in, so you can't leave it out 
 2. Sends the file, if it's for a [static file](project.md#static-files).
 3. Answers with a 404 if no view has that address, or a 405 if none takes that method. If only the last slash is missing, a `GET` is sent to the right address.
 4. Checks the [CSRF token](#csrf), if the request changes something.
-5. Calls `visitors`.
-6. Turns an error into [a page, or JSON](views.md#stop-early).
-7. Saves the [session](auth.md#sessions), and adds cookies and [security headers](#security-headers).
+5. Runs [the middleware packages give](#middleware-from-a-package), such as `djugular.auth.Middleware`.
+6. Calls `visitors`.
+7. Turns an error into [a page, or JSON](views.md#stop-early).
+8. Saves the [session](auth.md#sessions), and adds cookies and [security headers](#security-headers).
 
-`visitors` is only called for a request that gets as far as step 5. The options are in [settings](project.md#settings).
+`visitors` is only called for a request that gets as far as step 6. The options are in [settings](project.md#settings).
+
+## Middleware from a package
+
+A package that has to see every request, such as [`djugular.auth`](auth.md#set-it-up) working out who's asking, writes a layer for `djugular.Middleware`, and you provide it in `main`. `djugular.Host` comes with `djugular.NoMiddleware`, which does nothing, and each layer you add wraps the one beneath it:
+
+```blood
+pub layer Cabins: djugular.Middleware needs { djugular.Middleware } {
+    fn names() -> Vec<str> {
+        let all = ["cabins"]
+        for n in djugular.Middleware.names() { all.push(n.clone()) }
+        all
+    }
+    fn request(visiting: djugular.Visiting) -> djugular.Visited {
+        if visiting.incoming.path.starts_with("/lake/") { return djugular.Visited { visiting: visiting.clone(), answer: .Some(http.Response.text(403, "The lake is closed.")) } }
+        djugular.Middleware.request(visiting)
+    }
+    fn response(move res: http.Response, visiting: djugular.Visiting) -> http.Response {
+        djugular.Middleware.response(move res, visiting).with_header("X-Cabin", "Heron")
+    }
+    fn variable(name: str, visiting: djugular.Visiting) -> djugular.Visited {
+        if name == "cabin" { return djugular.Visited { visiting: visiting.clone(), value: .Some(djugular.templatelet.text("Heron")) } }
+        djugular.Middleware.variable(name, visiting)
+    }
+}
+```
+
+| Function | When it runs |
+|---|---|
+| `request` | After CSRF, before `visitors`. An `answer` is the request's answer |
+| `response` | On the finished answer, on its way out |
+| `variable` | When a template asks for a name that neither the view nor the project's templates have, such as `{{ user }}` |
+| `names` | Whenever a package wants to check that `main` provides its middleware |
+
+A layer in `main` can't see the request the way a view does, so each call gets it as a `djugular.Visiting`. Inside `provide { djugular.Request.Again(visiting) } { .. }`, it's the request again, and `djugular.visiting()` gives back what changed, such as the session, to keep for the rest of the request in the `Visited`.
 
 ## See every request
 

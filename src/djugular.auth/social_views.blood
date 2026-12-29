@@ -96,7 +96,7 @@ priv fn callback_uri_for(mount_prefix: str, provider_name: str) -> str needs { d
 
 // ── Initiation (`POST /accounts/social/{provider}/` & `/accounts/connections/{provider}/connect/`) ──
 
-priv fn social_start_view(provider_name: str, mode: str) -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn social_start_view(provider_name: str, mode: str) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let want = std.text.lower(provider_name.trim())
     let .Some(policy) = Social.provider(want) else { fail djugular.Error.NotFound }
 
@@ -142,7 +142,7 @@ priv fn social_start_view(provider_name: str, mode: str) -> http.Response needs 
 
 // ── Apple `form_post` handoff (`POST /accounts/social/{provider}/callback/`) ──
 
-priv fn social_callback_post_view(provider_name: str) -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn social_callback_post_view(provider_name: str) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let want = std.text.lower(provider_name.trim())
     let .Some(policy) = Social.provider(want) else { fail djugular.Error.NotFound }
     let post = djugular.Request.post()
@@ -164,7 +164,7 @@ priv fn social_callback_post_view(provider_name: str) -> http.Response needs { d
         user_json
     })
     let until = std.time.Timestamp { ns: djugular.Configuration.now().ns + SOCIAL_HANDOFF_TTL_SECS * 1_000_000_000 }
-    let _ = Session.create(Session {
+    let _ = djugular.Session.create(djugular.Session {
         key: djugular.hashed_key("$SOCIAL_HANDOFF_PREFIX$token")
         data: payload
         expires_at: until
@@ -178,9 +178,9 @@ priv fn social_callback_post_view(provider_name: str) -> http.Response needs { d
 priv fn consume_handoff(provider_name: str, token: str) -> Option<(str, str, str, str, str)> needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
     let key_hash = djugular.hashed_key("$SOCIAL_HANDOFF_PREFIX$token")
     let now = djugular.Configuration.now()
-    let .Some(row) = Session.objects().filter { s => s.key.eq(key_hash) }.first()? else { return .None }
+    let .Some(row) = djugular.Session.objects().filter { s => s.key.eq(key_hash) }.first()? else { return .None }
     // Delete unconditionally (single-use)
-    let _ = Session.objects().filter { s => s.id.eq(row.id) }.delete()?
+    let _ = djugular.Session.objects().filter { s => s.id.eq(row.id) }.delete()?
     if row.expires_at.ns < now.ns { return .None }
     let parsed: Option<HandoffPayload> = try std.json.decode<HandoffPayload>(row.data)
     let .Some(doc) = parsed else { return .None }
@@ -190,7 +190,7 @@ priv fn consume_handoff(provider_name: str, token: str) -> Option<(str, str, str
 
 // ── Callback (`GET /accounts/social/{provider}/callback/`) ──────────────────
 
-priv fn social_callback_get_view(provider_name: str) -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn social_callback_get_view(provider_name: str) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let want = std.text.lower(provider_name.trim())
     let .Some(policy) = Social.provider(want) else { fail djugular.Error.NotFound }
     let mount_prefix = mount_root_from_path("/social/$provider_name/callback/")
@@ -490,7 +490,7 @@ priv enum LoginOutcome {
 
 // ── Connections management (`/accounts/connections/` + disconnect) ──────────
 
-priv fn connections_page_view() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn connections_page_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let u = login_required()?
     let mount_prefix = mount_root_from_path("/connections/")
     let configured = Social.providers()
@@ -527,7 +527,7 @@ priv fn connections_page_view() -> http.Response needs { djugular.Web } fails { 
     })?
 }
 
-priv fn disconnect_social_view(account_id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn disconnect_social_view(account_id: i64) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let u = login_required()?
     let mount_prefix = mount_root_from_path("/connections/disconnect/$account_id/")
     let configured = Social.providers()
@@ -586,11 +586,11 @@ priv fn count_usable_social_accounts(rows: Vec<SocialAccount>, configured: Vec<P
 
 // ── Passwordless first-password support on `/accounts/password_change/` ─────
 
-priv fn set_first_password_page() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn set_first_password_page() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.render("registration/password_set_form.html", SetPasswordPage { form: SetPasswordForm.blank() })?
 }
 
-priv fn handle_set_first_password(mut u: User) -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn handle_set_first_password(mut u: User) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let form = SetPasswordForm.bind(djugular.Request.post())
     if form.clean() is .Some(data) {
         if data.new_password1 != data.new_password2 {
@@ -610,7 +610,7 @@ priv fn handle_set_first_password(mut u: User) -> http.Response needs { djugular
 
 // ── Pending flow session helpers ────────────────────────────────────────────
 
-priv fn load_pending_flows(now_secs: i64) -> Vec<PendingFlow> needs { djugular.Web } fails { djugular.hemorm.Error } {
+priv fn load_pending_flows(now_secs: i64) -> Vec<PendingFlow> needs { djugular.auth.Web } fails { djugular.hemorm.Error } {
     let raw = djugular.session.get(SOCIAL_FLOWS_KEY)? ?? ""
     if raw.is_empty() { return [] }
     let parsed: Option<Vec<PendingFlow>> = try std.json.decode<Vec<PendingFlow>>(raw)
@@ -618,7 +618,7 @@ priv fn load_pending_flows(now_secs: i64) -> Vec<PendingFlow> needs { djugular.W
     [f.clone() for f in items if f.expires_at >= now_secs]
 }
 
-priv fn store_pending_flows(flows: Vec<PendingFlow>) needs { djugular.Web } fails { djugular.hemorm.Error } {
+priv fn store_pending_flows(flows: Vec<PendingFlow>) needs { djugular.auth.Web } fails { djugular.hemorm.Error } {
     if flows.is_empty() {
         djugular.session.delete(SOCIAL_FLOWS_KEY)?
         return
@@ -626,7 +626,7 @@ priv fn store_pending_flows(flows: Vec<PendingFlow>) needs { djugular.Web } fail
     djugular.session.set(SOCIAL_FLOWS_KEY, std.json.encode(flows))?
 }
 
-priv fn save_pending_flow(move flow: PendingFlow, now_secs: i64) needs { djugular.Web } fails { djugular.hemorm.Error } {
+priv fn save_pending_flow(move flow: PendingFlow, now_secs: i64) needs { djugular.auth.Web } fails { djugular.hemorm.Error } {
     let flows = load_pending_flows(now_secs)?
     flows.push(move flow)
     while flows.len() > MAX_CONCURRENT_FLOWS {
@@ -635,7 +635,7 @@ priv fn save_pending_flow(move flow: PendingFlow, now_secs: i64) needs { djugula
     store_pending_flows(flows)?
 }
 
-priv fn take_pending_flow(st: str, provider_name: str, now_secs: i64) -> Option<PendingFlow> needs { djugular.Web } fails { djugular.hemorm.Error } {
+priv fn take_pending_flow(st: str, provider_name: str, now_secs: i64) -> Option<PendingFlow> needs { djugular.auth.Web } fails { djugular.hemorm.Error } {
     if st.is_empty() { return .None }
     let flows = load_pending_flows(now_secs)?
     let found: Option<PendingFlow> = .None

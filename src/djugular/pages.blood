@@ -11,7 +11,7 @@ fn unfinished_kind(status: u16, detail: str, kind: str) -> http.Response {
 }
 
 /// The last step of every answer: errors become pages, or JSON, and what the visitor should keep is saved.
-priv fn finish(move r: http.Response, json: bool, route: Option<str>) -> http.Response needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, Telemetry, Observer, Translator } {
+priv fn finish(move r: http.Response, json: bool, route: Option<str>) -> http.Response needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, Telemetry, Observer, Translator, Middleware } {
     let page = finished(move r, json, route)
     let kept = try { with_session(move page)? } catch { e => finished(unfinished_kind(500, djugular.hemorm.Error.message(e), "djugular.hemorm.Error.Session"), json, route) }
     let done = with_csrf_cookie(move kept)
@@ -41,22 +41,14 @@ priv fn build_http_context(route: Option<str>) -> EventContext needs { Request, 
     if ctx.locale.is_empty() {
         ctx.locale = speaking().code
     }
-    if !ctx.user.authenticated {
-        if Request.visit().user is .Some(u) {
-            ctx.user = UserSummary {
-                authenticated: true
-                is_staff: u.is_staff
-                is_superuser: u.is_superuser
-            }
-        }
-    }
+    if !ctx.user.authenticated { ctx.user = Request.visit().visitor }
     let inc = Request.incoming()
     for h in safe_request_headers(inc.headers) { ctx.headers.push(h.clone()) }
     ctx.input_shape = extract_input_shape(route, Request.path(), inc.query, inc.post)
     ctx
 }
 
-priv fn finished(move r: http.Response, json: bool, route: Option<str>) -> http.Response needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, Telemetry, Observer, Translator } {
+priv fn finished(move r: http.Response, json: bool, route: Option<str>) -> http.Response needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, Telemetry, Observer, Translator, Middleware } {
     if r.content_type != UNFINISHED { return r }
     let (err_kind, clean_headers) = take_error_kind(r.headers)
     let detail = Configuration.scrub_secrets(std.text.from_utf8_lossy(r.body.as_bytes().to_vec()))
@@ -95,12 +87,12 @@ priv fn problem(status: u16, detail: str) -> http.Response needs { Configuration
 }
 
 /// The page for an error: what happened with `debug` on, and otherwise the project's own, such as `404.html`.
-priv fn error_page(status: u16, detail: str, method: str, route: Option<str>) -> http.Response needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, Telemetry, Observer, Translator } {
+priv fn error_page(status: u16, detail: str, method: str, route: Option<str>) -> http.Response needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, Telemetry, Observer, Translator, Middleware } {
     let html = if Configuration.debug() { debug_page(status, detail, method, Request.path()) } else { own_page(status, route) }
     http.Response.text(status, html).with_content_type(HTML)
 }
 
-priv fn own_page(status: u16, route: Option<str>) -> str needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, Translator } {
+priv fn own_page(status: u16, route: Option<str>) -> str needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, Translator, Middleware } {
     let file = "$status.html"
     try { return page(file, .Map { entries: [] })? } catch {
         djugular.templatelet.Error.TemplateDoesNotExist { name } if name == file => ()

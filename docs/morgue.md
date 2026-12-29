@@ -12,7 +12,7 @@ Only the package is called morgue. Its options have the names they have in Djang
 
 1. Add `djugular.auth.app()` and `djugular.morgue.app()` (in that order) to `apps` in your settings. `morgue` has the table that keeps [history](#history), and its templates and static files.
 2. Mount `djugular.morgue.Admin` at `/admin` (or another path) with `djugular.morgue.AdminViews`. `AdminViews` keeps what's uploaded to `.Image` and `.File` fields in `djugular.files.Storage`, so provide [a store](files.md#configure-stores) in `main`, or `djugular.files.Disabled` next to `AdminViews` if your models have no such fields.
-3. Let `djugular.morgue.manage()` go before `djugular.manage()` in `main`, so `runserver` and `check` [check the admin](#add-a-model) first.
+3. Let `djugular.morgue.manage()` go before `djugular.manage()` in `main`, so `runserver` and `check` [check the admin](#add-a-model) first. The admin logs people in with [`djugular.auth`](auth.md#set-it-up), so provide its layers and call `djugular.auth.manage()` too.
 4. Run `blood run -- migrate` and `blood run -- createsuperuser`.
 
 ```blood
@@ -22,7 +22,7 @@ pub service Backroom {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-pub layer BackroomUrls: Backroom needs { djugular.Web } {
+pub layer BackroomUrls: Backroom needs { djugular.Web, djugular.auth.AccountHook } {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
         provide { djugular.files.Disabled, djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
     }
@@ -35,15 +35,18 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         sql.sqlite.Open("camp.db", readers: 4)
         djugular.hemorm.Sql
         djugular.templatelet.Dir("templates")
+        djugular.auth.Defaults
+        djugular.auth.Middleware
         visitors.Server
     } {
         if djugular.morgue.manage()? { return }
+        if djugular.auth.manage()? { return }
         djugular.manage()?
     }
 }
 ```
 
-The admin has its own login, logout and password-change pages at `/admin/login/`, `/admin/logout/` and `/admin/password_change/`. `AdminViews` needs only `djugular.Web` and `djugular.files.Storage`, so a site without mail or public login pages can still have an admin.
+The admin has its own login, logout and password-change pages at `/admin/login/`, `/admin/logout/` and `/admin/password_change/`. `AdminViews` needs only `djugular.Web`, `djugular.files.Storage` and `djugular.auth.AccountHook` (which [`djugular.auth.Defaults`](auth.md#set-it-up) provides), so a site without mail or public login pages can still have an admin.
 
 Only active users with `is_staff` can log in. Each sees only the apps and models their [permissions](auth.md#permissions) allow: someone with only `view` can open a model and its rows read-only, with no Save, Add or Delete buttons.
 
@@ -245,7 +248,7 @@ pub service Office {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-pub layer OfficeUrls: Office needs { djugular.Web, djugular.files.Storage } {
+pub layer OfficeUrls: Office needs { djugular.Web, djugular.files.Storage, djugular.auth.AccountHook } {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
         provide { OwnSightings(), djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
     }
@@ -254,7 +257,7 @@ pub layer OfficeUrls: Office needs { djugular.Web, djugular.files.Storage } {
 
 Every admin query — lists, counts, search, sidebar filters, autocomplete, change pages, inlines, actions and deletes — goes through `djugular.hemorm.Db`. Submitted `ForeignKey` and `ManyToMany` targets are checked against `djugular.hemorm.Db` before saving, existing `ManyToMany` links to rows a rule hides are preserved, and inline edits are scoped to the parent row. A row a rule hides is a 404, even if somebody knows its address.
 
-Make sure your rule lets `djugular.auth.Session` and `djugular.auth.User` through so `/admin/login/` still works, as [`OwnSightings`](hemorm.md#show-people-only-whats-theirs) does, and add a rule for any child model (such as `Witness`) that should also be scoped.
+Make sure your rule lets `djugular.Session` and `djugular.auth.User` through so `/admin/login/` still works, as [`OwnSightings`](hemorm.md#show-people-only-whats-theirs) does, and add a rule for any child model (such as `Witness`) that should also be scoped.
 
 ## Change how it looks
 

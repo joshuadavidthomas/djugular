@@ -82,7 +82,7 @@ Active-path cycle detection stops required foreign-key cycles (such as `A -> B -
 
 ## Auth helpers
 
-`Tray` creates active users without running Argon2 (log them in with [`client.login`](testing.md#test-the-whole-site)), plus `user_with_password` when you need a real password login:
+`Tray` creates active users without running Argon2 (log them in with [`djugular.auth.login_client`](testing.md#test-the-whole-site)), plus `user_with_password` when you need a real password login:
 
 | Helper | User created |
 |---|---|

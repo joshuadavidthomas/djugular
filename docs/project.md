@@ -28,9 +28,12 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.hemorm.Er
         djugular.Workers
         djugular.hemorm.Postgres(env.database_url.expose())
         djugular.templatelet.Dir("templates")
+        djugular.auth.Defaults
+        djugular.auth.Middleware
         visitors.Server
     } {
         if djugular.morgue.manage()? { return }
+        if djugular.auth.manage()? { return }
         djugular.manage()?
     }
 }
@@ -40,7 +43,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.hemorm.Er
 
 `visitors.Server` is your site. It comes from [`visitors`](views.md#mount-an-app), the function that answers everybody who comes to it. If you leave it out, the program doesn't compile.
 
-The admin ([morgue](morgue.md#turn-it-on)), [uploaded files](files.md#set-it-up), [sending mail](capillary.md#set-it-up) and the rest are packages of their own, next to `djugular`, each added to `deps` in `package.blood`. A package with commands or startup checks has a `manage()` of its own that goes before `djugular.manage()`, as `djugular.morgue.manage()` does here.
+Users ([auth](auth.md#set-it-up)), the admin ([morgue](morgue.md#turn-it-on)), [uploaded files](files.md#set-it-up), [sending mail](capillary.md#set-it-up) and the rest are packages of their own, next to `djugular`, each added to `deps` in `package.blood`. A package with commands or startup checks has a `manage()` of its own that goes before `djugular.manage()`, as `djugular.morgue.manage()` and `djugular.auth.manage()` do here.
 
 ## Settings from the environment
 
@@ -129,7 +132,7 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 |---|---|
 | `runserver` | Serves the site to your own computer, on port 8000 unless you say. `runserver 0.0.0.0:8000` lets others in |
 | `makemigrations`, `migrate`, `showmigrations`, `sqlmigrate` | See [migrations](bloodline.md) |
-| `createsuperuser`, `changepassword` | See [users](auth.md) |
+| `createsuperuser`, `changepassword`, `reset2fa`, `unlock` | See [users](auth.md). Run by `djugular.auth.manage()`, which also makes permissions after `migrate` |
 | `check [--deploy] [--json]` | Looks for startup mistakes, and for production security issues with `--deploy` (`--json` writes structured findings to stdout) |
 | `inspect [--json]` | Lists every app, model, migration status, mounted route, and admin model, and the pages, streams, and sockets other packages register (`--json` for scripts and agents) |
 | `collectstatic` | Export hashed and compressed static files to `static_root` for nginx, Caddy or a bucket. See [static files](#static-files) |

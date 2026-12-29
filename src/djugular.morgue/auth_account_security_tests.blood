@@ -16,13 +16,13 @@ service SecSite {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-layer SecUrls: SecSite needs { djugular.Web, djugular.capillary.Mailer } {
+layer SecUrls: SecSite needs { djugular.Web, djugular.capillary.Mailer, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens } {
     fn accounts(mut r: http.At<Accounts.Routes>) -> http.Response { provide { AccountsViews } { Accounts.handle(mut r) } }
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response { provide { djugular.files.Disabled, djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) } }
 }
 
 @derive(djugular.Serve)
-fn sec_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.capillary.Mailer } {
+fn sec_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.capillary.Mailer, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens } {
     provide { SecUrls, SecSite.App } { http.App.handle(mut req) }
 }
 
@@ -117,13 +117,16 @@ fn sec_extract_code(body: str) -> str {
 }
 
 test "passkey-first signup, zero orphans on cancel, InviteHook, rename, stateless Conditional UI, and admin login" {
-    provide { djugular.Host } {
+    provide { djugular.Host, djugular.auth.Defaults } {
         provide {
             djugular.Config(sec_settings())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.capillary.Memory
             InviteHook
+            djugular.NoMiddleware
+            djugular.auth.Middleware
+            djugular.auth.Letters
             sec_visitors.Server
         } {
             djugular.testing.create_tables()?
@@ -163,7 +166,7 @@ test "passkey-first signup, zero orphans on cancel, InviteHook, rename, stateles
             robin.is_staff = true
             robin.is_superuser = true
             robin.save()?
-            let sessions_before = Session.objects().count()?
+            let sessions_before = djugular.Session.objects().count()?
             let tab1 = djugular.testing.client()
             let tab2 = djugular.testing.client()
             let admin_page = said(tab1.get("/admin/login/"))
@@ -171,7 +174,7 @@ test "passkey-first signup, zero orphans on cancel, InviteHook, rename, stateles
             let cond1 = said(tab1.post_json("/accounts/two_factor/passkey/verify/begin/?mode=conditional", "{\"next\":\"/admin/\"}"))
             let cond2 = said(tab2.post_json("/accounts/two_factor/passkey/verify/begin/?mode=conditional", "{\"next\":\"/admin/\"}"))
             assert cond1.contains("\"challenge_token\":") && cond2.contains("\"challenge_token\":")
-            assert Session.objects().count()? == sessions_before
+            assert djugular.Session.objects().count()? == sessions_before
 
             // Tab 1 completes passkey login to /admin/ (with random user_handle!), and replaying the exact same payload is rejected!
             let assert1 = key.get(cond1)
@@ -185,12 +188,15 @@ test "passkey-first signup, zero orphans on cancel, InviteHook, rename, stateles
 }
 
 test "magic links and browser-bound 6-digit email OTP: scanner GET safety, 2FA preservation, and email reauth" {
-    provide { djugular.Host } {
+    provide { djugular.Host, djugular.auth.Defaults } {
         provide {
             djugular.Config(sec_settings())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.capillary.Memory
+            djugular.NoMiddleware
+            djugular.auth.Middleware
+            djugular.auth.Letters
             sec_visitors.Server
         } {
             djugular.testing.create_tables()?
@@ -277,12 +283,15 @@ test "magic links and browser-bound 6-digit email OTP: scanner GET safety, 2FA p
 }
 
 test "progressive brute-force lockout, passkey immunity, IP flood cap, and unlock helpers" {
-    provide { djugular.Host } {
+    provide { djugular.Host, djugular.auth.Defaults } {
         provide {
             djugular.Config(sec_settings(.Closed, .Disabled, 3, 6))
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.capillary.Memory
+            djugular.NoMiddleware
+            djugular.auth.Middleware
+            djugular.auth.Letters
             sec_visitors.Server
         } {
             djugular.testing.create_tables()?
@@ -293,7 +302,7 @@ test "progressive brute-force lockout, passkey immunity, IP flood cap, and unloc
             // Register a passkey for ripley so we can verify passkeys are NEVER blocked by password lockout!
             let key = FakeAuthenticator.new("localhost", "http://localhost:8000")
             let setup_c = djugular.testing.client()
-            setup_c.login(ripley.clone())?
+            djugular.auth.login_client(mut setup_c, ripley.clone())?
             let reg_opts = said(setup_c.post_json("/accounts/two_factor/passkey/register/begin/", "{}"))
             let reg_fin = setup_c.post_json("/accounts/two_factor/passkey/register/finish/", key.create(reg_opts, "YubiKey"))
             assert reg_fin.status == 200
@@ -338,12 +347,15 @@ test "progressive brute-force lockout, passkey immunity, IP flood cap, and unloc
 }
 
 test "active sessions UI, projected SessionInfo, revoke one and revoke others, and security alert emails" {
-    provide { djugular.Host } {
+    provide { djugular.Host, djugular.auth.Defaults } {
         provide {
             djugular.Config(sec_settings())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.capillary.Memory
+            djugular.NoMiddleware
+            djugular.auth.Middleware
+            djugular.auth.Letters
             sec_visitors.Server
         } {
             djugular.testing.create_tables()?
@@ -392,12 +404,15 @@ test "active sessions UI, projected SessionInfo, revoke one and revoke others, a
 }
 
 test "verified email change, duplicate rejection, last-superuser protection, account deletion, and startup check" {
-    provide { djugular.Host } {
+    provide { djugular.Host, djugular.auth.Defaults } {
         provide {
             djugular.Config(sec_settings())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.capillary.Memory
+            djugular.NoMiddleware
+            djugular.auth.Middleware
+            djugular.auth.Letters
             sec_visitors.Server
         } {
             djugular.testing.create_tables()?
@@ -408,14 +423,14 @@ test "verified email change, duplicate rejection, last-superuser protection, acc
 
             // 1. Last active superuser CANNOT delete themselves!
             let bc = djugular.testing.client()
-            bc.login(boss.clone())?
+            djugular.auth.login_client(mut bc, boss.clone())?
             let del_boss = bc.post("/accounts/delete/", [("username", "boss")])
             assert del_boss.status == 200 && said(del_boss).contains("last active superuser")
             assert User.objects().filter { u => u.id.eq(boss.id) }.exists()?
 
             // 2. Email change rejects already-confirmed address on another user
             let cc = djugular.testing.client()
-            cc.login(camper.clone())?
+            djugular.auth.login_client(mut cc, camper.clone())?
             let dup_mail = cc.post("/accounts/email/change/", [("email", "boss@camp.example")])
             assert dup_mail.status == 200 && said(dup_mail).contains("already in use")
 
@@ -442,7 +457,7 @@ test "verified email change, duplicate rejection, last-superuser protection, acc
             let del_ok = cc.post("/accounts/delete/", [("username", "camper")])
             assert del_ok.status == 302 && to(del_ok) == "/"
             assert !User.objects().filter { u => u.id.eq(camper.id) }.exists()?
-            assert Session.objects().filter { s => s.user_id.eq(camper.id) }.count()? == 0
+            assert djugular.Session.objects().filter { s => s.user_id.eq(camper.id) }.count()? == 0
             assert cc.get("/accounts/sessions/").status == 302
             let mail_after_del = djugular.capillary.outbox()
             assert mail_after_del.len() == mail_before_del + 1
@@ -461,13 +476,16 @@ test "verified email change, duplicate rejection, last-superuser protection, acc
 }
 
 test "the last-superuser check runs again inside the delete, so a concurrent delete can't remove both" {
-    provide { djugular.Host } {
+    provide { djugular.Host, djugular.auth.Defaults } {
         provide {
             djugular.Config(sec_settings())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             djugular.capillary.Memory
             RacingSuperuserDelete
+            djugular.NoMiddleware
+            djugular.auth.Middleware
+            djugular.auth.Letters
             sec_visitors.Server
         } {
             djugular.testing.create_tables()?
@@ -478,7 +496,7 @@ test "the last-superuser check runs again inside the delete, so a concurrent del
 
             // The early check sees `deputy`, then the hook removes `deputy` as another request would.
             let bc = djugular.testing.client()
-            bc.login(boss.clone())?
+            djugular.auth.login_client(mut bc, boss.clone())?
             let del = bc.post("/accounts/delete/", [("username", "boss")])
             assert del.status == 200 && said(del).contains("last active superuser")
             assert User.objects().filter { u => u.id.eq(boss.id) }.exists()?

@@ -16,11 +16,16 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         sql.sqlite.Open("camp.db", readers: 4)
         djugular.hemorm.Sql
         djugular.templatelet.Dir("templates")
+        djugular.auth.NoSocial
+        djugular.auth.DefaultSocialHook
+        djugular.auth.DefaultAccountHook
         djugular.api.Tokens
+        djugular.auth.Middleware
         djugular.api.Docs
         visitors.Server
     } {
         if djugular.api.manage()? { return }
+        if djugular.auth.manage()? { return }
         djugular.manage()?
     }
 }
@@ -31,7 +36,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 | `djugular.api.Tokens` | Lets in requests that carry an `Authorization: Bearer` token, and keeps the tokens [`/accounts/tokens/`](#scoped-expiring-personal-access-tokens-pats) makes. It's a `djugular.auth.BearerTokens`. Without it, the default `djugular.auth.NoBearerTokens` lets no token in |
 | `djugular.api.Docs` | Serves [`/openapi.json`](#describe-it-and-generate-clients), and `/docs/` while `debug` is on. It's a `djugular.Observer`, so it answers before CSRF and your views |
 
-`djugular.api.manage()` runs `typescript` and says it did, so `main` stops there. Before `runserver` and `check`, it stops if `Settings.account.tokens.enabled` is on and `Tokens` isn't provided. In a test, provide `djugular.api.Tokens` before `visitors.Server` too, for requests with a token to get in.
+`djugular.api.manage()` runs `typescript` and says it did, so `main` stops there. Before `runserver` and `check`, it stops if `Settings.account.tokens.enabled` is on and `Tokens` isn't provided. [`djugular.auth.Middleware`](auth.md#set-it-up) is what reads the token on each request. `Tokens` takes the place of `NoBearerTokens`, so list [`djugular.auth.Defaults`](auth.md#set-it-up)' other three (`NoSocial`, `DefaultSocialHook` and `DefaultAccountHook`) instead of the bundle. In a test, provide `djugular.api.Tokens` before `visitors.Server` too, for requests with a token to get in.
 
 ## Write one
 

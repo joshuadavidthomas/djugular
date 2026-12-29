@@ -1,5 +1,52 @@
 namespace djugular.auth
 
+/// Runs auth's commands, and says whether it did: `createsuperuser`, `changepassword`, `reset2fa`, and `unlock`. It
+/// runs `migrate` too, and adds the four permissions of every new model once that's done. Before `runserver` and
+/// `check`, it checks the settings, and that `main` provides [[Middleware]]. Call it in `main` before
+/// `djugular.manage()`.
+pub fn manage() -> bool needs { djugular.Middleware, BearerTokens, djugular.hemorm.Db, djugular.Configuration, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { djugular.Error } {
+    let .Some(name) = std.sys.Env.arg(0) else { return false }
+    if name == "runserver" || name == "check" {
+        check()?
+        if !djugular.Middleware.names().contains("auth") { fail broken("`main` doesn't provide `djugular.auth.Middleware`, so templates have no `user`, Bearer tokens aren't read, and impersonation isn't enforced") }
+        return false
+    }
+    let words: Vec<str> = []
+    let i: u64 = 1
+    while std.sys.Env.arg(i) is .Some(a) { words.push(a); i += 1 }
+    if name == "migrate" {
+        migrate_command(words)?
+        return true
+    }
+    if !(name == "createsuperuser" || name == "changepassword" || name == "reset2fa" || name == "unlock") { return false }
+    try {
+        match name {
+            "createsuperuser" => create_superuser(words)?
+            "changepassword" => change_password(words)?
+            "reset2fa" => reset_2fa_command(words)?
+            _ => unlock_command(words)?
+        }
+    } catch {
+        djugular.hemorm.Error.DatabaseError { message } => fail broken("$message. Is `djugular.auth.app()` in your settings' `apps`, and have you run `migrate`?")
+        djugular.hemorm.Error.IntegrityError { message } | djugular.hemorm.Error.Refused { message } => fail broken(message)
+        djugular.Error.Broken { message } => fail broken(message)
+        _ => fail broken("$name didn't work")
+    }
+    true
+}
+
+/// `migrate`, as `djugular.manage()` runs it, then [[sync_permissions]]: every model has four, and there may be new
+/// models.
+priv fn migrate_command(words: Vec<str>) needs { djugular.hemorm.Db, djugular.Configuration, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { djugular.Error } {
+    try {
+        djugular.bloodline.command("migrate", words, djugular.Configuration.migrations())?
+        sync_permissions()?
+    } catch {
+        djugular.bloodline.Error.Stopped { message } => fail broken(message)
+        e => fail broken(djugular.hemorm.Error.message(e))
+    }
+}
+
 /// `createsuperuser [username] [email]`
 fn create_superuser(args: Vec<str>) needs { djugular.hemorm.Db, djugular.Configuration, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { djugular.Error, djugular.hemorm.Error } {
     let given = [a.clone() for a in args if !a.starts_with("-")]

@@ -125,14 +125,14 @@ service OfficeSite {
     fn staff_desk(mut r: http.At<Admin.Routes>) -> http.Response
 }
 
-layer OfficeUrls: OfficeSite needs { djugular.Web, djugular.files.Storage } {
+layer OfficeUrls: OfficeSite needs { djugular.Web, djugular.files.Storage, djugular.auth.AccountHook } {
     fn staff_desk(mut r: http.At<Admin.Routes>) -> http.Response {
         provide { AdminViews } { Admin.handle(mut r) }
     }
 }
 
 @derive(djugular.Serve)
-fn office_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.files.Storage } {
+fn office_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.files.Storage, djugular.auth.AccountHook } {
     provide { OfficeUrls, OfficeSite.App } { http.App.handle(mut req) }
 }
 
@@ -153,14 +153,14 @@ layer OwnCases(): djugular.hemorm.Db needs { djugular.hemorm.Db, djugular.Reques
     }
 }
 
-layer ScopedUrls: OfficeSite needs { djugular.Web, djugular.files.Storage } {
+layer ScopedUrls: OfficeSite needs { djugular.Web, djugular.files.Storage, djugular.auth.AccountHook } {
     fn staff_desk(mut r: http.At<Admin.Routes>) -> http.Response {
         provide { OwnCases(), AdminViews } { Admin.handle(mut r) }
     }
 }
 
 @derive(djugular.Serve)
-fn scoped_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.files.Storage } {
+fn scoped_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.files.Storage, djugular.auth.AccountHook } {
     provide { ScopedUrls, OfficeSite.App } { http.App.handle(mut req) }
 }
 
@@ -243,7 +243,7 @@ fn check_fails(move settings: djugular.Settings, needle: str) needs { djugular.H
 // ── 1. Startup checks ───────────────────────────────────────────────────────
 
 test "morgue.check validates ModelAdmin configs" {
-    provide { djugular.Host } {
+    provide { djugular.Host, djugular.auth.Defaults } {
         // Valid configuration passes.
         provide { djugular.Config(office_settings()), djugular.templatelet.Memory([]), note_words.Filter } { check()? }
 
@@ -295,7 +295,7 @@ test "morgue.check validates ModelAdmin configs" {
 // ── 2. Auth, mount prefix, assets, lists, search, filters, dates, custom cols ─
 
 test "morgue login, assets, list, search, filter, date hierarchy, custom column, and template override" {
-    provide { djugular.Host } {
+    provide { djugular.Host, djugular.auth.Defaults } {
         provide {
             djugular.Config(office_settings())
             djugular.hemorm.Memory
@@ -304,6 +304,8 @@ test "morgue login, assets, list, search, filter, date hierarchy, custom column,
             ])
             note_words.Filter
             djugular.files.Disabled
+            djugular.NoMiddleware
+            djugular.auth.Middleware
             office_visitors.Server
         } {
             djugular.testing.create_tables()?
@@ -405,20 +407,22 @@ test "morgue login, assets, list, search, filter, date hierarchy, custom column,
 // ── 3. Forms, added_by, inlines, list_editable, actions, history, mail retry ─
 
 test "morgue add, edit, inlines, list_editable, actions, history, and Waiting retry" {
-    provide { djugular.Host } {
+    provide { djugular.Host, djugular.auth.Defaults } {
         provide {
             djugular.Config(office_settings())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             note_words.Filter
             djugular.files.Disabled
+            djugular.NoMiddleware
+            djugular.auth.Middleware
             office_visitors.Server
         } {
             djugular.testing.create_tables()?
             let admin = make_staff("director", "hunter-camp-99", true)?
             let rope = Tool.create(Tool { name: "rope" })?
             let client = djugular.testing.client()
-            client.login(admin)?
+            djugular.auth.login_client(mut client, admin)?
 
             // Add CaseFile with added_by, M2M tool, and an inline Clue.
             let add_r = client.post("/office/morguetest/casefile/add/", [
@@ -512,7 +516,7 @@ test "morgue add, edit, inlines, list_editable, actions, history, and Waiting re
 // ── 4. User/Group admin & superuser privilege invariant ─────────────────────
 
 test "User and Group admin enforce superuser privilege invariant" {
-    provide { djugular.Host } {
+    provide { djugular.Host, djugular.auth.Defaults } {
         // Override User's ModelAdmin to prove guards survive registration overrides!
         let custom_user_app = djugular.App {
             name: "override"
@@ -524,9 +528,12 @@ test "User and Group admin enforce superuser privilege invariant" {
             djugular.templatelet.Memory([])
             note_words.Filter
             djugular.files.Disabled
+            djugular.NoMiddleware
+            djugular.auth.Middleware
             office_visitors.Server
         } {
             djugular.testing.create_tables()?
+            djugular.auth.sync_permissions()?
             let su = make_staff("boss", "boss-secret-99", true)?
             let clerk = make_staff("clerk", "clerk-secret-99", false)?
             for perm in ["view_user", "add_user", "change_user", "delete_user", "view_group", "change_group", "add_group", "delete_group"] {
@@ -536,7 +543,7 @@ test "User and Group admin enforce superuser privilege invariant" {
 
             // Superuser can add a user with password, change another user's password, and change own password without self-logout.
             let su_client = djugular.testing.client()
-            su_client.login(su)?
+            djugular.auth.login_client(mut su_client, su)?
             let add_u = su_client.post("/office/auth/user/add/", [
                 ("username", "robin")
                 ("email", "Robin@EXAMPLE.COM")
@@ -556,7 +563,7 @@ test "User and Group admin enforce superuser privilege invariant" {
 
             // Non-superuser clerk tests:
             let c_client = djugular.testing.client()
-            c_client.login(clerk)?
+            djugular.auth.login_client(mut c_client, clerk)?
 
             // 1. Cannot edit, delete, or change password of superuser.
             assert c_client.post("/office/auth/user/${su.id}/change/", [("username", "boss"), ("first_name", "pwned")]).status == 403
@@ -591,16 +598,19 @@ test "User and Group admin enforce superuser privilege invariant" {
 // ── 5. Row-level rules, M2M hidden-link preservation, and cascade/protect ───
 
 test "row rules scope admin, preserve hidden M2M links, and block hidden or protected deletes" {
-    provide { djugular.Host } {
+    provide { djugular.Host, djugular.auth.Defaults } {
         provide {
             djugular.Config(office_settings())
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             note_words.Filter
             djugular.files.Disabled
+            djugular.NoMiddleware
+            djugular.auth.Middleware
             scoped_visitors.Server
         } {
             djugular.testing.create_tables()?
+            djugular.auth.sync_permissions()?
             let su = make_staff("director", "director-pw-99", true)?
             let robin = make_staff("robin", "robin-pw-99", false)?
             for perm in ["view_casefile", "add_casefile", "change_casefile", "delete_casefile", "view_tool", "view_clue", "delete_clue"] {
@@ -668,19 +678,21 @@ test "row rules scope admin, preserve hidden M2M links, and block hidden or prot
 // ── 6. PostgreSQL end-to-end test (runs when HEMORM_TEST_POSTGRES is set) ───
 
 test "checklists keep links past the first 500 choices, image fields save uploads, and staff can delete themselves" {
-    provide { djugular.Host } {
+    provide { djugular.Host, djugular.auth.Defaults } {
         provide {
             djugular.Config(office_settings([kit_app()]))
             djugular.hemorm.Memory
             djugular.templatelet.Memory([])
             note_words.Filter
             djugular.files.Memory
+            djugular.NoMiddleware
+            djugular.auth.Middleware
             office_visitors.Server
         } {
             djugular.testing.create_tables()?
             let su = make_staff("keeper", "keeper-secret-99", true)?
             let client = djugular.testing.client()
-            client.login(su)?
+            djugular.auth.login_client(mut client, su)?
 
             // 501 badges; the camper wears only the last, which falls outside the first 500 choices.
             let badges: Vec<Badge> = []
@@ -732,7 +744,7 @@ test "checklists keep links past the first 500 choices, image fields save upload
             // Staff deleting their own account: no log entry pointing at nobody, and they're logged out.
             let leaver = make_staff("leaver", "leaver-secret-99", true)?
             let lc = djugular.testing.client()
-            lc.login(leaver)?
+            djugular.auth.login_client(mut lc, leaver)?
             let _ = lc.post("/office/morguekit/badge/${badges[0].id}/delete/", [("post", "yes")])
             assert LogEntry.objects().filter { x => x.user.eq(leaver.key()) }.count()? == 1
             let gone = lc.post("/office/auth/user/${leaver.id}/delete/", [("post", "yes")])
@@ -746,7 +758,7 @@ test "checklists keep links past the first 500 choices, image fields save upload
             let pair = make_staff("pair", "pair-secret-99", true)?
             let other = make_staff("other", "other-secret-99", false)?
             let pc = djugular.testing.client()
-            pc.login(pair)?
+            djugular.auth.login_client(mut pc, pair)?
             let bulk = pc.post("/office/auth/user/", [("action", "delete_selected"), ("_selected_action", "${pair.id}"), ("_selected_action", "${other.id}"), ("post", "yes")])
             assert bulk.status == 302 && bulk.header("Location") == .Some("/office/login/")
             assert !djugular.auth.User.objects().filter { x => x.id.eq(pair.id).or(x.id.eq(other.id)) }.exists()?
@@ -755,7 +767,7 @@ test "checklists keep links past the first 500 choices, image fields save upload
 }
 
 test "morgue works on PostgreSQL" {
-    provide { djugular.Host } {
+    provide { djugular.Host, djugular.auth.Defaults } {
         let url = djugular.hemorm.test_postgres()?
         if url.is_empty() { return }
         provide { djugular.hemorm.Postgres(url) } {
@@ -768,6 +780,8 @@ test "morgue works on PostgreSQL" {
             djugular.templatelet.Memory([])
             note_words.Filter
             djugular.files.Disabled
+            djugular.NoMiddleware
+            djugular.auth.Middleware
             office_visitors.Server
         } {
             // Migrations for auth, mail, and admin all apply cleanly on PostgreSQL, plus test tables.
@@ -777,7 +791,7 @@ test "morgue works on PostgreSQL" {
             let su = make_staff("pgdirector", "pg-hunter-99", true)?
             let rope = Tool.create(Tool { name: "pg-rope" })?
             let client = djugular.testing.client()
-            client.login(su)?
+            djugular.auth.login_client(mut client, su)?
 
             // Add CaseFile + inline Clue + M2M tool + timestamp for date_hierarchy.
             let add_r = client.post("/office/morguetest/casefile/add/", [
@@ -811,7 +825,7 @@ test "morgue works on PostgreSQL" {
             // Staff can delete their own account on PostgreSQL too: no log entry pointing at the deleted row.
             let leaver = make_staff("pgleaver", "pg-leaver-99", true)?
             let lc = djugular.testing.client()
-            lc.login(leaver)?
+            djugular.auth.login_client(mut lc, leaver)?
             let gone = lc.post("/office/auth/user/${leaver.id}/delete/", [("post", "yes")])
             assert gone.status == 302 && gone.header("Location") == .Some("/office/login/")
             assert !djugular.auth.User.objects().filter { x => x.id.eq(leaver.id) }.exists()?

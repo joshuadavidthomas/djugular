@@ -5,9 +5,47 @@
 
 ## Set it up
 
-1. Add `djugular.auth.app()` to `apps` in your settings. It has the tables for users, groups, permissions and sessions.
-2. Run `blood run -- migrate`, then `blood run -- createsuperuser`.
-3. [Mount](views.md#mount-an-app) `djugular.auth.Accounts` at `/accounts`, for [the login pages](#login-pages). They send mail, so [set that up](capillary.md#set-it-up) too.
+1. `djugular.auth` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.auth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+2. Add `djugular.auth.app()` to `apps` in your settings. It has the tables for users, groups, permissions and sessions, the login pages' plain templates, and `passkeys.js`.
+3. Provide its layers in `main`, and let `djugular.auth.manage()` answer its commands, as below.
+4. Run `blood run -- migrate`, then `blood run -- createsuperuser`.
+5. [Mount](views.md#mount-an-app) `djugular.auth.Accounts` at `/accounts`, for [the login pages](#login-pages). They send mail, so [set that up](capillary.md#set-it-up) too.
+
+```blood
+pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
+    provide {
+        djugular.Config(settings())
+        djugular.Workers
+        sql.sqlite.Open("camp.db", readers: 4)
+        djugular.hemorm.Sql
+        djugular.templatelet.Dir("templates")
+        djugular.capillary.Sender(.Console, from: "Camp Redwater <office@example.com>")
+        djugular.capillary.Draining
+        djugular.capillary.NoErrorReports
+        djugular.auth.Defaults
+        djugular.auth.Middleware
+        djugular.auth.Letters
+        visitors.Server
+    } {
+        if djugular.capillary.manage()? { return }
+        if djugular.auth.manage()? { return }
+        djugular.manage()?
+    }
+}
+```
+
+`djugular.auth.Defaults` is no [social login](#log-in-with-another-site), the default [hooks](#provision-profiles-and-enforce-custom-rules), and no [Bearer tokens](api.md#turn-it-on). Swap any of them for your own: list `djugular.auth.NoSocial`, `DefaultSocialHook`, `DefaultAccountHook` and `NoBearerTokens` one by one, and replace the one you want. Views that mount `Accounts` (and [the admin](morgue.md)) need those services too, so write them next to `djugular.Web`:
+
+```blood
+@derive(djugular.Serve)
+fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.capillary.Mailer } {
+    provide { Urls, Site.App } { http.App.handle(mut req) }
+}
+```
+
+`djugular.auth.Middleware` runs on every request, after CSRF. It reads Bearer tokens, enforces [impersonation](#view-the-site-as-another-user-staff-impersonation), adds its banner, and gives templates `user` and `impersonation`. `runserver` and `check` refuse to start without it. `djugular.auth.Letters` writes the mail the account pages leave for [capillary](capillary.md), such as password resets and security alerts.
+
+`djugular.auth.manage()` answers `migrate` (and then makes [permissions](#permissions) for new models), `createsuperuser`, `changepassword`, `reset2fa` and `unlock`, and checks the account settings before `runserver` and `check`.
 
 ## Who is asking
 
@@ -29,7 +67,7 @@ fn my_reports() -> Vec<Incident> needs { djugular.Web } fails { djugular.Error, 
 }
 ```
 
-In a template, `user` is always there:
+In a template, `user` is always there, once `djugular.auth.Middleware` is [in `main`](#set-it-up):
 
 ```html
 {% if user.is_authenticated %}Hello, {{ user.username }}{% else %}<a href="{{ url("accounts:login") }}">Log in</a>{% endif %}
@@ -284,7 +322,7 @@ Recovery codes (`RecoveryCode`) are ten 80-bit Crockford Base32 codes (`XXXX-XXX
 
 - `djugular.auth.totp_code_at(secret_b32, unix_secs)? -> str` generates deterministic RFC 6238 TOTP codes.
 - `djugular.auth.FakeAuthenticator.new(rp_id, origin)` acts as an offline P-256 WebAuthn authenticator (`create(options_json)`, `get(options_json)`, with configurable `uv`, `origin`, `sign_count`, and `counts`).
-- `client.login(user)?` logs in without 2FA verified (so `second_step_required()` redirects); `client.login_2fa(user)?` logs in with 2FA and fresh auth verified.
+- `djugular.auth.login_client(mut client, user)?` logs in without 2FA verified (so `second_step_required()` redirects); `djugular.auth.login_2fa_client(mut client, user)?` logs in with 2FA and fresh auth verified.
 
 ## Sign up, passwordless email, lockout, and account lifecycle
 
@@ -431,7 +469,7 @@ fn pack(item: str) needs { djugular.Web } fails { djugular.hemorm.Error } {
 }
 ```
 
-`djugular.session.delete("bag")?` forgets one thing, and `flush()?` forgets everything. A session is saved once, when the page is done, and not if the page failed with a 500. Sessions are kept in the database, and last two weeks unless you change `session_cookie_age`. A visitor whose session is never used doesn't have one, or a cookie. `blood run -- clearsessions` removes the old ones.
+`djugular.session.delete("bag")?` forgets one thing, and `flush()?` forgets everything. A session is saved once, when the page is done, and not if the page failed with a 500. Sessions are kept in the database, in `djugular.Session` rows that `djugular.auth.app()` makes the table for, and last two weeks unless you change `session_cookie_age`. A visitor whose session is never used doesn't have one, or a cookie. `blood run -- clearsessions` removes the old ones.
 
 ## Messages
 

@@ -168,6 +168,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.templatelet.Dir("templates")
         djugular.capillary.Sender(.Console, from: "Camp Redwater <office@example.com>")
         djugular.capillary.Draining
+        djugular.capillary.NoLetters
         djugular.capillary.NoErrorReports
         djugular.drip.Database
         djugular.drip.Registered(camp_jobs())

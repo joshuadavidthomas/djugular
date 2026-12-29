@@ -14,6 +14,9 @@ test "index lists explained incidents" {
             djugular.hemorm.Memory
             djugular.templatelet.Dir("examples/camp/templates")
             djugular.capillary.Memory
+            djugular.auth.Defaults
+            djugular.auth.Middleware
+            djugular.auth.Letters
             visitors.Server
         } {
             djugular.testing.create_tables()?
@@ -22,7 +25,7 @@ test "index lists explained incidents" {
             let _ = tray.create(Incident { status: .Explained, ..tray.build<Incident>() })?
 
             let client = djugular.testing.client()
-            client.login(staff)?
+            djugular.auth.login_client(mut client, staff)?
             let res = client.get("/camp/")?
             assert res.status == 200
         }
@@ -30,7 +33,9 @@ test "index lists explained incidents" {
 }
 ```
 
-- Use `client.login(user)?` (no 2FA) or `client.login_2fa(user)?` (with 2FA + fresh auth verified).
+- Use `djugular.auth.login_client(mut client, user)?` (no 2FA) or `djugular.auth.login_2fa_client(mut client, user)?` (with 2FA + fresh auth verified). For a view called directly, `djugular.auth.as_user(djugular.testing.post(..), user)` logs the request in.
+- `djugular.auth.Middleware` wraps `djugular.Host`'s `NoMiddleware`, so it can sit in the same `provide` as `djugular.Host`. Without `Host`, provide `djugular.NoMiddleware` beneath it. Tests that mount `Accounts`, `Logins` or the admin need `djugular.auth.Defaults` (or its four layers) somewhere above.
+- `create_tables()` and `run_migrations()` don't make permissions; call `djugular.auth.sync_permissions()?` when a test grants them. `djugular.testing.deliver_mail()` (from `djugular.capillary`) needs a `LetterBuilder`: `djugular.auth.Letters` or `djugular.capillary.NoLetters`.
 - Use `djugular.testing.inertia_client()` and `djugular.inertia.read_page(res)?` (from the `djugular.inertia` package) for Inertia pages.
 
 ## Sample Rows (`djugular.specimens`)
@@ -63,7 +68,7 @@ The toolbar and `history()` only record visitors in `internal_ips`, and a test c
 | Database | `djugular.hemorm.Memory` + `djugular.testing.create_tables()?` |
 | Templates | `djugular.templatelet.Memory([("path.html", "...")])` |
 | Email | `djugular.capillary.Memory` |
-| Bearer tokens / PATs | `djugular.api.Tokens` before `visitors.Server` (the default `djugular.auth.NoBearerTokens` lets no token in), then `djugular.api.create_token(user, name)?` or `create_pat(..)?` |
+| Bearer tokens / PATs | `djugular.api.Tokens` and `djugular.auth.Middleware` before `visitors.Server`, in place of `Defaults`' `NoBearerTokens` (which lets no token in), then `djugular.api.create_token(user, name)?` or `create_pat(..)?` |
 | Social login | `djugular.auth.FakeSocial(providers, exchanges)` |
 | WebAuthn / TOTP | `djugular.auth.FakeAuthenticator.new(rp_id, origin)`, `djugular.auth.totp_code_at(secret_b32, unix_secs)?` |
 | Env & secrets | `djugular.EnvSources.empty()` + `djugular.read_env_from<T>(sources)?` |
@@ -110,7 +115,7 @@ blood run -- makemigrations [app]
 blood run -- migrate [app] [name]
 blood run -- showmigrations [app]
 blood run -- sqlmigrate app name
-blood run -- createsuperuser
+blood run -- createsuperuser                      # this and the next three via djugular.auth.manage()
 blood run -- changepassword <username>
 blood run -- reset2fa <username>
 blood run -- unlock --user <name> | --ip <ip> | --all

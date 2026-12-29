@@ -63,8 +63,9 @@ priv fn to_summary(addresses: [str]) -> str {
     "${joined[0..end]}..."
 }
 
-/// Leaves something for the next round.
-fn leave(kind: str, address: str, data: str) needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+/// Leaves something for the next round: a letter of `kind` that [[LetterBuilder]] writes when it's sent, such as
+/// `djugular.auth`'s, or a `message`. In a transaction, it's saved with everything else.
+pub fn leave(kind: str, address: str, data: str) needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
     let _ = try { Waiting.create(Waiting { kind: kind.clone(), address: std.text.lower(address), data: data.clone() })? } catch {
         djugular.hemorm.Error.DatabaseError { message } if message.contains("capillary_waiting") => fail djugular.hemorm.Error.DatabaseError { message: "$message. Is `djugular.capillary.app()` in your settings' `apps`, and have you run `migrate`?" }
         e => fail e
@@ -72,7 +73,7 @@ fn leave(kind: str, address: str, data: str) needs { djugular.hemorm.Db } fails 
 }
 
 /// The same, but no more than one a minute, and `max_email_requests_per_hour` (5 unless set) an hour, for an address. The ones that are too many are dropped.
-fn leave_a_few(kind: str, address: str, data: str) needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+pub fn leave_a_few(kind: str, address: str, data: str) needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
     let now = djugular.Configuration.now().ns
     let low = std.text.lower(address)
     let (minute, hour) = (std.time.Timestamp { ns: now - MINUTE }, std.time.Timestamp { ns: now - 60 * MINUTE })
@@ -127,7 +128,7 @@ pub enum Went { Nothing, Sent, Later, GaveUp }
 
 /// Sends the next thing that's due, if there is any. `djugular.capillary.Draining` calls it while `runserver` serves
 /// the site.
-pub fn send_next() -> Went needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.Coroner, Mailer, std.sys.Stdio } fails { djugular.hemorm.Error } {
+pub fn send_next() -> Went needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.Coroner, Mailer, LetterBuilder, std.sys.Stdio } fails { djugular.hemorm.Error } {
     let now = djugular.Configuration.now()
     let due = Waiting.objects().filter { w => w.state.eq("waiting").and(w.next_try.is_null().or(w.next_try.lte(now))) }.first()?
     let .Some(w) = due else { return .Nothing }
@@ -165,12 +166,27 @@ priv fn in_words(wait: i64) -> str {
     if n == 1 { "${if unit == "hour" { "an" } else { "a" }} $unit" } else { "$n ${unit}s" }
 }
 
+/// Writes the letters that other packages [[leave]] by kind, such as `djugular.auth`'s password resets, at the moment
+/// they're sent, so that no link that lets somebody in is ever saved. Provide `djugular.auth.Letters` in `main` with
+/// `djugular.auth.app()`.
+pub service LetterBuilder default NoLetters {
+    /// The letter of `kind` for `address`, or `None` when there's nobody to write to any more.
+    fn letter(kind: str, address: str, data: str) -> Option<Message> fails { djugular.Error, djugular.hemorm.Error }
+}
+
+/// Writes no letters. One that waits stays waiting, with a problem that says what to provide.
+pub layer NoLetters: LetterBuilder {
+    fn letter(kind: str, _address: str, _data: str) -> Option<Message> fails { djugular.Error, djugular.hemorm.Error } {
+        fail djugular.Error.Broken { message: "nothing writes `$kind` letters. Provide `djugular.auth.Letters` in `main`" }
+    }
+}
+
 /// Why something wasn't sent.
 enum Trouble { Database { e: djugular.hemorm.Error }, Now { message: str, for_good: bool } }
 
-fn carry_out(w: Waiting) needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, Mailer } fails { Trouble } {
+fn carry_out(w: Waiting) needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, Mailer, LetterBuilder } fails { Trouble } {
     let made = if w.kind == "message" { unsaved(w.data) } else {
-        try { djugular.auth.letter(w.kind, w.address, w.data)? } catch {
+        try { LetterBuilder.letter(w.kind, w.address, w.data)? } catch {
             djugular.Error.Broken { message } => fail Trouble.Now { message, for_good: false }
             djugular.hemorm.Error.DoesNotExist => .None
             djugular.Error.NotFound | djugular.Error.PermissionDenied | djugular.Error.Unauthorized | djugular.Error.BadRequest | djugular.Error.Validation { .. } | djugular.Error.Answered { .. } => .None
@@ -208,8 +224,8 @@ pub fn clear_sent() needs { djugular.hemorm.Db, djugular.Configuration } fails {
     let _ = Waiting.objects().filter { w => w.state.eq("sent").and(w.created_at.lt(before)) }.delete()?
 }
 
-/// Sends everything that waits, for a test. It doesn't try again.
-fn deliver_all() needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, Mailer } fails { Error, djugular.hemorm.Error } {
+/// Sends everything that waits, for a test, as `runserver` would. It doesn't try again.
+pub fn deliver_all() needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, Mailer, LetterBuilder } fails { Error, djugular.hemorm.Error } {
     while Waiting.objects().filter({ w => w.state.eq("waiting") }).first()? is .Some(w) {
         try { carry_out(w)? } catch {
             Trouble.Database { e } => fail e
@@ -219,3 +235,8 @@ fn deliver_all() needs { djugular.hemorm.Db, djugular.templatelet.Templates, dju
     }
     Mailer.done()
 }
+
+namespace djugular.testing
+
+/// Sends what `send_later` and the account pages have left, as `runserver` would.
+pub fn deliver_mail() needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer, djugular.capillary.LetterBuilder } fails { djugular.capillary.Error, djugular.hemorm.Error } { djugular.capillary.deliver_all()? }

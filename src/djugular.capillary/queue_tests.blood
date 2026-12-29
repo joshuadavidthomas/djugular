@@ -41,12 +41,28 @@ layer Moody: Mailer needs { Mailer, Troubles } {
     fn done() { () }
 }
 
-fn lake() -> djugular.Settings { djugular.Settings { apps: [djugular.auth.app(), app()], urls: djugular.auth.Logins.urls(), secret_key: "x", allowed_hosts: ["localhost"], site_url: "https://camp.example.com" } }
+/// Letters to nobody, as auth's are when there's nobody with the address. It doesn't know `nonsense`.
+layer Unwritten: LetterBuilder {
+    fn letter(kind: str, _address: str, _data: str) -> Option<Message> fails { djugular.Error, djugular.hemorm.Error } {
+        if kind == "nonsense" { fail djugular.Error.Broken { message: "nothing writes `$kind` letters" } }
+        .None
+    }
+}
+
+/// A site with two pages, for the settings and `url("login")`.
+@derive(djugular.Views)
+service Lakeside {
+    @http.get(path: "/")
+    fn home() -> http.Response
+    @http.get(path: "/login/")
+    fn login() -> http.Response
+}
+fn lake() -> djugular.Settings { djugular.Settings { apps: [app()], urls: Lakeside.urls(), secret_key: "x", allowed_hosts: ["localhost"], site_url: "https://camp.example.com" } }
 fn note(n: str) -> Message { Message { to: ["robin@example.com"], subject: n.clone(), body: "Lights out." } }
 fn subjects() -> str needs { Outbox } { std.text.join([m.subject.clone() for m in outbox()], ",") }
 
 test "a message that's saved is sent whole" {
-    provide { std.sys.Host, djugular.hemorm.Memory, djugular.Config(lake()), djugular.templatelet.Memory([]), Memory, Trial } {
+    provide { std.sys.Host, djugular.hemorm.Memory, djugular.Config(lake()), djugular.templatelet.Memory([]), Memory, Unwritten, Trial } {
         djugular.testing.create_tables()?
         let m = Message {
             to: ["Robin <robin@example.com>", "casey@example.com"], cc: ["ash@example.com"], bcc: ["lee@example.com"], subject: "Zoë's ☠ \"canoe\"", body: "Two\nlines", html: .Some("<b>é</b>")
@@ -68,7 +84,7 @@ test "a message that's saved is sent whole" {
 }
 
 test "a message is saved with everything else, or not at all" {
-    provide { std.sys.Host, djugular.hemorm.Memory, djugular.Config(lake()), djugular.templatelet.Memory([]), Memory, Trial } {
+    provide { std.sys.Host, djugular.hemorm.Memory, djugular.Config(lake()), djugular.templatelet.Memory([]), Memory, Unwritten, Trial } {
         djugular.testing.create_tables()?
         let failed = try { djugular.hemorm.atomic(|| { send_later(note("gone"))?; fail djugular.Error.Broken { message: "no" } })?; false } catch { djugular.Error.Broken { .. } => true, _ => false }
         assert failed && Waiting.objects().count()? == 0
@@ -79,7 +95,7 @@ test "a message is saved with everything else, or not at all" {
 }
 
 test "trying again, and giving up" {
-    provide { std.sys.Host } { provide { Ahead, Wound, std.sys.Stdio.Capture, sql.sqlite.Memory, djugular.hemorm.Sql, djugular.Config(lake()), djugular.templatelet.Memory([]), Memory, Trial, Moody } {
+    provide { std.sys.Host } { provide { Ahead, Wound, std.sys.Stdio.Capture, sql.sqlite.Memory, djugular.hemorm.Sql, djugular.Config(lake()), djugular.templatelet.Memory([]), Memory, Unwritten, Trial, Moody } {
         djugular.testing.create_tables()?
         let away = Error.Unreachable { message: "the lake is frozen" }
         // It waits a minute, and then the message arrives, with the same number it had at first.
@@ -135,7 +151,7 @@ test "trying again, and giving up" {
 }
 
 test "one bad message doesn't hold up the rest" {
-    provide { std.sys.Host } { provide { std.sys.Stdio.Capture, sql.sqlite.Memory, djugular.hemorm.Sql, djugular.Config(lake()), djugular.templatelet.Memory([]), Memory, Trial, Moody } {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Capture, sql.sqlite.Memory, djugular.hemorm.Sql, djugular.Config(lake()), djugular.templatelet.Memory([]), Memory, Unwritten, Trial, Moody } {
         djugular.testing.create_tables()?
         for n in ["a", "b", "c"] { send_later(note(n))? }
         leave("message", "", "not json")?
@@ -149,7 +165,7 @@ test "one bad message doesn't hold up the rest" {
 }
 
 test "two programs don't send the same message" {
-    provide { std.sys.Host } { provide { Ahead, Wound, std.sys.Stdio.Capture, sql.sqlite.Memory, djugular.hemorm.Sql, djugular.Config(lake()), djugular.templatelet.Memory([]), Memory, Trial } {
+    provide { std.sys.Host } { provide { Ahead, Wound, std.sys.Stdio.Capture, sql.sqlite.Memory, djugular.hemorm.Sql, djugular.Config(lake()), djugular.templatelet.Memory([]), Memory, Unwritten, Trial } {
         djugular.testing.create_tables()?
         send_later(note("one"))?
         // Another has just taken it, and may still be sending it.
@@ -230,7 +246,7 @@ test "a message from templates" {
 
 /// Part of the test on PostgreSQL.
 fn waiting_on_postgres(url: str) needs { std.sys.Host } fails { djugular.Error, djugular.hemorm.Error } {
-    provide { djugular.hemorm.Postgres(url), djugular.Config(lake()), djugular.templatelet.Memory([]), Memory, Trial, Moody, std.sys.Stdio.Capture } {
+    provide { djugular.hemorm.Postgres(url), djugular.Config(lake()), djugular.templatelet.Memory([]), Memory, Unwritten, Trial, Moody, std.sys.Stdio.Capture } {
         djugular.testing.run_migrations()?
         for n in ["a", "b"] { send_later(note(n))? }
         for _ in 0..3 { leave_a_few("forgotten", "Robin@example.com", "")? }

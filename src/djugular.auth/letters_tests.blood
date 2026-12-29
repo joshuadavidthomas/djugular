@@ -1,5 +1,21 @@
 namespace djugular.auth
 
+/// How far ahead the clock is.
+shareable service Watch { fn forward(ns: i64); fn ahead() -> i64 }
+layer Ahead: Watch {
+    let by: std.sync.Shared<std.sync.Mutex<i64>> = new_ahead()
+    defer drop_ahead(move by)
+    fn forward(ns: i64) { std.sync.Shared.with_mutex(by) { mut a => a += ns } }
+    fn ahead() -> i64 { std.sync.Shared.with_mutex(by) { mut a => a } }
+}
+fn new_ahead() -> std.sync.Shared<std.sync.Mutex<i64>> { std.sync.Shared.new_mutex<i64>(0) }
+fn drop_ahead(move by: std.sync.Shared<std.sync.Mutex<i64>>) { std.sync.Shared.release_mutex(move by) }
+/// A clock that a test can put forward.
+layer Wound: std.sys.Clock needs { std.sys.Clock, Watch } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + Watch.ahead() } }
+    ..
+}
+
 const SITE: str = "https://camp.example.com"
 
 fn with_mail() -> djugular.Settings {
@@ -16,7 +32,7 @@ fn stranger(path: str, data: Vec<(str, str)>) -> http.Response needs { djugular.
 }
 
 /// The mail since the last time, sent.
-fn post() -> Vec<djugular.capillary.Message> needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer, djugular.capillary.Outbox } fails { djugular.capillary.Error, djugular.hemorm.Error } {
+fn post() -> Vec<djugular.capillary.Message> needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer, djugular.capillary.LetterBuilder, djugular.capillary.Outbox } fails { djugular.capillary.Error, djugular.hemorm.Error } {
     let before = djugular.capillary.outbox().len()
     djugular.testing.deliver_mail()?
     djugular.capillary.outbox()[before..djugular.capillary.outbox().len()].to_vec()
@@ -27,8 +43,8 @@ fn link_in(m: djugular.capillary.Message) -> str {
     "no link"
 }
 /// The link that somebody gets for an address, once they've asked on the page.
-fn forgotten(address: str) -> str needs { djugular.Website, djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer, djugular.capillary.Outbox, djugular.capillary.Watch } fails { djugular.capillary.Error, djugular.hemorm.Error } {
-    djugular.capillary.Watch.forward(djugular.capillary.MINUTE * 13)
+fn forgotten(address: str) -> str needs { djugular.Website, djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.capillary.Mailer, djugular.capillary.LetterBuilder, djugular.capillary.Outbox, Watch } fails { djugular.capillary.Error, djugular.hemorm.Error } {
+    Watch.forward(djugular.capillary.MINUTE * 13)
     let r = stranger("/accounts/password_reset/", [("email", address.clone())])
     assert to(r) == "/accounts/password_reset/done/"
     let letters = post()?
@@ -43,10 +59,10 @@ fn opens(link: str) -> bool needs { djugular.Website, djugular.Configuration } {
 fn named(username: str) -> User needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } { User.objects().filter { u => u.username.eq(username) }.get()? }
 
 test "a forgotten password" {
-    provide { std.sys.Host } { provide { djugular.capillary.Ahead, djugular.capillary.Wound, sql.sqlite.Memory, djugular.hemorm.Sql, djugular.Config(with_mail()), djugular.templatelet.Memory([("home.html", HOME)]), djugular.NoShared, djugular.PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.auth.NoBearerTokens, djugular.NoTranslator, djugular.health.Healthy, djugular.capillary.Memory, on_the_grounds.Server } {
+    provide { std.sys.Host } { provide { Ahead, Wound, sql.sqlite.Memory, djugular.hemorm.Sql, djugular.Config(with_mail()), djugular.templatelet.Memory([("home.html", HOME)]), djugular.NoShared, djugular.PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.auth.NoBearerTokens, djugular.NoTranslator, djugular.health.Healthy, djugular.capillary.Memory, djugular.NoMiddleware, djugular.auth.Middleware, djugular.auth.Letters, on_the_grounds.Server } {
         let (robin, _) = staff()?
         let elsewhere = djugular.testing.client()
-        elsewhere.login(robin)?
+        login_client(mut elsewhere, robin)?
         let c = djugular.testing.client()
         assert said(c.get("/accounts/login/")).contains("<a href=\"../password_reset/\">")
         assert said(c.post("/accounts/password_reset/", [("email", "robin")])).contains("Enter a valid email address.")
@@ -83,14 +99,14 @@ test "a forgotten password" {
 }
 
 test "what makes a link stop working" {
-    provide { std.sys.Host } { provide { djugular.capillary.Ahead, djugular.capillary.Wound, sql.sqlite.Memory, djugular.hemorm.Sql, djugular.Config(with_mail()), djugular.templatelet.Memory([("home.html", HOME)]), djugular.NoShared, djugular.PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.auth.NoBearerTokens, djugular.NoTranslator, djugular.health.Healthy, djugular.capillary.Memory, on_the_grounds.Server } {
+    provide { std.sys.Host } { provide { Ahead, Wound, sql.sqlite.Memory, djugular.hemorm.Sql, djugular.Config(with_mail()), djugular.templatelet.Memory([("home.html", HOME)]), djugular.NoShared, djugular.PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.auth.NoBearerTokens, djugular.NoTranslator, djugular.health.Healthy, djugular.capillary.Memory, djugular.NoMiddleware, djugular.auth.Middleware, djugular.auth.Letters, on_the_grounds.Server } {
         let _ = staff()?
         let link = forgotten("robin@example.com")?
         assert opens(link) && opens(link)
         // An hour.
-        djugular.capillary.Watch.forward(59 * djugular.capillary.MINUTE)
+        Watch.forward(59 * djugular.capillary.MINUTE)
         assert opens(link)
-        djugular.capillary.Watch.forward(2 * djugular.capillary.MINUTE)
+        Watch.forward(2 * djugular.capillary.MINUTE)
         assert !opens(link)
         // Logging in.
         link = forgotten("robin@example.com")?
@@ -116,7 +132,7 @@ test "what makes a link stop working" {
 }
 
 test "who gets a link" {
-    provide { std.sys.Host } { provide { djugular.capillary.Ahead, djugular.capillary.Wound, sql.sqlite.Memory, djugular.hemorm.Sql, djugular.Config(with_mail()), djugular.templatelet.Memory([("email/password_reset.html", "<p>{{ user.username }} {{ link }}</p>")]), djugular.NoShared, djugular.PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.auth.NoBearerTokens, djugular.NoTranslator, djugular.health.Healthy, djugular.capillary.Memory, on_the_grounds.Server } {
+    provide { std.sys.Host } { provide { Ahead, Wound, sql.sqlite.Memory, djugular.hemorm.Sql, djugular.Config(with_mail()), djugular.templatelet.Memory([("email/password_reset.html", "<p>{{ user.username }} {{ link }}</p>")]), djugular.NoShared, djugular.PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.auth.NoBearerTokens, djugular.NoTranslator, djugular.health.Healthy, djugular.capillary.Memory, djugular.NoMiddleware, djugular.auth.Middleware, djugular.auth.Letters, on_the_grounds.Server } {
         djugular.testing.create_tables()?
         for (name, address, password, active) in [("ash", "Family@Lake.example", "correct horse", true), ("lee", "family@lake.example", "correct horse", true), ("gone", "gone@lake.example", "correct horse", false), ("github", "github@lake.example", "", true)] {
             let u = create_user(name, address, password)?
@@ -128,7 +144,7 @@ test "who gets a link" {
         }
         for nobody in ["nobody@lake.example", "gone@lake.example", "github@lake.example"] { assert forgotten(nobody)? == "no letter" }
         // Everybody with the address gets their own, sent to the address as it's written there.
-        djugular.capillary.Watch.forward(61 * djugular.capillary.MINUTE)
+        Watch.forward(61 * djugular.capillary.MINUTE)
         let _ = stranger("/accounts/password_reset/", [("email", "FAMILY@lake.example")])
         let letters = post()?
         assert letters.len() == 2 && letters[0].to == ["Family@Lake.example"] && letters[1].to == ["family@lake.example"]
@@ -141,7 +157,7 @@ test "who gets a link" {
 }
 
 test "confirming an address" {
-    provide { std.sys.Host } { provide { djugular.capillary.Ahead, djugular.capillary.Wound, sql.sqlite.Memory, djugular.hemorm.Sql, djugular.Config(with_mail()), djugular.templatelet.Memory([("home.html", HOME)]), djugular.NoShared, djugular.PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.auth.NoBearerTokens, djugular.NoTranslator, djugular.health.Healthy, djugular.capillary.Memory, on_the_grounds.Server } {
+    provide { std.sys.Host } { provide { Ahead, Wound, sql.sqlite.Memory, djugular.hemorm.Sql, djugular.Config(with_mail()), djugular.templatelet.Memory([("home.html", HOME)]), djugular.NoShared, djugular.PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.auth.NoBearerTokens, djugular.NoTranslator, djugular.health.Healthy, djugular.capillary.Memory, djugular.NoMiddleware, djugular.auth.Middleware, djugular.auth.Letters, on_the_grounds.Server } {
         let (robin, casey) = staff()?
         assert !robin.has_confirmed_email() && !casey.has_confirmed_email()
         let none = try { send_confirmation(casey)?; "" } catch { djugular.Error.Broken { message } => message, _ => "other" }
@@ -163,7 +179,7 @@ test "confirming an address" {
         let two = post()?
         assert two.len() == 2 && two[0].to == ["Robin@lake.example"] && two[1].to == ["robin@example.com"] && two[1].body.contains("to Robin@lake.example.") && link_in(two[1]) == "no link"
         assert named("robin")?.email == "robin@example.com" && named("robin")?.has_confirmed_email()
-        djugular.capillary.Watch.forward(71 * 60 * djugular.capillary.MINUTE)
+        Watch.forward(71 * 60 * djugular.capillary.MINUTE)
         assert said(c.get(link_in(two[0]))).contains("Is Robin@lake.example yours?")
         assert to(c.post(link_in(two[0]), [])) == "/accounts/confirm_email/done/"
         let moved = named("robin")?
@@ -172,7 +188,7 @@ test "confirming an address" {
         // It stops after three days, and when they change their password because it wasn't them.
         change_email(moved, "robin@swamp.example")?
         let late = link_in(post()?[0])
-        djugular.capillary.Watch.forward(73 * 60 * djugular.capillary.MINUTE)
+        Watch.forward(73 * 60 * djugular.capillary.MINUTE)
         assert said(c.get(late)).contains("doesn't work any more")
         change_email(moved, "robin@swamp.example")?
         let theirs = link_in(post()?[0])
@@ -187,11 +203,11 @@ test "confirming an address" {
 test "nobody logs in before they've confirmed" {
     let settings = with_mail()
     settings.confirm_email = true
-    provide { std.sys.Host } { provide { djugular.capillary.Ahead, djugular.capillary.Wound, sql.sqlite.Memory, djugular.hemorm.Sql, djugular.Config(settings), djugular.templatelet.Memory([("home.html", HOME)]), djugular.NoShared, djugular.PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.auth.NoBearerTokens, djugular.NoTranslator, djugular.health.Healthy, djugular.capillary.Memory, on_the_grounds.Server } {
+    provide { std.sys.Host } { provide { Ahead, Wound, sql.sqlite.Memory, djugular.hemorm.Sql, djugular.Config(settings), djugular.templatelet.Memory([("home.html", HOME)]), djugular.NoShared, djugular.PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.auth.NoBearerTokens, djugular.NoTranslator, djugular.health.Healthy, djugular.capillary.Memory, djugular.NoMiddleware, djugular.auth.Middleware, djugular.auth.Letters, on_the_grounds.Server } {
         let (robin, _) = staff()?
         let c = djugular.testing.client()
         // They were logged in from before.
-        c.login(robin)?
+        login_client(mut c, robin)?
         assert said(c.get("/")) == "Who's there?"
         let wrong = c.post("/accounts/login/", [("username", "robin"), ("password", "nope")])
         assert said(wrong).contains("Please enter a correct username") && post()?.is_empty() && authenticate("robin", "correct horse")? is .None
@@ -210,12 +226,12 @@ test "nobody logs in before they've confirmed" {
 }
 
 @derive(djugular.Serve)
-fn without_mail(mut req: http.Request) -> http.Response needs { djugular.Web } { provide { LoginsViews, Logins.App } { http.App.handle(mut req) } }
+fn without_mail(mut req: http.Request) -> http.Response needs { djugular.Web, Social, SocialHook, AccountHook, BearerTokens } { provide { LoginsViews, Logins.App } { http.App.handle(mut req) } }
 
 test "a site without mail" {
     let settings = grounds()
     settings.urls = Logins.urls()
-    provide { std.sys.Host, djugular.hemorm.Memory, djugular.Config(settings), djugular.templatelet.Memory([]), djugular.NoShared, djugular.PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.auth.NoBearerTokens, djugular.NoTranslator, djugular.health.Healthy, without_mail.Server } {
+    provide { std.sys.Host, djugular.hemorm.Memory, djugular.Config(settings), djugular.templatelet.Memory([]), djugular.NoShared, djugular.PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.auth.NoBearerTokens, djugular.NoTranslator, djugular.health.Healthy, djugular.NoMiddleware, djugular.auth.Middleware, without_mail.Server } {
         let _ = staff()?
         let c = djugular.testing.client()
         assert !said(c.get("/login/")).contains("password_reset") && c.get("/password_reset/").status == 404
@@ -226,7 +242,7 @@ test "a site without mail" {
 layer Overheard: djugular.Coroner needs { djugular.capillary.Mailer } { fn failed(report: djugular.Report) { let _: Option<()> = try djugular.capillary.send(.{ to: ["x@example.com"], subject: report.path.clone(), body: report.error.clone() }) } }
 
 test "a link isn't in the reports" {
-    provide { std.sys.Host, djugular.hemorm.Memory, djugular.Config(with_mail()), djugular.templatelet.Memory([("registration/confirm_email.html", "{{ gone.x }}"), ("500.html", "{{ gone.x }}")]), djugular.NoShared, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.auth.NoBearerTokens, djugular.NoTranslator, djugular.health.Healthy, djugular.capillary.Memory, Overheard, on_the_grounds.Server } {
+    provide { std.sys.Host, djugular.hemorm.Memory, djugular.Config(with_mail()), djugular.templatelet.Memory([("registration/confirm_email.html", "{{ gone.x }}"), ("500.html", "{{ gone.x }}")]), djugular.NoShared, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.auth.NoBearerTokens, djugular.NoTranslator, djugular.health.Healthy, djugular.capillary.Memory, Overheard, djugular.NoMiddleware, djugular.auth.Middleware, djugular.auth.Letters, on_the_grounds.Server } {
         let _ = staff()?
         let c = djugular.testing.client()
         assert c.get("/accounts/confirm_email/secret/").status == 500
@@ -251,8 +267,8 @@ test "any text at all can be a link" (seed: u64) {
 }
 
 /// Part of the test on PostgreSQL.
-fn forgotten_on_postgres(url: str) needs { djugular.Host } fails { djugular.Error, djugular.capillary.Error, djugular.hemorm.Error } {
-    provide { djugular.hemorm.Postgres(url), djugular.Config(with_mail()), djugular.templatelet.Memory([("home.html", HOME)]), djugular.capillary.Memory, on_the_grounds.Server } {
+fn forgotten_on_postgres(url: str) needs { djugular.Host, Defaults } fails { djugular.Error, djugular.capillary.Error, djugular.hemorm.Error } {
+    provide { djugular.hemorm.Postgres(url), djugular.Config(with_mail()), djugular.templatelet.Memory([("home.html", HOME)]), djugular.capillary.Memory, djugular.NoMiddleware, djugular.auth.Middleware, djugular.auth.Letters, on_the_grounds.Server } {
         djugular.testing.run_migrations()?
         let _ = create_user("robin", "robin@example.com", "correct horse")?
         let c = djugular.testing.client()

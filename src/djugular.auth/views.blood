@@ -1,5 +1,13 @@
 namespace djugular.auth
 
+/// What auth's views can use: what `djugular.Web` has, with [[Social]], [[SocialHook]], [[AccountHook]], and
+/// [[BearerTokens]]. A project's `visitors` names those four beside `djugular.Web`.
+pub bundle Web = { djugular.Request.Empty, djugular.hemorm.Sql, djugular.templatelet.Empty, djugular.Config.Default, djugular.NoShared, djugular.NoTelemetry, djugular.NoObserver, djugular.NoTranslator, djugular.NoMiddleware, djugular.health.Healthy, NoSocial, DefaultSocialHook, DefaultAccountHook, NoBearerTokens }
+
+/// Auth's services as they are when `main` doesn't provide its own: no social logins or tokens, and hooks that do
+/// nothing. A test provides them beside `djugular.Host`, and [[Middleware]] in the `provide` that has the database.
+pub bundle Defaults = { NoSocial, DefaultSocialHook, DefaultAccountHook, NoBearerTokens }
+
 /// The pages to log in, log out, and change, reset or confirm things. Mount them at `/accounts`. They send mail.
 @derive(djugular.Views)
 pub service Accounts {
@@ -239,7 +247,7 @@ struct ResetPage { form: Option<djugular.intake.Bound<NewPasswordForm>> }
 @derive(djugular.templatelet.Context)
 struct ConfirmPage { address: Option<str> }
 
-pub layer AccountsViews: Accounts needs { djugular.Web, djugular.capillary.Mailer } {
+pub layer AccountsViews: Accounts needs { djugular.auth.Web, djugular.capillary.Mailer } {
     fn login() -> http.Response fails { djugular.Error, djugular.hemorm.Error } { login_page(true)? }
     fn log_in() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         match read_login()? {
@@ -421,7 +429,7 @@ pub layer AccountsViews: Accounts needs { djugular.Web, djugular.capillary.Maile
     fn tokens_revoke(id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error } { tokens_revoke_view(id)? }
 }
 
-pub layer LoginsViews: Logins needs { djugular.Web } {
+pub layer LoginsViews: Logins needs { djugular.auth.Web } {
     fn login() -> http.Response fails { djugular.Error, djugular.hemorm.Error } { login_page(false)? }
     fn log_in() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
         match read_login()? {
@@ -489,8 +497,8 @@ pub layer LoginsViews: Logins needs { djugular.Web } {
 
 // ── What both have ──────────────────────────────────────────────────────────
 
-priv fn plain(name: str) -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } { djugular.render(name, djugular.templatelet.Value.Map { entries: [] })? }
-priv fn login_page(can_reset: bool) -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn plain(name: str) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } { djugular.render(name, djugular.templatelet.Value.Map { entries: [] })? }
+priv fn login_page(can_reset: bool) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let base = mount_root_from_path("/login/")
     let providers = configured_provider_infos(base)
     let allow_pk = djugular.Configuration.two_factor().allow_passkey_login
@@ -509,7 +517,7 @@ enum Attempt { Done { response: http.Response }, Locked { form: djugular.intake.
 /// Where to go after logging in, if the form or the address says.
 priv fn next_page() -> str needs { djugular.Request } { own_address(if djugular.last_of(djugular.Request.post(), "next") is .Some(n) { .Some(n) } else { djugular.Request.get("next") }) }
 
-priv fn read_login() -> Attempt needs { djugular.Web } fails { djugular.hemorm.Error } {
+priv fn read_login() -> Attempt needs { djugular.auth.Web } fails { djugular.hemorm.Error } {
     let post = djugular.Request.post()
     let form = LoginForm.bind(post.clone())
     let typed_user = djugular.last_of(post, "username") ?? ""
@@ -530,11 +538,11 @@ priv fn read_login() -> Attempt needs { djugular.Web } fails { djugular.hemorm.E
     let target = if next.is_empty() { djugular.Configuration.login_redirect_url() } else { next }
     .Done { response: begin_login(u, target)? }
 }
-priv fn refuse_login_locked(form: djugular.intake.Bound<LoginForm>, wait: u64, can_reset: bool) -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn refuse_login_locked(form: djugular.intake.Bound<LoginForm>, wait: u64, can_reset: bool) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let r = refuse_login(form, "Too many failed login attempts. Please wait and try again.", can_reset)?
     private(http.Response.bytes(429, r.body.as_bytes().to_vec()).with_content_type("text/html; charset=utf-8").with_header("Retry-After", "$wait"))
 }
-priv fn refuse_login(form: djugular.intake.Bound<LoginForm>, why: str, can_reset: bool) -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn refuse_login(form: djugular.intake.Bound<LoginForm>, why: str, can_reset: bool) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let shown = form.clone()
     if !why.is_empty() { shown.add_error("", why) }
     let base = mount_root_from_path("/login/")
@@ -549,18 +557,18 @@ priv fn refuse_login(form: djugular.intake.Bound<LoginForm>, why: str, can_reset
     })?
 }
 
-priv fn logged_out() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn logged_out() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     logout()?
     plain("registration/logged_out.html")?
 }
 
-priv fn password_page() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn password_page() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     if is_bearer_request() || is_impersonating()? { fail djugular.Error.PermissionDenied }
     let u = login_required()?
     if !u.has_usable_password() { return set_first_password_page()? }
     djugular.render("registration/password_change_form.html", PasswordPage { form: PasswordForm.blank() })?
 }
-priv fn new_password_page() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn new_password_page() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     if is_bearer_request() || is_impersonating()? { fail djugular.Error.PermissionDenied }
     let u = login_required()?
     if !u.has_usable_password() { return handle_set_first_password(mut u)? }
@@ -580,7 +588,7 @@ priv fn new_password_page() -> http.Response needs { djugular.Web } fails { djug
     }
     djugular.render("registration/password_change_form.html", PasswordPage { form })?
 }
-priv fn password_changed() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn password_changed() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let _ = login_required()?
     plain("registration/password_change_done.html")?
 }
@@ -591,7 +599,7 @@ priv fn password_changed() -> http.Response needs { djugular.Web } fails { djugu
 priv const RESET: str = "_password_reset_token"
 priv const IN_SESSION: str = "set-password"
 
-priv fn reset_page(form: Option<djugular.intake.Bound<NewPasswordForm>>) -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } { private(djugular.render("registration/password_reset_confirm.html", ResetPage { form: form.clone() })?) }
+priv fn reset_page(form: Option<djugular.intake.Bound<NewPasswordForm>>) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } { private(djugular.render("registration/password_reset_confirm.html", ResetPage { form: form.clone() })?) }
 /// The part of this page's path in front of the token.
 priv fn before_token(token: str) -> str needs { djugular.Request } {
     let path = djugular.Request.path()

@@ -17,13 +17,13 @@ pub struct Visit {
     used: bool = false
     changed: bool = false
     /// Whether it needs a new key, so that one somebody planted before a login is worth nothing.
-    renew: bool = false
-    user_known: bool = false
-    user: Option<djugular.auth.User> = .None
-    /// Who the `Authorization: Bearer` token belongs to, as `djugular.auth.read_bearer` found it.
-    bearer: Option<djugular.auth.BearerUser> = .None
-    perms_known: bool = false
-    perms: Vec<str> = []
+    pub renew: bool = false
+    /// What other packages work out about the visitor once a request and keep until the page is done, by name, such
+    /// as `djugular.auth`'s user. Each is a row, as `djugular.hemorm.Model.to_row` makes one.
+    /// [[djugular.session.flush]] forgets them all.
+    pub kept: Vec<(str, Vec<djugular.hemorm.Val>)> = []
+    /// Who's logged in, for error reports and telemetry. Whatever logs people in says so.
+    pub visitor: UserSummary = UserSummary {}
     /// Messages that this page has shown.
     shown: Option<Vec<djugular.messages.Message>> = .None
     /// Per-request CSP nonce, generated lazily only when a CSP directive or `{{ csp_nonce }}` uses it.
@@ -31,6 +31,22 @@ pub struct Visit {
 }
 
 priv const SESSION_COOKIE: str = "sessionid"
+
+/// What's kept for one visitor. `key` is a hash of the one in their cookie. `djugular.auth.app()` makes the table.
+@derive(djugular.hemorm.Model)
+@djugular.hemorm.Model(table: "auth_session")
+pub struct Session {
+    pub id: i64 = 0
+    @djugular.hemorm.Model(max_length: 64, unique: true, secret: true) pub key: str
+    @djugular.hemorm.Model(secret: true) pub data: str
+    @djugular.hemorm.Model(index: true) pub expires_at: std.time.Timestamp
+    /// Indexed owner user id (`None` for anonymous or pending-2FA sessions).
+    @djugular.hemorm.Model(index: true) pub user_id: Option<i64> = .None
+    @djugular.hemorm.Model(max_length: 64, blank: true) pub ip_address: str = ""
+    @djugular.hemorm.Model(max_length: 255, blank: true) pub user_agent: str = ""
+    pub created_at: Option<std.time.Timestamp> = .None
+    pub last_seen_at: Option<std.time.Timestamp> = .None
+}
 
 /// What the database keeps instead of the key, so that reading the table doesn't let anybody in.
 pub fn hashed_key(key: str) -> str { hex(std.crypto.sha256(key)) }
@@ -95,7 +111,7 @@ fn opened() -> Visit needs { Request, djugular.hemorm.Db, Configuration } fails 
         v.loaded = true
         if secret_in(Request.cookie(SESSION_COOKIE)) is .Some(key) {
             let now = Configuration.now()
-            let found = djugular.auth.Session.objects().filter { s => s.key.eq(hashed_key(key)).and(s.expires_at.gt(now)) }.first()?
+            let found = Session.objects().filter { s => s.key.eq(hashed_key(key)).and(s.expires_at.gt(now)) }.first()?
             if found is .Some(s) {
                 v.key = key
                 v.row = s.id
@@ -108,7 +124,7 @@ fn opened() -> Visit needs { Request, djugular.hemorm.Db, Configuration } fails 
                     }
                     if should_touch {
                         let sid = s.id
-                        let _ = djugular.auth.Session.objects().filter { x => x.id.eq(sid) }.update { x => [x.last_seen_at.set(.Some(now))] }?
+                        let _ = Session.objects().filter { x => x.id.eq(sid) }.update { x => [x.last_seen_at.set(.Some(now))] }?
                     }
                 }
             }
@@ -122,7 +138,7 @@ priv fn pairs_from(text: str) -> Vec<(str, str)> {
     let read: Option<Vec<Kept>> = try std.json.decode<Vec<Kept>>(text)
     [(k.name.clone(), k.value.clone()) for k in read ?? []]
 }
-fn pairs_text(data: Vec<(str, str)>) -> str { std.json.encode([Kept { name: d.0.clone(), value: d.1.clone() } for d in data]) }
+pub fn pairs_text(data: Vec<(str, str)>) -> str { std.json.encode([Kept { name: d.0.clone(), value: d.1.clone() } for d in data]) }
 @derive(std.Json)
 struct Kept { name: str, value: str }
 
@@ -136,7 +152,7 @@ priv fn with_session(move r: http.Response) -> http.Response needs { Request, dj
     let row = v.row
     let had_cookie = Request.cookie(SESSION_COOKIE).is_some()
     if v.data.is_empty() {
-        if row != 0 { let _ = djugular.auth.Session.objects().filter { s => s.id.eq(row) }.delete()? }
+        if row != 0 { let _ = Session.objects().filter { s => s.id.eq(row) }.delete()? }
         return varying(if had_cookie { r.with_added_header("Set-Cookie", gone) } else { r }, "Cookie")
     }
     let age = Configuration.session_age()
@@ -149,7 +165,7 @@ priv fn with_session(move r: http.Response) -> http.Response needs { Request, dj
     let ip = auth_client_ip()
     let ua = truncate_str(Request.header("User-Agent") ?? "", 255)
     if row == 0 {
-        let _ = djugular.auth.Session.create(djugular.auth.Session {
+        let _ = Session.create(Session {
             key: hash
             data: text
             expires_at: until
@@ -160,7 +176,7 @@ priv fn with_session(move r: http.Response) -> http.Response needs { Request, dj
             last_seen_at: .Some(now)
         })?
     } else {
-        let kept = djugular.auth.Session.objects().filter { s => s.id.eq(row) }.update { s => [
+        let kept = Session.objects().filter { s => s.id.eq(row) }.update { s => [
             s.key.set(hash)
             s.data.set(text)
             s.expires_at.set(until)
@@ -212,15 +228,13 @@ pub fn flush() needs { djugular.Request, djugular.hemorm.Db, djugular.Configurat
     v.data = []
     v.changed = true
     v.renew = true
-    v.user_known = true
-    v.user = .None
-    v.perms_known = false
-    v.perms = []
+    v.kept = []
+    v.visitor = djugular.UserSummary {}
     djugular.Request.keep(v)
 }
 
 /// Removes the sessions that have run out, and says how many there were.
 pub fn clear_old() -> u64 needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
     let now = djugular.Configuration.now()
-    djugular.auth.Session.objects().filter { s => s.expires_at.lte(now) }.delete()?
+    djugular.Session.objects().filter { s => s.expires_at.lte(now) }.delete()?
 }

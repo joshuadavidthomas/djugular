@@ -39,21 +39,21 @@ fn render_first<C: djugular.templatelet.Context>(names: [str], context: C) -> ht
 
 priv const HTML: str = "text/html; charset=utf-8"
 
-priv fn page(name: str, context: djugular.templatelet.Value) -> str needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Translator } fails { djugular.templatelet.Error } {
+priv fn page(name: str, context: djugular.templatelet.Value) -> str needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Translator, Middleware } fails { djugular.templatelet.Error } {
     if Configuration.debug() { djugular.templatelet.Templates.forget() }
-    let plain = if name.starts_with("registration/") { djugular.auth.plain_pages() } else { Configuration.templates(name) }
-    provide { djugular.templatelet.Fallback(plain), ProjectTemplates } {
+    provide { djugular.templatelet.Fallback(Configuration.templates(name)), ProjectTemplates } {
         djugular.templatelet.render(name, context)?
     }
 }
 
 /// Renders a template using `ProjectTemplates` (used by Inertia layouts with extra template functions layered outside).
-pub fn render_raw_template(name: str, context: djugular.templatelet.Value) -> str needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Translator } fails { djugular.templatelet.Error } {
+pub fn render_raw_template(name: str, context: djugular.templatelet.Value) -> str needs { Request, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Translator, Middleware } fails { djugular.templatelet.Error } {
     page(name, context)?
 }
 
-/// The project's templates, with `url`, `static`, translation functions & `{% trans %}`, CSRF, user, and messages.
-priv layer ProjectTemplates: djugular.templatelet.Templates needs { djugular.templatelet.Templates, Configuration, Request, djugular.hemorm.Db, Translator } {
+/// The project's templates, with `url`, `static`, translation functions & `{% trans %}`, CSRF, messages, and what
+/// [[Middleware]] adds, such as `user`.
+priv layer ProjectTemplates: djugular.templatelet.Templates needs { djugular.templatelet.Templates, Configuration, Request, djugular.hemorm.Db, Translator, Middleware } {
     fn has(kind: djugular.templatelet.Kind, name: str) -> bool {
         (kind == .Function && (name == "url" || name == "static" || name == "_" || name == "gettext" || name == "ngettext" || name == "pgettext" || name == "npgettext")) || djugular.templatelet.Templates.has(kind, name)
     }
@@ -74,13 +74,14 @@ priv layer ProjectTemplates: djugular.templatelet.Templates needs { djugular.tem
             "csrf_input" => .Some(djugular.templatelet.Context.to_value(djugular.templatelet.Safe { html: csrf_input() }))
             "csrf_token" => .Some(djugular.templatelet.text(csrf_token()))
             "csp_nonce" => .Some(djugular.templatelet.text(csp_nonce()))
-            "user" => .Some(try { djugular.auth.user_value(djugular.auth.user()?) } catch { e => unavailable("user", e) })
-            "impersonation" => .Some(try { djugular.auth.impersonation_value()? } catch { e => unavailable("impersonation", e) })
             "messages" => .Some(try { djugular.templatelet.Context.to_value(djugular.messages.take()?) } catch { e => unavailable("messages", e) })
             "locale" => .Some(djugular.templatelet.Context.to_value(speaking()))
             "LANGUAGE_CODE" => .Some(djugular.templatelet.text(speaking().code))
             "LANGUAGE_BIDI" => .Some(djugular.templatelet.Context.to_value(speaking().is_rtl))
-            _ => djugular.templatelet.Templates.variable(name)
+            _ => match djugular.templatelet.Templates.variable(name) {
+                .Some(v) => .Some(v)
+                .None => middleware_variable(name)
+            }
         }
     }
     // `{% cache %}` goes to the templates beneath, such as `djugular.cache.Fragments`, keyed by this request's language.
@@ -88,6 +89,13 @@ priv layer ProjectTemplates: djugular.templatelet.Templates needs { djugular.tem
     fn ntranslate(ctx: str, one: str, many: str, n: u64) -> str { ntranslated(ctx, one, many, n) }
     fn language() -> str { cache_language() }
     ..
+}
+
+/// A variable that [[Middleware]] has, such as `djugular.auth`'s `user`.
+priv fn middleware_variable(name: str) -> Option<djugular.templatelet.Value> needs { Request, Middleware } {
+    let met = Middleware.variable(name, visiting())
+    absorb(met.visiting)
+    met.value
 }
 
 /// A variable that the database couldn't give us. Looking inside it is an error that says why.

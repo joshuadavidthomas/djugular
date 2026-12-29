@@ -16,7 +16,7 @@ test "an incident needs a title" {
     } {
         djugular.testing.create_tables()?
         let robin = djugular.auth.create_user("robin", "robin@example.com", "correct horse")?
-        let request = djugular.testing.post("/incidents/new/", [("title", "")]).as_user(robin)
+        let request = djugular.auth.as_user(djugular.testing.post("/incidents/new/", [("title", "")]), robin)
 
         provide { djugular.Request.Of(request), IncidentViews } {
             let page = Incidents.create()?
@@ -26,7 +26,9 @@ test "an incident needs a title" {
 }
 ```
 
-`create_tables` makes the tables straight from your models. It doesn't run your migrations, so it's quick. If a test needs the rows that your migrations add, use `djugular.testing.run_migrations()?`.
+`create_tables` makes the tables straight from your models. It doesn't run your migrations, so it's quick. If a test needs the rows that your migrations add, use `djugular.testing.run_migrations()?`. Neither makes [permissions](auth.md#permissions); call `djugular.auth.sync_permissions()?` after it when a test gives some out.
+
+`djugular.auth.as_user(request, user)` makes the request come from somebody who's logged in.
 
 ## Test the whole site
 
@@ -40,6 +42,9 @@ test "strangers are sent to log in" {
         djugular.hemorm.Memory
         djugular.templatelet.Dir("templates")
         djugular.capillary.Memory
+        djugular.auth.Defaults
+        djugular.auth.Middleware
+        djugular.auth.Letters
         visitors.Server
     } {
         djugular.testing.create_tables()?
@@ -52,7 +57,7 @@ test "strangers are sent to log in" {
 }
 ```
 
-`client.post(path, [("title", "Lights under the lake")])` sends a form, with a CSRF token. `client.login(user)?` skips the login page. With `debug` off (the default in `Settings`), `Config` indexes `static_dirs` on first static access so tests exercise hashed static URLs without starting `runserver`. With `debug` on, templates calling `static(...)` check `static_dirs` on disk.
+`client.post(path, [("title", "Lights under the lake")])` sends a form, with a CSRF token. `djugular.auth.login_client(mut client, user)?` skips the login page, and `djugular.auth.login_2fa_client(mut client, user)?` the second step too. `client.keep(name, value)` gives the client a cookie. With `debug` off (the default in `Settings`), `Config` indexes `static_dirs` on first static access so tests exercise hashed static URLs without starting `runserver`. With `debug` on, templates calling `static(...)` check `static_dirs` on disk.
 
 For a React, Vue or Svelte page, [`djugular.inertia.read_page`](inertia.md#test-it) reads its props.
 
@@ -86,9 +91,9 @@ test "new counselors get a welcome" {
 }
 ```
 
-A function that sends mail says so in its `needs`. A test that forgets to provide a mailer doesn't compile, so no test sends real mail by accident. `djugular.capillary.Memory`, `outbox()` and `djugular.testing.deliver_mail()` come with `djugular`, so a test doesn't need the `djugular.capillary` package unless it tests `Sender` or `ErrorReports`.
+A function that sends mail says so in its `needs`. A test that forgets to provide a mailer doesn't compile, so no test sends real mail by accident. `djugular.capillary.Memory`, `outbox()` and `djugular.testing.deliver_mail()` come with the `djugular.capillary` package, so a test that looks at mail needs it in `test_deps` or `deps`.
 
-What a view sends with `send_later` waits in the database, and in a test there's no `runserver` to send it. Do its rounds yourself:
+What a view sends with `send_later` waits in the database, and in a test there's no `runserver` to send it. Do its rounds yourself. `deliver_mail` asks the `LetterBuilder` to write the account pages' letters, so provide `djugular.auth.Letters` (or `djugular.capillary.NoLetters`):
 
 ```blood
 test "somebody forgot their password" {
@@ -98,6 +103,9 @@ test "somebody forgot their password" {
         djugular.hemorm.Memory
         djugular.templatelet.Dir("templates")
         djugular.capillary.Memory
+        djugular.auth.Defaults
+        djugular.auth.Middleware
+        djugular.auth.Letters
         visitors.Server
     } {
         djugular.testing.create_tables()?

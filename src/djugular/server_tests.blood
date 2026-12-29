@@ -15,11 +15,17 @@ service Roll {
     @http.get(path: "/who/")
     fn who() -> http.Response fails { Error, djugular.hemorm.Error }
 }
-fn counted() -> u64 needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } { djugular.auth.User.objects().count()? }
+/// Somebody at roll call.
+@derive(djugular.hemorm.Model)
+struct Camper {
+    id: i64 = 0
+    @djugular.hemorm.Model(max_length: 50) name: str
+}
+fn counted() -> u64 needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } { Camper.objects().count()? }
 @derive(djugular.templatelet.Context)
 struct RollPage { title: str }
 @derive(djugular.templatelet.Function)
-fn head_count(_args: djugular.templatelet.Args) -> djugular.templatelet.Value needs { djugular.hemorm.Db } { .Int { value: (djugular.auth.User.objects().count() ?? 999).to_i64() } }
+fn head_count(_args: djugular.templatelet.Args) -> djugular.templatelet.Value needs { djugular.hemorm.Db } { .Int { value: (Camper.objects().count() ?? 999).to_i64() } }
 
 layer RollViews: Roll needs { Web, Workers } {
     fn both() -> http.Response fails { Error, djugular.hemorm.Error } {
@@ -41,7 +47,7 @@ fn long_records() -> str { "{\"a\":\"a${"é".repeat(3000)}\"}\n{\"b\":\"${"ü".r
 @derive(Serve)
 fn roll_call(mut req: http.Request) -> http.Response needs { Web, Workers } { provide { RollViews, Roll.App } { http.App.handle(mut req) } }
 
-fn roll_settings() -> Settings { Settings { apps: [djugular.auth.app()], urls: Roll.urls(), secret_key: "x", debug: true } }
+fn roll_settings() -> Settings { Settings { apps: [App { name: "roll", models: [Camper.model()] }], urls: Roll.urls(), secret_key: "x", debug: true } }
 const L: str = "Host: localhost\r\n"
 
 /// How many of `times` visits, from each of `people` tasks, don't get `expected`.
@@ -64,7 +70,7 @@ test "a view does two things at once, and an error in one is the view's" {
     provide { Host, Workers, djugular.hemorm.Memory, Config(roll_settings()), djugular.templatelet.Memory([]), roll_call.Server } {
         assert whole_answer(.Get, "/", L, "").status == 500
         djugular.testing.create_tables()?
-        let _ = djugular.auth.create_user("robin", "r@example.com", "correct horse")?
+        let _ = Camper.create(Camper { name: "robin" })?
         assert body_of(whole_answer(.Get, "/", L, "")) == "1 1 /"
     }
 }
@@ -72,7 +78,7 @@ test "a view does two things at once, and an error in one is the view's" {
 test "several visitors at once, with templates that ask the database" {
     provide { Host, Workers, sql.sqlite.Memory, djugular.hemorm.Sql, Config(roll_settings()), djugular.templatelet.Memory([("roll.html", "{{ head_count() }} at {{ title }}")]), head_count.Function, roll_call.Server } {
         djugular.testing.create_tables()?
-        let _ = djugular.auth.create_user("robin", "r@example.com", "correct horse")?
+        let _ = Camper.create(Camper { name: "robin" })?
         assert wrong_answers(8, 20, "/page/", "1 at Roll call") == 0
         assert wrong_answers(8, 20, "/", "1 1 /") == 0
     }
@@ -84,9 +90,9 @@ test "several visitors at once, on PostgreSQL" {
         if url.is_empty() { return }
         // Another test empties the database, so this one has a corner of its own.
         provide { djugular.hemorm.Postgres(url) } { for sql in ["DROP SCHEMA IF EXISTS crowd CASCADE", "CREATE SCHEMA crowd"] { let _ = djugular.hemorm.execute(sql, [])? } }
-        provide { djugular.hemorm.Postgres("$url?options=-c%20search_path%3Dcrowd"), Config(roll_settings()), djugular.templatelet.Memory([]), NoShared, PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.auth.NoSocial, djugular.auth.DefaultSocialHook, djugular.auth.DefaultAccountHook, djugular.auth.NoBearerTokens, djugular.NoTranslator, djugular.health.Healthy, roll_call.Server } {
+        provide { djugular.hemorm.Postgres("$url?options=-c%20search_path%3Dcrowd"), Config(roll_settings()), djugular.templatelet.Memory([]), NoShared, PrintCoroner, djugular.NoTelemetry, djugular.NoObserver, djugular.NoMiddleware, djugular.NoTranslator, djugular.health.Healthy, roll_call.Server } {
             djugular.testing.create_tables()?
-            let _ = djugular.auth.create_user("robin", "r@example.com", "correct horse")?
+            let _ = Camper.create(Camper { name: "robin" })?
             // More of them than there are connections.
             assert wrong_answers(16, 20, "/", "1 1 /") == 0
         }

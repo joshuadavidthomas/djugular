@@ -110,6 +110,7 @@ Messages can arrive in fragments, which djugular puts back together. A message l
 
 - `http.SseHub.Memory(http.SseHubConfig {})`, which holds open SSE streams on the network reactor.
 - `djugular.pulse.MemoryBroker()`, the pub/sub that `publish`, `broadcast`, and `conn.join` use. It needs the `SseHub`, so it comes after it.
+- [`djugular.auth`'s layers](auth.md#set-it-up), since `ws_login_required` and `ws_user` read the session and Bearer tokens through them.
 - Your socket layers, and the `Sockets` layer that lists them. A site with SSE and no WebSockets provides `djugular.pulse.NoSockets` instead.
 - `djugular.pulse.Live`, which hands the server's WebSocket upgrades to `Sockets` and its SSE streams to the broker. It comes after them.
 - `djugular.pulse.Registered(..)` with your streams and sockets, so [`blood run -- typescript`](api.md#typescript-client) (from [`djugular.api`](api.md#turn-it-on)) emits typed `EventSource` subscriptions and `TypedSocket<In, Out>` wrappers alongside your REST client, and `inspect` lists them.
@@ -123,6 +124,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error, std.sys
         sql.sqlite.Open("camp.db", readers: 4)
         djugular.hemorm.Sql
         djugular.templatelet.Dir("templates")
+        djugular.auth.Defaults
+        djugular.auth.Middleware
         http.SseHub.Memory(http.SseHubConfig {})
         djugular.pulse.MemoryBroker()
         CounselorSocketImpl
@@ -131,6 +134,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error, std.sys
         djugular.pulse.Registered(streams: [incidents.spec("/api/events/")], sockets: [CounselorSocket.spec("/ws/counselors/")])
         visitors.Server
     } {
+        if djugular.auth.manage()? { return }
         djugular.manage()?
     }
 }

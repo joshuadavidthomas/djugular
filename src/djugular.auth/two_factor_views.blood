@@ -198,8 +198,7 @@ pub fn begin_login(u: User, next: str, status: u16 = 302) -> http.Response needs
         djugular.session.set(SESS_PENDING_2FA, std.json.encode(pending))?
         let v = djugular.Request.visit()
         v.renew = true
-        v.user_known = true
-        v.user = .None
+        remember_user(mut v, .None)
         djugular.Request.keep(v)
         let _ = djugular.Request.csrf(djugular.Configuration.new_secret())
         return private(http.Response.status(status).with_header("Location", "${accounts_base()}/two_factor/verify/"))
@@ -242,16 +241,16 @@ fn revoke_other_sessions_count(u: User) -> u64 needs { djugular.Request, djugula
     let current_hash = if current_cookie.is_empty() { "" } else { djugular.hashed_key(current_cookie) }
     let count: u64 = 0
     if current_hash.is_empty() {
-        count += Session.objects().filter { s => s.user_id.eq(u.id) }.delete()?
+        count += djugular.Session.objects().filter { s => s.user_id.eq(u.id) }.delete()?
     } else {
-        count += Session.objects().filter { s => s.user_id.eq(u.id).and(s.key.eq(current_hash).not()) }.delete()?
+        count += djugular.Session.objects().filter { s => s.user_id.eq(u.id).and(s.key.eq(current_hash).not()) }.delete()?
     }
     // Also clean any pending-2FA or pre-migration sessions without `user_id` set
-    let unowned = Session.objects().filter { s => s.user_id.is_null() }.all()?
+    let unowned = djugular.Session.objects().filter { s => s.user_id.is_null() }.all()?
     for s in unowned {
         if !current_hash.is_empty() && s.key == current_hash { continue }
         if session_belongs_to(s.data, u.id) {
-            count += Session.objects().filter { row => row.id.eq(s.id) }.delete()?
+            count += djugular.Session.objects().filter { row => row.id.eq(s.id) }.delete()?
         }
     }
     count
@@ -275,11 +274,11 @@ pub fn reset_two_factor(u: User) needs { djugular.hemorm.Db, BearerTokens } fail
             let _ = RecoveryCode.objects().filter { c => c.user.eq(u.key()) }.delete()?
         }
         if djugular.hemorm.table_names()?.contains("auth_session") {
-            let _ = Session.objects().filter { s => s.user_id.eq(u.id) }.delete()?
-            let unowned = Session.objects().filter { s => s.user_id.is_null() }.all()?
+            let _ = djugular.Session.objects().filter { s => s.user_id.eq(u.id) }.delete()?
+            let unowned = djugular.Session.objects().filter { s => s.user_id.is_null() }.all()?
             for s in unowned {
                 if session_belongs_to(s.data, u.id) {
-                    let _ = Session.objects().filter { row => row.id.eq(s.id) }.delete()?
+                    let _ = djugular.Session.objects().filter { row => row.id.eq(s.id) }.delete()?
                 }
             }
         }
@@ -315,7 +314,7 @@ priv fn redirect_with_next(dest_base: str) -> http.Response needs { djugular.Req
     djugular.redirect(target)
 }
 
-priv fn guard_factor_change() -> User needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn guard_factor_change() -> User needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let u = login_required()?
     if u.has_second_step()? {
         auth_required(AuthPolicy { second_step: true, max_age_secs: .Some(FACTOR_FRESH_SECS) })?
@@ -324,7 +323,7 @@ priv fn guard_factor_change() -> User needs { djugular.Web } fails { djugular.Er
     }
 }
 
-priv fn factor_change_allowed_json() -> Option<User> needs { djugular.Web } fails { djugular.hemorm.Error } {
+priv fn factor_change_allowed_json() -> Option<User> needs { djugular.auth.Web } fails { djugular.hemorm.Error } {
     if is_bearer_request() || is_impersonating()? { return .None }
     let .Some(u) = user()? else { return .None }
     let now_secs = djugular.Configuration.now().ns / 1_000_000_000
@@ -378,7 +377,7 @@ priv fn host_of_url(url: str) -> str {
     }
 }
 
-priv fn load_pending_2fa() -> Option<PendingTwoFactor> needs { djugular.Web } fails { djugular.hemorm.Error } {
+priv fn load_pending_2fa() -> Option<PendingTwoFactor> needs { djugular.auth.Web } fails { djugular.hemorm.Error } {
     let raw = djugular.session.get(SESS_PENDING_2FA)? ?? return .None
     if raw.is_empty() { return .None }
     let parsed: Option<PendingTwoFactor> = try std.json.decode<PendingTwoFactor>(raw)
@@ -501,7 +500,7 @@ priv fn cleanup_recovery_if_no_devices(u: User) needs { djugular.hemorm.Db } fai
 
 // ── Views ───────────────────────────────────────────────────────────────────
 
-priv fn two_factor_overview_view() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn two_factor_overview_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     if is_bearer_request() || is_impersonating()? { fail djugular.Error.PermissionDenied }
     let u = login_required()?
     let base = mount_root_from_path("/two_factor/")
@@ -524,7 +523,7 @@ priv fn two_factor_overview_view() -> http.Response needs { djugular.Web } fails
     })?)
 }
 
-priv fn get_or_create_pending_totp(u: User) -> (TotpDevice, str) needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn get_or_create_pending_totp(u: User) -> (TotpDevice, str) needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     if session_i64(SESS_SETUP_TOTP_ID)? is .Some(dev_id) {
         let found_dev = TotpDevice.objects().filter { d => d.id.eq(dev_id).and(d.user.eq(u.key())).and(d.confirmed.eq(false)) }.first()?
         if found_dev is .Some(dev) {
@@ -547,7 +546,7 @@ priv fn get_or_create_pending_totp(u: User) -> (TotpDevice, str) needs { djugula
     (dev, secret)
 }
 
-priv fn two_factor_setup_get_view() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn two_factor_setup_get_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let u = guard_factor_change()?
     let (_, secret) = get_or_create_pending_totp(u.clone())?
     let issuer = two_factor_issuer()
@@ -564,7 +563,7 @@ priv fn two_factor_setup_get_view() -> http.Response needs { djugular.Web } fail
     })?)
 }
 
-priv fn two_factor_setup_post_view() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn two_factor_setup_post_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let u = guard_factor_change()?
     let (dev, secret) = get_or_create_pending_totp(u.clone())?
     let issuer = two_factor_issuer()
@@ -623,7 +622,7 @@ priv fn two_factor_setup_post_view() -> http.Response needs { djugular.Web } fai
     })?)
 }
 
-priv fn verify_target_user() -> Option<(User, bool, str)> needs { djugular.Web } fails { djugular.hemorm.Error } {
+priv fn verify_target_user() -> Option<(User, bool, str)> needs { djugular.auth.Web } fails { djugular.hemorm.Error } {
     // Returns `(user, is_pending_login, next_url)`
     if load_pending_2fa()? is .Some(p) {
         let .Some(u) = User.objects().filter { x => x.id.eq(p.user_id).and(x.is_active.eq(true)) }.first()? else {
@@ -643,7 +642,7 @@ priv fn verify_target_user() -> Option<(User, bool, str)> needs { djugular.Web }
     .None
 }
 
-priv fn two_factor_verify_get_view() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn two_factor_verify_get_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let .Some((u, _, next)) = verify_target_user()? else {
         return private(djugular.redirect(djugular.Configuration.login_url()))
     }
@@ -660,7 +659,7 @@ priv fn two_factor_verify_get_view() -> http.Response needs { djugular.Web } fai
     })?)
 }
 
-priv fn two_factor_verify_post_view() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn two_factor_verify_post_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let .Some((u, is_pending, pending_next)) = verify_target_user()? else {
         return private(djugular.redirect(djugular.Configuration.login_url()))
     }
@@ -719,7 +718,7 @@ priv fn make_passkey_item(p: Passkey, base: str) -> PasskeyItem {
     }
 }
 
-priv fn two_factor_reauth_get_view() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn two_factor_reauth_get_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     if is_bearer_request() || is_impersonating()? { fail djugular.Error.PermissionDenied }
     let u = login_required()?
     let base = mount_root_from_path("/two_factor/reauth/")
@@ -739,7 +738,7 @@ priv fn two_factor_reauth_get_view() -> http.Response needs { djugular.Web } fai
     })?)
 }
 
-priv fn two_factor_reauth_post_view() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn two_factor_reauth_post_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     if is_bearer_request() || is_impersonating()? { fail djugular.Error.PermissionDenied }
     let u = login_required()?
     let base = mount_root_from_path("/two_factor/reauth/")
@@ -799,7 +798,7 @@ priv fn two_factor_reauth_post_view() -> http.Response needs { djugular.Web } fa
     })?)
 }
 
-priv fn two_factor_passkey_rename_view(passkey_id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn two_factor_passkey_rename_view(passkey_id: i64) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     if is_bearer_request() || is_impersonating()? { fail djugular.Error.PermissionDenied }
     let u = login_required()?
     let base = mount_root_from_path("/two_factor/passkey/rename/$passkey_id/")
@@ -818,7 +817,7 @@ priv fn two_factor_passkey_rename_view(passkey_id: i64) -> http.Response needs {
     private(djugular.redirect("$base/two_factor/"))
 }
 
-priv fn two_factor_totp_delete_view(device_id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn two_factor_totp_delete_view(device_id: i64) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let u = guard_factor_change()?
     let base = mount_root_from_path("/two_factor/totp/delete/$device_id/")
     let deleted = djugular.hemorm.atomic(|| {
@@ -840,7 +839,7 @@ priv fn two_factor_totp_delete_view(device_id: i64) -> http.Response needs { dju
     private(djugular.redirect("$base/two_factor/"))
 }
 
-priv fn two_factor_passkey_delete_view(passkey_id: i64) -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn two_factor_passkey_delete_view(passkey_id: i64) -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let u = guard_factor_change()?
     let base = mount_root_from_path("/two_factor/passkey/delete/$passkey_id/")
     let configured = Social.providers()
@@ -872,7 +871,7 @@ priv fn two_factor_passkey_delete_view(passkey_id: i64) -> http.Response needs {
     private(djugular.redirect("$base/two_factor/"))
 }
 
-priv fn two_factor_recovery_regenerate_view() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn two_factor_recovery_regenerate_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let u = guard_factor_change()?
     let base = mount_root_from_path("/two_factor/recovery/regenerate/")
     if !u.has_second_step()? {
@@ -996,11 +995,11 @@ priv fn take_stateless_challenge_token(token: str) -> Option<WebAuthnChallenge> 
     })
 }
 
-priv fn save_webauthn_challenge(move ch: WebAuthnChallenge) needs { djugular.Web } fails { djugular.hemorm.Error } {
+priv fn save_webauthn_challenge(move ch: WebAuthnChallenge) needs { djugular.auth.Web } fails { djugular.hemorm.Error } {
     djugular.session.set(SESS_WEBAUTHN_CHAL, std.json.encode(ch))?
 }
 
-priv fn take_webauthn_challenge() -> Option<WebAuthnChallenge> needs { djugular.Web } fails { djugular.hemorm.Error } {
+priv fn take_webauthn_challenge() -> Option<WebAuthnChallenge> needs { djugular.auth.Web } fails { djugular.hemorm.Error } {
     let raw = djugular.session.get(SESS_WEBAUTHN_CHAL)? ?? return .None
     // Always delete unconditionally (single-use challenge!)
     djugular.session.delete(SESS_WEBAUTHN_CHAL)?
@@ -1012,7 +1011,7 @@ priv fn take_webauthn_challenge() -> Option<WebAuthnChallenge> needs { djugular.
     .Some(ch)
 }
 
-priv fn passkey_register_begin_view() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn passkey_register_begin_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let .Some(u) = factor_change_allowed_json()? else {
         return json_err(403, "Recent authentication (and two-factor verification if enabled) is required to add a passkey.")
     }
@@ -1050,7 +1049,7 @@ priv fn passkey_register_begin_view() -> http.Response needs { djugular.Web } fa
     }))
 }
 
-priv fn passkey_register_finish_view() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn passkey_register_finish_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let .Some(u) = factor_change_allowed_json()? else {
         return json_err(403, "Recent authentication is required to register a passkey.")
     }
@@ -1112,7 +1111,7 @@ priv fn passkey_register_finish_view() -> http.Response needs { djugular.Web } f
     }))
 }
 
-priv fn passkey_verify_begin_view() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn passkey_verify_begin_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let raw_body = djugular.Request.raw_body()
     let parsed_body: Option<std.json.Value> = try std.json.Value.parse(raw_body)
     let body_next = match parsed_body {
@@ -1181,7 +1180,7 @@ priv fn passkey_verify_begin_view() -> http.Response needs { djugular.Web } fail
     }))
 }
 
-priv fn passkey_verify_finish_view() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn passkey_verify_finish_view() -> http.Response needs { djugular.auth.Web } fails { djugular.Error, djugular.hemorm.Error } {
     let raw_body = djugular.Request.raw_body()
     let parsed: Option<std.json.Value> = try std.json.Value.parse(raw_body)
     let .Some(doc) = parsed else { return json_err(400, "Invalid JSON payload.") }

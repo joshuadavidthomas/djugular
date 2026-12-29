@@ -1,0 +1,88 @@
+namespace djugular.auth
+
+// What auth keeps about a visit while the page is made, in the rows of `djugular.Visit.kept`: who's logged in, their
+// permissions, and who the Bearer token belongs to.
+
+priv const KEPT_USER: str = "auth.user"
+priv const KEPT_PERMS: str = "auth.perms"
+priv const KEPT_BEARER: str = "auth.bearer"
+
+priv fn kept_row(v: djugular.Visit, name: str) -> Option<Vec<djugular.hemorm.Val>> {
+    for k in v.kept { if k.0 == name { return .Some(k.1.clone()) } }
+    .None
+}
+
+priv fn put_kept(mut v: djugular.Visit, name: str, row: Vec<djugular.hemorm.Val>) {
+    v.kept = [k.clone() for k in v.kept if k.0 != name]
+    v.kept.push((name.clone(), row.clone()))
+}
+
+priv fn drop_kept(mut v: djugular.Visit, name: str) { v.kept = [k.clone() for k in v.kept if k.0 != name] }
+
+priv fn user_of(row: Vec<djugular.hemorm.Val>) -> Option<User> {
+    let u: Option<User> = try djugular.hemorm.Model.from_row<User>(row)
+    u
+}
+
+/// Who the visit says is logged in: `None` when nobody's worked it out yet, and `Some(None)` for nobody.
+fn known_user(v: djugular.Visit) -> Option<Option<User>> {
+    let .Some(row) = kept_row(v, KEPT_USER) else { return .None }
+    if row.is_empty() { return .Some(.None) }
+    // A row that can't be read is worked out again.
+    let .Some(u) = user_of(row) else { return .None }
+    .Some(.Some(u))
+}
+
+/// Notes who's logged in, or that nobody is. Their permissions are worked out again.
+fn remember_user(mut v: djugular.Visit, u: Option<User>) {
+    match u {
+        .Some(me) => {
+            put_kept(mut v, KEPT_USER, djugular.hemorm.Model.to_row(me, false))
+            v.visitor = djugular.UserSummary { authenticated: true, is_staff: me.is_staff, is_superuser: me.is_superuser }
+        }
+        .None => {
+            put_kept(mut v, KEPT_USER, [])
+            v.visitor = djugular.UserSummary {}
+        }
+    }
+    drop_kept(mut v, KEPT_PERMS)
+}
+
+/// Forgets who's logged in, so the next [[user]] works it out again.
+fn forget_user(mut v: djugular.Visit) {
+    drop_kept(mut v, KEPT_USER)
+    drop_kept(mut v, KEPT_PERMS)
+    v.visitor = djugular.UserSummary {}
+}
+
+fn kept_perms(v: djugular.Visit) -> Option<Vec<str>> {
+    let .Some(row) = kept_row(v, KEPT_PERMS) else { return .None }
+    let all: Vec<str> = []
+    for val in row { if val is .Text { value } { all.push(value.clone()) } }
+    .Some(all)
+}
+
+fn keep_perms(mut v: djugular.Visit, perms: Vec<str>) {
+    put_kept(mut v, KEPT_PERMS, [djugular.hemorm.Val.Text { value: p.clone() } for p in perms])
+}
+
+/// The token's `token_id`, `is_scoped` and `scopes`, then its user's row.
+fn keep_bearer(mut v: djugular.Visit, b: BearerUser) {
+    let row: Vec<djugular.hemorm.Val> = [
+        .Int { value: b.token_id }
+        .Bool { value: b.is_scoped }
+        .Text { value: std.text.join(b.scopes, "\n") }
+    ]
+    for val in djugular.hemorm.Model.to_row(b.user, false) { row.push(val.clone()) }
+    put_kept(mut v, KEPT_BEARER, row)
+}
+
+fn kept_bearer(v: djugular.Visit) -> Option<BearerUser> {
+    let .Some(row) = kept_row(v, KEPT_BEARER) else { return .None }
+    if row.len() < 3 { return .None }
+    let .Int { value: token_id } = row[0] else { return .None }
+    let .Bool { value: is_scoped } = row[1] else { return .None }
+    let .Text { value: joined } = row[2] else { return .None }
+    let .Some(user) = user_of(row[3..row.len()].to_vec()) else { return .None }
+    .Some(BearerUser { user, token_id, is_scoped, scopes: [s.clone() for s in joined.split("\n") if !s.is_empty()] })
+}

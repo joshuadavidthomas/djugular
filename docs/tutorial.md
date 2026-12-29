@@ -277,7 +277,7 @@ pub service Site {
     fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
 }
 
-layer Urls: Site needs { djugular.Web, djugular.capillary.Mailer } {
+layer Urls: Site needs { djugular.Web, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.capillary.Mailer } {
     fn camp(mut r: http.At<Incidents.Routes>) -> http.Response {
         provide { IncidentViews } { Incidents.handle(mut r) }
     }
@@ -301,13 +301,13 @@ namespace camp.migrations
 pub fn all() -> Vec<djugular.bloodline.Migration> { [] }
 ```
 
-`Urls` is your root `urls.py`. Each function puts one app's views at its address.
+`Urls` is your root `urls.py`. Each function puts one app's views at its address. The account pages ask for the services `djugular.auth` lets you change: social login, its hooks, and Bearer tokens. `main` gives them the defaults.
 
 Every request goes through one function, which passes it on to those URLs:
 
 ```blood
 @derive(djugular.Serve)
-fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.capillary.Mailer } {
+fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.auth.Social, djugular.auth.SocialHook, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.capillary.Mailer } {
     provide { Urls, Site.App } { http.App.handle(mut req) }
 }
 ```
@@ -337,16 +337,20 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.capillary.Sender(.Console, from: "Camp Redwater <office@example.com>")
         djugular.capillary.Draining
         djugular.capillary.NoErrorReports
+        djugular.auth.Defaults
+        djugular.auth.Middleware
+        djugular.auth.Letters
         visitors.Server
     } {
         if djugular.capillary.manage()? { return }
         if djugular.morgue.manage()? { return }
+        if djugular.auth.manage()? { return }
         djugular.manage()?
     }
 }
 ```
 
-`sql.sqlite.Open` and `djugular.hemorm.Sql` open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it. The account pages can [reset a forgotten password](auth.md#forgotten-passwords), so they need a way to send mail. `.Console` prints it, which will do until you have real counselors, and `Draining` sends what the pages leave for it while the site runs. `djugular.Workers` lets the site answer several visitors at once, and `visitors.Server` is the site itself, made from `visitors`. `djugular.morgue.manage()` checks [the admin](morgue.md#add-a-model) before `runserver`. More in [project](project.md).
+`sql.sqlite.Open` and `djugular.hemorm.Sql` open the database, a file called `camp.db`, and put [hemorm](hemorm.md#connect-to-a-database) on top of it. The account pages can [reset a forgotten password](auth.md#forgotten-passwords), so they need a way to send mail. `.Console` prints it, which will do until you have real counselors, and `Draining` sends what the pages leave for it while the site runs. `djugular.auth.Defaults` is no social login, no hooks and no Bearer tokens. `djugular.auth.Middleware` tells every page who is logged in, and `djugular.auth.Letters` writes the password reset mail. `djugular.Workers` lets the site answer several visitors at once, and `visitors.Server` is the site itself, made from `visitors`. `djugular.morgue.manage()` checks [the admin](morgue.md#add-a-model) before `runserver`, and `djugular.auth.manage()` adds `createsuperuser` and the other [account commands](auth.md#set-it-up). More in [project](project.md).
 
 ## Run it
 
@@ -374,12 +378,14 @@ test "an incident needs a title" {
         djugular.hemorm.Memory
         djugular.templatelet.Dir("templates")
         djugular.capillary.Memory
+        djugular.auth.Defaults
+        djugular.auth.Middleware
         visitors.Server
     } {
         djugular.testing.create_tables()?
         let robin = djugular.auth.create_user("robin", "robin@example.com", "correct horse")?
         let client = djugular.testing.client()
-        client.login(robin)?
+        djugular.auth.login_client(mut client, robin)?
 
         let bad = client.post("/incidents/new/", [("title", ""), ("report", "There is more under the canoes"), ("status", "Unexplained")])
         assert bad.status == 200
