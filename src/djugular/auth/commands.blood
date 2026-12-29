@@ -4,12 +4,8 @@ namespace djugular.auth
 fn create_superuser(args: Vec<str>) needs { hemorm.Db, djugular.Configuration, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { djugular.Error, hemorm.Error } {
     let given = [a.clone() for a in args if !a.starts_with("-")]
     let quiet = args.contains("--noinput")
-    let username = if given.len() > 0 { given[0].clone() } else { std.sys.Env.var("DJUGULAR_SUPERUSER_USERNAME") ?? (if quiet { "" } else { ask("Username: ")? }) }
-    if !is_username(username) { fail broken(if username.is_empty() { "a user needs a name" } else { "a username can only have letters, digits and @/./+/-/_ in it, and 150 of them at most" }) }
-    let taken = User.objects().filter { u => u.username.eq(username) }.exists()?
-    if taken { fail broken("somebody is already called $username") }
-    let email = if given.len() > 1 { given[1].clone() } else { std.sys.Env.var("DJUGULAR_SUPERUSER_EMAIL") ?? (if quiet { "" } else { ask("Email address, or nothing: ")? }) }
-    if !email.trim().is_empty() && !intake.is_email(email.trim()) { fail broken("$email isn't an email address") }
+    let username = pick_username(given, quiet)?
+    let email = pick_email(given, quiet)?
     let password = std.sys.Env.var("DJUGULAR_SUPERUSER_PASSWORD") ?? (if quiet { "" } else { new_password(User { username: username.clone(), email: email.clone() })? })
     if password.is_empty() { fail broken("a superuser needs a password. With --noinput, put it in DJUGULAR_SUPERUSER_PASSWORD") }
     let u = create_user(username, email, password)?
@@ -17,6 +13,55 @@ fn create_superuser(args: Vec<str>) needs { hemorm.Db, djugular.Configuration, s
     u.is_superuser = true
     u.save()?
     std.sys.Stdio.eprintln("${u.username} can do anything now.")
+}
+
+priv fn username_problem(username: str) -> Option<str> needs { hemorm.Db } fails { hemorm.Error } {
+    if !is_username(username) {
+        return .Some(if username.is_empty() { "a user needs a name" } else { "a username can only have letters, digits and @/./+/-/_ in it, and 150 of them at most" })
+    }
+    let taken = User.objects().filter { u => u.username.eq(username) }.exists()?
+    if taken {
+        return .Some("somebody is already called $username")
+    }
+    .None
+}
+
+priv fn pick_username(given: Vec<str>, quiet: bool) -> str needs { hemorm.Db, std.sys.Env, std.sys.Stdio } fails { djugular.Error, hemorm.Error } {
+    let fixed: Option<str> = if given.len() > 0 { .Some(given[0].clone()) } else { std.sys.Env.var("DJUGULAR_SUPERUSER_USERNAME") }
+    if fixed is .Some(name) {
+        if username_problem(name)? is .Some(msg) { fail broken(msg) }
+        return name
+    }
+    if quiet {
+        fail broken("a user needs a name. With --noinput, put it in DJUGULAR_SUPERUSER_USERNAME")
+    }
+    while true {
+        let name = ask("Username: ")?
+        if username_problem(name)? is .Some(msg) {
+            std.sys.Stdio.eprintln("Error: $msg.")
+            continue
+        }
+        return name
+    }
+    ""
+}
+
+priv fn pick_email(given: Vec<str>, quiet: bool) -> str needs { std.sys.Env, std.sys.Stdio } fails { djugular.Error } {
+    let fixed: Option<str> = if given.len() > 1 { .Some(given[1].clone()) } else { std.sys.Env.var("DJUGULAR_SUPERUSER_EMAIL") }
+    if fixed is .Some(addr) {
+        if !addr.trim().is_empty() && !intake.is_email(addr.trim()) { fail broken("$addr isn't an email address") }
+        return addr.trim()
+    }
+    if quiet { return "" }
+    while true {
+        let addr = ask("Email address, or nothing: ")?
+        if !addr.trim().is_empty() && !intake.is_email(addr.trim()) {
+            std.sys.Stdio.eprintln("Error: $addr isn't an email address.")
+            continue
+        }
+        return addr.trim()
+    }
+    ""
 }
 
 /// `changepassword username`
