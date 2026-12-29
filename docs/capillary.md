@@ -16,7 +16,7 @@ There are two ways to send a message:
 
 | | |
 |---|---|
-| `send_later` | Saves it in your database, and `runserver` sends it a moment later. Use this in views |
+| `send_later` | Saves it in your database, and `Draining` sends it a moment later, while `runserver` serves the site. Use this in views |
 | `send` | Sends it now, and comes back when the mail server has taken it. Use this in a command or a [task](drip.md) |
 
 `send_later` doesn't keep the visitor waiting, and the message is deleted once it's sent. In a [transaction](hemorm.md#transactions), the message is saved with everything else, so if that fails, nothing is sent. `send` can't be taken back, and on SQLite nobody else can save anything until your transaction ends, so don't use it in one.
@@ -25,9 +25,10 @@ A message that was taken can still bounce, or land in spam.
 
 ## Set it up
 
-1. Add `djugular.capillary.app()` to `apps` in your [settings](project.md#settings). It has the table where messages wait.
-2. Set `site_url` to your site's address, such as `https://camp.example.com`. Links in mail start with it. With `debug` on you can leave it out, and they go to your own computer.
-3. Provide `djugular.capillary.Sender` in `main`, and tell it which way your mail goes and who it's from:
+1. `djugular.capillary` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.capillary", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`. What a message is, `Mailer`, `send`, `send_later`, `template`, `app()` and `Memory` come with `djugular`, so views and tests can write mail without it. The package has what sends it: `Sender`, `Draining`, `ErrorReports` and `sendtestemail`.
+2. Add `djugular.capillary.app()` to `apps` in your [settings](project.md#settings). It has the table where messages wait.
+3. Set `site_url` to your site's address, such as `https://camp.example.com`. Links in mail start with it. With `debug` on you can leave it out, and they go to your own computer.
+4. Provide `djugular.capillary.Sender` in `main`, and tell it which way your mail goes and who it's from. `djugular.capillary.Draining` sends what `send_later` saved while `runserver` serves the site, and the letters from [`ErrorReports`](#hear-about-errors). Without those, provide `djugular.capillary.NoErrorReports`. Call `djugular.capillary.manage()` before `djugular.manage()`: it runs `sendtestemail`, and checks `site_url` before `runserver` and `check`:
 
 ```blood
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
@@ -40,8 +41,11 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.hemorm.Sql
         djugular.templatelet.Dir("templates")
         djugular.capillary.Sender(way, from: "Camp Redwater <office@example.com>")
+        djugular.capillary.Draining
+        djugular.capillary.NoErrorReports
         visitors.Server
     } {
+        if djugular.capillary.manage()? { return }
         djugular.manage()?
     }
 }
@@ -68,7 +72,7 @@ An address for `.Smtp` starts with one of these. Your mail service says which it
 > [!CAUTION]
 > Nobody has audited Blood's TLS.
 
-Try it before you need it:
+Try it before you need it. `djugular.capillary.manage()` runs this, and says it did, so `main` stops there:
 
 ```sh
 blood run -- sendtestemail office@example.com
@@ -156,11 +160,11 @@ fn invite(address: str) -> str needs { djugular.capillary.Mailer } fails { djugu
 
 A server that says nothing for 10 seconds counts as `Unreachable`. Once it has the whole message it gets a minute to answer.
 
-`send_later` fails at once, with a `djugular.Error`, only if something is wrong with the message. After that there's nobody to tell, so djugular tries again itself: after a minute, and then less and less often for a day. If the server refuses for good, it doesn't. Either way, when it gives up it says so in the terminal and in [your error reports](#hear-about-errors), and keeps the message, in the table `capillary_waiting`. After an `Unsure` it tries again too, so once in a while somebody gets the same message twice.
+`send_later` fails at once, with a `djugular.Error`, only if something is wrong with the message. After that there's nobody to tell, so `Draining` tries again itself: after a minute, and then less and less often for a day. If the server refuses for good, it doesn't. Either way, when it gives up it says so in the terminal and in [your error reports](#hear-about-errors), and keeps the message, in the table `capillary_waiting`. After an `Unsure` it tries again too, so once in a while somebody gets the same message twice.
 
 ## Hear about errors
 
-When a page fails with a 500, `runserver` prints why. `ErrorReports` also writes to you. This is Django's `ADMINS`. Provide it before the site:
+When a page fails with a 500, `runserver` prints why. `ErrorReports` also writes to you. This is Django's `ADMINS`. Provide it in `main` in place of `NoErrorReports`, before the site, and `Draining` sends the letters:
 
 ```blood
 let settings = settings()
@@ -172,9 +176,11 @@ provide {
     djugular.hemorm.Sql
     djugular.templatelet.Dir("templates")
     djugular.capillary.Sender(way, from: "Camp Redwater <office@example.com>")
+    djugular.capillary.Draining
     djugular.capillary.ErrorReports(["robin@example.com"])
     visitors.Server
 } {
+    if djugular.capillary.manage()? { return }
     djugular.manage()?
 }
 ```
@@ -203,7 +209,7 @@ pub layer Flagpole: djugular.Coroner needs { djugular.Coroner, std.sys.Fs } {
 
 ## Send it another way
 
-Some mail services would rather you used their API than SMTP. Write a layer for `djugular.capillary.Mailer`, and provide it in place of `Sender`:
+Some mail services would rather you used their API than SMTP. Write a layer for `djugular.capillary.Mailer`, and provide it in place of `Sender`. A layer of your own needs only `djugular`:
 
 ```blood
 @derive(std.Json)
@@ -223,4 +229,4 @@ pub layer CarrierPigeon(key: str, from: str): djugular.capillary.Mailer needs { 
 }
 ```
 
-`send_later`, templates and error reports all work with it. The message has been checked by the time it gets here. If the service would rather have the whole message as mail servers see it, `djugular.capillary.as_bytes(m)` makes it, and needs `djugular.Configuration`.
+`send_later`, templates, `Draining` and error reports all work with it. The message has been checked by the time it gets here. If the service would rather have the whole message as mail servers see it, `djugular.capillary.as_bytes(m)` makes it. It's in the `djugular.capillary` package, and needs `djugular.Configuration`.

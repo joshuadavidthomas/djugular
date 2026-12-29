@@ -86,7 +86,7 @@ test "new counselors get a welcome" {
 }
 ```
 
-A function that sends mail says so in its `needs`. A test that forgets to provide a mailer doesn't compile, so no test sends real mail by accident.
+A function that sends mail says so in its `needs`. A test that forgets to provide a mailer doesn't compile, so no test sends real mail by accident. `djugular.capillary.Memory`, `outbox()` and `djugular.testing.deliver_mail()` come with `djugular`, so a test doesn't need the `djugular.capillary` package unless it tests `Sender` or `ErrorReports`.
 
 What a view sends with `send_later` waits in the database, and in a test there's no `runserver` to send it. Do its rounds yourself:
 

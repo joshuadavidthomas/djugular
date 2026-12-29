@@ -113,7 +113,8 @@ priv fn unsaved(text: str) -> Option<Message> {
 
 // ── The rounds ──────────────────────────────────────────────────────────────
 
-const MINUTE: i64 = 60_000_000_000
+/// A minute, in nanoseconds.
+pub const MINUTE: i64 = 60_000_000_000
 /// Give up after this many failed tries (~1 day of backoff). Using a try count rather than `created_at` lets an admin
 /// retry a failed message with a fresh retry window while keeping its original `Date` and `Message-ID`.
 const MAX_TRIES: i32 = 10
@@ -122,10 +123,11 @@ const HOLD: i64 = 10 * MINUTE
 
 /// How a try went.
 @derive(Eq, Show)
-enum Went { Nothing, Sent, Later, GaveUp }
+pub enum Went { Nothing, Sent, Later, GaveUp }
 
-/// Sends the next thing that's due, if there is any.
-fn send_next() -> Went needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.Coroner, Mailer, std.sys.Stdio } fails { djugular.hemorm.Error } {
+/// Sends the next thing that's due, if there is any. `djugular.capillary.Draining` calls it while `runserver` serves
+/// the site.
+pub fn send_next() -> Went needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.Coroner, Mailer, std.sys.Stdio } fails { djugular.hemorm.Error } {
     let now = djugular.Configuration.now()
     let due = Waiting.objects().filter { w => w.state.eq("waiting").and(w.next_try.is_null().or(w.next_try.lte(now))) }.first()?
     let .Some(w) = due else { return .Nothing }
@@ -200,49 +202,11 @@ priv fn finished(w: Waiting) needs { djugular.hemorm.Db } fails { djugular.hemor
     if w.kind == "message" { let _ = Waiting.objects().filter { x => x.id.eq(id) }.delete()?; return }
     let _ = Waiting.objects().filter { x => x.id.eq(id) }.update { x => [x.state.set("sent"), x.data.set("")] }?
 }
-fn clear_sent() needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+/// Forgets the letters that were sent more than an hour ago.
+pub fn clear_sent() needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
     let before = std.time.Timestamp { ns: djugular.Configuration.now().ns - 60 * MINUTE }
     let _ = Waiting.objects().filter { w => w.state.eq("sent").and(w.created_at.lt(before)) }.delete()?
 }
-
-/// Sends what's waiting for as long as the site runs, and the letters about errors. `mails` is whether the site has mail
-/// of its own.
-fn rounds_until(stop: std.sync.Shared<std.sync.Latch>, mails: bool) needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.Coroner, Mailer, ErrorLetters, std.sys.Stdio } {
-    let said = ""
-    let cleared: i64 = 0
-    loop {
-        let wait: i64 = 1000
-        if mails {
-            try {
-                while true {
-                    match send_next()? {
-                        .Nothing => break
-                        // The mail server may be the trouble, so the next message can wait a little too.
-                        .Later => { wait = 15_000; break }
-                        _ => ()
-                    }
-                    if stopped(stop, 0) { break }
-                }
-                let now = djugular.Configuration.now().ns
-                if now - cleared > 10 * MINUTE { clear_sent()?; cleared = now }
-                if !said.is_empty() { std.sys.Stdio.eprintln("Mail is being sent again."); said = "" }
-            } catch {
-                e => {
-                    let why = djugular.hemorm.Error.message(e)
-                    let missing = why.contains("capillary_waiting") && why.contains("no such table")
-                    if why != said { std.sys.Stdio.eprintln(djugular.printed(if missing { "There's no table for mail that waits, so none is sent. Run `migrate`." } else { "Mail that's waiting can't be read, so none is sent. $why" })); said = why }
-                    wait = 5000
-                }
-            }
-            Mailer.done()
-        }
-        ErrorLetters.send_waiting()
-        if stopped(stop, wait) { break }
-    }
-    // Something may have gone wrong at the very end.
-    ErrorLetters.send_waiting()
-}
-priv fn stopped(stop: std.sync.Shared<std.sync.Latch>, ms: i64) -> bool { std.sync.Shared.with(stop) { l => l.wait_timeout(std.time.millis(ms)) } }
 
 /// Sends everything that waits, for a test. It doesn't try again.
 fn deliver_all() needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, Mailer } fails { Error, djugular.hemorm.Error } {
@@ -254,39 +218,4 @@ fn deliver_all() needs { djugular.hemorm.Db, djugular.templatelet.Templates, dju
         finished(w)?
     }
     Mailer.done()
-}
-
-/// The mailer that the site's views have.
-layer SiteMail: Mailer needs { djugular.Website } {
-    fn send(message: Message) -> () fails { Error } { if !djugular.Website.mail(.Some(message.clone()))? { fail Error.Unreachable { message: "the site has no way to send mail" } } }
-    fn done() { let _: Option<bool> = try djugular.Website.mail(.None) }
-}
-/// The other end of that, in the site's server.
-pub fn pass_on(message: Option<Message>) -> bool needs { Mailer } fails { Error } {
-    match message { .Some(m) => Mailer.send(m)?, .None => Mailer.done() }
-    true
-}
-
-/// Whether `runserver` has mail to send for the site. Stops it if that couldn't work.
-fn check_site() -> bool needs { djugular.Website, djugular.Configuration, std.sys.Stdio } fails { djugular.Error } {
-    let has_way = djugular.Website.mail(.None) catch { _ => true }
-    let has_table = false
-    for m in djugular.Configuration.models() { if m.table == Waiting.model().table { has_table = true } }
-    if !has_way {
-        if has_table { std.sys.Stdio.eprintln("`djugular.capillary.app()` is in your settings, but nothing that `visitors` needs can send mail. What `send_later` saves will wait until something can.") }
-        return false
-    }
-    let site = djugular.Configuration.site_url()
-    if site.is_empty() { fail djugular.Error.Broken { message: NO_SITE } }
-    if !(site.starts_with("https://") || site.starts_with("http://")) || djugular.host_of(site).is_empty() { fail djugular.Error.Broken { message: "`site_url` is `$site` in your settings, and should look like `https://camp.example.com`" } }
-    has_table
-}
-
-/// `sendtestemail address`
-fn send_test(words: Vec<str>) needs { Mailer, djugular.Configuration, std.sys.Stdio } fails { djugular.Error } {
-    if words.is_empty() { fail djugular.Error.Broken { message: "sendtestemail takes an address, such as `sendtestemail office@example.com`" } }
-    let host = djugular.host_of(djugular.Configuration.site_url())
-    let place = if host.is_empty() { "your site" } else { host }
-    send(.{ to: words.clone(), subject: "Test message from $place", body: "If you can read this, mail works." }) catch { e => fail djugular.Error.Broken { message: "It wasn't sent: ${Error.message(e)}" } }
-    std.sys.Stdio.eprintln("Sent. If it doesn't come, look in the spam.")
 }

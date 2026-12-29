@@ -1,0 +1,189 @@
+namespace djugular.capillary
+
+// ── The message as mail servers see it ──────────────────────────────────────
+
+/// The whole message as mail servers see it, for a `Mailer` of your own. It's from `from_email`, so fill that in first.
+/// `bcc` isn't in it.
+pub fn as_bytes(m: Message) -> Vec<u8> needs { djugular.Configuration } { std.bytes.of_str(as_text(m)) }
+
+/// All of it is ASCII. Anything else is written in codes.
+priv fn as_text(m: Message) -> str needs { djugular.Configuration } {
+    let out = ""
+    let from: Option<Mailbox> = if m.from_email is .Some(f) { read_address(f) } else { .None }
+    if from is .Some(f) { out.push(folded("From", mailbox_words(f))) }
+    if m.to.is_empty() && m.cc.is_empty() { out.push("To: undisclosed-recipients:;\r\n") }
+    for (name, list) in [("To", m.to.clone()), ("Cc", m.cc.clone()), ("Reply-To", m.reply_to.clone())] { if !list.is_empty() { out.push(folded(name, list_words(mailboxes(list)))) } }
+    out.push(folded("Subject", text_words(m.subject)))
+    if header_of(m, "Date") is .None { out.push("Date: ${mail_date(djugular.Configuration.now())}\r\n") }
+    if header_of(m, "Message-ID") is .None {
+        let sender = if from is .Some(f) { f.email.clone() } else { "djugular@localhost" }
+        out.push("Message-ID: <${djugular.Configuration.new_secret()}${sender[sender.rfind("@") ?? 0..sender.len()]}>\r\n")
+    }
+    for h in m.headers { out.push(folded(h.0, text_words(h.1))) }
+    out.push("MIME-Version: 1.0\r\n")
+    // `=_` can't be in a part that's written in codes, and nobody can guess the rest.
+    let line = "=_${djugular.Configuration.new_secret()}"
+    let text = text_part("text/plain", m.body)
+    let whole = match m.html {
+        .Some(html) if !html.trim().is_empty() => if m.body.trim().is_empty() { text_part("text/html", html) } else { several("alternative", "${line}_a", [text, text_part("text/html", html)]) }
+        _ => text
+    }
+    if !m.attachments.is_empty() {
+        let parts: Vec<str> = if m.body.trim().is_empty() && (m.html ?? "").trim().is_empty() { [] } else { [whole] }
+        for a in m.attachments { parts.push(file_part(a)) }
+        whole = several("mixed", "${line}_m", parts)
+    }
+    out.push(whole)
+    out
+}
+
+/// A header, on as many lines as it needs. A line can only be broken where there's a space.
+priv fn folded(name: str, words: Vec<str>) -> str {
+    let out = "$name:"
+    let used = out.len()
+    let first = true
+    for w in words {
+        if !first && !w.is_empty() && used + 1 + w.len() > 76 { out.push("\r\n "); used = 1 } else { out.push(" "); used += 1 }
+        out.push(w)
+        used += w.len()
+        first = false
+    }
+    out.push("\r\n")
+    out
+}
+
+/// Whether text has to be written in codes in a header.
+priv fn needs_codes(text: str) -> bool {
+    if !text.is_ascii() || text.contains("=?") { return true }
+    // A line can't be longer than 998.
+    for w in text.split(" ") { if w.len() > 900 { return true } }
+    false
+}
+priv fn text_words(text: str) -> Vec<str> { if needs_codes(text) { in_codes(text) } else { text.split(" ") } }
+
+/// `=?utf-8?B?…?=`, as many as it takes. Together they're one text, whatever is between them.
+priv fn in_codes(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let some = ""
+    for c in text.chars() {
+        let one = std.text.from_scalar(c)
+        if some.len() + one.len() > 39 { out.push(in_code(some)); some = "" }
+        some.push(one)
+    }
+    if !some.is_empty() { out.push(in_code(some)) }
+    out
+}
+priv fn in_code(text: str) -> str { "=?utf-8?B?${std.enc.base64_str(std.bytes.of_str(text), .Standard)}?=" }
+
+priv fn mailbox_words(m: Mailbox) -> Vec<str> {
+    if m.name.is_empty() { return [m.email.clone()] }
+    let words = if needs_codes(m.name) { in_codes(m.name) } else {
+        let quoted = address(m.name, "")
+        let kept = quoted[0..quoted.len() - 3].clone()
+        kept.split(" ")
+    }
+    words.push("<${m.email}>")
+    words
+}
+priv fn list_words(all: Vec<Mailbox>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..all.len() {
+        for w in mailbox_words(all[i]) { out.push(w.clone()) }
+        if i + 1 < all.len() { let last = out.len() - 1; out[last] = "${out[last]}," }
+    }
+    out
+}
+
+/// Text that ends each line the way mail does.
+priv fn with_crlf(text: str) -> str {
+    let all = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    if all.ends_with("\r\n") { all } else { "$all\r\n" }
+}
+
+/// The headers and the body of a piece of text.
+priv fn text_part(kind: str, text: str) -> str {
+    let all = with_crlf(text)
+    let odd: u64 = 0
+    let longest: u64 = 0
+    for line in all.split("\r\n") {
+        longest = std.num.max(longest, line.len())
+        for i in 0..line.len() { let b = line.byte(i); if b > 126 || (b < 32 && b != '\t') { odd += 1 } }
+    }
+    let (how, body) = if odd == 0 && longest <= 990 { ("7bit", all) } else if odd * 6 < all.len() { ("quoted-printable", quoted_printable(all)) } else { ("base64", base64_lines(std.bytes.of_str(all))) }
+    "Content-Type: $kind; charset=utf-8\r\nContent-Transfer-Encoding: $how\r\n\r\n$body"
+}
+
+/// Mostly readable, with `=C3=A9` for anything that isn't ASCII. A line that ends with `=` goes on in the next.
+priv fn quoted_printable(text: str) -> str {
+    let out = ""
+    let lines = text.split("\r\n")
+    for n in 0..lines.len() {
+        let line = lines[n]
+        let used: u64 = 0
+        for i in 0..line.len() {
+            let b = line.byte(i)
+            // A space at the end of a line could get lost on the way.
+            let plain = (b > 32 && b < 127 && b != '=') || ((b == ' ' || b == '\t') && i + 1 < line.len())
+            if used + (if plain { 1 } else { 3 }) > 75 { out.push("=\r\n"); used = 0 }
+            if plain { out.push(letter(b)); used += 1 } else {
+                out.push("=")
+                out.push(in_hex(b))
+                used += 3
+            }
+        }
+        if n + 1 < lines.len() { out.push("\r\n") }
+    }
+    out
+}
+
+priv fn in_hex(b: u8) -> str { std.text.upper(two_hex(b)) }
+priv fn letter(b: u8) -> str { std.text.from_scalar(std.text.Char(b.to_u32())) }
+
+priv fn base64_lines(bytes: [u8]) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + 57, bytes.len())
+        out.push(std.enc.base64_str(bytes[at..end], .Standard))
+        out.push("\r\n")
+        at = end
+    }
+    out
+}
+
+priv fn several(how: str, line: str, parts: Vec<str>) -> str {
+    let out = "Content-Type: multipart/$how;\r\n boundary=\"$line\"\r\n\r\n"
+    for p in parts { out.push("--$line\r\n"); out.push(p) }
+    out.push("--$line--\r\n")
+    out
+}
+
+priv fn file_part(a: Attachment) -> str {
+    let kind = a.content_type.clone() ?? std.mime.from_path(std.text.lower(a.name)) ?? "application/octet-stream"
+    // A mail program would read these as part of this message.
+    if kind.starts_with("message/") || kind.starts_with("multipart/") { kind = "application/octet-stream" }
+    if kind.starts_with("text/") && !std.text.lower(kind).contains("charset") {
+        let read: Option<str> = try std.text.from_utf8(a.bytes)
+        if read.is_some() { kind = "$kind; charset=utf-8" }
+    }
+    "Content-Type: $kind\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment;\r\n ${file_name(a.name)}\r\n\r\n${base64_lines(a.bytes)}"
+}
+
+/// `filename="form-13.pdf"`, or in codes when it isn't that plain.
+priv fn file_name(name: str) -> str {
+    if name.is_ascii() && !name.contains("\"") && !name.contains("\\") && name.len() < 200 { return "filename=\"$name\"" }
+    let out = "filename*=utf-8''"
+    for b in std.bytes.of_str(name) {
+        if std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_' { out.push(letter(b)) } else {
+            out.push("%")
+            out.push(in_hex(b))
+        }
+    }
+    out
+}
+
+priv fn two_hex(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    let (hi, lo) = ((b / 16).to_u64(), (b % 16).to_u64())
+    "${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+}

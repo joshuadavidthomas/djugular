@@ -40,7 +40,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.hemorm.Er
 
 `visitors.Server` is your site. It comes from [`visitors`](views.md#mount-an-app), the function that answers everybody who comes to it. If you leave it out, the program doesn't compile.
 
-The admin ([morgue](morgue.md#turn-it-on)), [uploaded files](files.md#set-it-up) and the rest are packages of their own, next to `djugular`, each added to `deps` in `package.blood`. A package with commands or startup checks has a `manage()` of its own that goes before `djugular.manage()`, as `djugular.morgue.manage()` does here.
+The admin ([morgue](morgue.md#turn-it-on)), [uploaded files](files.md#set-it-up), [sending mail](capillary.md#set-it-up) and the rest are packages of their own, next to `djugular`, each added to `deps` in `package.blood`. A package with commands or startup checks has a `manage()` of its own that goes before `djugular.manage()`, as `djugular.morgue.manage()` does here.
 
 ## Settings from the environment
 
@@ -144,7 +144,7 @@ If it's for other people to use, set `installed: true`, and `makemigrations` in 
 | `makemessages`, `compilemessages` | Extract and compile [translations](ribosome.md). Run by `djugular.ribosome.manage()` |
 | `env` | `env schema [--check] [--ts path]`, `env check [--json]`, and `env scan`. See [environment and secrets](env.md) |
 | `deploy` | `deploy list [--json]`, `doctor [--json]`, `init`, `diff`, `env push`, `up`, `verify`, `embed`. See [deployment](deploy.md) |
-| `sendtestemail` | Checks that [mail](capillary.md) works |
+| `sendtestemail` | Checks that [mail](capillary.md) works. Run by `djugular.capillary.manage()` |
 
 To add one, look at the command before `manage` does:
 

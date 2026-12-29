@@ -29,7 +29,7 @@ Starting a brand-new app in a clone of the djugular repo:
 2. **Clone borrowed `str` parameters before moving them into structs, tuples, or vectors.** Blood rejects moving a read-borrowed parameter (`moved_read_param`); write `title: data.title.clone()`.
 3. **Never provide a second layer for a service already inside `djugular.Host` in the same `provide` block.** That triggers `ambiguous_provider`. Override with a nested block: `provide { djugular.Host } { provide { djugular.Config(s), djugular.hemorm.Memory, ... } { ... } }`.
 4. **Always provide layers explicitly in `test` blocks.** `default` layers work in `main`, not in `test` blocks. Tests need `provide { djugular.Host } { provide { ... } { ... } }`.
-5. **Preserve startup order in `main`.** Run `djugular.manage_env<E>()` and `djugular.deploy.manage(manifest)` *before* `djugular.read_env()` and before opening a database. Place `djugular.bloodbank.Backups(...)` (or `restore_if_missing(...)`) *before* `sql.sqlite.Open(...)` so SQLite does not create an empty file first, and `djugular.bloodbank.Copying` after it. Inside the `provide` body, call optional packages' `manage` before `djugular.manage()?`: `if djugular.bloodbank.manage()? { return }`, `if djugular.tourniquet.manage(Flag.specs())? { return }`.
+5. **Preserve startup order in `main`.** Run `djugular.manage_env<E>()` and `djugular.deploy.manage(manifest)` *before* `djugular.read_env()` and before opening a database. Place `djugular.bloodbank.Backups(...)` (or `restore_if_missing(...)`) *before* `sql.sqlite.Open(...)` so SQLite does not create an empty file first, and `djugular.bloodbank.Copying` after it. Inside the `provide` body, call optional packages' `manage` before `djugular.manage()?`: `if djugular.bloodbank.manage()? { return }`, `if djugular.capillary.manage()? { return }`, `if djugular.tourniquet.manage(Flag.specs())? { return }`.
 6. **Never derive `djugular.intake.Schema` on a `djugular.hemorm.Model`.** The compiler refuses it (`duplicate_definition … not_both_hemorm_model_and_intake_schema`) so new model columns cannot leak over APIs or Inertia. Project models into explicit `*Out` structs.
 7. **Always declare `id: i64 = 0` on `djugular.hemorm.Model` structs.** Use `Model.create(...)` (not a filtered `QuerySet`) to insert, and always `.filter { ... }` before `.delete()`.
 8. **Load relations before rendering templates.** Accessing an unloaded `ForeignKey` in `templatelet` fails instead of running a hidden query. Call `.select_related { x => x.rel }` in the view.
@@ -83,7 +83,7 @@ Run after every change:
 ```sh
 blood check                                    # type, effect, and derive checks
 blood test                                     # unit and HTTP client tests
-blood run -- check --json                      # startup config, auth, capillary (morgue.manage() and ribosome.manage() check the admin and i18n first)
+blood run -- check --json                      # startup config and auth (capillary.manage(), morgue.manage() and ribosome.manage() check mail, the admin and i18n first)
 ```
 
 Before shipping or opening a PR, run the full static/drift checks that apply to the project:

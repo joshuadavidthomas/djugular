@@ -1,0 +1,106 @@
+namespace djugular.capillary
+
+/// Sends what `send_later` saved, and the letters from `ErrorReports`, while `runserver` serves the site. Provide it in
+/// `main`, beside `Sender`, with `ErrorReports` or `NoErrorReports`. It wraps the `djugular.Background` beneath it, which
+/// gets to finish after the last of the mail has gone.
+pub layer Draining: djugular.Background needs { djugular.Background, Mailer, ErrorLetters, djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.Coroner, std.sys.Stdio, std.tasks.Tasks } {
+    fn wanted() -> bool { waits() || ErrorLetters.wanted() || djugular.Background.wanted() }
+    fn run_until(stop: std.sync.Shared<std.sync.Latch>) {
+        let beneath = djugular.Background.wanted()
+        let mails = waits()
+        if !mails && !ErrorLetters.wanted() {
+            if beneath { djugular.Background.run_until(stop) }
+            return
+        }
+        let after = new_latch()
+        defer std.sync.Shared.release(move after)
+        scope {
+            let other = fork { if beneath { djugular.Background.run_until(after) } }
+            rounds_until(stop, mails)
+            std.sync.Shared.with(after) { l => l.count_down() }
+            std.tasks.Task.join_ok(move other)
+        }
+    }
+    fn takes(name: str) -> Option<bool> { djugular.Background.takes(name) }
+}
+
+priv fn new_latch() -> std.sync.Shared<std.sync.Latch> { std.sync.Shared.new(std.sync.Latch.new(1)) }
+
+/// Whether the settings have the table where messages wait.
+priv fn waits() -> bool needs { djugular.Configuration } {
+    for m in djugular.Configuration.models() { if m.table == Waiting.model().table { return true } }
+    false
+}
+
+/// Runs `sendtestemail`, and says it did, so `main` stops there. Before `runserver` and `check`, it checks that links in
+/// mail can work. Call it in `main`, before `djugular.manage()`.
+pub fn manage() -> bool needs { Mailer, djugular.Background, djugular.Configuration, std.sys.Env, std.sys.Stdio } fails { djugular.Error } {
+    let .Some(name) = std.sys.Env.arg(0) else { return false }
+    if name == "runserver" || name == "check" {
+        check()?
+        if name == "runserver" && waits() && !djugular.Background.wanted() { std.sys.Stdio.eprintln("`djugular.capillary.app()` is in your settings, but nothing sends what `send_later` saves. Provide `djugular.capillary.Draining` in `main`.") }
+        return false
+    }
+    if name != "sendtestemail" { return false }
+    let words: Vec<str> = []
+    let i: u64 = 1
+    while std.sys.Env.arg(i) is .Some(a) { words.push(a); i += 1 }
+    send_test(words)?
+    true
+}
+
+/// Fails when links in mail can't be made: `site_url` has to be your site's address. `manage()` calls it before
+/// `runserver` and `check`, and tests can call it too.
+pub fn check() needs { djugular.Configuration } fails { djugular.Error } {
+    let site = djugular.Configuration.site_url()
+    if site.is_empty() { fail djugular.Error.Broken { message: NO_SITE } }
+    if !(site.starts_with("https://") || site.starts_with("http://")) || djugular.host_of(site).is_empty() { fail djugular.Error.Broken { message: "`site_url` is `$site` in your settings, and should look like `https://camp.example.com`" } }
+}
+
+/// `sendtestemail address`
+priv fn send_test(words: Vec<str>) needs { Mailer, djugular.Configuration, std.sys.Stdio } fails { djugular.Error } {
+    if words.is_empty() { fail djugular.Error.Broken { message: "sendtestemail takes an address, such as `sendtestemail office@example.com`" } }
+    let host = djugular.host_of(djugular.Configuration.site_url())
+    let place = if host.is_empty() { "your site" } else { host }
+    send(.{ to: words.clone(), subject: "Test message from $place", body: "If you can read this, mail works." }) catch { e => fail djugular.Error.Broken { message: "It wasn't sent: ${Error.message(e)}" } }
+    std.sys.Stdio.eprintln("Sent. If it doesn't come, look in the spam.")
+}
+
+/// Sends what's waiting for as long as the site runs, and the letters about errors. `mails` is whether the site has mail
+/// of its own.
+priv fn rounds_until(stop: std.sync.Shared<std.sync.Latch>, mails: bool) needs { djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration, djugular.Coroner, Mailer, ErrorLetters, std.sys.Stdio } {
+    let said = ""
+    let cleared: i64 = 0
+    loop {
+        let wait: i64 = 1000
+        if mails {
+            try {
+                while true {
+                    match send_next()? {
+                        .Nothing => break
+                        // The mail server may be the trouble, so the next message can wait a little too.
+                        .Later => { wait = 15_000; break }
+                        _ => ()
+                    }
+                    if stopped(stop, 0) { break }
+                }
+                let now = djugular.Configuration.now().ns
+                if now - cleared > 10 * MINUTE { clear_sent()?; cleared = now }
+                if !said.is_empty() { std.sys.Stdio.eprintln("Mail is being sent again."); said = "" }
+            } catch {
+                e => {
+                    let why = djugular.hemorm.Error.message(e)
+                    let missing = why.contains("capillary_waiting") && why.contains("no such table")
+                    if why != said { std.sys.Stdio.eprintln(djugular.printed(if missing { "There's no table for mail that waits, so none is sent. Run `migrate`." } else { "Mail that's waiting can't be read, so none is sent. $why" })); said = why }
+                    wait = 5000
+                }
+            }
+            Mailer.done()
+        }
+        ErrorLetters.send_waiting()
+        if stopped(stop, wait) { break }
+    }
+    // Something may have gone wrong at the very end.
+    ErrorLetters.send_waiting()
+}
+priv fn stopped(stop: std.sync.Shared<std.sync.Latch>, ms: i64) -> bool { std.sync.Shared.with(stop) { l => l.wait_timeout(std.time.millis(ms)) } }

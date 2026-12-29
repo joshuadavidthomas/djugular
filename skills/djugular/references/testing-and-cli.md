@@ -114,7 +114,7 @@ blood run -- changepassword <username>
 blood run -- reset2fa <username>
 blood run -- unlock --user <name> | --ip <ip> | --all
 blood run -- clearsessions
-blood run -- sendtestemail <address>
+blood run -- sendtestemail <address>                # via djugular.capillary.manage()
 blood run -- collectstatic [--clear] [--dry-run]
 blood run -- build [--collectstatic]                # via djugular.vite.manage()
 blood run -- backups                                # via djugular.bloodbank.manage()

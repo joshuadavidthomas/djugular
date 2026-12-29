@@ -4,7 +4,7 @@ Open when wiring `main`, `Settings`, `App`, `Urls`, `@derive(djugular.Serve)`, p
 
 ## Canonical `main` Order
 
-Run pre-boot commands (`manage_env`, `deploy.manage`) *before* `read_env()` and before opening a database. Place `bloodbank.Backups` *before* `sql.sqlite.Open` so cold-boot restores run before SQLite creates an empty file. Optional packages (`djugular.deploy`, `djugular.bloodbank`, `djugular.tourniquet`, `djugular.morgue`, `djugular.files`, `djugular.storage`, ...) are separate `Dep`s; the ones with commands get a `manage` call before `djugular.manage()?`. `djugular.Host` doesn't include deploy targets: list `djugular.deploy.Platforms` in `main`'s `needs` and `main` wires `djugular.deploy.Builtins`:
+Run pre-boot commands (`manage_env`, `deploy.manage`) *before* `read_env()` and before opening a database. Place `bloodbank.Backups` *before* `sql.sqlite.Open` so cold-boot restores run before SQLite creates an empty file. Optional packages (`djugular.deploy`, `djugular.bloodbank`, `djugular.tourniquet`, `djugular.morgue`, `djugular.files`, `djugular.storage`, `djugular.capillary`, ...) are separate `Dep`s; the ones with commands get a `manage` call before `djugular.manage()?`. `djugular.Host` doesn't include deploy targets: list `djugular.deploy.Platforms` in `main`'s `needs` and `main` wires `djugular.deploy.Builtins`:
 
 ```blood
 pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugular.Error, sql.Error } {
@@ -22,7 +22,8 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
         djugular.hemorm.Sql
         // Optional: djugular.bloodbank.Copying  // runserver's djugular.Background: copies what Backups names
         djugular.templatelet.Dir("templates")
-        // Optional: djugular.capillary.Sender(way, from: "Camp <office@example.com>")
+        // Optional: djugular.capillary.Sender(way, from: "Camp <office@example.com>"), djugular.capillary.Draining  // mail; Draining sends send_later's queue in runserver
+        // ...with djugular.capillary.ErrorReports(["admin@example.com"]) (500 letters) or djugular.capillary.NoErrorReports, which Draining needs
         // Optional: djugular.tourniquet.Database
         // Optional: djugular.cache.Memory(.{}), djugular.cache.Fragments  // Fragments: {% cache %} in templates
         // Optional: djugular.files.Dir("media"), djugular.files.Serve, djugular.files.Links  // store; /media/ + signed URLs; {{ file_url() }} (after templates)
@@ -40,6 +41,7 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
         // djugular.Cors(.{ origins: ["https://app.example.com"], paths: ["/api/"] })
     } {
         // Optional: if djugular.bloodbank.manage()? { return }            // backups, transfusion
+        // Optional: if djugular.capillary.manage()? { return }            // sendtestemail + runserver/check site_url check
         // Optional: if djugular.morgue.manage()? { return }               // runserver/check admin (ModelAdmin) checks
         // Optional: if djugular.tourniquet.manage(Flag.specs())? { return } // tourniquet/flag CLI + runserver check
         // Optional: if djugular.coroner.manage()? { return }              // coroner CLI + crash-slot recovery
@@ -52,7 +54,7 @@ pub fn main() needs { djugular.Host, djugular.deploy.Platforms } fails { djugula
 
 ## Bundles and Mounting (`Site`, `Urls`, `visitors`)
 
-- `djugular.Host`: machine services (`std.sys.Host`) plus default no-op layers (`NoShared`, `PrintCoroner`, `NoErrorReports`, `NoBackground`, `http.SseHub.None`, `NoStreams`, `NoExtras`, `NoObserver`, `JobTelemetry`, `NoTranslator`, `auth.NoSocial`, `health.Healthy`). `djugular.storage`, `djugular.files`, `djugular.morgue`, `djugular.coroner`, `djugular.vitals`, `djugular.drip`, `djugular.cache`, `djugular.ribosome`, `djugular.vite`, `djugular.inertia`, and `djugular.pulse` are packages of their own; add each one you use to `deps`, and a test that uses them provides their services itself (tests get no service defaults).
+- `djugular.Host`: machine services (`std.sys.Host`) plus default no-op layers (`NoShared`, `PrintCoroner`, `NoBackground`, `http.SseHub.None`, `NoStreams`, `NoExtras`, `NoObserver`, `JobTelemetry`, `NoTranslator`, `auth.NoSocial`, `health.Healthy`). `djugular.storage`, `djugular.files`, `djugular.morgue`, `djugular.capillary`, `djugular.coroner`, `djugular.vitals`, `djugular.drip`, `djugular.cache`, `djugular.ribosome`, `djugular.vite`, `djugular.inertia`, and `djugular.pulse` are packages of their own; add each one you use to `deps`, and a test that uses them provides their services itself (tests get no service defaults).
 - `djugular.Workers`: 8-worker concurrency pool (`std.tasks.PoolTasks`).
 - `djugular.Web`: request-scoped bundle needed by views (`Request`, `djugular.hemorm.Db`, `djugular.templatelet.Templates`, `Configuration`, `Shared`, `Telemetry`, `Observer`, `Translator`, `Social`, `Readiness`). `djugular.Translator` picks each request's language and translates templates (`NoTranslator`: English, untranslated; `djugular.ribosome.Compiled`/`Memory(..)` are translators), so `ribosome.locale()`, `say`, and `gettext` need only `djugular.Web`. `djugular.Telemetry` is what the request records (breadcrumbs, tags, SQL trail, trace) for observers such as `coroner.Capture` and `vitals.Monitor`. Optional packages' services aren't in it: a view that checks flags lists `djugular.tourniquet.Switches` in `needs` too, a view that queues jobs lists `djugular.drip.Queue`, a view that caches lists `djugular.cache.Cache`, a view that saves or links uploads (and `djugular.morgue.AdminViews`) needs `djugular.files.Storage`, and so does the `@derive(djugular.Serve)` function. Provide `djugular.cache.WatchCache` inside that function (next to `Urls, Site.App`) so vitals sees cache operations; it needs each request's own `Telemetry`.
 

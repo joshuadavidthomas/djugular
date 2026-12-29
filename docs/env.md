@@ -2,6 +2,8 @@
 
 Keep passwords, API keys, and anything that changes from one machine to the next out of your code. Declare what the site needs in a Blood struct so djugular validates every variable in one pass, writes a [Varlock](https://varlock.dev) `@env-spec` `.env.schema` without exposing live values, and blocks secrets from leaking into responses, error reports, or `vitals` traces.
 
+All of it is in `djugular.env`, a package that `djugular` is built on, so it can read the environment before anything else starts. There's nothing to add to `deps`: the names are still `djugular.Env`, `djugular.Secret`, `djugular.read_env` and so on.
+
 ## Declare your environment
 
 Derive `djugular.Env` on a struct. Each field maps to an environment variable in `UPPER_SNAKE_CASE` (`secret_key` becomes `SECRET_KEY`), unless you set `env: "CUSTOM_NAME"`:

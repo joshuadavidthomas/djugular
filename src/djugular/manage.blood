@@ -5,13 +5,13 @@ pub fn command() -> Option<str> needs { std.sys.Env } { std.sys.Env.arg(0) }
 
 priv const COMMANDS: str = "Commands:\n  runserver [address:port]        Serve the site (default 8000)\n  makemigrations [app]            Write a migration for whatever changed in your models\n  migrate [app] [name]            Apply the migrations that haven't run, or go to one\n  showmigrations [app]            List them, and which have run\n  sqlmigrate app name             Print a migration's SQL\n  createsuperuser                 Make somebody who can do everything\n  changepassword username         Change somebody's password
   reset2fa username               Remove somebody's 2FA devices, passkeys, recovery codes, and sessions
-  unlock --user U | --ip IP | --all  Clear brute-force login lockouts\n  sendtestemail address           Send a message, to see whether mail works\n  collectstatic [--clear] [--dry-run]  Export hashed and compressed static files into static_root\n  typescript [--check] [path]     Write TypeScript types, routes, and the API client
+  unlock --user U | --ip IP | --all  Clear brute-force login lockouts\n  collectstatic [--clear] [--dry-run]  Export hashed and compressed static files into static_root\n  typescript [--check] [path]     Write TypeScript types, routes, and the API client
   check [--deploy] [--json]       Run framework startup checks (and production security checks with --deploy)
   inspect [--json]                List apps, models, migrations, and routes
   clearsessions                   Remove sessions that have run out\n"
 
 /// Does what the command line says.
-pub fn manage() needs { Website, Extras, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, djugular.capillary.ErrorLetters, Background, http.SseHub, Streams, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Error } {
+pub fn manage() needs { Website, Extras, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, Background, http.SseHub, Streams, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Error } {
     match command() {
         .Some("runserver") => {
             if !Configuration.has_secret() { fail Error.Broken { message: "`secret_key` is empty in your settings, so anybody could make a session of their own. Give it 50 random letters" } }
@@ -22,14 +22,12 @@ pub fn manage() needs { Website, Extras, djugular.hemorm.Db, djugular.templatele
             djugular.auth.check()?
             Configuration.prepare_static()?
             let opts = parse_runserver_args(words_after())?
-            let mails = djugular.capillary.check_site()?
             remind()
-            provide { Serving, djugular.capillary.SiteMail } { serve_all(opts, mails)? }
+            provide { Serving } { serve_all(opts)? }
         }
         .None | .Some("help") => std.sys.Stdio.eprintln(COMMANDS)
         .Some(name) if djugular.bloodline.has_command(name) => migrations_command(name)?
         .Some(name) if name == "createsuperuser" || name == "changepassword" || name == "reset2fa" || name == "unlock" || name == "clearsessions" => users_command(name)?
-        .Some("sendtestemail") => provide { djugular.capillary.SiteMail } { djugular.capillary.send_test(words_after())? }
         .Some("collectstatic") => collectstatic_command(words_after())?
         .Some("typescript") => djugular.api.typescript_command(words_after())?
         .Some("check") => check_command(words_after())?
@@ -150,10 +148,11 @@ priv fn parse_runserver_args(args: Vec<str>) -> RunserverOpts needs { Background
     opts
 }
 
-/// Work that runs beside the site while `runserver` serves it, such as `djugular.drip.Alongside` running background jobs
-/// or `djugular.bloodbank.Copying` copying SQLite. It starts with the server, and `stop` opens once HTTP and mail have
-/// finished, so it can take care of whatever they wrote. A layer that wraps `Background` runs the one beneath it too,
-/// and can stop it after its own work, as `Alongside` does so that `Copying` copies what the last jobs wrote.
+/// Work that runs beside the site while `runserver` serves it, such as `djugular.capillary.Draining` sending mail,
+/// `djugular.drip.Alongside` running background jobs, or `djugular.bloodbank.Copying` copying SQLite. It starts with the
+/// server, and `stop` opens once HTTP has finished, so it can take care of whatever the views wrote. A layer that wraps
+/// `Background` runs the one beneath it too, and can stop it after its own work, as `Draining` and `Alongside` do so that
+/// `Copying` copies what the last messages and jobs wrote.
 pub service Background default NoBackground {
     /// Whether there's anything to run.
     fn wanted() -> bool
@@ -168,11 +167,10 @@ pub layer NoBackground: Background {
     fn takes(_name: str) -> Option<bool> { .None }
 }
 
-/// Serves the site. All the while, it sends mail and runs `Background`.
-priv fn serve_all(opts: RunserverOpts, mails: bool) needs { http.App, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, djugular.capillary.Mailer, djugular.capillary.ErrorLetters, Background, http.SseHub, Streams, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Error } {
+/// Serves the site. All the while, it runs `Background`.
+priv fn serve_all(opts: RunserverOpts) needs { http.App, djugular.hemorm.Db, djugular.templatelet.Templates, Configuration, Coroner, Background, http.SseHub, Streams, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Error } {
     let beside = Background.wanted()
-    let writes = mails || djugular.capillary.ErrorLetters.wanted()
-    if !beside && !writes {
+    if !beside {
         let served = try run_server(opts.to)
         Configuration.set_draining(true)
         if served is .Err(e) { fail e.clone() }
@@ -181,19 +179,14 @@ priv fn serve_all(opts: RunserverOpts, mails: bool) needs { http.App, djugular.h
     // The server listens for these too, but on Linux only the threads that start after somebody does leave them alone.
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Error.Broken { message: "can't listen for Control-C: ${e.kind.message()}" } }
     defer { let _: Option<()> = try signals.close() }
-    let stop = std.sync.Shared.new(std.sync.Latch.new(1))
-    defer std.sync.Shared.release(move stop)
     let posted = std.sync.Shared.new(std.sync.Latch.new(1))
     defer std.sync.Shared.release(move posted)
     let served: Result<(), Error> = .Ok(())
     scope {
-        let post = fork { if writes { djugular.capillary.rounds_until(stop, mails) } }
-        let other = fork { if beside { Background.run_until(posted) } }
+        let other = fork { Background.run_until(posted) }
         served = try run_server(opts.to)
         Configuration.set_draining(true)
-        std.sync.Shared.with(stop) { l => l.count_down() }
-        std.tasks.Task.join_ok(move post)
-        // HTTP and mail have finished writing, so `Background` can see to the last of it now.
+        // HTTP has finished writing, so `Background` can see to the last of it now.
         std.sync.Shared.with(posted) { l => l.count_down() }
         std.tasks.Task.join_ok(move other)
     }

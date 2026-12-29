@@ -167,12 +167,15 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.hemorm.Sql
         djugular.templatelet.Dir("templates")
         djugular.capillary.Sender(.Console, from: "Camp Redwater <office@example.com>")
+        djugular.capillary.Draining
+        djugular.capillary.NoErrorReports
         djugular.drip.Database
         djugular.drip.Registered(camp_jobs())
         CampWorker
         djugular.drip.Alongside(djugular.drip.worker_options())
         visitors.Server
     } {
+        if djugular.capillary.manage()? { return }
         if djugular.drip.manage()? { return }
         djugular.manage()?
     }
