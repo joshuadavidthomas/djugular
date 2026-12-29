@@ -7,7 +7,7 @@ An arteries included web framework written in [Blood](https://blood-lang.org).
 > [!WARNING]
 > **djugular is an experiment. It's written entirely by agents, and probably won't be maintained. Don't use it in production.**
 >
-> It's early pre-alpha. Everything in [What's included](#whats-included) is built, and any of it can change, with no backward compatibility.
+> It's early pre-alpha. Everything in [the docs](docs/README.md) is built, and any of it can change, with no backward compatibility.
 >
 > [Blood](https://github.com/anomalyco/blood) is early pre-alpha too. Its ownership checker has known gaps, and its cryptography and TLS are unaudited.
 
@@ -118,32 +118,17 @@ blood run src/camp -- runserver
 
 Then open <http://127.0.0.1:8000/camp/>, and log in to file an incident. Don't use a password you use anywhere else: nobody has audited the code that hashes it.
 
-## What's included
+## What got out of hand
 
-- **[hemorm](docs/hemorm.md)**, the ORM: models, typed queries, relations and database layers, checked when you compile.
-- **[bloodline](docs/bloodline.md)**, migrations: change a model, and it writes the migration.
-- **[bloodbank](docs/bloodbank.md)**, backups: SQLite copied somewhere safe as it changes, in Litestream's format, with `transfusion` to bring it back.
-- **[templatelet](docs/templatelet.md)**, templates: Jinja, without the Python, plus Django's filters.
-- **[intake](docs/intake.md)**, forms and schemas: HTML forms and typed API input checking.
-- **[Views](docs/views.md)**, **[middleware](docs/middleware.md)** and **[static files](docs/project.md#static-files)**, on Blood's own HTTP server.
-- **[APIs](docs/api.md)**: JSON, MessagePack, CBOR and NDJSON, with OpenAPI docs, scoped access tokens and a generated TypeScript client.
-- **[pulse](docs/pulse.md)**, real-time and streaming: typed Server-Sent Events, NDJSON streams and WebSockets.
-- **[React, Vue and Svelte](docs/inertia.md)**, through Inertia and Vite: a component where the template was, and no API to write.
-- **[Users, sessions and permissions](docs/auth.md)**: logins, passkeys, social sign-in, two-factor auth, magic links, lockout and staff impersonation.
-- **[morgue](docs/morgue.md)**, the admin: built from your models, and staff only.
-- **[drip](docs/drip.md)**, background tasks and schedules: a little at a time, after the response.
-- **[vitals](docs/vitals.md)**, a debug toolbar and profiler: check it while the page is alive.
-- **[Environment and secrets](docs/env.md)**: typed `.env` files, Varlock schemas, and a guard that stops secrets from leaving in a response.
-- **[Caching](docs/cache.md)**: typed cache keys, tag invalidation, fragment and page caching, over memory, SQLite, Valkey/Redis, Memcached or Cloudflare KV.
-- **[Uploaded files and storage](docs/files.md)**: upload policies checked by magic bytes, local or S3/R2 storage, and signed downloads.
-- **[capillary](docs/capillary.md)**, email and error reporting: outbound mail with a database outbox, and `Coroner` when a page goes wrong.
-- **[tourniquet](docs/tourniquet.md)**, feature flags: cut off a broken feature in an emergency, or roll it out a cabin at a time.
-- **[specimens](docs/specimens.md)**, sample rows for tests: repeatable records that fill in their own parent rows.
-- **[ribosome](docs/ribosome.md)**, translation: typed message enums, GNU `.po` and `.mo` catalogs, and `{% trans %}` in templates.
-- **[Feeds and sitemaps](docs/feeds.md)**: RSS, Atom, JSON Feed, XML sitemaps and `robots.txt`.
-- **[Deployment](docs/deploy.md)**: a plugin-based deploy CLI, health checks, single-binary supervision, AWS Lambda and Cloudflare Workers.
+Somebody built an experimental, agent-first programming language and called it Blood. Naturally, the next step was to port Django and the best parts of its ecosystem into it, by babysitting agents, to see whether a strict, effect-typed language can make a full-stack web framework that agents don't trip over.
 
-Start with [the docs](docs/README.md), or go straight to [coming from Django](docs/README.md#coming-from-django).
+The premise is absurd, and nobody should run it in production. The engineering is played straight.
+
+Instead of `settings.py` strings and signals firing behind your back, everything is a Blood layer wired in `main`. Swap SQLite for Postgres, SMTP for an in-memory mailbox, or S3 for local disk in one place; forget to provide something a view needs and the program doesn't compile. Queries, relations, forms, API schemas, feature flags, cache keys and translations are checked at build time, and an unloaded relation in a template fails loudly instead of firing a query per row.
+
+Somewhere along the way the joke acquired a full stack: a staff-only admin ([morgue](docs/morgue.md)), continuous Litestream-format SQLite backups ([bloodbank](docs/bloodbank.md), restored with `transfusion`), background jobs ([drip](docs/drip.md)), email ([capillary](docs/capillary.md)), feature flags ([tourniquet](docs/tourniquet.md)), a query profiler ([vitals](docs/vitals.md)), passkeys and social auth, Inertia with Vite, OpenAPI and generated TypeScript clients, real-time sockets, and a deploy CLI. `runserver` is a single native binary.
+
+Read [the docs](docs/README.md) for the full inventory, or start at [coming from Django](docs/README.md#coming-from-django).
 
 ## License
 
