@@ -24,4 +24,4 @@ Built in `src/djugular/vitals/`, with its stub deleted so [docs/vitals.md](../..
 
 ## Open
 
-- **Read-only `EXPLAIN QUERY PLAN` / `EXPLAIN` execution in `/__vitals/{id}`:** `Options.explain_slow` is reserved in the config; executing read-only `EXPLAIN` against live SQLite/PostgreSQL connections on demand from `/__vitals/{id}` can be wired next (strictly never `EXPLAIN ANALYZE`).
+- **Read-only `EXPLAIN QUERY PLAN` / `EXPLAIN` execution in `/__vitals/{id}`:** executing read-only `EXPLAIN` against live SQLite/PostgreSQL connections on demand from `/__vitals/{id}` can be wired next (strictly never `EXPLAIN ANALYZE`; the previously unused `Options.explain_slow` knob was removed until real execution is built).

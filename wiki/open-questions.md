@@ -76,7 +76,7 @@ Everything unanswered across the project, and every contradiction, by area, with
 - **An admin without functions:** whether it's enough, now that a rule can limit rows by who is asking. → [morgue](parts/morgue.md#open)
 - **Global admin template self-extension:** `admin/base_site.html` and per-model overrides extend built-ins today; self-extending the same filename waits on templatelet. → [morgue](parts/morgue.md#open)
 - **Daylight saving time for IANA time zones in drip:** `Settings.time_zone` uses fixed offsets today rather than full tzdb DST rules. → [drip](parts/drip.md#open)
-- **Read-only `EXPLAIN` execution in `/__vitals/{id}`:** `Options.explain_slow` is reserved; wiring on-demand read-only `EXPLAIN` (never `EXPLAIN ANALYZE`) for slow/N+1 queries. → [vitals](parts/vitals.md#open)
+- **Read-only `EXPLAIN` execution in `/__vitals/{id}`:** wiring on-demand read-only `EXPLAIN` (never `EXPLAIN ANALYZE`) for slow/N+1 queries (the unused `Options.explain_slow` field was removed until implemented). → [vitals](parts/vitals.md#open)
 - **Streaming response scanning in Secret Guard:** whether SSE/NDJSON/WebSocket streams should stay opt-in (with chunk-overlap buffering and connection abort) or share the default guard. → [Environment and secrets](parts/env.md#open)
 - **Connection pooling for `RespStore` and `Memcached`:** whether to add a bounded idle connection pool (and optional Sentinel/Cluster routing for `RespStore`) for high-throughput workloads. → [Caching](parts/cache.md#open)
 - **Scheduled orphan/pending sweeper:** whether to ship a built-in `drip` sweep job for abandoned `pending/` direct uploads and crash-orphaned objects. → [Uploaded files and storage](parts/files.md#open)
