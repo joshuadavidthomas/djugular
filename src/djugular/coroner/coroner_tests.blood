@@ -350,3 +350,97 @@ test "Sentry DSN parsing and scrubbed envelope formatting" {
         }
     }
 }
+
+test "non-ASCII UTF-8 errors and long multibyte titles never trap" {
+    let norm = normalize_message("Café closed for cabin #42 — naïve résumé 🚀")
+    assert norm.contains("Café closed") && norm.contains("#<id>") && norm.contains("🚀")
+    let long_utf8 = ""
+    for _ in 0..80 { long_utf8.push("Café—é") }
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(coroner_test_settings(""))
+            Memory(.{ release: "v1.0" })
+        } {
+            let o = capture(EventInput { source: "http", culprit: "GET /café/", message: long_utf8.clone() })
+            assert o.kind == "new"
+            let got = issue(o.issue_id)
+            assert got is .Some(_)
+            if got is .Some(iss) {
+                assert iss.title.len() <= 200 && iss.title.contains("Café")
+            }
+        }
+    }
+}
+
+priv fn run_git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let res: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    match res {
+        .Some(o) => o.stdout.trim()
+        .None => ""
+    }
+}
+
+test "verify_issue executes real blood test -k across detached git worktree with candidate test transfer" {
+    provide { djugular.Host } {
+        let dir = "/tmp/djugular-coroner-verify-e2e"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        std.sys.Fs.make_dir_all("$dir/src")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let _ = run_git(dir, ["init", "-q"])
+        let _ = run_git(dir, ["config", "user.email", "coroner@camp.example"])
+        let _ = run_git(dir, ["config", "user.name", "Coroner Test"])
+
+        std.sys.write_text("$dir/workspace.blood", "Workspace { members: [\"src/app\"] }\n")?
+        std.sys.Fs.make_dir_all("$dir/src/app")?
+        std.sys.write_text("$dir/src/app/package.blood", "Package { name: \"verifydemo\" }\n")?
+        std.sys.write_text("$dir/src/app/demo.blood", "namespace verifydemo\npub fn calc(x: i64) -> i64 { x }\n")?
+        let _ = run_git(dir, ["add", "."])
+        let _ = run_git(dir, ["commit", "-q", "-m", "v1 buggy"])
+        let bad_sha = run_git(dir, ["rev-parse", "--short", "HEAD"])
+        assert !bad_sha.is_empty()
+
+        provide {
+            djugular.Config(coroner_test_settings(""))
+            Memory(.{ release: bad_sha.clone() })
+        } {
+            let o = capture(EventInput { source: "http", culprit: "GET /calc/", message: "calc returned 1", release: bad_sha.clone() })
+            let fp = o.fingerprint
+
+            // Fix the bug on HEAD and add candidate regression tests (not present on bad_sha!)
+            std.sys.write_text("$dir/src/app/demo.blood", "namespace verifydemo\npub fn calc(x: i64) -> i64 { x + 1 }\n")?
+            let test_src = "namespace verifydemo\n"
+            test_src.push("test \"repro_calc_bug\" {\n")
+            test_src.push("    if calc(1) != 2 { provide { std.sys.Host } { std.sys.Stdio.eprintln(\"coroner-fingerprint:$fp\") }; assert false }\n")
+            test_src.push("}\n")
+            test_src.push("test \"bogus_always_passes\" { assert 1i64 == 1i64 }\n")
+            test_src.push("test \"wrong_failure\" { assert calc(1) == 2 }\n")
+            std.sys.write_text("$dir/src/app/demo_tests.blood", test_src)?
+
+            let v_fixed = verify_issue(o.issue_id, "repro_calc_bug", "src/app/demo_tests.blood", dir)
+            assert v_fixed is .Ok(_)
+            if v_fixed is .Ok(r) {
+                if r.verdict != "fixed" { std.sys.Stdio.eprintln("v_fixed detail: ${r.detail}") }
+                assert r.verdict == "fixed" && r.baseline_matched && r.current_passed
+            }
+
+            let v_bogus = verify_issue(o.issue_id, "bogus_always_passes", "src/app/demo_tests.blood", dir)
+            assert v_bogus is .Ok(_)
+            if v_bogus is .Ok(r) {
+                if r.verdict != "not_reproduced" { std.sys.Stdio.eprintln("v_bogus detail: ${r.detail}") }
+                assert r.verdict == "not_reproduced"
+            }
+
+            let v_wrong = verify_issue(o.issue_id, "wrong_failure", "src/app/demo_tests.blood", dir)
+            assert v_wrong is .Ok(_)
+            if v_wrong is .Ok(r) {
+                if r.verdict != "different_failure" { std.sys.Stdio.eprintln("v_wrong detail: ${r.detail}") }
+                assert r.verdict == "different_failure"
+            }
+        }
+    }
+}

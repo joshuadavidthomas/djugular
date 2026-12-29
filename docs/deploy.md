@@ -219,7 +219,10 @@ fn build_embedded_source() -> str {
 }
 ```
 
-## Cloudflare Workers Wasm (`djugular.edge`)
+## Cloudflare Workers Wasm (`djugular.edge`) — Experimental Scaffolding
+
+> [!WARNING]
+> **Experimental scaffolding:** `djugular.edge` compiles against `wasm32-unknown-unknown` with zero POSIX/SQLite imports and runs offline tests through `djugular.edge.MemoryBindings`, and `deploy init cloudflare-workers` generates starter `wrangler.jsonc`, `worker/index.ts`, and `deploy/build-wasm.sh` files. Live Cloudflare Workers JSPI host bindings and the `djugular_fetch` cdylib export are not yet wired end-to-end for production `wrangler deploy`. Use `cloudflare-containers` for live deployments on Cloudflare.
 
 For Tier 4 edge WebAssembly isolates, `djugular.edge` replaces POSIX and WASI runtime layers with host-imported Worker bindings (`djugular.edge.Bindings`), so the compiled `wasm32-unknown-unknown` module has zero POSIX filesystem or SQLite imports:
 

@@ -62,9 +62,11 @@ priv struct ScopeState {
     frames: Vec<ScopeFrame> = []
 }
 
-/// Owned handle to a request/job scope slot. Created by `new_scope_slot` and freed by `drop_scope_slot`.
+/// Owned handle to a request/job scope slot. Created by `new_scope_slot` / `new_request_scope_slot` and freed by `drop_scope_slot`.
 pub struct ScopeSlot {
     priv inner: std.sync.Shared<std.sync.Mutex<ScopeState>>
+    priv trap_dir: str = ""
+    priv slot_id: str = ""
 }
 
 pub fn new_scope_slot(max_queries: u64, max_breadcrumbs: u64) -> ScopeSlot {
@@ -75,8 +77,32 @@ pub fn new_scope_slot(max_queries: u64, max_breadcrumbs: u64) -> ScopeSlot {
     }
 }
 
-pub fn drop_scope_slot(move slot: ScopeSlot) {
-    std.sync.Shared.release_mutex(move slot.inner)
+/// Creates a request-scoped `ScopeSlot` using `Store.options()` limits and arming an on-disk
+/// in-flight trap slot when `Options.trap_dir` is configured.
+pub fn new_request_scope_slot(req: http.Request) -> ScopeSlot needs { Store, std.sys.Fs, std.sys.Clock } {
+    let opts = Store.options()
+    let mq = if opts.max_queries == 0 { 30u64 } else { opts.max_queries }
+    let mb = if opts.max_breadcrumbs == 0 { 30u64 } else { opts.max_breadcrumbs }
+    let sid = ""
+    let tdir = ""
+    if !opts.trap_dir.is_empty() {
+        sid = "${std.sys.Clock.now()}"
+        tdir = opts.trap_dir.clone()
+        record_inflight(tdir, sid, http.method_name(req.method()), std.text.from_utf8_lossy(req.path().to_vec()), opts.release)
+    }
+    ScopeSlot {
+        inner: std.sync.Shared.new_mutex(ScopeState { max_queries: mq, max_breadcrumbs: mb })
+        trap_dir: tdir
+        slot_id: sid
+    }
+}
+
+pub fn drop_scope_slot(move slot: ScopeSlot) needs { std.sys.Fs } {
+    let ScopeSlot { inner, trap_dir, slot_id } = move slot
+    if !trap_dir.is_empty() && !slot_id.is_empty() {
+        clear_inflight(trap_dir, slot_id)
+    }
+    std.sync.Shared.release_mutex(move inner)
 }
 
 pub layer LiveScope(slot: ScopeSlot): Scope {

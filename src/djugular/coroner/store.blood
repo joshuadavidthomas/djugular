@@ -158,7 +158,7 @@ priv fn make_title(ev: EventInput) -> str {
     } else {
         "Unhandled error"
     }
-    if base.len() > 200 { base[0..200].clone() } else { base }
+    djugular.truncate_utf8(base, 200)
 }
 
 // ── Synchronous In-Memory Store (for tests) ─────────────────────────────────
@@ -570,27 +570,50 @@ priv fn sqlite_mark_resolved_in_db(
     proven: bool,
     now_ns: i64,
 ) -> Result<Issue, str> needs { std.sys.Fs } {
+    if (try db.exec("BEGIN IMMEDIATE;")) is .Err(_) {
+        return .Err("failed starting coroner resolution transaction")
+    }
     let found = try db.query_params(
         "SELECT id, release FROM coroner_issues WHERE id = ?1",
         [bsqlite.OwnedVal.Int(id)],
     )
-    let .Ok(rs) = found else { return .Err("failed reading coroner_issues") }
-    if rs.rows.is_empty() { return .Err("no coroner issue with id $id") }
+    let .Ok(rs) = found else {
+        let _ = try db.exec("ROLLBACK;")
+        return .Err("failed reading coroner_issues")
+    }
+    if rs.rows.is_empty() {
+        let _ = try db.exec("ROLLBACK;")
+        return .Err("no coroner issue with id $id")
+    }
     let cur_rel = cell_str(rs.rows[0], 1)
     let rel = if !release.is_empty() { release.clone() } else { cur_rel }
-    let _ = try sqlite_release_seq(mut db, rel, now_ns)
+    if (try sqlite_release_seq(mut db, rel, now_ns)) is .Err(_) {
+        let _ = try db.exec("ROLLBACK;")
+        return .Err("failed recording release `$rel`")
+    }
     let upd = try db.exec_params(
         "UPDATE coroner_issues SET status = 'resolved', resolved_in_release = ?1, last_resolution_note = CASE WHEN ?2 != '' THEN ?2 ELSE last_resolution_note END, proving_test = CASE WHEN ?3 != '' THEN ?3 ELSE proving_test END WHERE id = ?4",
         [bsqlite.OwnedVal.text(rel), bsqlite.OwnedVal.text(note), bsqlite.OwnedVal.text(test_name), bsqlite.OwnedVal.Int(id)],
     )
-    if upd is .Err(_) { return .Err("failed updating coroner_issues") }
-    let _ = try db.exec_params(
+    if upd is .Err(_) {
+        let _ = try db.exec("ROLLBACK;")
+        return .Err("failed updating coroner_issues")
+    }
+    let ins = try db.exec_params(
         "INSERT INTO coroner_resolutions(issue_id, release, test_name, fix_commit, note, proven, created_ns) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         [
             bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.text(rel), bsqlite.OwnedVal.text(test_name),
             bsqlite.OwnedVal.text(fix_commit), bsqlite.OwnedVal.text(note), bsqlite.OwnedVal.bool(proven), bsqlite.OwnedVal.Int(now_ns),
         ],
     )
+    if ins is .Err(_) {
+        let _ = try db.exec("ROLLBACK;")
+        return .Err("failed persisting coroner resolution record")
+    }
+    if (try db.exec("COMMIT;")) is .Err(_) {
+        let _ = try db.exec("ROLLBACK;")
+        return .Err("failed committing coroner resolution transaction")
+    }
     let after = try db.query_params(
         "SELECT id, fingerprint, title, culprit, source, level, error_kind, tbl, status, release, resolved_in_release, count, regressed_count, first_seen_ns, last_seen_ns, last_resolution_note, proving_test FROM coroner_issues WHERE id = ?1",
         [bsqlite.OwnedVal.Int(id)],

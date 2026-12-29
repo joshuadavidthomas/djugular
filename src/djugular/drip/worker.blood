@@ -239,56 +239,75 @@ priv fn lock_is_busy(lock_key: str, now: std.time.Timestamp) -> bool needs { hem
     active.is_some()
 }
 
+priv fn claim_next_due(queues: Vec<str>, now: std.time.Timestamp) -> Option<JobRecord> needs { hemorm.Db } fails { djugular.Error } {
+    // Filter queues IN SQL before LIMIT so a busy queue can never starve other queues,
+    // and execute the lock check + claim UPDATE atomically inside `hemorm.atomic`.
+    try {
+        hemorm.atomic(|| {
+            let candidates = if queues.is_empty() {
+                JobRecord.objects()
+                    .filter { j => j.state.eq("waiting").and(j.run_at.lte(now)) }
+                    .order_by { j => [j.priority.desc(), j.run_at.asc(), j.id.asc()] }
+                    .limit(50)
+                    .all()?
+            } else {
+                let qs = queues.clone()
+                JobRecord.objects()
+                    .filter { j =>
+                        let q_cond = j.queue.eq(qs[0].clone())
+                        for qi in 1..qs.len() { q_cond = q_cond.or(j.queue.eq(qs[qi].clone())) }
+                        j.state.eq("waiting").and(j.run_at.lte(now)).and(q_cond)
+                    }
+                    .order_by { j => [j.priority.desc(), j.run_at.asc(), j.id.asc()] }
+                    .limit(50)
+                    .all()?
+            }
+            for cand in candidates {
+                if !cand.lock_key.is_empty() {
+                    let lk = cand.lock_key.clone()
+                    let active = JobRecord.objects()
+                        .filter { j => j.lock_key.eq(lk.clone()).and(j.state.eq("running")).and(j.claimed_until.gt(now)) }
+                        .first()?
+                    if active.is_some() { continue }
+                }
+                let cid = cand.id
+                let next_try = cand.tries + 1
+                let lease = std.time.Timestamp { ns: now.ns + cand.timeout_secs * 1_000_000_000 }
+                let claimed = JobRecord.objects()
+                    .filter { j => j.id.eq(cid).and(j.state.eq("waiting")) }
+                    .update { j => [
+                        j.state.set("running"),
+                        j.tries.set(next_try),
+                        j.claimed_until.set(.Some(lease)),
+                    ] }?
+                if claimed > 0 {
+                    let updated_cand = cand.clone()
+                    updated_cand.state = "running"
+                    updated_cand.tries = next_try
+                    updated_cand.claimed_until = .Some(lease)
+                    return .Some(updated_cand)
+                }
+            }
+            Option<JobRecord>.None
+        })?
+    } catch {
+        e => fail djugular.Error.Broken { message: "drip: failed to claim due job: ${hemorm.Error.message(e)}" }
+    }
+}
+
 /// Atomically claims and executes one due job (respecting `queues`, `priority`, and `lock_key` exclusivity).
 pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Configuration, djugular.Coroner, Worker, std.sys.Stdio } fails { djugular.Error } {
     let now = djugular.Configuration.now()
     reclaim_expired(now)?
 
-    let candidates = try {
-        JobRecord.objects()
-            .filter { j => j.state.eq("waiting").and(j.run_at.lte(now)) }
-            .order_by { j => [j.priority.desc(), j.run_at.asc(), j.id.asc()] }
-            .limit(50)
-            .all()?
-    } catch {
-        e => fail djugular.Error.Broken { message: "drip: failed to query due jobs: ${hemorm.Error.message(e)}" }
-    }
-
-    let claimed_opt: Option<JobRecord> = .None
-    for cand in candidates {
-        if !queue_allowed(cand.queue, queues) { continue }
-        if lock_is_busy(cand.lock_key, now)? { continue }
-        let cid = cand.id
-        let next_try = cand.tries + 1
-        let lease = std.time.Timestamp { ns: now.ns + cand.timeout_secs * 1_000_000_000 }
-        let claimed = try {
-            JobRecord.objects()
-                .filter { j => j.id.eq(cid).and(j.state.eq("waiting")) }
-                .update { j => [
-                    j.state.set("running"),
-                    j.tries.set(next_try),
-                    j.claimed_until.set(.Some(lease)),
-                ] }?
-        } catch {
-            e => fail djugular.Error.Broken { message: "drip: failed to claim job #$cid: ${hemorm.Error.message(e)}" }
-        }
-        if claimed > 0 {
-            let updated_cand = cand.clone()
-            updated_cand.state = "running"
-            updated_cand.tries = next_try
-            updated_cand.claimed_until = .Some(lease)
-            claimed_opt = .Some(updated_cand)
-            break
-        }
-    }
-
-    let .Some(job) = claimed_opt else { return .Idle }
+    let .Some(job) = claim_next_due(queues, now)? else { return .Idle }
     let jid = job.id
+    let claimed_tries = job.tries
 
-    // If cancellation was requested before execution began, finish as cancelled immediately.
+    // If cancellation was requested before execution began, finish as cancelled immediately (only if we still own the lease).
     if job.cancel_requested {
-        let _ = try {
-            JobRecord.objects().filter { j => j.id.eq(jid) }.update { j => [
+        let updated = try {
+            JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(claimed_tries)) }.update { j => [
                 j.state.set("cancelled"),
                 j.claimed_until.set(.None),
                 j.finished_at.set(.Some(now)),
@@ -296,7 +315,7 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
         } catch {
             e => fail djugular.Error.Broken { message: "drip: cancel finalize failed: ${hemorm.Error.message(e)}" }
         }
-        propagate_terminal(job, false, now)?
+        if updated > 0 { propagate_terminal(job, false, now)? }
         return .Cancelled
     }
 
@@ -347,8 +366,8 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
     let finished = djugular.Configuration.now()
     if exec_err is .Some(msg) {
         if job.tries >= job.max_tries {
-            let _ = try {
-                JobRecord.objects().filter { j => j.id.eq(jid) }.update { j => [
+            let updated = try {
+                JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(claimed_tries)) }.update { j => [
                     j.state.set("failed"),
                     j.error.set(msg.clone()),
                     j.claimed_until.set(.None),
@@ -357,21 +376,23 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
             } catch {
                 e => fail djugular.Error.Broken { message: "drip: failed to dead-letter #$jid: ${hemorm.Error.message(e)}" }
             }
-            djugular.Coroner.failed(djugular.Report {
-                method: "DRIP"
-                path: "drip://${job.queue}/${job.kind}#${job.id}"
-                error: "Job #${job.id} (${job.kind}) failed after ${job.tries} attempt(s): $msg"
-                source: "drip"
-                culprit: job.kind.clone()
-                error_kind: "drip.JobFailed"
-            })
-            propagate_terminal(job, false, finished)?
+            if updated > 0 {
+                djugular.Coroner.failed(djugular.Report {
+                    method: "DRIP"
+                    path: "drip://${job.queue}/${job.kind}#${job.id}"
+                    error: "Job #${job.id} (${job.kind}) failed after ${job.tries} attempt(s): $msg"
+                    source: "drip"
+                    culprit: job.kind.clone()
+                    error_kind: "drip.JobFailed"
+                })
+                propagate_terminal(job, false, finished)?
+            }
             return .Failed
         } else {
             let delay = compute_backoff_secs(job.backoff_kind, job.backoff_secs, job.max_backoff_secs, job.tries, job.id)
             let retry_at = std.time.Timestamp { ns: finished.ns + delay * 1_000_000_000 }
-            let _ = try {
-                JobRecord.objects().filter { j => j.id.eq(jid) }.update { j => [
+            let updated = try {
+                JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(claimed_tries)) }.update { j => [
                     j.state.set("waiting"),
                     j.error.set(msg.clone()),
                     j.run_at.set(retry_at),
@@ -380,15 +401,17 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
             } catch {
                 e => fail djugular.Error.Broken { message: "drip: failed to reschedule #$jid: ${hemorm.Error.message(e)}" }
             }
-            std.sys.Stdio.eprintln("drip: job #${job.id} (${job.kind}) failed (try ${job.tries}/${job.max_tries}): $msg — retrying in ${delay}s")
+            if updated > 0 {
+                std.sys.Stdio.eprintln("drip: job #${job.id} (${job.kind}) failed (try ${job.tries}/${job.max_tries}): $msg — retrying in ${delay}s")
+            }
             return .Retry
         }
     }
 
     match exec_out {
         .Some(.Some(.Done)) => {
-            let _ = try {
-                JobRecord.objects().filter { j => j.id.eq(jid) }.update { j => [
+            let updated = try {
+                JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(claimed_tries)) }.update { j => [
                     j.state.set("done"),
                     j.error.set(""),
                     j.claimed_until.set(.None),
@@ -397,7 +420,7 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
             } catch {
                 e => fail djugular.Error.Broken { message: "drip: failed to mark #$jid done: ${hemorm.Error.message(e)}" }
             }
-            propagate_terminal(job, true, finished)?
+            if updated > 0 { propagate_terminal(job, true, finished)? }
             .Done
         }
         .Some(.Some(.Snooze { secs })) => {
@@ -406,7 +429,7 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
             let restored_tries = if job.tries > 0 { job.tries - 1 } else { 0 }
             let next_snoozes = job.snoozes + 1
             let _ = try {
-                JobRecord.objects().filter { j => j.id.eq(jid) }.update { j => [
+                JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(claimed_tries)) }.update { j => [
                     j.state.set("waiting"),
                     j.tries.set(restored_tries),
                     j.snoozes.set(next_snoozes),
@@ -419,8 +442,8 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
             .Snoozed
         }
         .Some(.Some(.Discard { reason })) => {
-            let _ = try {
-                JobRecord.objects().filter { j => j.id.eq(jid) }.update { j => [
+            let updated = try {
+                JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(claimed_tries)) }.update { j => [
                     j.state.set("discarded"),
                     j.error.set(reason.clone()),
                     j.claimed_until.set(.None),
@@ -429,12 +452,12 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
             } catch {
                 e => fail djugular.Error.Broken { message: "drip: failed to discard #$jid: ${hemorm.Error.message(e)}" }
             }
-            propagate_terminal(job, false, finished)?
+            if updated > 0 { propagate_terminal(job, false, finished)? }
             .Discarded
         }
         .Some(.Some(.Cancelled)) => {
-            let _ = try {
-                JobRecord.objects().filter { j => j.id.eq(jid) }.update { j => [
+            let updated = try {
+                JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(claimed_tries)) }.update { j => [
                     j.state.set("cancelled"),
                     j.cancel_requested.set(true),
                     j.claimed_until.set(.None),
@@ -443,7 +466,7 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
             } catch {
                 e => fail djugular.Error.Broken { message: "drip: failed to cancel #$jid: ${hemorm.Error.message(e)}" }
             }
-            propagate_terminal(job, false, finished)?
+            if updated > 0 { propagate_terminal(job, false, finished)? }
             .Cancelled
         }
         _ => {
@@ -451,8 +474,8 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
             let restored_tries = if job.tries > 0 { job.tries - 1 } else { 0 }
             let retry_at = std.time.Timestamp { ns: finished.ns + UNROUTED_DELAY_SECS * 1_000_000_000 }
             let note = "unhandled job kind `${job.kind}` (released without burning attempt)"
-            let _ = try {
-                JobRecord.objects().filter { j => j.id.eq(jid) }.update { j => [
+            let updated = try {
+                JobRecord.objects().filter { j => j.id.eq(jid).and(j.state.eq("running")).and(j.tries.eq(claimed_tries)) }.update { j => [
                     j.state.set("waiting"),
                     j.tries.set(restored_tries),
                     j.error.set(note.clone()),
@@ -462,14 +485,16 @@ pub fn run_next(queues: Vec<str> = []) -> Step needs { hemorm.Db, djugular.Confi
             } catch {
                 e => fail djugular.Error.Broken { message: "drip: failed to release unrouted #$jid: ${hemorm.Error.message(e)}" }
             }
-            djugular.Coroner.failed(djugular.Report {
-                method: "DRIP"
-                path: "drip://${job.queue}/${job.kind}#${job.id}"
-                error: "Job #${job.id}: $note"
-                source: "drip"
-                culprit: job.kind.clone()
-                error_kind: "drip.UnroutedJob"
-            })
+            if updated > 0 {
+                djugular.Coroner.failed(djugular.Report {
+                    method: "DRIP"
+                    path: "drip://${job.queue}/${job.kind}#${job.id}"
+                    error: "Job #${job.id}: $note"
+                    source: "drip"
+                    culprit: job.kind.clone()
+                    error_kind: "drip.UnroutedJob"
+                })
+            }
             .Unrouted
         }
     }

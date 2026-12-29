@@ -423,6 +423,7 @@ priv layer AllOfThem(pulls: PullStore, upgrades: UpgradeStore, ws_inbox: WsInbox
         }
     }
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        strip_internal_peer_header(mut req)
         if meta.route_id >= VITE_ROUTE_BASE {
             if vite_target is .Some(target) {
                 let upgrade_hdr = std.text.lower(req_header_val(req, "Upgrade"))
@@ -532,12 +533,45 @@ priv fn answer_to_outcome(move answer: http.Response, conn: http.ConnId, pulls: 
     http.Outcome.Reply(answer)
 }
 
+priv fn strip_internal_peer_header(mut req: http.Request) {
+    let at = req.head.headers.off.to_u64()
+    let len = req.head.headers.len.to_u64()
+    if len == 0 { return }
+    let raw_slice = req.rx.view_of()[at..at + len]
+    let block = std.text.from_utf8_lossy(raw_slice.to_vec())
+    if !std.text.lower(block).contains("x-djugular-peer") { return }
+    let buf = req.rx.view_of().to_vec()
+    let needle = std.bytes.of_str("x-djugular-peer")
+    let repl = std.bytes.of_str("X-Stripped-Peer")
+    let nlen = needle.len()
+    let end = at + len
+    let i = at
+    while i + nlen <= end {
+        let matched = true
+        for k in 0..nlen {
+            let b = buf[i + k]
+            let low = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            if low != needle[k] { matched = false; break }
+        }
+        if matched {
+            for k in 0..nlen { buf[i + k] = repl[k] }
+            i += nlen
+        } else {
+            i += 1
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(buf.view_of())
+    req.rx = out
+}
+
 /// Answers requests until the lane closes.
 priv fn work(lane: Lane, router: std.sync.Shared<http.Router>, pulls: PullStore) needs { http.App } {
     loop {
         let next = std.sync.Shared.with<LaneInner, Option<Work>>(lane.inner) { inner => next_one(inner.waiting) }
         let .Some(w) = move next else { break }
         let Work { job, conn, req } = move w
+        strip_internal_peer_header(mut req)
         let answer = std.sync.Shared.with(router) { r => http.dispatch(r, mut req) }
         let outcome = answer_to_outcome(move answer, conn, pulls)
         // Whoever asked may have left.
@@ -567,13 +601,28 @@ priv fn tunnel_work(tunnel_inbox: TunnelInbox) needs { djugular.pulse.Broker, st
     }
 }
 
+/// Marks the server draining immediately when `SIGINT`/`SIGTERM` is received,
+/// before `BoundServer` stops serving, so `/readyz` flips to 503 during in-flight drain.
+priv layer DrainingSignals: std.sys.Signals needs { std.sys.Signals, Configuration } {
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let got = std.sys.Signals.try_recv(w)?
+        if got is .Some(.Int) || got is .Some(.Term) {
+            Configuration.set_draining(true)
+        }
+        got
+    }
+    ..
+}
+
 /// Serves the site until the program is asked to stop. Then it finishes what it has.
-priv fn serve_with_workers(addr: u32, port: u16, workers: u64, vite_proxy: Option<str> = .None) needs { http.App, http.SseHub, djugular.pulse.Broker, djugular.pulse.Sockets, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+priv fn serve_with_workers(addr: u32, port: u16, workers: u64, vite_proxy: Option<str> = .None) needs { http.App, Configuration, http.SseHub, djugular.pulse.Broker, djugular.pulse.Sockets, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _: Option<()> = try signals.close() }
     let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port })?
     defer handle.release()
-    serve_on(move server, signals, workers, WAITING, vite_proxy)?
+    provide { DrainingSignals } {
+        serve_on(move server, signals, workers, WAITING, vite_proxy)?
+    }
 }
 
 /// `room` is how many requests can wait for a worker.

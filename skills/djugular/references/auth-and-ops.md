@@ -40,7 +40,7 @@ Open when configuring authentication, `morgue` admin, `env` secrets, `capillary`
 ## Deployment (`djugular.deploy`, `djugular.lambda`, `djugular.edge`)
 
 - Build a `djugular.deploy.Manifest` (setting `env_schema: .Some(CampEnv.schema())`), call `if djugular.deploy.manage(manifest)? { return }` before `read_env()`, and call `check_manifest(manifest)` after `Config`.
-- Built-in targets: `vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`, `cloudflare-workers`. Custom plugins are layers wrapping `djugular.deploy.Platforms`.
+- Built-in targets: `vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`, and `cloudflare-workers` (experimental scaffolding; use `cloudflare-containers` for live Cloudflare deployments). Custom plugins are layers wrapping `djugular.deploy.Platforms`.
 - Single-binary supervision: `blood run -- runserver 0.0.0.0:8080 --with-worker` drains HTTP -> `drip`/`capillary` -> `bloodbank` in order on `SIGTERM`.
 - Health endpoints: exact-match `/healthz` and `/readyz` run before `allowed_hosts`/CSRF/auth; wrap `djugular.health.Readiness` for custom checks.
 - Edge Wasm (`cloudflare-workers`): use `djugular.edge.Clock`, `Random`, `Console`, `std.sys.MemFs()`, `djugular.edge.D1`, `Kv`, `R2`, and `handle_fetch(req_json)` (zero SQLite or POSIX imports).

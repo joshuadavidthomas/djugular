@@ -84,20 +84,26 @@ priv fn take_slot(store: std.sync.Shared<std.sync.Mutex<LimiterStore>>, key: str
     }
 }
 
-priv fn client_ip_from_headers(headers: [(str, str)]) -> str {
-    if named(headers, "X-Forwarded-For") is .Some(fwd) {
-        let first = fwd.split(",")[0].trim()
-        if !first.is_empty() { return first }
+priv fn client_ip_from_headers(headers: [(str, str)], trust_proxy: bool) -> str {
+    if named(headers, "X-Djugular-Peer") is .Some(peer) {
+        let p = peer.trim()
+        if !p.is_empty() { return truncate_utf8("$p", 64) }
     }
-    if named(headers, "X-Real-IP") is .Some(real) {
-        let t = real.trim()
-        if !t.is_empty() { return t }
+    if trust_proxy {
+        if named(headers, "X-Forwarded-For") is .Some(fwd) {
+            let first = fwd.split(",")[0].trim()
+            if !first.is_empty() { return truncate_utf8("$first", 64) }
+        }
+        if named(headers, "X-Real-IP") is .Some(real) {
+            let t = real.trim()
+            if !t.is_empty() { return truncate_utf8("$t", 64) }
+        }
     }
     "local"
 }
 
 /// Fixed-window rate limiter wrapping the site. Place before `djugular.Cors` in `main` so 429s keep CORS headers.
-pub layer RateLimit(move options: RateLimitOptions): Website needs { Website, std.sys.Clock } {
+pub layer RateLimit(move options: RateLimitOptions): Website needs { Website, Configuration, std.sys.Clock } {
     let store: std.sync.Shared<std.sync.Mutex<LimiterStore>> = new_limiter()
     defer drop_limiter(move store)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { Website.routes(mut b)? }
@@ -107,8 +113,9 @@ pub layer RateLimit(move options: RateLimitOptions): Website needs { Website, st
         // Don't rate-limit CORS preflight OPTIONS.
         if req.method() is .Options { return Website.handle(mut req) }
         let headers = header_lines(req)
-        let key = "${options.path}:${client_ip_from_headers(headers)}"
-        let now_sec = std.time.wall_ns() / 1000000000
+        let trust_proxy = Configuration.account().lockout.trust_proxy_headers
+        let key = "${options.path}:${client_ip_from_headers(headers, trust_proxy)}"
+        let now_sec = std.sys.Clock.wall().ns / 1_000_000_000
         let res = take_slot(store, key, options.max, options.window_secs, now_sec)
         if !res.allowed {
             let accept = named(headers, "Accept") ?? ""

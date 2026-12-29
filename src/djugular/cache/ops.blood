@@ -125,18 +125,20 @@ pub fn invalidate_tag(tag: str) needs { Cache } fails { djugular.Error } {
 
 // ── Atomic `Counters` API (compile-time enforced capability) ─────────────────
 
-/// Atomically inserts `value` under typed `key` only if absent/expired.
-pub fn add_key<K: Key, V: std.Json>(key: K, value: V) -> bool needs { Counters } fails { djugular.Error } {
+/// Atomically inserts `value` under typed `key` only if absent/expired (sharing `key`'s tag generations).
+pub fn add_key<K: Key, V: std.Json>(key: K, value: V) -> bool needs { Cache, Counters } fails { djugular.Error } {
     let spec = Key.spec<K>()
     let base = Key.format_key<K>(key)
-    Counters.raw_add(base, std.json.encode(value), spec.ttl)?
+    let eff = tagged_wire_key(base, Key.format_tags<K>(key))?
+    Counters.raw_add(eff, std.json.encode(value), spec.ttl)?
 }
 
-/// Atomically increments typed counter `key` by `delta` using `key`'s configured TTL.
-pub fn incr_key<K: Key>(key: K, delta: i64) -> i64 needs { Counters } fails { djugular.Error } {
+/// Atomically increments typed counter `key` by `delta` using `key`'s configured TTL and tag generations.
+pub fn incr_key<K: Key>(key: K, delta: i64) -> i64 needs { Cache, Counters } fails { djugular.Error } {
     let spec = Key.spec<K>()
     let base = Key.format_key<K>(key)
-    Counters.raw_incr(base, delta, spec.ttl)?
+    let eff = tagged_wire_key(base, Key.format_tags<K>(key))?
+    Counters.raw_incr(eff, delta, spec.ttl)?
 }
 
 /// Atomically inserts `value` under string `key` only if absent/expired.
@@ -371,11 +373,19 @@ priv fn page_cache_key(vary_headers: [str]) -> str needs { djugular.Request, dju
     let inc = djugular.Request.incoming()
     let q = inc.query.clone()
     if !lang.is_empty() { q.push(("__djugular_lang", lang)) }
-    q.sort_by { a, b =>
-        let c = a.0.cmp(b.0)
-        if c == .Equal { a.1.cmp(b.1) } else { c }
+    // Sort unique parameter names while preserving relative order of repeated values for the same key
+    // (so `?a=1&a=2` and `?a=2&a=1` do not collide under `Request.get()`'s last-wins semantics).
+    let keys: Vec<str> = []
+    for p in q {
+        if !keys.contains(p.0) { keys.push(p.0.clone()) }
     }
-    let q_parts: Vec<str> = ["${escape_key_part(p.0)}=${escape_key_part(p.1)}" for p in q]
+    keys.sort_by { a, b => a.cmp(b) }
+    let q_parts: Vec<str> = []
+    for k in keys {
+        for p in q {
+            if p.0 == k { q_parts.push("${escape_key_part(p.0)}=${escape_key_part(p.1)}") }
+        }
+    }
     let v_parts: Vec<str> = []
     for h in vary_headers {
         let low = std.text.lower(h.trim())

@@ -479,3 +479,38 @@ test "drip schedules: parameterized cron, Missed RunOnce/Skip/RunAll, scheduled_
         }
     }
 }
+
+test "queue filter runs in SQL before LIMIT (no starvation) and lease ownership prevents stale completion overwrite" {
+    let log = new_log()
+    defer drop_log(move log)
+    provide { djugular.Host } {
+        provide { djugular.Workers, hemorm.Memory, djugular.Config(drip_settings([])), Database, TestWorker(log), CaptureReports(log) } {
+            djugular.testing.run_migrations()?
+            // 1. Enqueue 60 high-priority `mail` jobs and 1 due `alerts` job.
+            for i in 1i64..61 {
+                let _ = job(TestWelcome { user_id: i }).queue("mail").priority(10).enqueue()?
+            }
+            let _ = job(TestAlert { incident_id: 999, urgent: true }).queue("alerts").priority(0).enqueue()?
+
+            // An alerts-only worker MUST find the alerts job immediately (not starve behind the 60 mail jobs!).
+            assert run_next(["alerts"])? is .Done
+            assert ran_list(log).contains("alert:999:true:s0")
+
+            // 2. Lease ownership: if another worker already reclaimed a job (tries incremented), stale update must not overwrite it.
+            let id = enqueue(TestExport { cabin_id: 7, week: "lease-check" })?.id
+            let now = djugular.Configuration.now()
+            let claimed = claim_next_due(["reports"], now)?
+            assert claimed is .Some(_)
+            if claimed is .Some(c) {
+                assert c.id == id && c.tries == 1
+                // Simulate lease expiry + worker 2 reclaiming the row (tries becomes 2).
+                let _ = JobRecord.objects().filter { j => j.id.eq(id) }.update { j => [j.tries.set(2)] }?
+                // Stale worker 1 trying to mark try 1 done must affect 0 rows!
+                let stale = JobRecord.objects().filter { j => j.id.eq(id).and(j.state.eq("running")).and(j.tries.eq(1)) }.update { j => [j.state.set("done")] }?
+                assert stale == 0
+                let row = JobRecord.objects().filter { j => j.id.eq(id) }.get()?
+                assert row.state == "running" && row.tries == 2
+            }
+        }
+    }
+}

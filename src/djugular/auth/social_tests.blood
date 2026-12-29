@@ -379,6 +379,60 @@ test "pre-provisioned SSO with allow_signup(false) and link_verified_email(true)
         let reloaded = User.objects().filter { u => u.id.eq(pre.id) }.get()?
         assert reloaded.confirmed_email == "pre@campredwater.org"
         assert SocialAccount.objects().filter { a => a.user.eq(pre.key()) }.count()? == 1
+
+        // Anti-pre-hijack: an unconfirmed account WITH a usable password MUST NOT be auto-linked!
+        let planted = create_user("attacker_pre", "victim@campredwater.org", "attacker-pw-12345")?
+        planted.confirmed_email = ""
+        planted.save()?
+        }
+    }
+}
+
+test "anti-pre-hijack refuses link_verified_email on unconfirmed passworded account and handles non-ASCII names" {
+    let long_name = ""
+    for _ in 0..45 { long_name.push("René—") }
+    let sso = Provider.oidc("headquarters", "https://sso.campredwater.org", "hq-id", djugular.Secret.new("hq-secret"))
+        .allowed_domains(["campredwater.org"])
+        .allow_signup(true)
+        .link_verified_email(true)
+    let exchanges: Vec<FakeExchange> = [
+        FakeExchange {
+            provider: "headquarters"
+            code: "c-victim"
+            identity: SocialIdentity {
+                provider: "headquarters"
+                issuer: "https://sso.campredwater.org"
+                uid: "hq-victim-1"
+                email: "victim@campredwater.org"
+                email_verified: true
+                name: long_name
+                username: "victim"
+            }
+        }
+    ]
+    provide { djugular.Host } {
+        provide {
+            djugular.Config(social_test_settings())
+            hemorm.Memory
+            templatelet.Memory([("home.html", HOME)])
+            djugular.capillary.Memory
+            FakeSocial([sso], exchanges)
+            on_the_grounds.Server
+        } {
+            djugular.testing.create_tables()?
+            // Attacker pre-registers victim's email with a password without confirming email
+            let planted = create_user("planted", "victim@campredwater.org", "attacker-secret-pw")?
+            planted.confirmed_email = ""
+            planted.save()?
+
+            let c = djugular.testing.client()
+            let st = start_social(mut c, "/accounts/social/headquarters/", "")
+            let r = c.get("/accounts/social/headquarters/callback/?code=c-victim&state=$st")
+            assert r.status == 302 && to(r) == "/accounts/login/"
+            assert SocialAccount.objects().count()? == 0
+            // Also verify UTF-8-safe truncation directly on multibyte strings > 150 bytes
+            let cut = truncate_str(exchanges[0].identity.name, 150)
+            assert cut.len() <= 150 && cut.starts_with("René—")
         }
     }
 }

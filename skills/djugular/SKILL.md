@@ -9,16 +9,19 @@ Build, debug, test, and deploy full-stack web applications in [Blood](https://bl
 
 ## First Step in Any djugular Project
 
-Inspect the live app before grepping files:
+Inspect the live app before grepping files. From the djugular workspace root, qualify the app package directory (e.g. `src/camp` or `src/<app>`); inside a standalone single-package repo, omit the path (`blood run -- ...`):
 
 ```sh
-blood run -- inspect --json        # apps, models, FKs, migrations, routes, jobs, flags, settings
-blood run -- check --json          # multi-pass startup diagnostics with fix hints
+blood run src/camp -- inspect --json   # apps, models, FKs, pending migrations, live/disabled services, routes, jobs, flags
+blood run src/camp -- check --json     # multi-pass startup diagnostics + warnings with fix hints
 ```
 
 If `blood` is not on `PATH`, prefix commands with `export PATH="$HOME/.blood:$PATH"`.
 
-Starting a brand-new app in a clone of the djugular repo: add `"src/<app>"` to `members` in `workspace.blood`, copy `src/camp/package.blood` (updating `name` and `entry`, keeping the `deps` and `caps` grants), and model `main.blood` on `src/camp/main.blood`.
+Starting a brand-new app in a clone of the djugular repo:
+1. Add `"src/<app>"` to `members` in `workspace.blood` and copy `src/camp/package.blood` (updating `name` and `entry`, keeping the `deps` and `caps` grants).
+2. Model `src/<app>/main.blood` on `src/camp/main.blood`, **starting with `migrations: []` on your `App`** (so the app compiles before `makemigrations` generates `src/<app>/migrations/`).
+3. Run `blood run src/<app> -- makemigrations`, then change `migrations: []` to `migrations: <app>.migrations.all()`, and run `blood run src/<app> -- migrate` and `blood run src/<app> -- check --json`.
 
 ## Critical Rules and Blood 0.0.21 Gotchas
 

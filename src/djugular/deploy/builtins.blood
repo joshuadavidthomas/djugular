@@ -20,7 +20,7 @@ pub layer Builtins: Platforms {
             PlatformInfo { name: "cloudflare-containers", tier: .Container, summary: "Cloudflare Containers edge-routed Linux container (full native Blood binary)" }
             PlatformInfo { name: "lambda", tier: .Serverless, summary: "AWS Lambda custom runtime (`provided.al2023` bootstrap binary) via AWS SAM" }
             PlatformInfo { name: "cloud-run", tier: .Serverless, summary: "Google Cloud Run scale-to-zero Linux container with Secret Manager stdin push" }
-            PlatformInfo { name: "cloudflare-workers", tier: .EdgeWasm, summary: "Cloudflare Workers WebAssembly isolate (wasm32 + JSPI shim + D1/KV/R2)" }
+            PlatformInfo { name: "cloudflare-workers", tier: .EdgeWasm, summary: "Experimental scaffolding: Cloudflare Workers WebAssembly isolate (wasm32 + D1/KV/R2)" }
         ]
     }
 
@@ -148,15 +148,17 @@ priv fn dockerfile_content(m: Manifest) -> str {
         "FROM debian:bookworm-slim AS builder"
         "WORKDIR /app"
         "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl clang lld && rm -rf /var/lib/apt/lists/*"
-        "# Install Blood toolchain (override BLOOD_INSTALL_URL if mirrored)"
         "ARG BLOOD_VERSION=0.0.21"
+        "ARG BLOOD_INSTALL_URL=https://blood-lang.org/install.sh"
+        "RUN curl -fsSL \"$$BLOOD_INSTALL_URL\" | sh"
+        "ENV PATH=\"/root/.blood:$$PATH\""
         "COPY . ."
         "RUN blood build $build_target --release -o /out/$app"
     ]
     for eb in extra_builds { lines.push(eb.clone()) }
     lines.push("")
     lines.push("FROM debian:bookworm-slim AS runtime")
-    lines.push("RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*")
+    lines.push("RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*")
     lines.push("RUN useradd --system --create-home app")
     lines.push("WORKDIR /srv/$app")
     lines.push("COPY --from=builder /out/$app /usr/local/bin/$app")
@@ -164,8 +166,11 @@ priv fn dockerfile_content(m: Manifest) -> str {
     lines.push("USER app")
     lines.push("EXPOSE $port")
     lines.push("HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \\")
-    lines.push("  CMD [\"sh\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/$port && printf 'GET ${m.health_ready_path} HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q '200'\"]")
+    lines.push("  CMD [\"curl\", \"-fsS\", \"http://127.0.0.1:$port${m.health_ready_path}\"]")
     lines.push("CMD [\"/usr/local/bin/$app\", \"runserver\", \"0.0.0.0:$port$worker_flag\"]")
+    lines.push("")
+    lines.push("FROM scratch AS export")
+    lines.push("COPY --from=builder /out/$app /$app")
     lines.push("")
     std.text.join(lines, "\n")
 }
@@ -241,7 +246,7 @@ priv fn plan_vps(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<str
         .Build {
             label: "Build Linux release binary via Docker"
             program: "docker"
-            args: ["build", "-f", "deploy/Dockerfile.build", "--output", "type=local,dest=.djugular/out", "."]
+            args: ["build", "-f", "deploy/Dockerfile.build", "--target", "export", "--output", "type=local,dest=.djugular/out", "."]
         }
         .Run {
             label: "Upload release binary and unit files"
@@ -726,7 +731,11 @@ priv fn plan_lambda(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, Vec<
     let lambda_dockerfile = std.text.join([
         "FROM public.ecr.aws/amazonlinux/amazonlinux:2023 AS builder"
         "WORKDIR /app"
-        "RUN dnf install -y clang lld ca-certificates tar gzip && dnf clean all"
+        "RUN dnf install -y clang lld ca-certificates curl tar gzip && dnf clean all"
+        "ARG BLOOD_VERSION=0.0.21"
+        "ARG BLOOD_INSTALL_URL=https://blood-lang.org/install.sh"
+        "RUN curl -fsSL \"$$BLOOD_INSTALL_URL\" | sh"
+        "ENV PATH=\"/root/.blood:$$PATH\""
         "COPY . ."
         "RUN blood build $pkg --release -o /out/bootstrap"
         ""
@@ -985,10 +994,14 @@ priv fn plan_cf_workers(m: Manifest, snap: ProbeSnapshot) -> Result<DeployPlan, 
     ]
     let d1_binding_opt: Option<str> = match m.db {
         .D1 { binding } => {
+            warnings.push("EXPERIMENTAL: `cloudflare-workers` generates starter scaffolding only; live Wasm host bindings and the `djugular_fetch` cdylib export are not wired for production `wrangler deploy` yet. Use `cloudflare-containers` for live deployments.")
             warnings.push("Cloudflare D1 executes statements non-interactively (`djugular.edge.D1` refuses interactive `begin`/`commit`/`rollback`); run schema migrations via `wrangler d1 migrations apply`.")
             .Some(binding.clone())
         }
-        _ => .None
+        _ => {
+            warnings.push("EXPERIMENTAL: `cloudflare-workers` generates starter scaffolding only; live Wasm host bindings and the `djugular_fetch` cdylib export are not wired for production `wrangler deploy` yet. Use `cloudflare-containers` for live deployments.")
+            .None
+        }
     }
 
     let wrangler_lines: Vec<str> = [

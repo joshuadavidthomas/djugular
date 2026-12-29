@@ -80,7 +80,7 @@ Atomic `add` (set-if-absent) and `incr` live on a separate service, `djugular.ca
 @djugular.cache.Key(template: "camp:sightings:{day}", ttl: 86400, version: 1)
 pub struct SightingsKey { pub day: str }
 
-fn record_sighting(day: str) -> i64 needs { djugular.cache.Counters } fails { djugular.Error } {
+fn record_sighting(day: str) -> i64 needs { djugular.cache.Cache, djugular.cache.Counters } fails { djugular.Error } {
     djugular.cache.incr_key(SightingsKey { day: day.clone() }, 1)?
 }
 ```

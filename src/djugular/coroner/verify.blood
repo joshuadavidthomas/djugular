@@ -81,19 +81,27 @@ pub fn evaluate_verify_runs(
     }
 }
 
-priv fn run_blood_test(workdir: str, test_name: str, fingerprint: str) -> VerifyRun needs { std.sys.Process } {
+priv fn run_blood_test(workdir: str, test_file: str, test_name: str, fingerprint: str) -> VerifyRun needs { std.sys.Process } {
     let cmd = std.sys.command("blood")
     std.sys.arg(mut cmd, "test")
-    std.sys.arg(mut cmd, "--filter")
+    if !test_file.is_empty() {
+        std.sys.arg(mut cmd, test_file)
+    }
+    std.sys.arg(mut cmd, "-k")
     std.sys.arg(mut cmd, test_name)
+    std.sys.arg(mut cmd, "--show-output")
     if !workdir.is_empty() { std.sys.in_dir(mut cmd, workdir) }
     let res: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
     let .Some(out) = res else {
         return VerifyRun { executed: false, passed: false, matched_fingerprint: false, detail: "`blood test` could not be launched" }
     }
     let combined = "${out.stdout}\n${out.stderr}"
+    if combined.contains("picked=0") {
+        return VerifyRun { executed: false, passed: false, matched_fingerprint: false, detail: "no test matched `-k $test_name`" }
+    }
     let ok = out.status is .Code { code: 0 }
-    let matched = !fingerprint.is_empty() && combined.contains(fingerprint)
+    let marker = "coroner-fingerprint:$fingerprint"
+    let matched = !fingerprint.is_empty() && combined.contains(marker)
     VerifyRun {
         executed: true
         passed: ok
@@ -104,12 +112,16 @@ priv fn run_blood_test(workdir: str, test_name: str, fingerprint: str) -> Verify
 
 priv fn summarize_output(text: str) -> str {
     let trimmed = text.trim()
-    if trimmed.len() > 240 { trimmed[0..240].clone() } else { trimmed }
+    djugular.truncate_utf8(trimmed, 240)
 }
 
-priv fn git_commit_exists(rev: str) -> bool needs { std.sys.Process } {
+priv fn git_commit_exists(repo_dir: str, rev: str) -> bool needs { std.sys.Process } {
     if rev.is_empty() { return false }
     let cmd = std.sys.command("git")
+    if !repo_dir.is_empty() {
+        std.sys.arg(mut cmd, "-C")
+        std.sys.arg(mut cmd, repo_dir)
+    }
     std.sys.arg(mut cmd, "rev-parse")
     std.sys.arg(mut cmd, "--verify")
     std.sys.arg(mut cmd, "--quiet")
@@ -118,8 +130,12 @@ priv fn git_commit_exists(rev: str) -> bool needs { std.sys.Process } {
     res is .Some(o) && o.status is .Code { code: 0 }
 }
 
-priv fn git_head_sha() -> str needs { std.sys.Process } {
+priv fn git_head_sha(repo_dir: str = "") -> str needs { std.sys.Process } {
     let cmd = std.sys.command("git")
+    if !repo_dir.is_empty() {
+        std.sys.arg(mut cmd, "-C")
+        std.sys.arg(mut cmd, repo_dir)
+    }
     std.sys.arg(mut cmd, "rev-parse")
     std.sys.arg(mut cmd, "--short")
     std.sys.arg(mut cmd, "HEAD")
@@ -130,17 +146,70 @@ priv fn git_head_sha() -> str needs { std.sys.Process } {
     }
 }
 
+priv fn find_test_file_in(dir: str, needle: str) -> Option<str> needs { std.sys.Fs } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let .Some(entries) = entries_opt else { return .None }
+    for ent in entries {
+        if ent.name.starts_with(".") { continue }
+        let full = if dir == "." || dir.is_empty() { ent.name.clone() } else { "$dir/${ent.name}" }
+        if ent.kind is .Dir {
+            if find_test_file_in(full, needle) is .Some(found) { return .Some(found) }
+        } else if ent.name.ends_with(".blood") {
+            let txt_opt: Option<str> = try std.sys.Fs.read_text(full)
+            if txt_opt is .Some(txt) && txt.contains(needle) {
+                return .Some(full)
+            }
+        }
+    }
+    .None
+}
+
+priv fn copy_candidate_test(repo_dir: str, wt_dir: str, rel_file: str) -> bool needs { std.sys.Fs } {
+    if rel_file.is_empty() { return false }
+    let src_path = if repo_dir.is_empty() { rel_file.clone() } else { "$repo_dir/$rel_file" }
+    let dst_path = "$wt_dir/$rel_file"
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(src_path)
+    let .Some(txt) = txt_opt else { return false }
+    let last_slash: Option<u64> = .None
+    for i in 0..dst_path.len() {
+        if dst_path.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    if last_slash is .Some(pos) && pos > 0 {
+        let _ = try std.sys.Fs.make_dir_all(dst_path[0..pos])
+    }
+    let written: Option<()> = try std.sys.write_text(dst_path, txt)
+    written.is_some()
+}
+
 /// Runs `coroner verify <issue_id> --test <test_name>` against the current working tree and
-/// (when `issue.release` is a reachable git commit) against a detached temporary git worktree.
-pub fn verify_issue(issue_id: i64, test_name: str) -> Result<VerifyResult, str> needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random } {
+/// (when `issue.release` is a reachable git commit) against a detached temporary git worktree
+/// with the candidate regression test file transferred into the baseline worktree.
+pub fn verify_issue(issue_id: i64, test_name: str, test_file: str = "", repo_dir: str = "") -> Result<VerifyResult, str> needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random } {
     let .Some(iss) = Store.get_issue(issue_id) else {
         return .Err("no coroner issue with id $issue_id")
     }
-    let current = run_blood_test("", test_name, iss.fingerprint)
-    let baseline = if current.passed && git_commit_exists(iss.release) {
+    let rel_file = if !test_file.is_empty() {
+        test_file.clone()
+    } else {
+        let search_root = if repo_dir.is_empty() { "src" } else { "$repo_dir/src" }
+        let found = find_test_file_in(search_root, "test \"$test_name\"")
+        match found {
+            .Some(full) => {
+                let prefix = if repo_dir.is_empty() { "" } else { "$repo_dir/" }
+                if !prefix.is_empty() && full.starts_with(prefix) { full[prefix.len()..full.len()].clone() } else { full }
+            }
+            .None => ""
+        }
+    }
+    let current = run_blood_test(repo_dir, rel_file, test_name, iss.fingerprint)
+    let baseline = if current.passed && git_commit_exists(repo_dir, iss.release) {
         let suffix = make_event_id()
         let wt_dir = "/tmp/djugular-coroner-verify-${suffix[0..8]}"
         let add_cmd = std.sys.command("git")
+        if !repo_dir.is_empty() {
+            std.sys.arg(mut add_cmd, "-C")
+            std.sys.arg(mut add_cmd, repo_dir)
+        }
         std.sys.arg(mut add_cmd, "worktree")
         std.sys.arg(mut add_cmd, "add")
         std.sys.arg(mut add_cmd, "--detach")
@@ -150,13 +219,18 @@ pub fn verify_issue(issue_id: i64, test_name: str) -> Result<VerifyResult, str> 
         if added is .Some(ao) && ao.status is .Code { code: 0 } {
             defer {
                 let rm = std.sys.command("git")
+                if !repo_dir.is_empty() {
+                    std.sys.arg(mut rm, "-C")
+                    std.sys.arg(mut rm, repo_dir)
+                }
                 std.sys.arg(mut rm, "worktree")
                 std.sys.arg(mut rm, "remove")
                 std.sys.arg(mut rm, "--force")
                 std.sys.arg(mut rm, wt_dir)
                 let _ = try std.sys.Process.run_status(rm)
             }
-            run_blood_test(wt_dir, test_name, iss.fingerprint)
+            let _ = copy_candidate_test(repo_dir, wt_dir, rel_file)
+            run_blood_test(wt_dir, rel_file, test_name, iss.fingerprint)
         } else {
             VerifyRun { executed: false, passed: false, matched_fingerprint: false, detail: "could not create detached worktree for `${iss.release}`" }
         }
@@ -169,12 +243,12 @@ pub fn verify_issue(issue_id: i64, test_name: str) -> Result<VerifyResult, str> 
 }
 
 /// Resolves an issue ONLY after proving the fix with `verify_issue` (`verdict == "fixed"`).
-pub fn resolve_proven(issue_id: i64, test_name: str, release: str = "", note: str = "") -> Result<(Issue, VerifyResult), str> needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random } {
-    let vr = verify_issue(issue_id, test_name)?
+pub fn resolve_proven(issue_id: i64, test_name: str, release: str = "", note: str = "", test_file: str = "", repo_dir: str = "") -> Result<(Issue, VerifyResult), str> needs { Store, std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let vr = verify_issue(issue_id, test_name, test_file, repo_dir)?
     if vr.verdict != "fixed" {
         return .Err("refused to resolve issue #$issue_id: verification verdict was `${vr.verdict}` (${vr.detail}). Pass `--unproven --note \"...\"` only for non-reproducible outages/races.")
     }
-    let sha = git_head_sha()
+    let sha = git_head_sha(repo_dir)
     let rel = if !release.is_empty() { release.clone() } else if !sha.is_empty() { sha.clone() } else { Store.options().release.clone() }
     let iss = Store.mark_resolved(issue_id, rel, test_name, sha, note, true)?
     .Ok((iss, vr))

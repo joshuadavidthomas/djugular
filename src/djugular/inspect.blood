@@ -92,6 +92,16 @@ pub struct InspectStream {
 pub struct InspectMigrations {
     pub total: u64
     pub pending: Option<u64>
+    pub error: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InspectServices {
+    pub coroner_active: bool
+    pub cache_active: bool
+    pub tourniquet_configured: bool
+    pub ribosome_configured: bool
+    pub vitals_enabled: bool
 }
 
 @derive(std.Json, Eq, Show)
@@ -124,6 +134,7 @@ pub struct ProjectReport {
     pub schedules: Vec<InspectSchedule>
     pub flags: Vec<InspectFlag>
     pub migrations: InspectMigrations
+    pub services: InspectServices
     pub settings: InspectSettings
 }
 
@@ -146,9 +157,18 @@ priv fn field_kind_name(k: hemorm.FieldType) -> str {
     }
 }
 
+priv fn pending_migrations() -> (Option<u64>, Option<str>) needs { Configuration, hemorm.Db } {
+    try {
+        (.Some(bloodline.waiting(Configuration.migrations())?), .None)
+    } catch {
+        bloodline.Error.Stopped { message } => (.None, .Some(message))
+        e => (.None, .Some(hemorm.Error.message(e)))
+    }
+}
+
 /// Builds a non-sensitive structured snapshot of every registered app, model, route,
 /// admin model, Inertia page, real-time stream, job, schedule, flag, and migration state.
-pub fn inspect_report() -> ProjectReport needs { Configuration, hemorm.Db } {
+pub fn inspect_report() -> ProjectReport needs { Configuration, hemorm.Db, djugular.coroner.Store, djugular.cache.Cache, djugular.tourniquet.Switches, djugular.ribosome.Catalog } {
     let mig_apps = Configuration.migrations()
     let apps: Vec<InspectApp> = []
     let total_migrations: u64 = 0
@@ -242,7 +262,7 @@ pub fn inspect_report() -> ProjectReport needs { Configuration, hemorm.Db } {
         })
     }
 
-    let pending: Option<u64> = try bloodline.waiting(Configuration.migrations())
+    let (pending, mig_err) = pending_migrations()
     let i18n = Configuration.i18n()
     let langs = [l.code.clone() for l in i18n.languages]
     let health = Configuration.health()
@@ -257,7 +277,14 @@ pub fn inspect_report() -> ProjectReport needs { Configuration, hemorm.Db } {
         jobs
         schedules
         flags
-        migrations: InspectMigrations { total: total_migrations, pending }
+        migrations: InspectMigrations { total: total_migrations, pending, error: mig_err }
+        services: InspectServices {
+            coroner_active: djugular.coroner.is_active()
+            cache_active: !djugular.cache.Cache.is_disabled()
+            tourniquet_configured: djugular.tourniquet.Switches.is_configured()
+            ribosome_configured: !djugular.ribosome.Catalog.is_disabled()
+            vitals_enabled: Configuration.vitals_enabled()
+        }
         settings: InspectSettings {
             debug: Configuration.debug()
             https: Configuration.https()
@@ -285,8 +312,9 @@ pub fn format_inspect_text(r: ProjectReport) -> str {
         let tag = if a.installed { " [installed]" } else { "" }
         lines.push("  ${a.name}$tag  models=${a.models} migrations=${a.migrations}")
     }
-    let pend = match r.migrations.pending { .Some(n) => "$n pending", .None => "db unavailable" }
+    let pend = match r.migrations.pending { .Some(n) => "$n pending", .None => match r.migrations.error { .Some(e) => "db error: $e", .None => "db unavailable" } }
     lines.push("Migrations: ${r.migrations.total} total ($pend)")
+    lines.push("Services: coroner=${if r.services.coroner_active { "active" } else { "disabled" }}, cache=${if r.services.cache_active { "active" } else { "disabled" }}, tourniquet=${if r.services.tourniquet_configured { "live" } else { "disabled" }}, ribosome=${if r.services.ribosome_configured { "live" } else { "disabled" }}, vitals=${if r.services.vitals_enabled { "on" } else { "off" }}")
 
     lines.push("Models (${r.models.len()}):")
     for m in r.models {
@@ -338,7 +366,7 @@ pub fn write_stdout_line(text: str) needs { std.sys.Stdio } {
 }
 
 /// Runs `blood run -- inspect [--json]`.
-pub fn inspect_command(args: [str]) needs { Configuration, hemorm.Db, std.sys.Stdio } fails { Error } {
+pub fn inspect_command(args: [str]) needs { Configuration, hemorm.Db, djugular.coroner.Store, djugular.cache.Cache, djugular.tourniquet.Switches, djugular.ribosome.Catalog, std.sys.Stdio } fails { Error } {
     let as_json = false
     for a in args {
         if a == "--json" { as_json = true }
@@ -383,7 +411,7 @@ priv fn error_text(e: Error) -> str {
 }
 
 /// Runs every framework check in one pass (collecting all findings instead of stopping at the first).
-pub fn check_report(deploy: bool) -> CheckReport needs { Website, templatelet.Templates, Configuration, djugular.tourniquet.Switches, djugular.ribosome.Catalog, std.sys.Stdio } {
+pub fn check_report(deploy: bool) -> CheckReport needs { Website, hemorm.Db, templatelet.Templates, Configuration, djugular.tourniquet.Switches, djugular.ribosome.Catalog, djugular.coroner.Store, std.sys.Stdio } {
     let findings: Vec<CheckFinding> = []
 
     if !Configuration.has_secret() {
@@ -464,7 +492,41 @@ pub fn check_report(deploy: bool) -> CheckReport needs { Website, templatelet.Te
         })
     }
 
+    let (pend_opt, pend_err) = pending_migrations()
+    match pend_opt {
+        .Some(n) if n > 0u64 => {
+            findings.push(CheckFinding {
+                code: "migrations.pending"
+                area: "migrations"
+                severity: "warning"
+                message: "$n unapplied migration(s) are pending on this database."
+                fix: "Run `blood run src/<app> -- migrate` (or `blood run -- migrate` in a standalone package)."
+            })
+        }
+        .None => {
+            if pend_err is .Some(err_msg) {
+                findings.push(CheckFinding {
+                    code: "migrations.check_failed"
+                    area: "migrations"
+                    severity: "warning"
+                    message: "Could not inspect pending migrations: $err_msg"
+                    fix: "Verify your database connection and run `migrate`."
+                })
+            }
+        }
+        _ => ()
+    }
+
     if deploy {
+        if !djugular.coroner.is_active() {
+            findings.push(CheckFinding {
+                code: "coroner.disabled"
+                area: "coroner"
+                severity: "warning"
+                message: "Error tracking (`djugular.coroner`) is disabled in deploy mode."
+                fix: "Provide `djugular.coroner.Sqlite(\"coroner.db\", .{ ... })` + `djugular.coroner.Capture` (or `djugular.coroner.Sentry`) in `main`."
+            })
+        }
         for w in Configuration.deploy_issues() {
             findings.push(CheckFinding {
                 code: "deploy.security"
@@ -476,5 +538,9 @@ pub fn check_report(deploy: bool) -> CheckReport needs { Website, templatelet.Te
         }
     }
 
-    CheckReport { ok: findings.is_empty(), deploy_mode: deploy, findings }
+    let has_error = false
+    for f in findings {
+        if f.severity == "error" { has_error = true; break }
+    }
+    CheckReport { ok: !has_error, deploy_mode: deploy, findings }
 }
