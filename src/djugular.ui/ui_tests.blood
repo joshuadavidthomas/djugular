@@ -40,8 +40,66 @@ test "button, badge, card, alert, table, dialog, disclosure, and empty render cl
         assert html.contains("class=\"ui-table ui-table-dense ui-table-striped\"")
         assert html.contains("<span class=\"ui-badge ui-badge-danger ui-badge-md\">Open</span>")
         assert html.contains("<details class=\"ui-disclosure\">")
-        assert html.contains("<dialog id=\"confirm\" class=\"ui-dialog\">")
+        assert html.contains("<ui-dialog id=\"confirm\"")
+        assert html.contains("<ui-dialog-title class=\"ui-dialog-title\">Delete?</ui-dialog-title>")
         assert html.contains("class=\"ui-empty-title\">Nothing here</h3>")
+    }
+}
+
+priv layer StaticStub: djugular.templatelet.Templates needs { djugular.templatelet.Templates } {
+    fn has(kind: djugular.templatelet.Kind, name: str) -> bool {
+        if kind == .Function && name == "static" { return true }
+        djugular.templatelet.Templates.has(kind, name)
+    }
+    fn run_function(name: str, args: djugular.templatelet.Args) -> djugular.templatelet.Value fails { djugular.templatelet.Refused } {
+        if name == "static" {
+            let p = (args.get(0, "path") ?? djugular.templatelet.text("")).to_text()
+            return djugular.templatelet.text("/static/$p")
+        }
+        djugular.templatelet.Templates.run_function(name, args)?
+    }
+    ..
+}
+
+@derive(djugular.templatelet.Context)
+priv struct ChoiceOpt {
+    pub value: str
+    pub label: str
+}
+
+@derive(djugular.templatelet.Context)
+priv struct InteractiveCtx {
+    pub csp_nonce: str
+    pub choices: Vec<ChoiceOpt>
+    pub messages: Vec<djugular.messages.Message>
+}
+
+test "interactive @ui-sdk/web components and assets render CSP-safe markup" {
+    let files: Vec<(str, str)> = [(
+        "app.html",
+        "<head><ui:assets :nonce=\"csp_nonce\" /></head><body><ui:drawer id=\"nav\" title=\"Menu\" side=\"left\" trigger=\"Open Nav\">Sidebar</ui:drawer><ui:menu label=\"Options\"><ui:menu-item href=\"/edit/\">Edit</ui:menu-item><ui:menu-item danger>Delete</ui:menu-item></ui:menu><ui:tabs default_value=\"a\"><x-slot:list><ui:tab value=\"a\">Alpha</ui:tab><ui:tab value=\"b\">Beta</ui:tab></x-slot:list><ui:tab-panel value=\"a\">Panel A</ui:tab-panel><ui:tab-panel value=\"b\">Panel B</ui:tab-panel></ui:tabs><ui:popover trigger=\"Info\" title=\"Note\">Details</ui:popover><ui:combobox name=\"counselor\" label=\"Counselor\" :choices=\"choices\" value=\"robin\" /><ui:command placeholder=\"Jump...\"><ui-command-item value=\"/admin/\" data-ui-href=\"/admin/\">Admin</ui-command-item></ui:command><ui:toast-region :messages=\"messages\" /></body>"
+    )]
+    let ctx = InteractiveCtx {
+        csp_nonce: "nonce-xyz-123"
+        choices: [ChoiceOpt { value: "robin", label: "Robin" }, ChoiceOpt { value: "casey", label: "Casey" }]
+        messages: [djugular.messages.Message { level: "success", message: "Saved." }]
+    }
+    provide { djugular.templatelet.Memory(files), djugular.templatelet.Fallback(component_templates()), StaticStub } {
+        assert djugular.templatelet.check_templates() == []
+        let html = djugular.templatelet.render("app.html", ctx)?
+        assert html.contains("<meta property=\"csp-nonce\" nonce=\"nonce-xyz-123\">")
+        assert html.contains("<link rel=\"stylesheet\" href=\"/static/ui/ui.css\">")
+        assert html.contains("<script src=\"/static/ui/ui.js\" defer nonce=\"nonce-xyz-123\"></script>")
+        assert html.contains("<ui-drawer id=\"nav\" direction=\"left\"")
+        assert html.contains("<ui-menu-item data-ui-href=\"/edit/\" class=\"ui-menu-item\"><a href=\"/edit/\" class=\"ui-menu-link\">Edit</a></ui-menu-item>")
+        assert html.contains("<ui-tabs default-value=\"a\" class=\"ui-tabs\">")
+        assert html.contains("<ui-popover-title class=\"ui-popover-title\">Note</ui-popover-title>")
+        assert html.contains("<ui-combobox name=\"counselor\" value=\"robin\" class=\"ui-combobox\">")
+        assert html.contains("<ui-combobox-item value=\"robin\" class=\"ui-combobox-item\">Robin</ui-combobox-item>")
+        assert html.contains("<ui-command class=\"ui-command\">")
+        assert html.contains("<template data-ui-toast data-tone=\"success\">Saved.</template>")
+        // Zero inline event handlers or hx-on::* anywhere in the kit.
+        assert !html.contains("hx-on:") && !html.contains("onclick=")
     }
 }
 
@@ -80,17 +138,18 @@ test "ui CLI list, publish, dry-run, diff, and force" {
         defer { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
 
         let listed = run_cli(["list"])?
-        assert listed.contains("<ui:button>") && listed.contains("ui/ui.css")
+        assert listed.contains("<ui:button>") && listed.contains("ui/ui.css") && listed.contains("ui/ui.js")
 
         let dry = run_cli(["publish", "button", "--dry-run", "--dir", dir.clone()])?
         assert dry == "would write $dir/ui/button.html"
         let missing: Option<str> = try std.sys.Fs.read_text("$dir/ui/button.html")
         assert missing is .None
 
-        let wrote = run_cli(["publish", "ui:button", "css", "--dir", dir.clone()])?
-        assert wrote.contains("wrote $dir/ui/button.html") && wrote.contains("wrote $dir/ui/ui.css")
+        let wrote = run_cli(["publish", "ui:button", "css", "js", "--dir", dir.clone()])?
+        assert wrote.contains("wrote $dir/ui/button.html") && wrote.contains("wrote $dir/ui/ui.css") && wrote.contains("wrote $dir/ui/ui.js")
         let local = std.sys.Fs.read_text("$dir/ui/button.html")?
         assert local.contains("ui-btn")
+        assert std.sys.Fs.read_text("$dir/ui/ui.js")?.contains("djugularUi")
 
         // Diff reports matches when unchanged, and shows changes when edited.
         assert run_cli(["publish", "button", "--diff", "--dir", dir.clone()])? == "$dir/ui/button.html: matches built-in"
