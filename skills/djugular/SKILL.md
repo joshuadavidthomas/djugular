@@ -12,8 +12,8 @@ djugular is a Django-like web framework in [Blood](https://blood-lang.org) `0.0.
 Ask the running app before grepping files. From the workspace root, name the app's package directory; in a standalone single-package repo, drop it (`blood run -- ...`):
 
 ```sh
-blood run examples/camp -- inspect --json   # apps, models, FKs, pending migrations, routes, admin models, pages, streams, sockets
-blood run examples/camp -- check --json     # startup, migration and security findings, each with a fix hint
+blood run examples/camp -- inspect --json   # apps, models, FKs, pending migrations, routes, admin models, pages, streams, sockets, jobs, flags, languages, services
+blood run examples/camp -- check --json     # multi-pass startup, migration, package and security findings, each with a fix hint
 ```
 
 If `blood` is not on `PATH`, run `export PATH="$HOME/.blood:$PATH"` first.

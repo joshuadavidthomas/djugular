@@ -335,3 +335,61 @@ test "vitals isolates concurrent requests, records redirects/JSON/queued jobs in
         }
     }
 }
+
+test "vitals read-only EXPLAIN plans slow SELECTs, serves on-demand explain, and refuses writes/CTEs" {
+    // Guard rejects non-SELECT, multi-statement, and write CTEs.
+    assert is_explainable_select("SELECT * FROM \"vcamp_vitalsincident\" WHERE \"id\" = ?")
+    assert is_explainable_select("  /* comment */ WITH a AS (SELECT 1) SELECT * FROM a")
+    assert !is_explainable_select("INSERT INTO t VALUES (1)")
+    assert !is_explainable_select("UPDATE t SET x = 1")
+    assert !is_explainable_select("DELETE FROM t")
+    assert !is_explainable_select("SELECT 1; DROP TABLE t")
+    assert !is_explainable_select("WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d")
+
+    provide { djugular.Host, djugular.auth.Defaults } {
+        provide {
+            djugular.hemorm.Memory
+            djugular.templatelet.Memory([])
+            djugular.Config(vitals_settings(true))
+            Monitor(Options { history: 10, slow_query_ms: 0, explain_slow: true })
+            vitals_visitors.Server
+        } {
+            djugular.testing.create_tables()?
+            seed_incidents()?
+
+            // Direct explain_query returns real plan for SELECT (PK SEARCH vs full SCAN) and None for DELETE.
+            let tbl = VitalsReporter.model().table
+            let plan_pk = explain_query("SELECT \"id\", \"name\" FROM \"$tbl\" WHERE \"id\" = ?")
+            assert plan_pk is .Some(_)
+            if plan_pk is .Some(p) {
+                assert p.contains("SEARCH") && p.contains("PRIMARY KEY")
+            }
+            let plan_scan = explain_query("SELECT \"id\", \"name\" FROM \"$tbl\"")
+            assert plan_scan is .Some(_)
+            if plan_scan is .Some(p) {
+                assert p.contains("SCAN")
+            }
+            assert explain_query("DELETE FROM \"$tbl\"") is .None
+
+            // explain_slow: true populates plans automatically on captured slow queries and renders them in /__vitals/{id}.
+            let c = djugular.testing.client().from_ip("127.0.0.1")
+            let r = c.get("/page/")
+            assert r.status == 200u16
+            let vid = std.num.parse_u64(r.header("X-Vitals-Id") ?? "0") ?? 0u64
+            let rec = find(vid) ?? fail djugular.Error.Broken { message: "missing trace" }
+            assert !rec.profile.queries.is_empty()
+            assert !rec.profile.queries[0].explain.is_empty()
+
+            let dash = c.get("/__vitals/$vid")
+            assert dash.status == 200u16
+            let dash_html = std.text.from_utf8_lossy(dash.body.as_bytes().to_vec())
+            assert dash_html.contains("dv-explain")
+
+            // On-demand /__vitals/{id}/explain/0 endpoint returns plain-text query plan.
+            let on_demand = c.get("/__vitals/$vid/explain/0")
+            assert on_demand.status == 200u16
+            let plan_body = std.text.from_utf8_lossy(on_demand.body.as_bytes().to_vec())
+            assert plan_body.contains("SCAN") || plan_body.contains("SEARCH")
+        }
+    }
+}

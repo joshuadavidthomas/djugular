@@ -132,3 +132,46 @@ test "djugular.env.check_json returns structured masked JSON without leaking sec
     assert json_bad.contains("\"status\":\"invalid\"")
     assert !json_bad.contains("short")
 }
+
+priv layer SampleExtra: Extras needs { Extras } {
+    fn typescript() -> Vec<TypescriptPart> { Extras.typescript() }
+    fn listed() -> Vec<InspectExtra> {
+        let all = Extras.listed()
+        all.push(InspectExtra { kind: "service", name: "demo", path: "active" })
+        all
+    }
+    fn checks(deploy: bool) -> Vec<CheckFinding> {
+        let all = Extras.checks(deploy)
+        if deploy {
+            all.push(CheckFinding { code: "demo.deploy_warn", area: "demo", severity: "warning", message: "Demo warning in deploy mode.", fix: "Adjust demo." })
+        }
+        all
+    }
+}
+
+test "check_report and inspect_report aggregate Extras findings and catch missing auth middleware" {
+    let auth_app = App { name: "auth", models: [] }
+    let s = Settings { apps: [auth_app], urls: InspectViews.urls(), secret_key: "0123456789abcdef0123456789abcdef", debug: true }
+    provide { djugular.Host } {
+        provide {
+            Config(s)
+            djugular.hemorm.Memory
+            djugular.templatelet.Memory([])
+            SampleExtra
+            inspect_site.Server
+        } {
+            let insp = inspect_report()
+            assert insp.extras.len() == 1 && insp.extras[0] == InspectExtra { kind: "service", name: "demo", path: "active" }
+
+            let rep = check_report(true)
+            assert !rep.ok
+            let saw_auth = false
+            let saw_demo = false
+            for f in rep.findings {
+                if f.code == "auth.missing_middleware" { saw_auth = true }
+                if f.code == "demo.deploy_warn" { saw_demo = true }
+            }
+            assert saw_auth && saw_demo
+        }
+    }
+}

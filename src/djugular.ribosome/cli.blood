@@ -4,12 +4,12 @@ namespace djugular.ribosome
 // - `blood run -- makemessages [-l <lang> | --all] [--check]`
 // - `blood run -- compilemessages [--check]`
 
-/// Runs `makemessages` and `compilemessages`, and says it did, so `main` can stop there. Before `runserver` and `check`,
-/// it checks the languages, the messages, and the catalogs. Call it first in `main`:
-/// `if djugular.ribosome.manage()? { return }`.
+/// Runs `makemessages` and `compilemessages`, and says it did, so `main` can stop there. Before `runserver`,
+/// it checks the languages, the messages, and the catalogs (`check [--json]` collects them through `Configured` and
+/// `Compiled`). Call it first in `main`: `if djugular.ribosome.manage()? { return }`.
 pub fn manage() -> bool needs { Settings, Catalog, djugular.Configuration, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { djugular.Error } {
     let .Some(name) = std.sys.Env.arg(0) else { return false }
-    if name == "runserver" || name == "check" {
+    if name == "runserver" {
         check()?
         return false
     }
@@ -21,29 +21,53 @@ pub fn manage() -> bool needs { Settings, Catalog, djugular.Configuration, std.s
     true
 }
 
-/// Validates i18n configuration, cross-enum singular/plural conflicts, placeholder integrity,
-/// and production `.mo` catalog presence for non-default languages.
-pub fn check() needs { Settings, djugular.Configuration, Catalog } fails { djugular.Error } {
-    let opts = Settings.setup()
+/// Validates `Setup` languages and compiled message definitions without needing `Catalog`.
+pub fn check_setup_findings(opts: Setup) -> Vec<djugular.CheckFinding> {
+    let findings: Vec<djugular.CheckFinding> = []
     if opts.languages.is_empty() {
-        fail djugular.Error.Broken { message: "`djugular.ribosome.Setup.languages` must list at least one language." }
+        findings.push(djugular.CheckFinding {
+            code: "ribosome.empty_languages"
+            area: "ribosome"
+            severity: "error"
+            message: "`djugular.ribosome.Setup.languages` must list at least one language."
+            fix: "Add at least one `djugular.ribosome.Language` to `Setup.languages`."
+        })
     }
     let def_ok = match_supported_language(opts.default_language, opts.languages).is_some()
     if !def_ok {
-        fail djugular.Error.Broken { message: "`djugular.ribosome.Setup.default_language` (`${opts.default_language}`) is not listed in its `languages`." }
+        findings.push(djugular.CheckFinding {
+            code: "ribosome.default_language"
+            area: "ribosome"
+            severity: "error"
+            message: "`djugular.ribosome.Setup.default_language` (`${opts.default_language}`) is not listed in its `languages`."
+            fix: "Include `default_language` in `djugular.ribosome.Setup.languages`."
+        })
     }
-    // Check cross-enum duplicate keys with conflicting singular/plural signatures
     let n = opts.messages.len()
     for i in 0..n {
         for j in (i + 1)..n {
             let a = opts.messages[i]
             let b = opts.messages[j]
-            if a.ctx == b.ctx && a.singular == b.singular {
-                if a.plural != b.plural {
-                    fail djugular.Error.Broken { message: "Conflicting singular/plural message definitions for `${a.singular}` (ctx=`${a.ctx}`)." }
-                }
+            if a.ctx == b.ctx && a.singular == b.singular && a.plural != b.plural {
+                findings.push(djugular.CheckFinding {
+                    code: "ribosome.message_conflict"
+                    area: "ribosome"
+                    severity: "error"
+                    message: "Conflicting singular/plural message definitions for `${a.singular}` (ctx=`${a.ctx}`)."
+                    fix: "Use consistent singular/plural definitions or distinct `ctx` values."
+                })
             }
         }
+    }
+    findings
+}
+
+/// Validates i18n configuration, cross-enum singular/plural conflicts, placeholder integrity,
+/// and production `.mo` catalog presence for non-default languages.
+pub fn check() needs { Settings, djugular.Configuration, Catalog } fails { djugular.Error } {
+    let opts = Settings.setup()
+    for f in check_setup_findings(opts) {
+        if f.severity == "error" { fail djugular.Error.Broken { message: f.message.clone() } }
     }
     // Validate loaded catalogs (plural expressions and placeholder subsets)
     let cat_errs = Catalog.check_errors(opts.messages)

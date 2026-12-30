@@ -7,7 +7,7 @@ An arteries included web framework written in [Blood](https://blood-lang.org).
 > [!WARNING]
 > **djugular is an experiment. It's written entirely by agents, and probably won't be maintained. Don't use it in production.**
 >
-> It's early pre-alpha. Everything in [the docs](docs/README.md) is built, though the [deploy targets](docs/deploy.md#current-limitations) haven't been tried against a live cloud and the Cloudflare Workers one is only scaffolding. Any of it can change, with no backward compatibility.
+> It's early pre-alpha. Everything in [the docs](docs/README.md) is built, though only `cloudflare-workers` among the [deploy targets](docs/deploy.md#current-limitations) has been verified on a live cloud. Any of it can change, with no backward compatibility.
 >
 > [Blood](https://github.com/anomalyco/blood) is early pre-alpha too. Its ownership checker has known gaps, and its cryptography and TLS are unaudited.
 

@@ -1,0 +1,252 @@
+namespace djugular.lambda
+
+// AWS Lambda SSM Parameter Store loader (`load_ssm_env` + `SsmEnv` layer).
+// Reads every `<NAME>_SSM_PARAMETER` environment variable (matching `djugular.deploy`'s `template.yaml`)
+// and resolves decrypted values via:
+//   1. AWS Parameters and Secrets Lambda Extension (`http://127.0.0.1:<port>/systemsmanager/parameters/get`)
+//      when `AWS_SESSION_TOKEN` is set and the local extension answers;
+//   2. Automatic fallback to direct SigV4-signed AWS SSM `GetParameters` API (`https://ssm.<region>.amazonaws.com/`)
+//      batched in chunks of 10 (the AWS SSM API limit).
+
+priv const SSM_SUFFIX: str = "_SSM_PARAMETER"
+
+/// `std.sys.Env` overlay layer serving resolved SSM parameters ahead of the underlying process environment.
+pub layer SsmEnv(resolved: Vec<(str, str)>): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        for p in resolved {
+            if p.0 == name { return .Some(p.1.clone()) }
+        }
+        std.sys.Env.var(name)
+    }
+
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        for p in resolved {
+            if p.0 == name {
+                let b = std.bytes.Bytes.with_capacity(p.1.len())
+                b.push_str(p.1)
+                return .Some(b)
+            }
+        }
+        std.sys.Env.var_bytes(name)
+    }
+
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let base = std.sys.Env.vars_bytes()
+        let out: Vec<std.sys.EnvEntryBytes> = []
+        for entry in base {
+            let k = std.text.from_utf8_lossy(entry.key.view_of().to_vec())
+            let overridden = false
+            for p in resolved { if p.0 == k { overridden = true; break } }
+            if !overridden { out.push(entry.clone()) }
+        }
+        for p in resolved {
+            let kb = std.bytes.Bytes.with_capacity(p.0.len())
+            kb.push_str(p.0)
+            let vb = std.bytes.Bytes.with_capacity(p.1.len())
+            vb.push_str(p.1)
+            out.push(std.sys.EnvEntryBytes { key: kb, value: vb })
+        }
+        out
+    }
+
+    fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { std.sys.Env.arg0_bytes() }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+/// Fetches every `<NAME>_SSM_PARAMETER` from AWS Systems Manager Parameter Store (decrypted)
+/// whose target `<NAME>` is not already set in the environment.
+/// Uses the local AWS Parameters and Secrets Lambda Extension when available, falling back to
+/// direct SigV4-signed `AmazonSSM.GetParameters` calls.
+pub fn load_ssm_env() -> Vec<(str, str)> needs { http.Client, std.sys.Env, std.sys.Clock } fails { djugular.Error } {
+    // Collect `(target_var_name, ssm_param_path)` pairs.
+    let wanted: Vec<(str, str)> = []
+    for pair in std.sys.Env.vars() {
+        let k = pair.0
+        let v = pair.1.trim()
+        if !k.ends_with(SSM_SUFFIX) || v.is_empty() { continue }
+        let target = k[0..k.len() - SSM_SUFFIX.len()].clone()
+        if target.is_empty() { continue }
+        // Explicit env var overrides SSM parameter lookup.
+        if std.sys.Env.var(target).is_some() { continue }
+        wanted.push((target, v))
+    }
+    if wanted.is_empty() { return [] }
+
+    // 1. Try the local AWS Parameters and Secrets Lambda Extension first when `AWS_SESSION_TOKEN` is set.
+    if std.sys.Env.var("AWS_SESSION_TOKEN") is .Some(token) && !token.trim().is_empty() {
+        let port = std.sys.Env.var("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT") ?? "2773"
+        let ext_res: Result<Vec<(str, str)>, djugular.Error> = try fetch_via_extension(port.trim(), token.trim(), wanted)
+        if ext_res is .Ok(resolved) { return resolved.clone() }
+        // If no direct SigV4 credentials exist, surface the extension error directly.
+        let has_creds = std.sys.Env.var("AWS_ACCESS_KEY_ID").is_some() && std.sys.Env.var("AWS_SECRET_ACCESS_KEY").is_some()
+        if !has_creds {
+            if ext_res is .Err(e) { fail e.clone() }
+        }
+    }
+
+    // 2. Fallback: direct SigV4-signed AWS SSM `GetParameters` API.
+    fetch_via_ssm_api(wanted)?
+}
+
+priv fn fetch_via_extension(port: str, session_token: str, wanted: Vec<(str, str)>) -> Vec<(str, str)> needs { http.Client } fails { djugular.Error } {
+    let out: Vec<(str, str)> = []
+    for item in wanted {
+        let encoded_name = ssm_percent_encode(item.1)
+        let url = "http://127.0.0.1:$port/systemsmanager/parameters/get?name=$encoded_name&withDecryption=true"
+        let hdrs = http.ClientHeaders.new()
+        try { hdrs.set("X-Aws-Parameters-Secrets-Token", session_token.clone())? } catch { _ => fail djugular.Error.Broken { message: "lambda ssm: invalid AWS_SESSION_TOKEN header" } }
+        let req = http.ClientRequest {
+            method: .Get
+            url
+            headers: hdrs
+            body: .Empty
+            timeout: http.ClientTimeout { connect_ms: 1_000, headers_ms: 3_000, total_ms: 5_000, idle_ms: 3_000 }
+            max_response_bytes: 1_048_576
+        }
+        let resp = http.Client.execute(req) catch { e => fail djugular.Error.Broken { message: "lambda ssm extension unreachable: ${std.text.show(e)}" } }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail djugular.Error.Broken { message: "lambda ssm extension returned HTTP ${resp.status} for `${item.1}`" }
+        }
+        let text = std.text.from_utf8_lossy(resp.body)
+        let doc = std.json.Value.parse(text) catch { _ => fail djugular.Error.Broken { message: "lambda ssm extension returned invalid JSON for `${item.1}`" } }
+        let param_obj = ssm_obj_field(doc, "Parameter") ?? fail djugular.Error.Broken { message: "lambda ssm extension response missing `Parameter` for `${item.1}`" }
+        let val = ssm_str_field(param_obj, "Value") ?? fail djugular.Error.Broken { message: "lambda ssm extension response missing `Parameter.Value` for `${item.1}`" }
+        out.push((item.0.clone(), val))
+    }
+    out
+}
+
+priv fn fetch_via_ssm_api(wanted: Vec<(str, str)>) -> Vec<(str, str)> needs { http.Client, std.sys.Env, std.sys.Clock } fails { djugular.Error } {
+    let access_key = std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? fail djugular.Error.Broken { message: "lambda ssm: AWS_ACCESS_KEY_ID is not set" }
+    let secret_key = std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? fail djugular.Error.Broken { message: "lambda ssm: AWS_SECRET_ACCESS_KEY is not set" }
+    let session_token = std.sys.Env.var("AWS_SESSION_TOKEN") ?? ""
+    let aws_region = std.sys.Env.var("AWS_REGION") ?? std.sys.Env.var("AWS_DEFAULT_REGION") ?? "us-east-1"
+    let host = "ssm.$aws_region.amazonaws.com"
+    let endpoint = std.sys.Env.var("AWS_SSM_ENDPOINT") ?? "https://$host/"
+
+    let resolved_by_path: Vec<(str, str)> = []
+    let start: u64 = 0u64
+    while start < wanted.len() {
+        let end = if start + 10u64 < wanted.len() { start + 10u64 } else { wanted.len() }
+        let names: Vec<str> = []
+        for i in start..end { names.push(std.json.encode(wanted[i].1)) }
+        let body = "{\"Names\":[${std.text.join(names, ",")}],\"WithDecryption\":true}"
+        let body_hash = ssm_sha256_hex(std.bytes.of_str(body).view_of())
+        let when = ssm_amz_date(std.sys.Clock.wall())
+        let day = when[0..8].clone()
+
+        let sign_headers: Vec<(str, str)> = [
+            ("content-type", "application/x-amz-json-1.1")
+            ("host", host.clone())
+            ("x-amz-date", when.clone())
+        ]
+        if !session_token.trim().is_empty() {
+            sign_headers.push(("x-amz-security-token", session_token.trim()))
+        }
+        sign_headers.push(("x-amz-target", "AmazonSSM.GetParameters"))
+
+        let auth_header = ssm_sigv4(access_key.trim(), secret_key.trim(), aws_region.trim(), day, when, sign_headers, body_hash)
+        let hdrs = http.ClientHeaders.new()
+        try {
+            hdrs.set("Content-Type", "application/x-amz-json-1.1")?
+            hdrs.set("X-Amz-Date", when)?
+            hdrs.set("X-Amz-Target", "AmazonSSM.GetParameters")?
+            hdrs.set("Authorization", auth_header)?
+            if !session_token.trim().is_empty() {
+                hdrs.set("X-Amz-Security-Token", session_token.trim())?
+            }
+        } catch { _ => fail djugular.Error.Broken { message: "lambda ssm: invalid request header" } }
+
+        let req = http.ClientRequest {
+            method: .Post
+            url: endpoint.clone()
+            headers: hdrs
+            body: .Json { data: body }
+            timeout: http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 }
+            max_response_bytes: 2_097_152
+        }
+        let resp = http.Client.execute(req) catch { e => fail djugular.Error.Broken { message: "lambda ssm GetParameters failed: ${std.text.show(e)}" } }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail djugular.Error.Broken { message: "lambda ssm GetParameters returned HTTP ${resp.status}" }
+        }
+        let text = std.text.from_utf8_lossy(resp.body)
+        let doc = std.json.Value.parse(text) catch { _ => fail djugular.Error.Broken { message: "lambda ssm GetParameters returned invalid JSON" } }
+
+        if ssm_obj_field(doc, "InvalidParameters") is .Some(.List { items: invalid }) && invalid.len() > 0u64 {
+            let bad: Vec<str> = []
+            for j in 0..invalid.len() {
+                if invalid[j] is .Str { value } { bad.push(value.clone()) }
+            }
+            fail djugular.Error.Broken { message: "lambda ssm: missing parameter(s): ${std.text.join(bad, ", ")}" }
+        }
+        if ssm_obj_field(doc, "Parameters") is .Some(.List { items: params }) {
+            for j in 0..params.len() {
+                if ssm_str_field(params[j], "Name") is .Some(pname) && ssm_str_field(params[j], "Value") is .Some(pval) {
+                    resolved_by_path.push((pname, pval))
+                }
+            }
+        }
+        start = end
+    }
+
+    let out: Vec<(str, str)> = []
+    for item in wanted {
+        let found: Option<str> = .None
+        for r in resolved_by_path {
+            if r.0 == item.1 { found = .Some(r.1.clone()); break }
+        }
+        let val = found ?? fail djugular.Error.Broken { message: "lambda ssm: parameter `${item.1}` not returned by GetParameters" }
+        out.push((item.0.clone(), val))
+    }
+    out
+}
+
+priv fn ssm_sha256_hex(b: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(b)[..])
+}
+
+priv fn ssm_hmac(key: [u8], text: str) -> Vec<u8> {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(std.bytes.of_str(text).view_of())
+    m.finish()[..].to_vec()
+}
+
+priv fn ssm_sigv4(access_key: str, secret_key: str, aws_region: str, day: str, when: str, headers: Vec<(str, str)>, body_hash: str) -> str {
+    let names = std.text.join([h.0.clone() for h in headers], ";")
+    let lines = std.text.join(["${h.0}:${h.1.trim()}\n" for h in headers], "")
+    let canonical = "POST\n/\n\n$lines\n$names\n$body_hash"
+    let scope = "$day/$aws_region/ssm/aws4_request"
+    let string_to_sign = "AWS4-HMAC-SHA256\n$when\n$scope\n${ssm_sha256_hex(std.bytes.of_str(canonical).view_of())}"
+    let key = ssm_hmac(std.bytes.of_str("AWS4$secret_key").view_of(), day)
+    for part in [aws_region.clone(), "ssm", "aws4_request"] {
+        key = ssm_hmac(key.view_of(), part)
+    }
+    let sig = std.enc.hex_str(ssm_hmac(key.view_of(), string_to_sign).view_of())
+    "AWS4-HMAC-SHA256 Credential=$access_key/$scope,SignedHeaders=$names,Signature=$sig"
+}
+
+priv fn ssm_amz_date(t: std.time.Timestamp) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: t.ns - t.ns % 1_000_000_000 }).replace("-", "").replace(":", "")
+}
+
+priv fn ssm_percent_encode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+
+priv fn ssm_obj_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] == key { return .Some(values[i].clone()) } }
+    }
+    .None
+}
+
+priv fn ssm_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match ssm_obj_field(v, key) {
+        .Some(.Str { value }) => .Some(value)
+        _ => .None
+    }
+}

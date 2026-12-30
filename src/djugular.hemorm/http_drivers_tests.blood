@@ -1,0 +1,128 @@
+namespace djugular.hemorm
+
+@derive(Model)
+struct HttpCabin {
+    id: i64 = 0
+    @Model(max_length: 80) name: str
+    beds: i64 = 2
+}
+
+priv struct FakeSqlHttp {
+    seen_urls: Vec<str> = []
+    seen_bodies: Vec<str> = []
+    seen_auth: Vec<str> = []
+    answers: Vec<(u16, str)> = []
+    blobs: Vec<Vec<u8>> = []
+}
+
+priv fn fake_sql_cap() -> http.BodyMintCap { http.next_client_issuer() }
+
+priv layer FakeSqlClient(st: std.sync.Shared<std.sync.Mutex<FakeSqlHttp>>): http.Client {
+    let cap: http.BodyMintCap = fake_sql_cap()
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let auth = req.headers.get("authorization") ?? req.headers.get("neon-connection-string") ?? ""
+        let body_text = match req.body {
+            .Json { data } => data.clone()
+            .Bytes { data } => std.text.from_utf8_lossy(data)
+            _ => ""
+        }
+        let (status, slot) = std.sync.Shared.with_mutex<FakeSqlHttp, (u16, u64)>(st) { mut s =>
+            s.seen_urls.push(req.url.clone())
+            s.seen_bodies.push(body_text.clone())
+            s.seen_auth.push(auth.clone())
+            let (code, body) = if s.answers.is_empty() { (500u16, "{}") } else { s.answers.remove(0) ?? (500u16, "{}") }
+            s.blobs.push(std.bytes.of_str(body))
+            (code, s.blobs.len() - 1)
+        }
+        http.OpenedResponse.new(status, http.ClientHeaders.new(), http.BodyHandle.mint(cap, slot.to_u32(), 0u32))
+    }
+    fn read_body(mut handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((slot, _)) = http.BodyHandle.parts(cap, handle) else { fail http.invalid_body_handle_error(.Get, "", "not ours") }
+        let data = std.sync.Shared.with_mutex<FakeSqlHttp, Vec<u8>>(st) { mut s => std.mem.replace<Vec<u8>>(mut s.blobs[slot.to_u64()], []) }
+        http.ClientBodyChunk { data, done: true }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let _ = http.BodyHandle.unpack(cap, move handle)
+    }
+    fn execute_all(_reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { [] }
+}
+
+test "Turso Hrana HTTP v2 driver runs hemorm queries, updates, blobs, and interactive baton transactions" {
+    assert turso_pipeline_url("libsql://camp-redwater.turso.io") == "https://camp-redwater.turso.io/v2/pipeline"
+
+    let st = std.sync.Shared.new_mutex(FakeSqlHttp {
+        answers: [
+            // 1. SELECT all cabins
+            (200u16, "{\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":{\"cols\":[{\"name\":\"id\"},{\"name\":\"name\"},{\"name\":\"beds\"}],\"rows\":[[{\"type\":\"integer\",\"value\":\"1\"},{\"type\":\"text\",\"value\":\"Pine\"},{\"type\":\"integer\",\"value\":\"4\"}]]}}},{\"type\":\"ok\"}]}")
+            // 2. UPDATE beds returning affected_row_count = 1
+            (200u16, "{\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":{\"affected_row_count\":1}}},{\"type\":\"ok\"}]}")
+            // 3. BEGIN tx -> returns baton
+            (200u16, "{\"baton\":\"b-001\",\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":{\"affected_row_count\":0}}}]}")
+            // 4. Inside tx: SELECT with baton -> returns updated baton
+            (200u16, "{\"baton\":\"b-002\",\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":{\"cols\":[{\"name\":\"id\"},{\"name\":\"name\"},{\"name\":\"beds\"}],\"rows\":[]}}}]}")
+            // 5. COMMIT tx with baton b-002
+            (200u16, "{\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":{\"affected_row_count\":0}}},{\"type\":\"ok\"}]}")
+        ]
+    })
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Host, FakeSqlClient(st), Turso("libsql://camp-redwater.turso.io", "turso-tok-123"), Sql } {
+        let rows = HttpCabin.objects().all()?
+        assert rows.len() == 1 && rows[0].name == "Pine" && rows[0].beds == 4
+
+        let changed = HttpCabin.objects().filter({ f => f.id.eq(1) }).update({ f => [f.beds.set(6)] })?
+        assert changed == 1
+
+        atomic(|| {
+            let inside = HttpCabin.objects().all()?
+            assert inside.is_empty()
+        })?
+
+        let (urls, bodies, auths) = std.sync.Shared.with_mutex<FakeSqlHttp, (Vec<str>, Vec<str>, Vec<str>)>(st) { mut s =>
+            (s.seen_urls.clone(), s.seen_bodies.clone(), s.seen_auth.clone())
+        }
+        assert urls.len() == 5
+        assert urls[0] == "https://camp-redwater.turso.io/v2/pipeline"
+        assert auths[0] == "Bearer turso-tok-123"
+        assert bodies[3].contains("\"baton\":\"b-001\"")
+        assert bodies[4].contains("\"baton\":\"b-002\"") && bodies[4].contains("COMMIT")
+    }
+}
+
+test "NeonHttp Serverless Postgres driver runs hemorm queries, exec counts, SQLSTATE errors, and refuses interactive tx" {
+    let conn = "postgres://camp:pw@ep-redwater-123.us-east-2.aws.neon.tech/campdb?sslmode=require"
+    assert neon_http_endpoint(conn) == "https://ep-redwater-123.us-east-2.aws.neon.tech/sql"
+
+    let st = std.sync.Shared.new_mutex(FakeSqlHttp {
+        answers: [
+            // 1. SELECT cabins (PostgreSQL OIDs: 20=int8, 25=text, 20=int8)
+            (200u16, "{\"fields\":[{\"name\":\"id\",\"dataTypeID\":20},{\"name\":\"name\",\"dataTypeID\":25},{\"name\":\"beds\",\"dataTypeID\":20}],\"rows\":[[\"7\",\"Cedar\",\"3\"]],\"rowCount\":1}")
+            // 2. DELETE returning rowCount = 2
+            (200u16, "{\"fields\":[],\"rows\":[],\"rowCount\":2}")
+            // 3. Unique constraint SQLSTATE 23505 -> IntegrityError
+            (400u16, "{\"code\":\"23505\",\"message\":\"duplicate key value violates unique constraint\"}")
+        ]
+    })
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Host, FakeSqlClient(st), NeonHttp(conn), Sql } {
+        let rows = HttpCabin.objects().all()?
+        assert rows.len() == 1 && rows[0].id == 7 && rows[0].name == "Cedar" && rows[0].beds == 3
+
+        let deleted = HttpCabin.objects().filter({ f => f.beds.eq(3) }).delete()?
+        assert deleted == 2
+
+        let dup_res: Result<Vec<HttpCabin>, Error> = try HttpCabin.objects().all()
+        assert dup_res is .Err(.IntegrityError { .. })
+
+        // Interactive transactions fail closed cleanly on single-shot HTTP /sql
+        let tx_res: Result<(), Error> = try atomic(|| { let _ = HttpCabin.objects().all()? })
+        assert tx_res is .Err(_)
+
+        let (urls, auths) = std.sync.Shared.with_mutex<FakeSqlHttp, (Vec<str>, Vec<str>)>(st) { mut s =>
+            (s.seen_urls.clone(), s.seen_auth.clone())
+        }
+        assert urls[0] == "https://ep-redwater-123.us-east-2.aws.neon.tech/sql"
+        assert auths[0] == conn
+    }
+}

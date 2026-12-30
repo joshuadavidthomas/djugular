@@ -2,12 +2,12 @@ namespace djugular.api
 
 // The `typescript` command, and the check that the token settings add up.
 
-/// Runs `typescript [--check] [path]`, and says it did, so `main` can stop there. Before `runserver` and `check`, it
-/// checks [[TokenOptions]] with [[check_tokens]]. Call it in `main`, before
-/// `djugular.manage()`: `if djugular.api.manage()? { return }`.
+/// Runs `typescript [--check] [path]`, and says it did, so `main` can stop there. Before `runserver`, it
+/// checks [[TokenOptions]] with [[check_tokens]] (`check [--json]` collects findings through `Tokens`). Call it in
+/// `main`, before `djugular.manage()`: `if djugular.api.manage()? { return }`.
 pub fn manage() -> bool needs { djugular.Configuration, djugular.Extras, djugular.auth.BearerTokens, Config, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { djugular.Error } {
     let .Some(name) = std.sys.Env.arg(0) else { return false }
-    if name == "runserver" || name == "check" {
+    if name == "runserver" {
         check_tokens()?
         return false
     }
@@ -20,27 +20,66 @@ pub fn manage() -> bool needs { djugular.Configuration, djugular.Extras, djugula
 }
 
 /// Fails when [[TokenOptions]] don't add up: `/accounts/tokens/` on without [[app]] or [[Tokens]], a scope key that's
-/// invalid or listed twice, or a default lifetime longer than the longest. [[manage]] calls it before `runserver` and
-/// `check`.
+/// invalid or listed twice, or a default lifetime longer than the longest. [[manage]] calls it before `runserver`.
 pub fn check_tokens() needs { djugular.Configuration, djugular.auth.BearerTokens, Config } fails { djugular.Error } {
+    for f in check_tokens_findings(djugular.auth.BearerTokens.installed()) {
+        if f.severity == "error" { fail djugular.Error.Broken { message: f.message.clone() } }
+    }
+}
+
+/// Structured token-configuration checks for `blood run -- check [--json]`.
+pub fn check_tokens_findings(tokens_installed: bool) -> Vec<djugular.CheckFinding> needs { djugular.Configuration, Config } {
+    let findings: Vec<djugular.CheckFinding> = []
     let tok = Config.options()
     if tok.enabled && !djugular.Configuration.has_app("api") {
-        fail djugular.Error.Broken { message: "`djugular.api.TokenOptions.enabled` is true, but `djugular.api.app()` is not in `Settings.apps`." }
+        findings.push(djugular.CheckFinding {
+            code: "api.tokens"
+            area: "api"
+            severity: "error"
+            message: "`djugular.api.TokenOptions.enabled` is true, but `djugular.api.app()` is not in `Settings.apps`."
+            fix: "Add `djugular.api.app()` to `Settings.apps` and run `migrate`."
+        })
     }
-    if tok.enabled && !djugular.auth.BearerTokens.installed() {
-        fail djugular.Error.Broken { message: "`djugular.api.TokenOptions.enabled` is true, but `main` doesn't provide `djugular.api.Tokens`, so `/accounts/tokens/` has nowhere to keep tokens." }
+    if tok.enabled && !tokens_installed {
+        findings.push(djugular.CheckFinding {
+            code: "api.tokens"
+            area: "api"
+            severity: "error"
+            message: "`djugular.api.TokenOptions.enabled` is true, but `main` doesn't provide `djugular.api.Tokens`, so `/accounts/tokens/` has nowhere to keep tokens."
+            fix: "Provide `djugular.api.Tokens` in `main` before `visitors.Server`."
+        })
     }
     let seen: Vec<str> = []
     for sp in tok.scopes {
         if !valid_scope_key(sp.key) {
-            fail djugular.Error.Broken { message: "Invalid token scope key `${sp.key}` in `djugular.api.TokenOptions.scopes`." }
+            findings.push(djugular.CheckFinding {
+                code: "api.tokens"
+                area: "api"
+                severity: "error"
+                message: "Invalid token scope key `${sp.key}` in `djugular.api.TokenOptions.scopes`."
+                fix: "Use lowercase ASCII letters, digits, `:`, `-`, or `_` for token scope keys."
+            })
         }
         if seen.contains(sp.key) {
-            fail djugular.Error.Broken { message: "Duplicate token scope key `${sp.key}` in `djugular.api.TokenOptions.scopes`." }
+            findings.push(djugular.CheckFinding {
+                code: "api.tokens"
+                area: "api"
+                severity: "error"
+                message: "Duplicate token scope key `${sp.key}` in `djugular.api.TokenOptions.scopes`."
+                fix: "Remove duplicate scope keys from `TokenOptions.scopes`."
+            })
+        } else {
+            seen.push(sp.key.clone())
         }
-        seen.push(sp.key.clone())
     }
     if tok.max_lifetime_days > 0 && tok.default_lifetime_days > tok.max_lifetime_days {
-        fail djugular.Error.Broken { message: "`djugular.api.TokenOptions.default_lifetime_days` (${tok.default_lifetime_days}) exceeds `max_lifetime_days` (${tok.max_lifetime_days})." }
+        findings.push(djugular.CheckFinding {
+            code: "api.tokens"
+            area: "api"
+            severity: "error"
+            message: "`djugular.api.TokenOptions.default_lifetime_days` (${tok.default_lifetime_days}) exceeds `max_lifetime_days` (${tok.max_lifetime_days})."
+            fix: "Set `default_lifetime_days` <= `max_lifetime_days` (or set `max_lifetime_days: 0`)."
+        })
     }
+    findings
 }

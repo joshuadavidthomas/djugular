@@ -55,6 +55,17 @@ priv fn store_find(s: std.sync.Shared<std.sync.Mutex<StoreState>>, id: u64) -> O
     }
 }
 
+priv fn store_set_explain(s: std.sync.Shared<std.sync.Mutex<StoreState>>, id: u64, qidx: u64, plan: str) {
+    std.sync.Shared.with_mutex(s) { mut st =>
+        for i in 0..st.entries.len() {
+            if st.entries[i].id == id && qidx < st.entries[i].profile.queries.len() {
+                st.entries[i].profile.queries[qidx].explain = plan.clone()
+                return
+            }
+        }
+    }
+}
+
 /// The requests `Monitor` kept.
 pub service History default NoHistory {
     /// Newest first.
@@ -79,7 +90,7 @@ pub fn eligible(peer_ip: str) -> bool needs { djugular.Configuration } {
 /// Keeps a trace of each request from an internal IP while `debug` is on, adds `Server-Timing`, `X-Vitals-Id`, and the
 /// toolbar to its answer, serves `/__vitals/`, and adds panels to the debug error page. It is a `djugular.Observer`,
 /// so it goes before `visitors.Server` in `main`.
-pub layer Monitor(opts: Options): djugular.Observer, History needs { djugular.Observer, djugular.Configuration } {
+pub layer Monitor(opts: Options): djugular.Observer, History, djugular.Extras needs { djugular.Observer, djugular.Extras, djugular.Configuration, djugular.hemorm.Db } {
     let store: std.sync.Shared<std.sync.Mutex<StoreState>> = new_store(opts)
     defer drop_store(move store)
 
@@ -90,6 +101,23 @@ pub layer Monitor(opts: Options): djugular.Observer, History needs { djugular.Ob
     }
     fn answer(req: djugular.Incoming, peer_ip: str) -> Option<http.Response> {
         if !is_vitals_path(req.path) { return djugular.Observer.answer(req, peer_ip) }
+        if eligible(peer_ip) && req.method is .Get {
+            if parse_explain_route(req.path) is .Some((id, qidx)) {
+                if store_find(store, id) is .Some(entry) && qidx < entry.profile.queries.len() {
+                    let q = entry.profile.queries[qidx]
+                    let plan = if !q.explain.is_empty() {
+                        q.explain.clone()
+                    } else {
+                        match explain_query(q.sql) {
+                            .Some(p) => { store_set_explain(store, id, qidx, p.clone()); p }
+                            .None => return .Some(http.Response.text(400, "Query #${qidx + 1} is not an explainable read-only SELECT.").with_content_type("text/plain; charset=utf-8"))
+                        }
+                    }
+                    return .Some(http.Response.text(200, plan).with_content_type("text/plain; charset=utf-8"))
+                }
+                return .Some(not_found("Vitals query #$id/${qidx + 1} not found."))
+            }
+        }
         dashboard(req.method, req.path, eligible(peer_ip), store_history(store))
     }
     fn opened(method: str, path: str) -> str { djugular.Observer.opened(method, path) }
@@ -98,6 +126,7 @@ pub layer Monitor(opts: Options): djugular.Observer, History needs { djugular.Ob
         let out = djugular.Observer.finished(seen, trace, move res)
         if is_vitals_path(seen.path) || !eligible(seen.peer_ip) { return out }
         let prof = Profile.of(trace, opts.slow_query_ms)
+        if opts.explain_slow { explain_profile(mut prof) }
         let entry = recorded(seen, prof, out.status, out.content_type, opts.also_redact)
         let id = store_record(store, entry.clone())
         entry.id = id
@@ -111,6 +140,25 @@ pub layer Monitor(opts: Options): djugular.Observer, History needs { djugular.Ob
 
     fn history() -> Vec<RecordedRequest> { store_history(store) }
     fn find(id: u64) -> Option<RecordedRequest> { store_find(store, id) }
+    fn typescript() -> Vec<djugular.TypescriptPart> { djugular.Extras.typescript() }
+    fn listed() -> Vec<djugular.InspectExtra> {
+        let all = djugular.Extras.listed()
+        all.push(djugular.InspectExtra { kind: "service", name: "vitals", path: if opts.explain_slow { "explain_slow" } else { "enabled" } })
+        all
+    }
+    fn checks(deploy: bool) -> Vec<djugular.CheckFinding> {
+        let findings = djugular.Extras.checks(deploy)
+        if (deploy || !djugular.Configuration.debug()) && opts.capture_params {
+            findings.push(djugular.CheckFinding {
+                code: "vitals.capture_params"
+                area: "vitals"
+                severity: "warning"
+                message: "`djugular.vitals.Options.capture_params` is true; SQL bind values will be recorded when vitals runs."
+                fix: "Leave `capture_params: false` outside local debugging."
+            })
+        }
+        findings
+    }
 }
 
 /// The requests `Monitor` kept, newest first.

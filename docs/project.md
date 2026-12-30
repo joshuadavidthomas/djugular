@@ -83,6 +83,7 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | `workers` | `8` | How many requests can be answered [at the same moment](#answer-several-visitors-at-once) |
 | `https` | `false` | Set this once people reach your site over HTTPS. Cookies are then never sent without it, and [forms](middleware.md#csrf) have to come from the `https://` version |
 | `static_url`, `static_dirs`, `static_root` | `/static/`, `["static"]`, `staticfiles` | See [static files](#static-files) |
+| `embedded_static` | `[]` | Static `(path, content_type, bytes)` tuples bundled by [`deploy embed`](deploy.md#build-files-into-the-binary-deploy-embed), served directly without disk files |
 | `media_url` | `/media/` | Where public [uploads](files.md#configure-stores) from local and in-memory stores are linked (and served in `debug` mode) |
 | `max_upload_bytes`, `max_upload_files` | `26214400`, `20` | The most a `multipart/form-data` request may send, in bytes (25 MB) and in [files](files.md) |
 | `health` | `HealthOptions {}` | The paths and checks of [`/healthz` and `/readyz`](deploy.md#health-checks) |
@@ -137,8 +138,11 @@ What [the admin](morgue.md#add-a-model) shows of it goes in `main`, in `djugular
 | `makemigrations`, `migrate`, `showmigrations`, `sqlmigrate` | See [migrations](bloodline.md) |
 | `createsuperuser`, `changepassword`, `unlock` | See [users](auth.md). Run by `djugular.auth.manage()`, which also makes permissions after `migrate` |
 | `reset2fa` | See [two-factor auth](mfa.md#how-the-factors-work). Run by `djugular.auth.mfa.manage()` |
-| `check [--deploy] [--json]` | Looks for startup mistakes, and for production security issues with `--deploy` (`--json` writes structured findings to stdout) |
-| `inspect [--json]` | Lists every app, model, migration status, mounted route, and admin model, and the pages, streams, and sockets other packages register (`--json` for scripts and agents) |
+| `check [--deploy] [--json]` | Runs startup checks across core and every wired package (morgue, auth, capillary, drip, tourniquet, ribosome, coroner, vitals, api, pulse, inertia), plus production security checks with `--deploy` (`--json` writes structured findings to stdout) |
+| `inspect [--json]` | Lists every app, model, migration status, mounted route, and everything wired packages register: admin models, pages, SSE streams, WebSockets, jobs, schedules, feature flags, languages, and active services (`--json` for scripts and agents) |
+| `dumpdata [app[.Model]] [-o file]` | Exports rows as Django-compatible JSON fixtures, topologically ordered by foreign keys (`--exclude` skips an app or model, `--indent N` pretty-prints) |
+| `loaddata <file.json> [...]` | Loads JSON fixtures into the database, preserving primary keys, syncing many-to-many tables, and resetting PostgreSQL sequences |
+| `flush [--no-input]` | Deletes all rows from every registered model in child-before-parent order |
 | `collectstatic` | Export hashed and compressed static files to `static_root` for nginx, Caddy or a bucket. See [static files](#static-files) |
 | `build` | Regenerate TypeScript types, run `vite build` (and `--ssr` if enabled), and export static files. Run by `djugular.vite.manage()` |
 | `backups`, `transfusion` | See [backups](bloodbank.md) (`restore` works as an alias for `transfusion`). Run by `djugular.bloodbank.manage()` |

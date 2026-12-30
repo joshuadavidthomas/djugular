@@ -389,3 +389,63 @@ test "collectstatic exports safely, validates collisions, and protects non-empty
         }
     }
 }
+
+test "Settings.embedded_static serves binary and hashed CSS assets with zero disk files" {
+    let png: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x00u8, 0xffu8]
+    let css = std.bytes.of_str("body { background: url(logo.png); }")
+    let embedded: Vec<(str, str, Vec<u8>)> = [
+        ("camp/logo.png", "image/png", png.clone())
+        ("camp/style.css", "text/css; charset=utf-8", css)
+    ]
+
+    let s = Settings {
+        apps: []
+        urls: StaticPages.urls()
+        secret_key: "embedded-static-secret-key-012345678901234567890"
+        debug: false
+        allowed_hosts: ["localhost"]
+        static_url: "/static/"
+        static_dirs: []
+        embedded_static: embedded
+    }
+
+    provide { std.sys.Host } {
+        provide {
+            std.sys.MemFs()
+            Config(s)
+            djugular.hemorm.Memory
+            djugular.templatelet.Memory([])
+            NoShared
+            PrintCoroner
+            djugular.telemetry.NoTelemetry, djugular.NoObserver
+            djugular.NoMiddleware
+            djugular.NoTranslator
+            djugular.health.Healthy
+            static_site.Server
+        } {
+            Configuration.prepare_static()?
+            let logo_url = Configuration.static_file("camp/logo.png")?
+            let css_url = Configuration.static_file("camp/style.css")?
+            assert logo_url.starts_with("/static/camp/logo.") && logo_url.ends_with(".png")
+            assert css_url.starts_with("/static/camp/style.") && css_url.ends_with(".css")
+
+            // Binary PNG served verbatim with immutable Cache-Control and ETag/304 support
+            let r_png = whole_answer(.Get, logo_url, "Host: localhost\r\n")
+            assert r_png.status == 200u16
+            assert r_png.content_type == "image/png"
+            assert r_png.body.as_bytes().to_vec() == png
+            assert r_png.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+            let etag = r_png.header("ETag") ?? ""
+            assert !etag.is_empty()
+            let r_304 = whole_answer(.Get, logo_url, "Host: localhost\r\nIf-None-Match: $etag\r\n")
+            assert r_304.status == 304u16
+
+            // CSS URL rewritten to hashed logo filename
+            let r_css = whole_answer(.Get, css_url, "Host: localhost\r\n")
+            assert r_css.status == 200u16
+            let css_text = std.text.from_utf8_lossy(r_css.body.as_bytes().to_vec())
+            let hashed_logo = logo_url["/static/camp/".len()..logo_url.len()].clone()
+            assert css_text.contains(hashed_logo)
+        }
+    }
+}

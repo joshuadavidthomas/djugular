@@ -90,8 +90,9 @@ fn drop_static_slot(move slot: std.sync.Shared<std.sync.Mutex<StaticSlot>>) { st
 
 priv struct DiscoveredFile {
     rel: str
-    base_dir: str       // "" for built-in embedded assets
+    base_dir: str       // "" for built-in or `deploy embed` embedded assets
     embedded: Option<Vec<u8>>
+    explicit_ct: str = ""
     size: u64
     is_css: bool
 }
@@ -102,7 +103,7 @@ priv struct BuildOutput {
 }
 
 /// Ensures the `StaticIndex` inside `slot` is built (once per `Config`).
-fn ensure_static_index(slot: std.sync.Shared<std.sync.Mutex<StaticSlot>>, dirs: [str], static_url: str, app_assets: [(str, str)]) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+fn ensure_static_index(slot: std.sync.Shared<std.sync.Mutex<StaticSlot>>, dirs: [str], static_url: str, app_assets: [(str, str, Vec<u8>)]) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
     let existing: Option<Result<(), str>> = std.sync.Shared.with_mutex(slot) { mut st =>
         match st.state {
             .Ready(_) => Option<Result<(), str>>.Some(.Ok(()))
@@ -143,7 +144,7 @@ fn ensure_static_index(slot: std.sync.Shared<std.sync.Mutex<StaticSlot>>, dirs: 
 }
 
 /// Discovers, rewrites CSS (with cycle detection), hashes, and optionally pre-compresses all static assets.
-priv fn build_static_index(dirs: [str], app_assets: [(str, str)], precompress_memory: bool, for_export: bool) -> BuildOutput needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+priv fn build_static_index(dirs: [str], app_assets: [(str, str, Vec<u8>)], precompress_memory: bool, for_export: bool) -> BuildOutput needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
     let files: Vec<DiscoveredFile> = []
     let seen: std.Map<str, bool> = std.Map.new()
     let skipped_duplicates: u64 = 0
@@ -159,13 +160,14 @@ priv fn build_static_index(dirs: [str], app_assets: [(str, str)], precompress_me
 
     for asset in app_assets {
         if !std.Map.contains_str(seen, asset.0) {
-            let raw = std.bytes.of_str(asset.1)
+            let raw = asset.2.clone()
             let size = raw.len()
             std.Map.insert(mut seen, asset.0.clone(), true)
             files.push(DiscoveredFile {
                 rel: asset.0.clone()
                 base_dir: ""
                 embedded: .Some(raw)
+                explicit_ct: asset.1.clone()
                 size
                 is_css: std.text.lower(asset.0).ends_with(".css")
             })
@@ -243,7 +245,7 @@ priv fn build_static_index(dirs: [str], app_assets: [(str, str)], precompress_me
         let h = final_hashes[i].clone()
         let full_digest = full_digests[i].clone()
         let hashed = std.Map.lookup_str<str>(hashed_map, f.rel) ?? insert_hash(f.rel, h)
-        let ct = content_type_for(f.rel)
+        let ct = if !f.explicit_ct.is_empty() { f.explicit_ct.clone() } else { content_type_for(f.rel) }
 
         let storage = match final_bytes[i].clone() {
             .Some(raw) => {
@@ -381,7 +383,7 @@ fn resolve_static_url(
     debug: bool
     static_url: str
     dirs: [str]
-    app_assets: [(str, str)]
+    app_assets: [(str, str, Vec<u8>)]
     path: str
 ) -> str needs { std.sys.Fs, std.sys.Stdio } fails { NoAddress } {
     let clean = strip_leading_slashes(path)
@@ -434,7 +436,7 @@ priv fn warn_once(slot: std.sync.Shared<std.sync.Mutex<StaticSlot>>, key: str, m
     if should_print { std.sys.Stdio.eprintln(message) }
 }
 
-priv fn debug_static_exists(dirs: [str], app_assets: [(str, str)], rel: str) -> bool needs { std.sys.Fs } {
+priv fn debug_static_exists(dirs: [str], app_assets: [(str, str, Vec<u8>)], rel: str) -> bool needs { std.sys.Fs } {
     for dir in dirs {
         let base = clean_dir_path(dir)
         if base.is_empty() { continue }
@@ -458,7 +460,7 @@ fn serve_static_request(
     debug: bool
     static_url: str
     dirs: [str]
-    app_assets: [(str, str)]
+    app_assets: [(str, str, Vec<u8>)]
     method: http.Method
     path: str
     accept_encoding: str
@@ -482,7 +484,7 @@ priv fn plain_404() -> http.Response {
     http.Response.text(404, "Not Found").with_content_type("text/plain; charset=utf-8")
 }
 
-priv fn serve_debug_file(dirs: [str], app_assets: [(str, str)], method: http.Method, rel: str) -> http.Response needs { std.sys.Fs } {
+priv fn serve_debug_file(dirs: [str], app_assets: [(str, str, Vec<u8>)], method: http.Method, rel: str) -> http.Response needs { std.sys.Fs } {
     for dir in dirs {
         let base = clean_dir_path(dir)
         if base.is_empty() { continue }
@@ -503,12 +505,13 @@ priv fn serve_debug_file(dirs: [str], app_assets: [(str, str)], method: http.Met
     }
     for asset in app_assets {
         if asset.0 == rel {
-            let raw = std.bytes.of_str(asset.1)
+            let raw = asset.2.clone()
+            let ct = if !asset.1.is_empty() { asset.1.clone() } else { content_type_for(rel) }
             if method is .Head {
-                return sized_head_response(content_type_for(rel), raw.len(), "no-cache", "", "", false)
+                return sized_head_response(ct, raw.len(), "no-cache", "", "", false)
             }
             return http.Response.bytes(200, raw)
-                .with_content_type(content_type_for(rel))
+                .with_content_type(ct)
                 .with_header("Cache-Control", "no-cache")
         }
     }
@@ -528,7 +531,7 @@ priv fn serve_production_file(
     slot: std.sync.Shared<std.sync.Mutex<StaticSlot>>
     dirs: [str]
     static_url: str
-    app_assets: [(str, str)]
+    app_assets: [(str, str, Vec<u8>)]
     method: http.Method
     rel: str
     accept_encoding: str

@@ -772,44 +772,96 @@ pub fn prune_completed() -> u64 needs { Registry, djugular.hemorm.Db, djugular.C
 /// Startup validation: checks the registered `jobs` for duplicate kind/alias names and validates
 /// every cron expression, schedule name, and scheduled job kind in `schedules` (see `Registered`).
 pub fn check() needs { Registry, djugular.Configuration } fails { djugular.Error } {
-    let specs = Registry.jobs()
+    let findings = check_findings(Registry.jobs(), Registry.schedules())
+    for f in findings {
+        if f.severity == "error" { fail djugular.Error.Broken { message: f.message.clone() } }
+    }
+}
+
+/// Structured validation of `specs` and `schedules` for `blood run -- check [--json]`.
+pub fn check_findings(specs: [JobSpec], schedules: [Scheduled]) -> Vec<djugular.CheckFinding> {
+    let findings: Vec<djugular.CheckFinding> = []
     let seen_kinds: Vec<str> = []
     for sp in specs {
+        let dup = false
         for existing in seen_kinds {
-            if existing == sp.kind {
-                fail djugular.Error.Broken { message: "drip: duplicate job kind `${sp.kind}` registered across apps" }
-            }
+            if existing == sp.kind { dup = true; break }
         }
-        seen_kinds.push(sp.kind.clone())
+        if dup {
+            findings.push(djugular.CheckFinding {
+                code: "drip.duplicate_kind"
+                area: "drip"
+                severity: "error"
+                message: "drip: duplicate job kind `${sp.kind}` registered across apps"
+                fix: "Give each `@derive(djugular.drip.Job)` a unique `kind`."
+            })
+        } else {
+            seen_kinds.push(sp.kind.clone())
+        }
         for al in sp.aliases {
+            let clash = false
             for existing in seen_kinds {
-                if existing == al {
-                    fail djugular.Error.Broken { message: "drip: job alias `$al` on `${sp.kind}` collides with another job kind or alias" }
-                }
+                if existing == al { clash = true; break }
             }
-            seen_kinds.push(al.clone())
+            if clash {
+                findings.push(djugular.CheckFinding {
+                    code: "drip.alias_collision"
+                    area: "drip"
+                    severity: "error"
+                    message: "drip: job alias `$al` on `${sp.kind}` collides with another job kind or alias"
+                    fix: "Remove or rename the conflicting alias in `@djugular.drip.Job(aliases: [...])`."
+                })
+            } else {
+                seen_kinds.push(al.clone())
+            }
         }
     }
 
     let seen_scheds: Vec<str> = []
-    for s in Registry.schedules() {
-        let _ = parse_cron(s.when)?
-        for existing in seen_scheds {
-            if existing == s.name {
-                fail djugular.Error.Broken { message: "drip: duplicate schedule name `${s.name}`" }
-            }
+    for s in schedules {
+        let parsed: Result<CronSchedule, djugular.Error> = try parse_cron(s.when)
+        if parsed is .Err(e) {
+            let msg = match e { djugular.Error.Broken { message } => message.clone(), _ => "invalid cron expression `${s.when}`" }
+            findings.push(djugular.CheckFinding {
+                code: "drip.invalid_cron"
+                area: "drip"
+                severity: "error"
+                message: msg
+                fix: "Use a 5-field cron expression or alias (`@hourly`, `@daily`, etc.) in `djugular.drip.cron(...)`."
+            })
         }
-        seen_scheds.push(s.name.clone())
+        let dup_sched = false
+        for existing in seen_scheds {
+            if existing == s.name { dup_sched = true; break }
+        }
+        if dup_sched {
+            findings.push(djugular.CheckFinding {
+                code: "drip.duplicate_schedule"
+                area: "drip"
+                severity: "error"
+                message: "drip: duplicate schedule name `${s.name}`"
+                fix: "Give each schedule in `djugular.drip.Registered(.{ schedules: [...] })` a unique name."
+            })
+        } else {
+            seen_scheds.push(s.name.clone())
+        }
         if !specs.is_empty() {
             let known = false
             for k in seen_kinds {
                 if k == s.pending.kind { known = true; break }
             }
             if !known {
-                fail djugular.Error.Broken { message: "drip: schedule `${s.name}` references unregistered job kind `${s.pending.kind}` (add `jobs: MyJobs.specs()` to `djugular.drip.Registered(...)`)" }
+                findings.push(djugular.CheckFinding {
+                    code: "drip.unknown_scheduled_job"
+                    area: "drip"
+                    severity: "error"
+                    message: "drip: schedule `${s.name}` references unregistered job kind `${s.pending.kind}` (add `jobs: MyJobs.specs()` to `djugular.drip.Registered(...)`)"
+                    fix: "Add the job variant to your `@derive(djugular.drip.Jobs)` enum and pass its `.specs()` to `djugular.drip.Registered(...)`."
+                })
             }
         }
     }
+    findings
 }
 
 /// CLI handler for `blood run -- runworker [--queues a,b] [--concurrency N] [--once] [--shutdown-timeout 30]`.

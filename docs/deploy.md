@@ -54,7 +54,7 @@ pub fn deploy_main() needs { djugular.Host, djugular.Workers, djugular.deploy.Pl
 | `domain` | `.None` | Public hostname (overridable via `--domain`). |
 | `location` | `.None` | Provider region or datacenter code, e.g. `"iad"`, `"ord"`, `"nbg1"` (overridable via `--location`). |
 | `port` | `8080` | Internal HTTP port the binary listens on in production. |
-| `db` | `.Sqlite { path: "/data/app.db", backups: true }` | Database topology: `.Sqlite { path, backups }`, `.Postgres`, `.D1 { binding }`, `.Turso`, or `.NeonHttp` (the last two are placeholders: Blood has no SQL driver for them yet). Container targets keep SQLite on a `/data` volume and refuse a relative path; open the same path in `main`. |
+| `db` | `.Sqlite { path: "/data/app.db", backups: true }` | Database topology: `.Sqlite { path, backups }`, `.Postgres`, `.D1 { binding }`, `.Turso` (`djugular.hemorm.Turso`), or `.NeonHttp` (`djugular.hemorm.NeonHttp`). Container targets keep SQLite on a `/data` volume and refuse a relative path; open the same path in `main`. |
 | `assets` | `.Disk` | Static/template delivery: `.Disk`, `.Embedded`, or `.Cdn`. |
 | `with_worker` | `false` | Run the `drip` background worker (via `runserver --with-worker` or a separate worker process). |
 | `with_vite` | `false` | Build Vite/Inertia frontend assets with `npx vite build` in a Node stage of the `Dockerfile` and copy the output (`--set vite_out_dir=...`, default `static/build`) into the image. Commit what `blood run -- typescript` generates; the image doesn't regenerate it. |
@@ -123,12 +123,10 @@ Targets reject incompatible topologies during `doctor` and `init`. For example, 
 ## Current limitations
 
 - **Only `cloudflare-workers` has been verified live so far.** The other seven targets (`vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`) are tested offline only; expect to adjust generated files on first deploy.
-- **`.Turso` and `.NeonHttp`** are accepted in a `Manifest` as placeholders, but Blood has no SQL driver for either yet, so a site can't open them.
 - **Fly with SQLite** migrates in the `app` process at boot, not in `release_command` (Fly's release Machine doesn't mount volumes).
 - **Cloudflare Containers** only see Worker secrets that `worker/index.ts` forwards through `envVars`; secrets you add outside `env_schema` need adding there too.
-- **Lambda** gets SSM parameter names, not values; your code reads them at startup.
-- **`deploy embed`** writes a Blood module, but `static.blood` doesn't serve its embedded static files yet.
 - **Cloudflare Workers** run in a Wasm isolate with no interactive SQL transactions on D1 (`begin`/`commit`/`rollback` fail closed), no bulk `Cache.clear()` on Workers KV (and a 60-second minimum TTL), and tight CPU budgets for Argon2id password hashing on Workers Free.
+- **Serverless HTTP SQL drivers:** `djugular.hemorm.Turso(url, auth_token)` speaks libSQL Hrana HTTP v2 (`/v2/pipeline`, including interactive baton transactions) and `djugular.hemorm.NeonHttp(conn_url)` speaks Neon's serverless Postgres `/sql` endpoint (interactive `begin`/`commit`/`rollback` fail closed with `sql.Error.Transaction` because `/sql` is single-request HTTP). Both are tested offline against scripted HTTP stubs.
 
 ## Health checks
 
@@ -213,7 +211,7 @@ It preserves `rawPath` and `rawQueryString` (including repeated query parameters
 
 `lambda` refuses native SQLite and in-process `drip` workers. Use PostgreSQL and run migrations as a separate release step, never on cold start.
 
-`deploy env push lambda` stores each secret as an SSM `SecureString` named `/<app>/<NAME>`, piping the value on stdin to `aws ssm put-parameter --value file:///dev/stdin` so it never appears in any process's arguments. CloudFormation can't resolve `ssm-secure` references in Lambda environment variables, so `template.yaml` gives the function read access (`SSMParameterReadPolicy`) and each parameter's name as `<NAME>_SSM_PARAMETER`, not its value. `djugular.lambda` doesn't fetch SSM parameters yet: read them at startup, such as with the AWS Parameters and Secrets Lambda Extension, before `djugular.env.read()`.
+`deploy env push lambda` stores each secret as an SSM `SecureString` named `/<app>/<NAME>`, piping the value on stdin to `aws ssm put-parameter --value file:///dev/stdin` so it never appears in any process's arguments. CloudFormation can't resolve `ssm-secure` references in Lambda environment variables, so `template.yaml` gives the function read access (`SSMParameterReadPolicy`) and each parameter's name as `<NAME>_SSM_PARAMETER`. At startup, call `let ssm = djugular.lambda.load_ssm_env()?` and wrap `djugular.env.read()` in `provide { djugular.lambda.SsmEnv(ssm) } { ... }`: it fetches decrypted parameters from the local AWS Parameters and Secrets Lambda Extension (`127.0.0.1:2773`) when present, and falls back to SigV4-signed AWS SSM `GetParameters` (chunked by 10, failing closed on any `InvalidParameters`).
 
 ## Build files into the binary (`deploy embed`)
 
@@ -228,8 +226,7 @@ blood run -- deploy embed \
   --out embedded_assets.blood
 ```
 
-> [!NOTE]
-> The generated module exposes the bundled files as Blood data, but `static.blood` doesn't serve its static files automatically yet; templates and catalogs still need wiring in `main`.
+Wire the generated module in `main`: pass `embedded_static: camp.assets.static_files()` in `djugular.Settings` (djugular hashes, rewrites CSS URLs, compresses, and serves them with `ETag`/`304`/`HEAD` directly from memory without touching the disk), `djugular.templatelet.Memory(camp.assets.templates())` for templates, and `djugular.ribosome.Memory(camp.assets.catalogs())` for translations.
 
 In tests or build scripts, `djugular.deploy.render_embedded_module(ns, templates, static_files, catalogs)` produces the same deterministic Blood source in memory:
 
@@ -267,11 +264,11 @@ Package {
         Dep { name: "camp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio], allow_ffi: true }
         Dep { name: "djugular", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio] }
         Dep { name: "djugular.edge", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
-        Dep { name: "djugular.hemorm", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "djugular.hemorm", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "djugular.templatelet" }
         Dep { name: "djugular.cache", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "djugular.storage", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "djugular.telemetry", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "djugular.telemetry", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     ffi: Ffi {
         symbols: ["djugular_fetch"]

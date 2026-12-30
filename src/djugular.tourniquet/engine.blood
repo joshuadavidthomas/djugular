@@ -68,7 +68,7 @@ priv fn drop_cache(move c: std.sync.Shared<std.sync.Mutex<CacheState>>) {
 }
 
 /// Production database-backed layer with instant reads (`cache_ttl_secs: 0`) so emergency `kill` is immediate.
-pub layer Database: Switches needs { djugular.hemorm.Db, std.sys.Clock } {
+pub layer Database: Switches, djugular.Extras needs { djugular.Extras, djugular.hemorm.Db, std.sys.Clock } {
     fn is_configured() -> bool { true }
     fn evaluate_flag(spec: FlagSpec, ctx: Context) -> Decision fails { djugular.Error } {
         let rule = load_one_db(spec.key)?
@@ -83,10 +83,17 @@ pub layer Database: Switches needs { djugular.hemorm.Db, std.sys.Clock } {
         }
         out
     }
+    fn typescript() -> Vec<djugular.TypescriptPart> { djugular.Extras.typescript() }
+    fn listed() -> Vec<djugular.InspectExtra> {
+        let all = djugular.Extras.listed()
+        all.push(djugular.InspectExtra { kind: "service", name: "tourniquet", path: "database" })
+        all
+    }
+    fn checks(deploy: bool) -> Vec<djugular.CheckFinding> { djugular.Extras.checks(deploy) }
 }
 
 /// Production database-backed layer with optional in-memory TTL caching (`Options { cache_ttl_secs: 5 }`).
-pub layer DatabaseWith(opts: Options): Switches needs { djugular.hemorm.Db, std.sys.Clock } {
+pub layer DatabaseWith(opts: Options): Switches, djugular.Extras needs { djugular.Extras, djugular.hemorm.Db, std.sys.Clock } {
     let cache: std.sync.Shared<std.sync.Mutex<CacheState>> = new_cache()
     defer drop_cache(move cache)
     fn is_configured() -> bool { true }
@@ -107,6 +114,31 @@ pub layer DatabaseWith(opts: Options): Switches needs { djugular.hemorm.Db, std.
             if evaluate(s, find_rule(all, s.key), ctx).enabled { out.push(s.key.clone()) }
         }
         out
+    }
+    fn typescript() -> Vec<djugular.TypescriptPart> { djugular.Extras.typescript() }
+    fn listed() -> Vec<djugular.InspectExtra> {
+        let all = djugular.Extras.listed()
+        all.push(djugular.InspectExtra { kind: "service", name: "tourniquet", path: "database (ttl=${opts.cache_ttl_secs}s)" })
+        all
+    }
+    fn checks(deploy: bool) -> Vec<djugular.CheckFinding> { djugular.Extras.checks(deploy) }
+}
+
+/// Lists the site's feature flags in `inspect [--json]` and runs flag validation in `check [--json]`:
+/// provide `djugular.tourniquet.Registered(Flag.specs())` in `main` after `Database` (or `DatabaseWith`).
+pub layer Registered(specs: Vec<FlagSpec>): djugular.Extras needs { djugular.Extras, djugular.Configuration, Switches } {
+    fn typescript() -> Vec<djugular.TypescriptPart> { djugular.Extras.typescript() }
+    fn listed() -> Vec<djugular.InspectExtra> {
+        let all = djugular.Extras.listed()
+        for s in specs {
+            all.push(djugular.InspectExtra { kind: "flag", name: s.key.clone(), path: if s.expose { "exposed" } else { "server" } })
+        }
+        all
+    }
+    fn checks(deploy: bool) -> Vec<djugular.CheckFinding> {
+        let findings = djugular.Extras.checks(deploy)
+        for f in check_findings(specs) { findings.push(f.clone()) }
+        findings
     }
 }
 
@@ -277,16 +309,38 @@ pub fn active_exposed_for<F: Flags>(ctx: Context) -> Vec<str> needs { Switches }
 /// Validates the flags at startup: rejects duplicate keys and refuses to start when `djugular.tourniquet.app()` is
 /// installed without a configured `Switches` layer. `manage` calls it before `runserver`.
 pub fn check(specs: Vec<FlagSpec>) needs { djugular.Configuration, Switches } fails { djugular.Error } {
+    for f in check_findings(specs) {
+        if f.severity == "error" { fail djugular.Error.Broken { message: f.message.clone() } }
+    }
+}
+
+/// Structured flag validation for `blood run -- check [--json]`.
+pub fn check_findings(specs: [FlagSpec]) -> Vec<djugular.CheckFinding> needs { djugular.Configuration, Switches } {
+    let findings: Vec<djugular.CheckFinding> = []
     let seen: Vec<str> = []
     for s in specs {
         if seen.contains(s.key) {
-            fail djugular.Error.Broken { message: "duplicate tourniquet flag key `${s.key}` given to tourniquet" }
+            findings.push(djugular.CheckFinding {
+                code: "tourniquet.duplicate_key"
+                area: "tourniquet"
+                severity: "error"
+                message: "duplicate tourniquet flag key `${s.key}` given to tourniquet"
+                fix: "Give every `@derive(djugular.tourniquet.Flags)` variant a unique key."
+            })
+        } else {
+            seen.push(s.key.clone())
         }
-        seen.push(s.key.clone())
     }
     if djugular.Configuration.has_app("tourniquet") && !Switches.is_configured() {
-        fail djugular.Error.Broken { message: "`djugular.tourniquet.app()` is in `settings.apps`, but `main` does not provide `djugular.tourniquet.Database` (or `DatabaseWith(...)`)." }
+        findings.push(djugular.CheckFinding {
+            code: "tourniquet.missing_switches"
+            area: "tourniquet"
+            severity: "error"
+            message: "`djugular.tourniquet.app()` is in `settings.apps`, but `main` does not provide `djugular.tourniquet.Database` (or `DatabaseWith(...)`)."
+            fix: "Provide `djugular.tourniquet.Database` (or `DatabaseWith(.{})`) in `main`."
+        })
     }
+    findings
 }
 
 // ── CLI (`blood run -- tourniquet ...`) ─────────────────────────────────────

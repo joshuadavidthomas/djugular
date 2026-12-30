@@ -78,7 +78,12 @@ echo "2. Checking migrations, migrating, and inspecting examples/camp..."
 "$BIN" makemigrations --check || fail "makemigrations --check: models and migrations differ"
 "$BIN" migrate
 "$BIN" inspect --json | grep -q '"apps":\[' || fail "inspect --json: no apps"
+"$BIN" inspect --json | grep -q '"name":"coroner"' || fail "inspect --json: missing wired package extras"
 "$BIN" check --json | grep -q '"ok":true' || fail "check --json: not ok"
+"$BIN" dumpdata -o "$WORK/fixture.json" || fail "dumpdata failed"
+grep -q '"model":"camp.Incident"' "$WORK/fixture.json" || fail "dumpdata: missing camp.Incident rows"
+"$BIN" flush --no-input || fail "flush --no-input failed"
+"$BIN" loaddata "$WORK/fixture.json" || fail "loaddata failed"
 "$BIN" coroner list --json | grep -q '^\[' || fail "coroner list --json: not a JSON list"
 
 echo "3. Booting live camp server on 127.0.0.1:$PORT..."

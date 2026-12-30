@@ -119,3 +119,98 @@ test "lambda handle_event decodes base64 binary requests and encodes binary resp
         assert resp_json.contains("\"body\":\"$b64\"")
     }
 }
+
+priv struct FakeSsmState {
+    seen_urls: Vec<str> = []
+    seen_auth: Vec<str> = []
+    seen_targets: Vec<str> = []
+    answers: Vec<(u16, str)> = []
+    bodies: Vec<Vec<u8>> = []
+}
+
+priv fn fake_ssm_cap() -> http.BodyMintCap { http.next_client_issuer() }
+
+priv layer FakeSsmClient(st: std.sync.Shared<std.sync.Mutex<FakeSsmState>>): http.Client {
+    let cap: http.BodyMintCap = fake_ssm_cap()
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let auth = req.headers.get("authorization") ?? req.headers.get("x-aws-parameters-secrets-token") ?? ""
+        let target = req.headers.get("x-amz-target") ?? ""
+        let (status, slot) = std.sync.Shared.with_mutex<FakeSsmState, (u16, u64)>(st) { mut s =>
+            s.seen_urls.push(req.url.clone())
+            s.seen_auth.push(auth.clone())
+            s.seen_targets.push(target.clone())
+            let (code, body) = if s.answers.is_empty() { (500u16, "{}") } else { s.answers.remove(0) ?? (500u16, "{}") }
+            s.bodies.push(std.bytes.of_str(body))
+            (code, s.bodies.len() - 1)
+        }
+        http.OpenedResponse.new(status, http.ClientHeaders.new(), http.BodyHandle.mint(cap, slot.to_u32(), 0u32))
+    }
+    fn read_body(mut handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((slot, _)) = http.BodyHandle.parts(cap, handle) else { fail http.invalid_body_handle_error(.Get, "", "not ours") }
+        let data = std.sync.Shared.with_mutex<FakeSsmState, Vec<u8>>(st) { mut s => std.mem.replace<Vec<u8>>(mut s.bodies[slot.to_u64()], []) }
+        http.ClientBodyChunk { data, done: true }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let _ = http.BodyHandle.unpack(cap, move handle)
+    }
+    fn execute_all(_reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { [] }
+}
+
+test "lambda load_ssm_env fetches via Parameters Extension and falls back to SigV4 GetParameters" {
+    provide { std.sys.Host } {
+        // 1. Local Parameters & Secrets Lambda Extension path
+        let ext_st = std.sync.Shared.new_mutex(FakeSsmState {
+            answers: [(200u16, "{\"Parameter\":{\"Name\":\"/camp/SECRET_KEY\",\"Value\":\"ext-secret-value-1234567890\"}}")]
+        })
+        defer std.sync.Shared.release_mutex(move ext_st)
+        provide { std.sys.Env.Test, FakeSsmClient(ext_st) } {
+            std.sys.Env.Test.set("AWS_SESSION_TOKEN", "session-tok-1")
+            std.sys.Env.Test.set("SECRET_KEY_SSM_PARAMETER", "/camp/SECRET_KEY")
+            let resolved = load_ssm_env()?
+            assert resolved == [("SECRET_KEY", "ext-secret-value-1234567890")]
+            provide { SsmEnv(resolved) } {
+                assert std.sys.Env.var("SECRET_KEY") == .Some("ext-secret-value-1234567890")
+            }
+            let urls = std.sync.Shared.with_mutex<FakeSsmState, Vec<str>>(ext_st) { mut s => s.seen_urls.clone() }
+            assert urls.len() == 1 && urls[0].contains("127.0.0.1:2773/systemsmanager/parameters/get") && urls[0].contains("withDecryption=true")
+        }
+
+        // 2. Fallback to SigV4-signed AWS SSM GetParameters API when extension returns 500
+        let api_st = std.sync.Shared.new_mutex(FakeSsmState {
+            answers: [
+                (500u16, "extension unavailable")
+                (200u16, "{\"Parameters\":[{\"Name\":\"/camp/DB_PASS\",\"Value\":\"super-secret-pg-pass\"}],\"InvalidParameters\":[]}")
+            ]
+        })
+        defer std.sync.Shared.release_mutex(move api_st)
+        provide { std.sys.Env.Test, FakeSsmClient(api_st) } {
+            std.sys.Env.Test.set("AWS_SESSION_TOKEN", "session-tok-2")
+            std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
+            std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+            std.sys.Env.Test.set("AWS_REGION", "us-east-2")
+            std.sys.Env.Test.set("DB_PASS_SSM_PARAMETER", "/camp/DB_PASS")
+            let resolved = load_ssm_env()?
+            assert resolved == [("DB_PASS", "super-secret-pg-pass")]
+            let (urls, auths, targets) = std.sync.Shared.with_mutex<FakeSsmState, (Vec<str>, Vec<str>, Vec<str>)>(api_st) { mut s =>
+                (s.seen_urls.clone(), s.seen_auth.clone(), s.seen_targets.clone())
+            }
+            assert urls.len() == 2 && urls[1] == "https://ssm.us-east-2.amazonaws.com/"
+            assert auths[1].starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/")
+            assert auths[1].contains("/us-east-2/ssm/aws4_request")
+            assert targets[1] == "AmazonSSM.GetParameters"
+        }
+
+        // 3. InvalidParameters causes fail-closed error
+        let bad_st = std.sync.Shared.new_mutex(FakeSsmState {
+            answers: [(200u16, "{\"Parameters\":[],\"InvalidParameters\":[\"/camp/MISSING\"]}")]
+        })
+        defer std.sync.Shared.release_mutex(move bad_st)
+        provide { std.sys.Env.Test, FakeSsmClient(bad_st) } {
+            std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
+            std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "secret")
+            std.sys.Env.Test.set("AWS_REGION", "us-east-1")
+            std.sys.Env.Test.set("MISSING_SSM_PARAMETER", "/camp/MISSING")
+            assert (try load_ssm_env()) is .Err(_)
+        }
+    }
+}

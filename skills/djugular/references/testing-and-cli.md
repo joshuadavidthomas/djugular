@@ -59,7 +59,7 @@ provide { djugular.vitals.Profiler } {
 }
 ```
 
-Shorthands: `djugular.vitals.assert_queries(max, || { ... })?`, `djugular.vitals.assert_no_n_plus_one(|| { ... })?`, `djugular.vitals.history()`, `djugular.vitals.find(id)` (these two need `djugular.vitals.Monitor(...)`, provided before `visitors.Server`). `Profiler` is `djugular.telemetry.Recording` + `djugular.telemetry.WatchDb` + `djugular.telemetry.WatchTemplates`; `capture`, `span`, and `note` need `djugular.telemetry.Telemetry`.
+Shorthands: `djugular.vitals.assert_queries(max, || { ... })?`, `djugular.vitals.assert_no_n_plus_one(|| { ... })?`, `djugular.vitals.explain_query(sql)`, `explain_profile(prof)`, `djugular.vitals.history()`, `djugular.vitals.find(id)` (the last two need `djugular.vitals.Monitor(...)`, provided before `visitors.Server`; set `explain_slow: true` to attach read-only `EXPLAIN` plans automatically). `Profiler` is `djugular.telemetry.Recording` + `djugular.telemetry.WatchDb` + `djugular.telemetry.WatchTemplates`; `capture`, `span`, and `note` need `djugular.telemetry.Telemetry`.
 
 The toolbar and `history()` only record visitors in `internal_ips`, and a test client without an address isn't one: use `djugular.testing.client().from_ip("127.0.0.1")`, or send `X-Djugular-Peer: 127.0.0.1` with `djugular.testing.visit`. `X-Forwarded-For` counts only with `trust_proxy_headers: true`, for vitals, `RateLimit`, and lockouts alike.
 
@@ -117,6 +117,9 @@ blood run -- makemigrations [app]
 blood run -- migrate [app] [name]
 blood run -- showmigrations [app]
 blood run -- sqlmigrate app name
+blood run -- dumpdata [app[.Model]] [--exclude app[.Model]] [--indent N] [-o file]
+blood run -- loaddata <file.json> [...]
+blood run -- flush [--no-input]
 blood run -- createsuperuser                      # this and the next two: djugular.auth.manage()
 blood run -- changepassword <username>
 blood run -- unlock --user <name> | --ip <ip> | --all

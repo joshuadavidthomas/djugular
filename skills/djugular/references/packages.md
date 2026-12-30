@@ -10,7 +10,7 @@ Every package is one Blood namespace in `src/<name>/`, listed in `workspace.bloo
 4. **Manage:** add `if <pkg>.manage()? { return }` before `djugular.manage()?`.
 5. **Needs:** list its services in the `needs` of each view or `Urls` layer that uses them, and of the `@derive(djugular.Serve)` function (`visitors`). The Serve derive expands only `djugular.Web` and `djugular.Workers`.
 
-Caps for each `Dep`: `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`. The exceptions are `djugular` (add `.Env`), `djugular.hemorm`, `djugular.intake`, `djugular.bloodline` and `djugular.telemetry` (`[.Clock, .Fs, .Net, .Random, .Stdio]`), and `djugular.templatelet` (no caps). Copy them from [examples/camp/package.blood](../../../examples/camp/package.blood).
+Caps for each `Dep`: `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`. The only exceptions are `djugular` (add `.Env`) and `djugular.templatelet` (no caps). Copy them from [examples/camp/package.blood](../../../examples/camp/package.blood).
 
 ## Core
 
@@ -20,7 +20,7 @@ Caps for each `Dep`: `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 | `djugular.env` | — | — (no `Dep`: it comes with `djugular`) | `djugular.env.manage<E>()` before `djugular.env.read()` | — |
 | `djugular.telemetry` | — | — (`Host` has `JobTelemetry`; Serve gives each request its own) | — | `djugular.telemetry.Telemetry`, only outside views (jobs, tests); add the `Dep` then |
 | `djugular.templatelet` | — | `djugular.templatelet.Dir("templates")` | — | in `djugular.Web` |
-| `djugular.hemorm` | — | `sql.sqlite.Open(path, readers: 4)` + `djugular.hemorm.Sql`, or `djugular.hemorm.Postgres(url)` | — | in `djugular.Web` |
+| `djugular.hemorm` | — | `sql.sqlite.Open(path, readers: 4)` + `djugular.hemorm.Sql`, `djugular.hemorm.Postgres(url)`, `Turso(url, token)` + `Sql`, or `NeonHttp(url)` + `Sql` | — | in `djugular.Web` |
 | `djugular.bloodline` | — | — | — (`djugular.manage()` runs migrations) | — |
 | `djugular.intake` | — | — | — | — |
 
@@ -43,7 +43,7 @@ Caps for each `Dep`: `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 | `djugular.cache` | `cache.app()`, for the `Database` backend | a backend (`Memory(.{})`, `Database`, `RespStore`, `Memcached`, `CloudflareKv`, `Disabled`), `Fragments` after templates; `WatchCache` inside `visitors` | — | `djugular.cache.Cache` |
 | `djugular.storage` | — | — (`Bucket` for files, bloodbank and `S3`) | — | — |
 | `djugular.files` | — | a store (`Dir("media")`, `S3(..)`, `Memory`), then `Serve`; `Links` after templates | — | `djugular.files.Storage` |
-| `djugular.tourniquet` | `tourniquet.app()` | `Database` | `tourniquet.manage(Flag.specs())` | `djugular.tourniquet.Switches` |
+| `djugular.tourniquet` | `tourniquet.app()` | `Database` (or `DatabaseWith`), `Registered(Flag.specs())` | `tourniquet.manage(Flag.specs())` | `djugular.tourniquet.Switches` |
 | `djugular.ribosome` | — | `Configured(setup)`, `Compiled` | `ribosome.manage()` (`makemessages`, `compilemessages`) | — (`djugular.Translator` is in `djugular.Web`) |
 | `djugular.vite` | — | `Assets(.{ entry: "frontend/app.tsx" })`, `Dev` | `vite.manage()` (`build`) | `visitors`: `djugular.vite.Runtime` |
 | `djugular.inertia` | — | `Config(layout: "app.html")`, `NoShared`, `Registered([..])` | — | views and `Urls`: `djugular.inertia.Web`; `visitors`: `djugular.inertia.Setup, djugular.inertia.Shared, djugular.vite.Runtime` |
@@ -52,7 +52,7 @@ Caps for each `Dep`: `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 | `djugular.vitals` | — | `Monitor(.{})` before `visitors.Server`; `Profiler` in tests | — | — |
 | `djugular.bloodbank` | — | `Backups(path, to: ..)` before `sql.sqlite.Open`, `Copying` after it | `bloodbank.manage()`, first | — |
 | `djugular.deploy` | — | — (`Platforms` defaults to `Builtins`) | `deploy.manage(manifest)` before `env.read()` | `main`: `djugular.Workers, djugular.deploy.Platforms` |
-| `djugular.lambda` | — | — | — | call `djugular.lambda.serve()?` in place of `runserver` |
+| `djugular.lambda` | — | `SsmEnv(load_ssm_env()?)` before `djugular.env.read()` when using `<NAME>_SSM_PARAMETER` | — | call `djugular.lambda.serve()?` in place of `runserver` |
 | `djugular.edge` | — | `WasmHost`, `WasmBindings` (or `MemoryBindings` in tests), `Clock`, `Random`, `Console`, `Env`, `D1(..)`, `Kv(..)`, `R2(..)` (needs `allow_ffi: true` on `Dep`) | — | `@export("djugular_fetch")` in a separate Wasm package calls `djugular.edge.dispatch_wasm(req)` |
 | `djugular.feeds` | — | — (pure functions) | — | — |
 | `djugular.specimens` | — | — (`deps` or `test_deps`) | — | — |

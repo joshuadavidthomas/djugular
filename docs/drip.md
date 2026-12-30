@@ -76,7 +76,7 @@ fn alert_soon(incident_id: i64) needs { djugular.drip.Queue, djugular.telemetry.
 }
 ```
 
-Queuing needs `djugular.telemetry.Telemetry` as well as the queue, so [the debug toolbar](vitals.md) can list the jobs a request queued. A view has it in `djugular.Web`. To name it in a `needs` of your own, as above, add `Dep { name: "djugular.telemetry", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }` to `deps`. Enqueue returns a `JobHandle` with `id` and `deduplicated`. Queue a job inside `djugular.hemorm.atomic` with `djugular.drip.Database`, and it's committed or rolled back with your transaction.
+Queuing needs `djugular.telemetry.Telemetry` as well as the queue, so [the debug toolbar](vitals.md) can list the jobs a request queued. A view has it in `djugular.Web`. To name it in a `needs` of your own, as above, add `Dep { name: "djugular.telemetry", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps`. Enqueue returns a `JobHandle` with `id` and `deduplicated`. Queue a job inside `djugular.hemorm.atomic` with `djugular.drip.Database`, and it's committed or rolled back with your transaction.
 
 Chain dependent steps with `djugular.drip.chain`, or fan out and wait with `djugular.drip.batch`. The whole workflow saves atomically:
 

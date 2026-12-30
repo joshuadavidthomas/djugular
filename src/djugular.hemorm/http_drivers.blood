@@ -1,0 +1,520 @@
+namespace djugular.hemorm
+
+// Pure-Blood HTTP SQL drivers for serverless databases:
+//   - `Turso(url, auth_token)`      — Turso / libSQL Hrana over HTTP v2 (`/v2/pipeline`, Dialect.Sqlite, interactive baton transactions)
+//   - `NeonHttp(connection_url)`    — Neon Serverless SQL over HTTP (`/sql`, Dialect.Postgres, single-statement HTTP; interactive tx fails closed)
+
+priv struct TursoTx {
+    id: u64
+    baton: str
+    base_url: str
+}
+
+priv struct TursoState {
+    next_id: u64 = 1
+    txs: Vec<TursoTx> = []
+}
+
+priv fn new_turso_state() -> std.sync.Shared<std.sync.Mutex<TursoState>> {
+    std.sync.Shared.new_mutex(TursoState {})
+}
+
+priv fn drop_turso_state(move st: std.sync.Shared<std.sync.Mutex<TursoState>>) {
+    std.sync.Shared.release_mutex(move st)
+}
+
+/// Normalizes `libsql://host`, `https://host`, or `http://host` to its Hrana v2 `/v2/pipeline` endpoint.
+pub fn turso_pipeline_url(raw: str) -> str {
+    let trimmed = raw.trim()
+    let base = if trimmed.starts_with("libsql://") {
+        "https://${trimmed[9..trimmed.len()]}"
+    } else if trimmed.starts_with("wss://") {
+        "https://${trimmed[6..trimmed.len()]}"
+    } else if trimmed.starts_with("ws://") {
+        "http://${trimmed[5..trimmed.len()]}"
+    } else {
+        trimmed.clone()
+    }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if base.ends_with("/v2/pipeline") { base } else { "$base/v2/pipeline" }
+}
+
+/// Turso / libSQL `sql.Db` layer (SQLite dialect) over Hrana HTTP v2 (`/v2/pipeline`).
+/// Pair with `djugular.hemorm.Sql` and an `http.Client` (such as `http.Client.Reactor(...)`).
+/// Supports parameterized queries, `BLOB`s, real `affected_row_count`, and interactive baton transactions.
+pub layer Turso(url: str, auth_token: str): sql.Db needs { http.Client } {
+    let endpoint: str = turso_pipeline_url(url)
+    let state: std.sync.Shared<std.sync.Mutex<TursoState>> = new_turso_state()
+    defer drop_turso_state(move state)
+
+    fn dialect() -> sql.Dialect { sql.Dialect.Sqlite }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let want_rows = !(kind is .Exec)
+        match tx {
+            .Auto => {
+                let body = "{\"requests\":[{\"type\":\"execute\",\"stmt\":${hrana_stmt_json(s, params, want_rows)}},{\"type\":\"close\"}]}"
+                let doc = turso_post(endpoint, auth_token, body)?
+                hrana_decode_first_result(doc, want_rows)?
+            }
+            .In(tx_id) => {
+                let (baton, base) = turso_get_tx(state, tx_id)?
+                let target = if base.is_empty() { endpoint.clone() } else { turso_pipeline_url(base) }
+                let body = "{\"baton\":${std.json.encode(baton)},\"requests\":[{\"type\":\"execute\",\"stmt\":${hrana_stmt_json(s, params, want_rows)}}]}"
+                let doc = turso_post(target, auth_token, body)?
+                if http_json_str(doc, "baton") is .Some(next_baton) && !next_baton.is_empty() {
+                    let next_base = http_json_str(doc, "base_url") ?? base
+                    turso_update_tx(state, tx_id, next_baton, next_base)
+                }
+                hrana_decode_first_result(doc, want_rows)?
+            }
+        }
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        let reqs: Vec<str> = []
+        for stmt in statements(s) {
+            let trimmed = stmt.trim()
+            if trimmed.is_empty() { continue }
+            reqs.push("{\"type\":\"execute\",\"stmt\":{\"sql\":${std.json.encode(trimmed)},\"want_rows\":false}}")
+        }
+        if reqs.is_empty() { return }
+        reqs.push("{\"type\":\"close\"}")
+        let body = "{\"requests\":[${std.text.join(reqs, ",")}]}"
+        let doc = turso_post(endpoint, auth_token, body)?
+        hrana_check_all_ok(doc)?
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let sql_begin = match mode {
+            .ReadOnly => "BEGIN DEFERRED"
+            .Immediate => "BEGIN IMMEDIATE"
+            _ => "BEGIN"
+        }
+        let body = "{\"requests\":[{\"type\":\"execute\",\"stmt\":{\"sql\":${std.json.encode(sql_begin)},\"want_rows\":false}}]}"
+        let doc = turso_post(endpoint, auth_token, body)?
+        let _ = hrana_decode_first_result(doc, false)?
+        let baton = http_json_str(doc, "baton") ?? fail sql.Error.Transaction
+        let base_url = http_json_str(doc, "base_url") ?? ""
+        turso_insert_tx(state, baton, base_url)
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        turso_finish_tx(state, endpoint, auth_token, tx_id, "COMMIT")?
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        turso_finish_tx(state, endpoint, auth_token, tx_id, "ROLLBACK")?
+    }
+}
+
+priv fn turso_insert_tx(st: std.sync.Shared<std.sync.Mutex<TursoState>>, baton: str, base_url: str) -> u64 {
+    std.sync.Shared.with_mutex<TursoState, u64>(st) { mut s =>
+        let id = s.next_id
+        s.next_id = id + 1u64
+        s.txs.push(TursoTx { id, baton: baton.clone(), base_url: base_url.clone() })
+        id
+    }
+}
+
+priv fn turso_get_tx(st: std.sync.Shared<std.sync.Mutex<TursoState>>, tx_id: u64) -> (str, str) fails { sql.Error } {
+    let found = std.sync.Shared.with_mutex<TursoState, Option<(str, str)>>(st) { mut s =>
+        for t in s.txs { if t.id == tx_id { return .Some((t.baton.clone(), t.base_url.clone())) } }
+        .None
+    }
+    found ?? fail sql.Error.Transaction
+}
+
+priv fn turso_update_tx(st: std.sync.Shared<std.sync.Mutex<TursoState>>, tx_id: u64, baton: str, base_url: str) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        for i in 0..s.txs.len() {
+            if s.txs[i].id == tx_id {
+                s.txs[i].baton = baton.clone()
+                s.txs[i].base_url = base_url.clone()
+                return
+            }
+        }
+    }
+}
+
+priv fn turso_take_tx(st: std.sync.Shared<std.sync.Mutex<TursoState>>, tx_id: u64) -> Option<(str, str)> {
+    std.sync.Shared.with_mutex<TursoState, Option<(str, str)>>(st) { mut s =>
+        for i in 0..s.txs.len() {
+            if s.txs[i].id == tx_id {
+                let res = (s.txs[i].baton.clone(), s.txs[i].base_url.clone())
+                let _: Option<TursoTx> = try s.txs.remove(i)
+                return .Some(res)
+            }
+        }
+        .None
+    }
+}
+
+priv fn turso_finish_tx(st: std.sync.Shared<std.sync.Mutex<TursoState>>, endpoint: str, auth_token: str, tx_id: u64, verb: str) needs { http.Client } fails { sql.Error } {
+    let (baton, base) = turso_take_tx(st, tx_id) ?? fail sql.Error.Transaction
+    let target = if base.is_empty() { endpoint.clone() } else { turso_pipeline_url(base) }
+    let body = "{\"baton\":${std.json.encode(baton)},\"requests\":[{\"type\":\"execute\",\"stmt\":{\"sql\":\"$verb\",\"want_rows\":false}},{\"type\":\"close\"}]}"
+    let doc = turso_post(target, auth_token, body)?
+    let _ = hrana_decode_first_result(doc, false)?
+}
+
+priv fn turso_post(endpoint: str, auth_token: str, body: str) -> std.json.Value needs { http.Client } fails { sql.Error } {
+    let hdrs = http.ClientHeaders.new()
+    try {
+        hdrs.set("Content-Type", "application/json")?
+        if !auth_token.trim().is_empty() {
+            hdrs.set("Authorization", "Bearer ${auth_token.trim()}")?
+        }
+    } catch { _ => fail sql.Error.Connection }
+    let req = http.ClientRequest {
+        method: .Post
+        url: endpoint.clone()
+        headers: hdrs
+        body: .Json { data: body.clone() }
+        timeout: http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, total_ms: 30_000, idle_ms: 15_000 }
+        max_response_bytes: 33_554_432
+    }
+    let resp = http.Client.execute(req) catch { _ => fail sql.Error.Connection }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail map_sqlite_http_error(std.text.from_utf8_lossy(resp.body))
+    }
+    std.json.Value.parse(std.text.from_utf8_lossy(resp.body)) catch { _ => fail sql.Error.Decode }
+}
+
+priv fn hrana_stmt_json(s: str, params: [sql.Val], want_rows: bool) -> str {
+    let args: Vec<str> = []
+    for i in 0..params.len() {
+        match params[i] {
+            .Null => args.push("{\"type\":\"null\"}")
+            .Bool(b) => args.push("{\"type\":\"integer\",\"value\":\"${if b { "1" } else { "0" }}\"}")
+            .Int(n) => args.push("{\"type\":\"integer\",\"value\":\"$n\"}")
+            .Real(f) => args.push("{\"type\":\"float\",\"value\":$f}")
+            .Text(t) => args.push("{\"type\":\"text\",\"value\":${std.json.encode(t)}}")
+            .Bytes(bs) => args.push("{\"type\":\"blob\",\"base64\":${std.json.encode(std.enc.base64_str(bs.view_of(), .Standard))}}")
+            .Ext { bytes, .. } => args.push("{\"type\":\"blob\",\"base64\":${std.json.encode(std.enc.base64_str(bytes.view_of(), .Standard))}}")
+        }
+    }
+    let wr = if want_rows { "true" } else { "false" }
+    "{\"sql\":${std.json.encode(s)},\"args\":[${std.text.join(args, ",")}],\"want_rows\":$wr}"
+}
+
+priv fn hrana_check_all_ok(doc: std.json.Value) fails { sql.Error } {
+    let .Some(.List { items }) = http_json_field(doc, "results") else { fail sql.Error.Decode }
+    for i in 0..items.len() {
+        if http_json_str(items[i], "type") == .Some("error") {
+            let msg = match http_json_field(items[i], "error") {
+                .Some(eobj) => http_json_str(eobj, "message") ?? "turso query error"
+                .None => "turso query error"
+            }
+            fail map_sqlite_http_error(msg)
+        }
+    }
+}
+
+priv fn hrana_decode_first_result(doc: std.json.Value, want_rows: bool) -> sql.BatchOut fails { sql.Error } {
+    let .Some(.List { items }) = http_json_field(doc, "results") else { fail sql.Error.Decode }
+    if items.len() == 0u64 { fail sql.Error.Decode }
+    let first = items[0]
+    if http_json_str(first, "type") == .Some("error") {
+        let msg = match http_json_field(first, "error") {
+            .Some(eobj) => http_json_str(eobj, "message") ?? "turso query error"
+            .None => "turso query error"
+        }
+        fail map_sqlite_http_error(msg)
+    }
+    let resp = http_json_field(first, "response") ?? fail sql.Error.Decode
+    let result = http_json_field(resp, "result") ?? fail sql.Error.Decode
+    if !want_rows {
+        let changes = http_json_i64(result, "affected_row_count") ?? 0
+        return sql.BatchOut.Exec { changes }
+    }
+    let columns: Vec<str> = []
+    if http_json_field(result, "cols") is .Some(.List { items: col_items }) {
+        for i in 0..col_items.len() {
+            columns.push(http_json_str(col_items[i], "name") ?? "")
+        }
+    }
+    let records: Vec<sql.Record> = []
+    if http_json_field(result, "rows") is .Some(.List { items: row_items }) {
+        for r in 0..row_items.len() {
+            if row_items[r] is .List { items: cells } {
+                let vals: Vec<sql.Val> = []
+                for c in 0..cells.len() {
+                    vals.push(hrana_cell_to_val(cells[c])?)
+                }
+                records.push(sql.Record { vals })
+            }
+        }
+    }
+    sql.BatchOut.Rows { rows: sql.Rows { columns, items: records } }
+}
+
+priv fn hrana_cell_to_val(cell: std.json.Value) -> sql.Val fails { sql.Error } {
+    let ty = http_json_str(cell, "type") ?? "null"
+    match ty {
+        "null" => sql.Val.Null
+        "integer" => {
+            let s = http_json_str(cell, "value") ?? "0"
+            let n: Option<i64> = try std.num.parse_i64(s)
+            sql.Val.Int(n ?? fail sql.Error.Decode)
+        }
+        "float" => {
+            match http_json_field(cell, "value") {
+                .Some(.Number { value }) => {
+                    let f: Option<f64> = try std.num.parse_f64(value.text)
+                    sql.Val.Real(f ?? fail sql.Error.Decode)
+                }
+                .Some(.Str { value }) => {
+                    let f: Option<f64> = try std.num.parse_f64(value)
+                    sql.Val.Real(f ?? fail sql.Error.Decode)
+                }
+                _ => fail sql.Error.Decode
+            }
+        }
+        "text" => sql.Val.Text(http_json_str(cell, "value") ?? "")
+        "blob" => {
+            let b64 = http_json_str(cell, "base64") ?? ""
+            let bs = decode_b64_bytes(b64) ?? fail sql.Error.Decode
+            sql.Val.Bytes(bs)
+        }
+        _ => sql.Val.Null
+    }
+}
+
+// ── Neon Serverless SQL over HTTP (`/sql`, Dialect.Postgres) ─────────────────
+
+/// Derives the Neon Serverless HTTP endpoint (`https://<host>/sql`) from a `postgres://` connection URL.
+pub fn neon_http_endpoint(conn_url: str) -> str {
+    let s = conn_url.trim()
+    let after_scheme = match (try s.find("://")) {
+        .Ok(pos) => s[pos + 3u64..s.len()].clone()
+        .Err(_) => s.clone()
+    }
+    let after_at = match (try after_scheme.rfind("@")) {
+        .Ok(pos) => after_scheme[pos + 1u64..after_scheme.len()].clone()
+        .Err(_) => after_scheme
+    }
+    let host_port = match (try after_at.find("/")) {
+        .Ok(pos) => after_at[0..pos].clone()
+        .Err(_) => after_at
+    }
+    let host = match (try host_port.find(":")) {
+        .Ok(pos) => host_port[0..pos].clone()
+        .Err(_) => host_port
+    }
+    "https://$host/sql"
+}
+
+/// Neon Serverless PostgreSQL `sql.Db` layer over Neon's `/sql` HTTP API.
+/// Pair with `djugular.hemorm.Sql` and an `http.Client`.
+/// Single-statement HTTP requests have no interactive transactions, so `begin`/`commit`/`rollback`
+/// fail closed with `sql.Error.Transaction`.
+pub layer NeonHttp(connection_url: str): sql.Db needs { http.Client } {
+    let endpoint: str = neon_http_endpoint(connection_url)
+
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+
+    fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let want_rows = !(kind is .Exec)
+        neon_exec(endpoint, connection_url, s, params, want_rows)?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        for stmt in statements(s) {
+            let trimmed = stmt.trim()
+            if trimmed.is_empty() { continue }
+            let _ = neon_exec(endpoint, connection_url, trimmed, [], false)?
+        }
+    }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Transaction }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Transaction }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Transaction }
+}
+
+/// Like [[NeonHttp]], with an explicit HTTP endpoint URL (useful for local proxies or tests).
+pub layer NeonHttpAt(endpoint: str, connection_url: str): sql.Db needs { http.Client } {
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+
+    fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let want_rows = !(kind is .Exec)
+        neon_exec(endpoint, connection_url, s, params, want_rows)?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        for stmt in statements(s) {
+            let trimmed = stmt.trim()
+            if trimmed.is_empty() { continue }
+            let _ = neon_exec(endpoint, connection_url, trimmed, [], false)?
+        }
+    }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Transaction }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Transaction }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Transaction }
+}
+
+priv fn neon_exec(endpoint: str, connection_url: str, s: str, params: [sql.Val], want_rows: bool) -> sql.BatchOut needs { http.Client } fails { sql.Error } {
+    let encoded_params: Vec<str> = []
+    for i in 0..params.len() {
+        match params[i] {
+            .Null => encoded_params.push("null")
+            .Bool(b) => encoded_params.push(if b { "true" } else { "false" })
+            .Int(n) => encoded_params.push("$n")
+            .Real(f) => encoded_params.push("$f")
+            .Text(t) => encoded_params.push(std.json.encode(t))
+            .Bytes(bs) => encoded_params.push(std.json.encode("\\x${std.enc.hex_str(bs.view_of())}"))
+            .Ext { bytes, .. } => encoded_params.push(std.json.encode("\\x${std.enc.hex_str(bytes.view_of())}"))
+        }
+    }
+    let body = "{\"query\":${std.json.encode(s)},\"params\":[${std.text.join(encoded_params, ",")}]}"
+    let hdrs = http.ClientHeaders.new()
+    try {
+        hdrs.set("Content-Type", "application/json")?
+        hdrs.set("Neon-Connection-String", connection_url.trim())?
+        hdrs.set("Neon-Array-Mode", "true")?
+        hdrs.set("Neon-Raw-Text-Output", "false")?
+    } catch { _ => fail sql.Error.Connection }
+    let req = http.ClientRequest {
+        method: .Post
+        url: endpoint.clone()
+        headers: hdrs
+        body: .Json { data: body }
+        timeout: http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, total_ms: 30_000, idle_ms: 15_000 }
+        max_response_bytes: 33_554_432
+    }
+    let resp = http.Client.execute(req) catch { _ => fail sql.Error.Connection }
+    let text = std.text.from_utf8_lossy(resp.body)
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail map_neon_error(text)
+    }
+    let doc = std.json.Value.parse(text) catch { _ => fail sql.Error.Decode }
+    if !want_rows {
+        let changes = http_json_i64(doc, "rowCount") ?? 0
+        return sql.BatchOut.Exec { changes }
+    }
+    let columns: Vec<str> = []
+    let oids: Vec<i64> = []
+    if http_json_field(doc, "fields") is .Some(.List { items: field_items }) {
+        for i in 0..field_items.len() {
+            columns.push(http_json_str(field_items[i], "name") ?? "")
+            oids.push(http_json_i64(field_items[i], "dataTypeID") ?? 25)
+        }
+    }
+    let records: Vec<sql.Record> = []
+    if http_json_field(doc, "rows") is .Some(.List { items: row_items }) {
+        for r in 0..row_items.len() {
+            if row_items[r] is .List { items: cells } {
+                let vals: Vec<sql.Val> = []
+                for c in 0..cells.len() {
+                    let oid = if c < oids.len() { oids[c] } else { 25 }
+                    vals.push(neon_cell_to_val(cells[c], oid))
+                }
+                records.push(sql.Record { vals })
+            }
+        }
+    }
+    sql.BatchOut.Rows { rows: sql.Rows { columns, items: records } }
+}
+
+priv fn neon_cell_to_val(v: std.json.Value, oid: i64) -> sql.Val {
+    match v {
+        .Null => sql.Val.Null
+        .Bool { value } => sql.Val.Bool(value)
+        .Number { value } => {
+            if oid == 20 || oid == 21 || oid == 23 || (!value.text.contains(".") && !value.text.contains("e") && !value.text.contains("E")) {
+                let parsed: Option<i64> = try std.num.parse_i64(value.text)
+                if parsed is .Some(n) { return sql.Val.Int(n) }
+            }
+            let parsed_f: Option<f64> = try std.num.parse_f64(value.text)
+            sql.Val.Real(parsed_f ?? 0.0)
+        }
+        .Str { value } => {
+            // OID 16 = bool, 20 = int8 (often stringified in JSON for 64-bit precision), 17 = bytea (`\x...`).
+            if oid == 16 { return sql.Val.Bool(value == "t" || value == "true" || value == "1") }
+            if oid == 20 || oid == 21 || oid == 23 {
+                let parsed: Option<i64> = try std.num.parse_i64(value)
+                if parsed is .Some(n) { return sql.Val.Int(n) }
+            }
+            if oid == 17 && value.starts_with("\\x") {
+                if decode_hex_bytes(value[2..value.len()].clone()) is .Some(bs) { return sql.Val.Bytes(bs.clone()) }
+            }
+            sql.Val.Text(value.clone())
+        }
+        other => sql.Val.Text(std.text.show(other))
+    }
+}
+
+priv fn map_sqlite_http_error(msg: str) -> sql.Error {
+    let low = std.text.ascii_lower_str(msg)
+    if low.contains("unique") { sql.Error.UniqueViolation }
+    else if low.contains("foreign key") { sql.Error.ForeignKeyViolation }
+    else if low.contains("constraint") { sql.Error.Constraint }
+    else if low.contains("syntax") { sql.Error.Syntax { at: 0u64 } }
+    else if low.contains("timeout") { sql.Error.Timeout }
+    else if low.contains("busy") || low.contains("locked") { sql.Error.Busy }
+    else { sql.Error.Internal }
+}
+
+priv fn map_neon_error(body: str) -> sql.Error {
+    if (try std.json.Value.parse(body)) is .Ok(doc) {
+        let code = http_json_str(doc, "code") ?? ""
+        if code == "23505" { return sql.Error.UniqueViolation }
+        if code == "23503" { return sql.Error.ForeignKeyViolation }
+        if code.starts_with("23") { return sql.Error.Constraint }
+        if code == "42601" { return sql.Error.Syntax { at: 0u64 } }
+        if code == "57014" { return sql.Error.Timeout }
+        if code == "55P03" || code == "40001" { return sql.Error.Busy }
+    }
+    sql.Error.Internal
+}
+
+priv fn decode_b64_bytes(text: str) -> Option<Vec<u8>> {
+    let clean = text.trim()
+    if clean.is_empty() { return .Some([]) }
+    let out = Vec.filled<u8>((clean.len() / 4u64 + 1u64) * 3u64, 0u8)
+    let n = std.enc.base64_decode_into(clean, .Standard, mut out) ?? return .None
+    out.truncate(n)
+    .Some(out)
+}
+
+priv fn decode_hex_bytes(hex: str) -> Option<Vec<u8>> {
+    if hex.len() % 2u64 != 0u64 { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < hex.len() {
+        let hi = hex_nibble(hex.byte(i)) ?? return .None
+        let lo = hex_nibble(hex.byte(i + 1u64)) ?? return .None
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    .Some(out)
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+priv fn http_json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] == key { return .Some(values[i].clone()) } }
+    }
+    .None
+}
+
+priv fn http_json_str(v: std.json.Value, key: str) -> Option<str> {
+    match http_json_field(v, key) {
+        .Some(.Str { value }) => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn http_json_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match http_json_field(v, key) {
+        .Some(.Number { value }) => try std.num.parse_i64(value.text)
+        _ => .None
+    }
+}

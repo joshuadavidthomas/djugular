@@ -22,6 +22,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
         djugular.vitals.Monitor(.{
             history: 50
             slow_query_ms: 20
+            explain_slow: true
             also_redact: ["secret_note"]
         })
         visitors.Server
@@ -31,7 +32,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 }
 ```
 
-It works with [coroner](coroner.md)'s `Capture`, in either order. `djugular.vitals.Monitor(.{})` has the defaults: `history: 50`, `slow_query_ms: 50` and `capture_params: false`. `also_redact` adds fields to hide. Passwords, tokens, cookies, `Authorization` headers and `@djugular.hemorm.Model(secret: true)` fields are always hidden. The values in queries are hidden too, unless you set `capture_params: true`. Finding duplicate and N+1 queries works either way, from a hash of the values.
+It works with [coroner](coroner.md)'s `Capture`, in either order. `djugular.vitals.Monitor(.{})` has the defaults: `history: 50`, `slow_query_ms: 50`, `explain_slow: false` and `capture_params: false`. Setting `explain_slow: true` automatically attaches read-only `EXPLAIN` plans to slow `SELECT` queries, and `GET /__vitals/{id}/explain/{idx}` computes a plan on demand for any recorded read-only `SELECT` (strictly refusing writes, CTEs, and stacked statements; never `EXPLAIN ANALYZE`). On PostgreSQL, Cloudflare D1, and Turso it runs the database's native `EXPLAIN`; on local `bsqlite` (which doesn't implement `EXPLAIN`), it falls back to read-only `sqlite_master` index inspection. `also_redact` adds fields to hide. Passwords, tokens, cookies, `Authorization` headers and `@djugular.hemorm.Model(secret: true)` fields are always hidden. The values in queries are hidden too, unless you set `capture_params: true`. Finding duplicate and N+1 queries works either way, from a hash of the values.
 
 When `debug` is off or the visitor is outside `internal_ips`, vitals does nothing. No trace is allocated, no wrapper runs, no diagnostic header or HTML is added, and `/__vitals/` answers `404`.
 
@@ -72,7 +73,7 @@ fn bylines_slow() -> Vec<str> needs { djugular.hemorm.Db, djugular.telemetry.Tel
 }
 ```
 
-Even without a span, vitals points out the same table looked up by id again and again (`auth_user queried by id 4 times, consider .select_related(...)`). `djugular.vitals.span("name", || { ... })` and `djugular.vitals.note("cache", "miss")` label queries, and add to the Pulse panel's waterfall. Both do nothing when no trace is kept. They need `djugular.telemetry.Telemetry`, which a view has in `djugular.Web`. To name it in a `needs` of your own, as below, add `Dep { name: "djugular.telemetry", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }` to `deps`.
+Even without a span, vitals points out the same table looked up by id again and again (`auth_user queried by id 4 times, consider .select_related(...)`). `djugular.vitals.span("name", || { ... })` and `djugular.vitals.note("cache", "miss")` label queries, and add to the Pulse panel's waterfall. Both do nothing when no trace is kept. They need `djugular.telemetry.Telemetry`, which a view has in `djugular.Web`. To name it in a `needs` of your own, as below, add `Dep { name: "djugular.telemetry", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps`.
 
 Load the rows together with [`select_related`](hemorm.md#follow-a-foreign-key) so one query answers the loop:
 
@@ -115,6 +116,7 @@ fn check_bylines() needs { djugular.hemorm.Db, djugular.templatelet.Templates, s
 | `djugular.vitals.assert_queries(max, \|\| { ... })?` | Fails if the block runs more than `max` queries |
 | `djugular.vitals.assert_no_n_plus_one(\|\| { ... })?` | Fails if any query ran more than once, with the same or different values |
 | `djugular.vitals.history()` and `djugular.vitals.find(id)` | Read the requests `Monitor` kept, found by the `X-Vitals-Id` header, without reading the toolbar's HTML. They need `djugular.vitals.History`, which `Monitor` provides |
+| `djugular.vitals.explain_query(sql)` and `explain_profile(prof)` | Run read-only `EXPLAIN` (never `EXPLAIN ANALYZE`) on a `SELECT` query or every slow `SELECT` in a `Profile`, returning `None` for writes, CTEs, or stacked statements |
 
 Both the toolbar and test budgets count queries the same way:
 

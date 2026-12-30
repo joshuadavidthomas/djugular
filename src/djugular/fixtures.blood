@@ -1,0 +1,523 @@
+namespace djugular
+
+// Django-compatible `dumpdata`, `loaddata`, and `flush` management commands and programmatic helpers.
+// Works across SQLite, PostgreSQL, and any `djugular.hemorm.Db` layer using `ModelInfo` and dynamic queries.
+
+/// Options for [[dump_data]].
+pub struct DumpOptions {
+    /// Model or app selectors (`"camp"` or `"camp.Incident"`). Empty dumps every registered model.
+    pub labels: Vec<str> = []
+    /// App or model selectors to omit (`"auth"` or `"auth.Session"`).
+    pub excludes: Vec<str> = []
+    /// Pretty-print indentation in spaces (`0` = compact single-line JSON).
+    pub indent: u64 = 0
+}
+
+/// One registered model paired with its owning app name.
+priv struct RegisteredModel {
+    app: str
+    model: djugular.hemorm.ModelInfo
+}
+
+/// Exports matching rows from registered models in parent-before-child FK order as Django-compatible JSON:
+/// `[{"model":"app.Model","pk":1,"fields":{...}}]`.
+pub fn dump_data(opts: DumpOptions = DumpOptions {}) -> str needs { Configuration, djugular.hemorm.Db } fails { Error } {
+    let all = registered_models()
+    let selected = filter_models(all, opts.labels, opts.excludes)?
+    let ordered = topo_order_models(selected)
+
+    let objects: Vec<str> = []
+    for rm in ordered {
+        let model = rm.model
+        let stored = djugular.hemorm.dynamic_stored_fields(model)
+        let m2m_fields: Vec<djugular.hemorm.FieldInfo> = [f.clone() for f in model.fields if f.kind == .ManyToMany]
+        let rows = djugular.hemorm.dynamic_select(model, .{
+            everything: true
+            orders: [.{ column: "id", descending: false }]
+        }) catch { e => fail Error.Broken { message: "dumpdata failed on ${rm.app}.${model.name}: ${djugular.hemorm.Error.message(e)}" } }
+
+        for row in rows {
+            let pk: i64 = 0
+            let field_pairs: Vec<(str, str)> = []
+            for i in 0..stored.len() {
+                if i >= row.len() { break }
+                let f = stored[i]
+                if f.column == "id" {
+                    if row[i] is .Int { value } { pk = value }
+                    continue
+                }
+                field_pairs.push((f.name.clone(), fixture_val_to_json(row[i], f.kind)))
+            }
+            for mf in m2m_fields {
+                let ids = djugular.hemorm.dynamic_m2m_all_ids(mf.link, pk) catch {
+                    e => fail Error.Broken { message: "dumpdata failed reading M2M ${rm.app}.${model.name}.${mf.name}: ${djugular.hemorm.Error.message(e)}" }
+                }
+                let id_strs = ["$id" for id in ids]
+                field_pairs.push((mf.name.clone(), "[${std.text.join(id_strs, ",")}]"))
+            }
+            objects.push(format_fixture_object("${rm.app}.${model.name}", pk, field_pairs, opts.indent))
+        }
+    }
+
+    if objects.is_empty() { return "[]" }
+    if opts.indent == 0u64 {
+        return "[${std.text.join(objects, ",")}]"
+    }
+    "[\n${std.text.join(objects, ",\n")}\n]"
+}
+
+/// Loads rows from a Django-compatible JSON fixture array inside a single database transaction.
+/// Preserves primary keys and timestamps, upserts existing PKs idempotently, syncs many-to-many links,
+/// and advances PostgreSQL sequences after loading. Returns the number of loaded objects.
+pub fn load_data(json_text: str) -> u64 needs { Configuration, djugular.hemorm.Db } fails { Error } {
+    let doc = std.json.Value.parse(json_text) catch {
+        _ => fail Error.Broken { message: "loaddata: fixture is not valid JSON" }
+    }
+    let .List { items } = doc else {
+        fail Error.Broken { message: "loaddata: expected a JSON array of fixture objects" }
+    }
+    if items.len() == 0u64 { return 0u64 }
+
+    let catalog = registered_models()
+    let is_pg = (djugular.hemorm.dialect() catch { e => fail Error.Broken { message: djugular.hemorm.Error.message(e) } }) == .Postgres
+
+    let touched_tables: Vec<str> = []
+    let loaded: u64 = 0u64
+
+    djugular.hemorm.atomic(|| {
+        // First pass: upsert all scalar/FK rows so every PK exists before syncing M2M link tables.
+        let pending_m2m: Vec<(djugular.hemorm.Link, i64, Vec<i64>)> = []
+        for idx in 0..items.len() {
+            let obj = items[idx]
+            let model_label = fixture_json_str(obj, "model") ?? fail Error.Broken { message: "loaddata: item $idx is missing string field `model`" }
+            let pk = fixture_json_i64(obj, "pk") ?? fail Error.Broken { message: "loaddata: item $idx ($model_label) is missing integer `pk`" }
+            let fields_obj = fixture_json_field(obj, "fields") ?? fail Error.Broken { message: "loaddata: item $idx ($model_label) is missing object `fields`" }
+            let rm = find_registered_model(catalog, model_label) ?? fail Error.Broken { message: "loaddata: unknown model `$model_label`" }
+            let model = rm.model
+
+            let cols: Vec<str> = ["id"]
+            let vals: Vec<djugular.hemorm.Val> = [.Int { value: pk }]
+            for f in model.fields {
+                if f.column == "id" { continue }
+                if f.kind == .ManyToMany {
+                    if fixture_json_field(fields_obj, f.name) is .Some(mval) {
+                        let far_ids = fixture_json_id_list(mval, "$model_label.${f.name}")?
+                        pending_m2m.push((f.link.clone(), pk, far_ids))
+                    }
+                    continue
+                }
+                let raw_opt: Option<std.json.Value> = match fixture_json_field(fields_obj, f.name) {
+                    .Some(v) => .Some(v)
+                    .None => if f.column != f.name { fixture_json_field(fields_obj, f.column) } else { .None }
+                }
+                if raw_opt is .Some(raw_val) {
+                    cols.push(f.column.clone())
+                    vals.push(fixture_json_to_val(raw_val, f)?)
+                }
+            }
+
+            upsert_fixture_row(model.table, cols, vals, is_pg)?
+            if !vec_contains_str(touched_tables, model.table) { touched_tables.push(model.table.clone()) }
+            loaded = loaded + 1u64
+        }
+
+        // Second pass: sync M2M links cleanly.
+        for link_op in pending_m2m {
+            let link = link_op.0
+            let owner_id = link_op.1
+            let far_ids = link_op.2
+            let existing = djugular.hemorm.dynamic_m2m_all_ids(link, owner_id) catch {
+                e => fail Error.Broken { message: "loaddata: failed reading M2M `${link.table}`: ${djugular.hemorm.Error.message(e)}" }
+            }
+            if !existing.is_empty() {
+                djugular.hemorm.dynamic_m2m_remove(link, owner_id, existing) catch {
+                    e => fail Error.Broken { message: "loaddata: failed clearing M2M `${link.table}`: ${djugular.hemorm.Error.message(e)}" }
+                }
+            }
+            if !far_ids.is_empty() {
+                djugular.hemorm.dynamic_m2m_add(link, owner_id, far_ids) catch {
+                    e => fail Error.Broken { message: "loaddata: failed inserting M2M `${link.table}`: ${djugular.hemorm.Error.message(e)}" }
+                }
+            }
+        }
+
+        // Reset PostgreSQL serial sequences so subsequent inserts do not collide with loaded PKs.
+        if is_pg {
+            for tbl in touched_tables {
+                let seq_sql = "SELECT setval(pg_get_serial_sequence('${tbl.replace("'", "''")}', 'id'), COALESCE((SELECT MAX(\"id\") FROM ${djugular.hemorm.quoted(tbl)}), 1), (SELECT COUNT(*) > 0 FROM ${djugular.hemorm.quoted(tbl)}))"
+                let _ = djugular.hemorm.raw_rows(seq_sql, []) catch { _ => [] }
+            }
+        }
+    }) catch {
+        Error.Broken { message } => fail Error.Broken { message }
+        djugular.hemorm.Error.DatabaseError { message } => fail Error.Broken { message: "loaddata failed: $message" }
+        _ => fail Error.Broken { message: "loaddata failed" }
+    }
+    loaded
+}
+
+/// Deletes every row from every registered model (and their many-to-many link tables) in child-before-parent order,
+/// leaving tables and migration history intact. Returns the total number of deleted rows.
+pub fn flush_data() -> u64 needs { Configuration, djugular.hemorm.Db } fails { Error } {
+    let ordered = topo_order_models(registered_models())
+    let deleted: u64 = 0u64
+
+    djugular.hemorm.atomic(|| {
+        // Delete M2M link tables first so no FK points at a model row.
+        let seen_links: Vec<str> = []
+        for rm in ordered {
+            for f in rm.model.fields {
+                if f.kind == .ManyToMany && !f.link.table.is_empty() && !vec_contains_str(seen_links, f.link.table) {
+                    seen_links.push(f.link.table.clone())
+                    let n = djugular.hemorm.execute("DELETE FROM ${djugular.hemorm.quoted(f.link.table)}", []) catch {
+                        e => fail Error.Broken { message: "flush failed on `${f.link.table}`: ${djugular.hemorm.Error.message(e)}" }
+                    }
+                    deleted = deleted + n
+                }
+            }
+        }
+        // Delete model rows in reverse topological order (children before parents).
+        let i = ordered.len()
+        while i > 0u64 {
+            i = i - 1u64
+            let rm = ordered[i]
+            let n = djugular.hemorm.execute("DELETE FROM ${djugular.hemorm.quoted(rm.model.table)}", []) catch {
+                e => fail Error.Broken { message: "flush failed on `${rm.model.table}`: ${djugular.hemorm.Error.message(e)}" }
+            }
+            deleted = deleted + n
+        }
+    }) catch {
+        Error.Broken { message } => fail Error.Broken { message }
+        djugular.hemorm.Error.DatabaseError { message } => fail Error.Broken { message: "flush failed: $message" }
+        _ => fail Error.Broken { message: "flush failed" }
+    }
+    deleted
+}
+
+// ── CLI Commands ─────────────────────────────────────────────────────────────
+
+pub fn dumpdata_command(args: [str]) needs { Configuration, djugular.hemorm.Db, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let opts = DumpOptions {}
+    let output_path: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--indent" {
+            if i + 1 >= args.len() { fail Error.Broken { message: "dumpdata: `--indent` needs a number" } }
+            i += 1
+            let n: Option<u64> = try std.num.parse_u64(args[i])
+            opts.indent = n ?? fail Error.Broken { message: "dumpdata: `--indent` expects a non-negative integer, got `${args[i]}`" }
+        } else if a == "-o" || a == "--output" {
+            if i + 1 >= args.len() { fail Error.Broken { message: "dumpdata: `$a` needs a file path" } }
+            i += 1
+            output_path = .Some(args[i].clone())
+        } else if a == "-e" || a == "--exclude" {
+            if i + 1 >= args.len() { fail Error.Broken { message: "dumpdata: `$a` needs an app or `app.Model`" } }
+            i += 1
+            opts.excludes.push(args[i].clone())
+        } else if a.starts_with("-") {
+            fail Error.Broken { message: "unknown `dumpdata` option `$a` (supported: `--indent N`, `-o/--output FILE`, `-e/--exclude LABEL`)" }
+        } else {
+            opts.labels.push(a.clone())
+        }
+        i += 1
+    }
+
+    let json = dump_data(opts)?
+    match output_path {
+        .Some(path) => {
+            std.sys.write_text(path, "$json\n") catch {
+                e => fail Error.Broken { message: "dumpdata: couldn't write `$path`: ${e.kind.message()}" }
+            }
+            std.sys.Stdio.eprintln("Wrote fixture to $path.")
+        }
+        .None => write_stdout_line(json)
+    }
+}
+
+pub fn loaddata_command(args: [str]) needs { Configuration, djugular.hemorm.Db, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    if args.is_empty() { fail Error.Broken { message: "usage: `loaddata <fixture.json> [...]`" } }
+    let files: Vec<str> = []
+    for a in args {
+        if a.starts_with("-") { fail Error.Broken { message: "unknown `loaddata` option `$a`" } }
+        files.push(a.clone())
+    }
+    let total: u64 = 0u64
+    for path in files {
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { kind, .. } => fail Error.Broken { message: "loaddata: couldn't read `$path`: ${kind.message()}" }
+            std.Malformed { .. } => fail Error.Broken { message: "loaddata: `$path` is not valid UTF-8" }
+        }
+        let n = load_data(text)?
+        total = total + n
+    }
+    std.sys.Stdio.eprintln("Installed $total object(s) from ${files.len()} fixture(s).")
+}
+
+pub fn flush_command(args: [str]) needs { Configuration, djugular.hemorm.Db, std.sys.Stdio } fails { Error } {
+    let no_input = false
+    for a in args {
+        if a == "--no-input" || a == "--noinput" { no_input = true }
+        else { fail Error.Broken { message: "unknown `flush` option `$a` (supported: `--no-input`)" } }
+    }
+    if !no_input {
+        std.sys.Stdio.eprintln("This will permanently delete all rows in your registered models.")
+        std.sys.Stdio.eprintln("Type 'yes' to continue, or 'no' to cancel:")
+        let buf = std.bytes.Bytes.with_capacity(64u64)
+        let _ = std.sys.Stdio.read_in(mut buf) catch { _ => 0u64 }
+        let reply = std.text.from_utf8_lossy(buf.view_of()).trim()
+        if reply != "yes" {
+            std.sys.Stdio.eprintln("Flush cancelled.")
+            return
+        }
+    }
+    let n = flush_data()?
+    std.sys.Stdio.eprintln("Flushed $n row(s).")
+}
+
+// ── Internal Helpers ─────────────────────────────────────────────────────────
+
+priv fn registered_models() -> Vec<RegisteredModel> needs { Configuration } {
+    let out: Vec<RegisteredModel> = []
+    let seen_tables: Vec<str> = []
+    for pair in Configuration.app_models() {
+        for m in pair.1 {
+            if vec_contains_str(seen_tables, m.table) { continue }
+            seen_tables.push(m.table.clone())
+            out.push(RegisteredModel { app: pair.0.clone(), model: m.clone() })
+        }
+    }
+    out
+}
+
+priv fn matches_selector(rm: RegisteredModel, selector: str) -> bool {
+    let low_sel = std.text.lower(selector.trim())
+    let low_app = std.text.lower(rm.app)
+    let low_full = "${low_app}.${std.text.lower(rm.model.name)}"
+    low_sel == low_app || low_sel == low_full
+}
+
+priv fn filter_models(all: Vec<RegisteredModel>, labels: Vec<str>, excludes: Vec<str>) -> Vec<RegisteredModel> fails { Error } {
+    // Validate every selector names a real app or model so typos fail loudly instead of silently dumping `[]`.
+    for sel in labels {
+        let hit = false
+        for rm in all { if matches_selector(rm, sel) { hit = true } }
+        if !hit { fail Error.Broken { message: "dumpdata: unknown app or model `$sel`" } }
+    }
+    for ex in excludes {
+        let hit = false
+        for rm in all { if matches_selector(rm, ex) { hit = true } }
+        if !hit { fail Error.Broken { message: "dumpdata: unknown `--exclude` app or model `$ex`" } }
+    }
+    let out: Vec<RegisteredModel> = []
+    for rm in all {
+        if !labels.is_empty() {
+            let wanted = false
+            for sel in labels { if matches_selector(rm, sel) { wanted = true } }
+            if !wanted { continue }
+        }
+        let skipped = false
+        for ex in excludes { if matches_selector(rm, ex) { skipped = true } }
+        if skipped { continue }
+        out.push(rm.clone())
+    }
+    out
+}
+
+/// Orders models so any table referenced by a ForeignKey appears before the model referencing it.
+/// Cycles (self-FKs or mutual FKs) fall back to original registration order deterministically.
+priv fn topo_order_models(items: Vec<RegisteredModel>) -> Vec<RegisteredModel> {
+    let placed: Vec<RegisteredModel> = []
+    let placed_tables: Vec<str> = []
+    let remaining = items.clone()
+
+    while !remaining.is_empty() {
+        let progressed = false
+        let next_rem: Vec<RegisteredModel> = []
+        for rm in remaining {
+            let ready = true
+            for f in rm.model.fields {
+                if f.kind != .ForeignKey || f.to.is_empty() || f.to == rm.model.table { continue }
+                // Only wait for target tables that are in this set and not placed yet.
+                let target_in_set = false
+                for cand in items { if cand.model.table == f.to { target_in_set = true } }
+                if target_in_set && !vec_contains_str(placed_tables, f.to) {
+                    ready = false
+                }
+            }
+            if ready {
+                placed.push(rm.clone())
+                placed_tables.push(rm.model.table.clone())
+                progressed = true
+            } else {
+                next_rem.push(rm.clone())
+            }
+        }
+        if !progressed {
+            // Cycle: append the rest in registration order.
+            for rm in next_rem { placed.push(rm.clone()) }
+            break
+        }
+        remaining = next_rem
+    }
+    placed
+}
+
+priv fn find_registered_model(catalog: Vec<RegisteredModel>, label: str) -> Option<RegisteredModel> {
+    let low = std.text.lower(label.trim())
+    for rm in catalog {
+        if "${std.text.lower(rm.app)}.${std.text.lower(rm.model.name)}" == low { return .Some(rm.clone()) }
+    }
+    .None
+}
+
+priv fn upsert_fixture_row(table: str, cols: Vec<str>, vals: Vec<djugular.hemorm.Val>, is_pg: bool) needs { djugular.hemorm.Db } fails { Error } {
+    let qcols = [djugular.hemorm.quoted(c) for c in cols]
+    let marks: Vec<str> = []
+    for i in 0..cols.len() {
+        marks.push(if is_pg { "$$${i + 1}" } else { "?" })
+    }
+    let updates: Vec<str> = []
+    for i in 1..cols.len() {
+        let qc = djugular.hemorm.quoted(cols[i])
+        updates.push("$qc = excluded.$qc")
+    }
+    let sql = if updates.is_empty() {
+        "INSERT INTO ${djugular.hemorm.quoted(table)} (${std.text.join(qcols, ", ")}) VALUES (${std.text.join(marks, ", ")}) ON CONFLICT (\"id\") DO NOTHING"
+    } else {
+        "INSERT INTO ${djugular.hemorm.quoted(table)} (${std.text.join(qcols, ", ")}) VALUES (${std.text.join(marks, ", ")}) ON CONFLICT (\"id\") DO UPDATE SET ${std.text.join(updates, ", ")}"
+    }
+    let _ = djugular.hemorm.execute(sql, vals) catch {
+        e => fail Error.Broken { message: "loaddata upsert failed on `$table`: ${djugular.hemorm.Error.message(e)}" }
+    }
+}
+
+priv fn fixture_val_to_json(v: djugular.hemorm.Val, _kind: djugular.hemorm.FieldType) -> str {
+    match v {
+        .Null => "null"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Int { value } => "$value"
+        .Float { value } => "$value"
+        .Text { value } => std.json.encode(value)
+        .Time { value } => std.json.encode(std.time.format_rfc3339(value))
+        .Now { was } => match was {
+            .Some(ts) => std.json.encode(std.time.format_rfc3339(ts))
+            .None => "null"
+        }
+    }
+}
+
+priv fn fixture_json_to_val(v: std.json.Value, f: djugular.hemorm.FieldInfo) -> djugular.hemorm.Val fails { Error } {
+    if v is .Null {
+        if !f.optional { fail Error.Broken { message: "loaddata: field `${f.name}` cannot be null" } }
+        return .Null
+    }
+    match f.kind {
+        .Bool => match v {
+            .Bool { value } => .Bool { value }
+            .Number { value } => .Bool { value: value.text != "0" }
+            _ => fail Error.Broken { message: "loaddata: field `${f.name}` expects boolean" }
+        }
+        .I64 | .I32 | .I16 | .ForeignKey => match v {
+            .Number { value } => {
+                let n: Option<i64> = try std.num.parse_i64(value.text)
+                .Int { value: n ?? fail Error.Broken { message: "loaddata: field `${f.name}` expects integer" } }
+            }
+            _ => fail Error.Broken { message: "loaddata: field `${f.name}` expects integer" }
+        }
+        .F64 => match v {
+            .Number { value } => {
+                let n: Option<f64> = try std.num.parse_f64(value.text)
+                .Float { value: n ?? fail Error.Broken { message: "loaddata: field `${f.name}` expects float" } }
+            }
+            _ => fail Error.Broken { message: "loaddata: field `${f.name}` expects float" }
+        }
+        .Timestamp => match v {
+            .Str { value } => {
+                let ts = std.time.parse_rfc3339(value) catch {
+                    _ => fail Error.Broken { message: "loaddata: field `${f.name}` is not a valid RFC 3339 timestamp: `$value`" }
+                }
+                .Time { value: ts }
+            }
+            .Number { value } => {
+                let ns: Option<i64> = try std.num.parse_i64(value.text)
+                .Time { value: std.time.Timestamp { ns: ns ?? fail Error.Broken { message: "loaddata: invalid timestamp integer on `${f.name}`" } } }
+            }
+            _ => fail Error.Broken { message: "loaddata: field `${f.name}` expects RFC 3339 timestamp string" }
+        }
+        .Str | .Date | .Decimal | .Json | .Uuid | .Choice => match v {
+            .Str { value } => .Text { value: value.clone() }
+            .Number { value } => .Text { value: value.text.clone() }
+            .Bool { value } => .Text { value: if value { "true" } else { "false" } }
+            _ => fail Error.Broken { message: "loaddata: field `${f.name}` expects string" }
+        }
+        .ManyToMany => .Null
+    }
+}
+
+priv fn fixture_json_id_list(v: std.json.Value, label: str) -> Vec<i64> fails { Error } {
+    let .List { items } = v else {
+        fail Error.Broken { message: "loaddata: M2M field `$label` expects an array of integer IDs" }
+    }
+    let out: Vec<i64> = []
+    for i in 0..items.len() {
+        match items[i] {
+            .Number { value } => {
+                let n: Option<i64> = try std.num.parse_i64(value.text)
+                out.push(n ?? fail Error.Broken { message: "loaddata: M2M field `$label` contains non-integer `${value.text}`" })
+            }
+            _ => fail Error.Broken { message: "loaddata: M2M field `$label` expects integer IDs" }
+        }
+    }
+    out
+}
+
+priv fn format_fixture_object(model_label: str, pk: i64, fields: Vec<(str, str)>, indent: u64) -> str {
+    if indent == 0u64 {
+        let fp = ["${std.json.encode(p.0)}:${p.1}" for p in fields]
+        return "{\"model\":${std.json.encode(model_label)},\"pk\":$pk,\"fields\":{${std.text.join(fp, ",")}}}"
+    }
+    let i1 = repeat_spaces(indent)
+    let i2 = repeat_spaces(indent * 2u64)
+    let i3 = repeat_spaces(indent * 3u64)
+    let field_block = if fields.is_empty() {
+        "{}"
+    } else {
+        let lines = ["$i3${std.json.encode(p.0)}: ${p.1}" for p in fields]
+        "{\n${std.text.join(lines, ",\n")}\n$i2}"
+    }
+    "$i1{\n$i2\"model\": ${std.json.encode(model_label)},\n$i2\"pk\": $pk,\n$i2\"fields\": $field_block\n$i1}"
+}
+
+priv fn repeat_spaces(n: u64) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < n { out.push(" "); i += 1u64 }
+    out
+}
+
+priv fn fixture_json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] == key { return .Some(values[i].clone()) } }
+    }
+    .None
+}
+
+priv fn fixture_json_str(v: std.json.Value, key: str) -> Option<str> {
+    match fixture_json_field(v, key) {
+        .Some(.Str { value }) => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn fixture_json_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match fixture_json_field(v, key) {
+        .Some(.Number { value }) => try std.num.parse_i64(value.text)
+        _ => .None
+    }
+}
+
+priv fn vec_contains_str(list: Vec<str>, needle: str) -> bool {
+    for item in list { if item == needle { return true } }
+    false
+}

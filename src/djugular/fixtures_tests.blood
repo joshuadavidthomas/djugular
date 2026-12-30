@@ -1,0 +1,119 @@
+namespace djugular
+
+@derive(djugular.hemorm.Model)
+struct FixTag {
+    id: i64 = 0
+    @djugular.hemorm.Model(max_length: 60) name: str
+}
+
+@derive(djugular.hemorm.Model)
+struct FixCabin {
+    id: i64 = 0
+    @djugular.hemorm.Model(max_length: 80) name: str
+}
+
+@derive(djugular.hemorm.Model)
+struct FixIncident {
+    id: i64 = 0
+    @djugular.hemorm.Model(max_length: 120) title: str
+    @djugular.hemorm.Model(on_delete: .Restrict) cabin: djugular.hemorm.ForeignKey<FixCabin>
+    tags: djugular.hemorm.ManyToMany<FixTag> = djugular.hemorm.many()
+    active: bool = true
+    cost: djugular.hemorm.Decimal = djugular.hemorm.Decimal.from_cents(0)
+    day: djugular.hemorm.Date = djugular.hemorm.Date.from_timestamp(std.time.Timestamp { ns: 0 })
+    note: Option<str> = .None
+}
+
+@derive(Views)
+service FixSite {
+    @http.get(path: "/")
+    fn home() -> http.Response
+}
+
+fn fixture_settings() -> Settings {
+    Settings {
+        urls: FixSite.urls()
+        apps: [
+            App {
+                name: "camp"
+                // Deliberately register child (FixIncident) BEFORE parent (FixCabin) to prove topological sort!
+                models: [FixIncident.info(), FixCabin.info(), FixTag.info()]
+            }
+        ]
+        secret_key: "fixture-test-secret-key-that-is-plenty-long-1234567890"
+    }
+}
+
+test "dumpdata, flush, and loaddata round-trip FKs, M2M links, exact PKs, and selectors" {
+    provide {
+        Host
+        sql.sqlite.Memory
+        djugular.hemorm.Sql
+        Config(fixture_settings())
+    } {
+        djugular.hemorm.create_tables([FixTag.info(), FixCabin.info(), FixIncident.info()])?
+
+        let t1 = FixTag { name: "wildlife" }
+        t1.save()?
+        let t2 = FixTag { name: "lake" }
+        t2.save()?
+        let cab = FixCabin { name: "Pine" }
+        cab.save()?
+        let inc = FixIncident {
+            title: "Bear in mess hall — Café"
+            cabin: djugular.hemorm.key(cab.id)
+            active: true
+            cost: djugular.hemorm.Decimal.from_cents(1990)
+            day: djugular.hemorm.Date.parse("2026-07-04") ?? djugular.hemorm.Date.from_timestamp(std.time.Timestamp { ns: 0 })
+            note: .Some("ate the syrup")
+        }
+        inc.save()?
+        inc.tags.add(t1)?
+        inc.tags.add(t2)?
+
+        // 1. dumpdata orders FixCabin BEFORE FixIncident even though FixIncident was registered first.
+        let dumped = dump_data(.{ indent: 2 })?
+        let pos_cab = dumped.find("\"camp.FixCabin\"") ?? 999999
+        let pos_inc = dumped.find("\"camp.FixIncident\"") ?? 0
+        assert pos_cab < pos_inc
+        assert dumped.contains("Bear in mess hall — Café")
+        assert dumped.contains("\"19.90\"")
+        assert dumped.contains("[${t1.id},${t2.id}]") || dumped.contains("[${t1.id}, ${t2.id}]")
+
+        // 2. Selector & exclude filtering work, and unknown labels fail loudly.
+        let only_tags = dump_data(.{ labels: ["camp.FixTag"] })?
+        assert only_tags.contains("\"camp.FixTag\"")
+        assert !only_tags.contains("\"camp.FixCabin\"")
+        let excl = dump_data(.{ excludes: ["camp.FixIncident"] })?
+        assert !excl.contains("\"camp.FixIncident\"")
+        assert excl.contains("\"camp.FixCabin\"")
+        assert (try dump_data(.{ labels: ["camp.NoSuchModel"] })) is .Err(_)
+
+        // 3. flush_data deletes M2M links and children before parents (even under ON DELETE RESTRICT).
+        let flushed = flush_data()?
+        assert flushed >= 6u64
+        assert FixIncident.objects().all()?.is_empty()
+        assert FixCabin.objects().all()?.is_empty()
+        assert FixTag.objects().all()?.is_empty()
+
+        // 4. load_data restores exact PKs, fields, FKs, and M2M links.
+        let loaded = load_data(dumped)?
+        assert loaded == 4u64
+        let restored = FixIncident.objects().all()?
+        assert restored.len() == 1
+        assert restored[0].id == inc.id
+        assert restored[0].title == "Bear in mess hall — Café"
+        assert restored[0].cabin.get()?.id == cab.id
+        assert restored[0].cost.as_str() == "19.90"
+        assert restored[0].day.to_iso() == "2026-07-04"
+        assert restored[0].note == .Some("ate the syrup")
+        let restored_tags = restored[0].tags.all()?
+        assert restored_tags.len() == 2
+
+        // 5. Re-loading the same fixture is idempotent (ON CONFLICT DO UPDATE).
+        let reloaded = load_data(dumped)?
+        assert reloaded == 4u64
+        assert FixIncident.objects().all()?.len() == 1
+        assert FixCabin.objects().all()?.len() == 1
+    }
+}
