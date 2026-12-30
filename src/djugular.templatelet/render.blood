@@ -39,7 +39,7 @@ priv fn render_value(name: str, context: Value, autoescape: bool) -> str needs {
         templates: Vec.new_linear<Shared<Template>>(), names: [], current: 0, parent: .None
         root, frames: [new_frame()], floor: 0, extra: 0, closures: [], loops: [], macros: [], spaces: [], turns: []
         blocks: [], block: .None, extended: [], piped: .Null
-        autoescape, strict: Templates.strict(), discarding: block.is_some(), cache_depth: 0u64, out: ""
+        autoescape, strict: Templates.strict(), discarding: block.is_some(), cache_depth: 0u64, csrf_values: [], out: ""
     }
     let done = try render_file(mut run, file, block)
     let Run { templates, out, .. } = move run
@@ -98,6 +98,8 @@ priv linear struct Run {
     discarding: bool
     /// Nesting depth inside `{% cache %} ... {% endcache %}` (blocks `csrf_input` / `csrf_token`).
     cache_depth: u64
+    /// Non-empty CSRF input/token values evaluated during this render (never allowed inside cached fragments).
+    csrf_values: Vec<str>
     out: str
 }
 
@@ -280,9 +282,9 @@ priv fn run_node(mut run: Run, t: Template, node: Node) -> Flow needs { Template
             run.parent = .Some(Parent { template: parent, out: std.mem.replace(mut run.out, ""), discarding: run.discarding })
             run.discarding = true
         }
-        .Include { name, optional } => {
+        .Include { name, optional, without_context } => {
             let v = eval(mut run, t, name)?
-            include(mut run, v, optional)?
+            include(mut run, v, optional, without_context)?
         }
         .Import { name, target } => {
             let v = eval(mut run, t, name)?
@@ -355,6 +357,9 @@ priv fn run_node(mut run: Run, t: Template, node: Node) -> Flow needs { Template
                 let fragment = std.mem.replace(mut run.out, prev_out)
                 run.discarding = prev_disc
                 let _ = rendered?
+                if contains_csrf_value(run.csrf_values, fragment) {
+                    fail problem("CSRF tokens cannot be cached inside `{% cache %}` because they are per-visitor and must never be shared")
+                }
                 Templates.cache_set(frag_key, fragment.clone(), ttl_secs, tag_list)
                 run.out.push(fragment)
             }
@@ -816,8 +821,34 @@ priv fn run_super(mut run: Run) needs { Templates } fails { Problem, Error } {
     run.blocks[at].level -= 1
 }
 
+/// Records evaluated `csrf_input` / `csrf_token` strings so they can't be smuggled into `{% cache %}` via `{% set %}` or slots.
+priv fn record_csrf(mut run: Run, name: str, v: Value) {
+    let raw = match v {
+        .Safe { value } => value.clone()
+        .Str { value } => value.clone()
+        _ => v.to_text()
+    }
+    if !raw.is_empty() && !run.csrf_values.contains(raw) { run.csrf_values.push(raw.clone()) }
+    if name == "csrf_input" {
+        let found: Option<u64> = try raw.find("value=\"")
+        if found is .Some(at) {
+            let start = at + 7
+            let end_opt: Option<u64> = try raw.find_from("\"", start)
+            if end_opt is .Some(end) && end > start {
+                let tok = raw[start..end].clone()
+                if !tok.is_empty() && !run.csrf_values.contains(tok) { run.csrf_values.push(tok) }
+            }
+        }
+    }
+}
+
+priv fn contains_csrf_value(values: Vec<str>, html: str) -> bool {
+    for v in values { if !v.is_empty() && html.contains(v) { return true } }
+    false
+}
+
 /// Renders the first of the templates in `names` that exists.
-priv fn include(mut run: Run, names: Value, optional: bool) needs { Templates } fails { Problem, Error } {
+priv fn include(mut run: Run, names: Value, optional: bool, without_context: bool) needs { Templates } fails { Problem, Error } {
     let all: Vec<Value> = if sequence(names) is .Some(items) { items.to_owned() } else { [names.clone()] }
     let tried: Vec<str> = []
     for v in all {
@@ -827,25 +858,37 @@ priv fn include(mut run: Run, names: Value, optional: bool) needs { Templates } 
             Error.TemplateDoesNotExist { .. } => .None
             e => fail e
         }
-        if found is .Some(at) { return run_included(mut run, at)? }
+        if found is .Some(at) { return run_included(mut run, at, without_context)? }
         tried.push(name)
     }
     if !optional && !tried.is_empty() { fail Error.TemplateDoesNotExist { name: std.text.join(tried, ", ") } }
 }
 
-priv fn run_included(mut run: Run, template: u64) needs { Templates } fails { Problem, Error } {
+priv fn run_included(mut run: Run, template: u64, without_context: bool) needs { Templates } fails { Problem, Error } {
     run.extra += 10
     check_depth(run)?
     let top = run.frames.len() - 1
     let closure = std.mem.replace(mut run.frames[top].closure, .None)
     let blocks = std.mem.replace(mut run.blocks, [])
     let extended = std.mem.replace(mut run.extended, [])
+    let prev_root = if without_context { std.mem.replace(mut run.root, []) } else { [] }
+    let prev_floor = run.floor
+    if without_context {
+        run.floor = run.frames.len()
+        open(mut run, new_frame())?
+    }
     start_blocks(mut run, template)
-    run_part(mut run, template, .Body { at: 0 })?
+    let ran = try run_part(mut run, template, .Body { at: 0 })
+    if without_context {
+        close(mut run)
+        run.floor = prev_floor
+        run.root = prev_root
+    }
     run.extended = extended
     run.blocks = blocks
     run.frames[top].closure = closure
     run.extra -= 10
+    let _ = ran?
 }
 
 /// The names that a template sets, without what it renders. Those that start with `_` are its own.
@@ -853,7 +896,7 @@ priv fn import(mut run: Run, name: Value) -> Vec<Entry> needs { Templates } fail
     let out = std.mem.replace(mut run.out, "")
     let discarding = std.mem.replace(mut run.discarding, true)
     open(mut run, new_frame())?
-    include(mut run, name, false)?
+    include(mut run, name, false, false)?
     let names: Vec<Entry> = []
     for e in run.frames[run.frames.len() - 1].names { if !e.key.starts_with("_") { names.push(e.clone()) } }
     close(mut run)

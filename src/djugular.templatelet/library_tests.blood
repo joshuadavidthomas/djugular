@@ -258,3 +258,81 @@ test "the smallest number there is" {
     let context: Value = .Map { entries: [entry("n", -9223372036854775807i64 - 1), entry("s", "1e-9223372036854775808")] }
     assert show("{{ 7|round(n) }} {{ 7.5|round(n) }} {{ 7|floatformat(n) }} {{ s|floatformat }}", context) == "0 7.5 7 "
 }
+
+test "xmlattr escapes Safe values inside quoted attributes" {
+    let evil = Value.Map { entries: [entry("title", Safe { html: "ok\" onclick=\"alert(1)" })] }
+    let rendered = show("<a{{ m|xmlattr }}>", .Map { entries: [Entry { key: "m", value: evil }] })
+    assert rendered == "<a title=\"ok&quot; onclick=&quot;alert(1)\">"
+    assert !rendered.contains("onclick=\"alert")
+}
+
+test "include without context isolates root and local variables" {
+    provide {
+        Memory([
+            ("page.html", "{% set local = 'L' %}{% include 'part.html' without context %}|{% include 'part.html' with context %}|{% include 'part.html' %}")
+            ("part.html", "[{{ root_v|default('none') }}:{{ local|default('none') }}]")
+        ])
+    } {
+        assert render("page.html", Value.Map { entries: [entry("root_v", "R")] })? == "[none:none]|[R:L]|[R:L]"
+    }
+}
+
+priv layer StubCacheAndI18n(cached: Shared<Mutex<Vec<(str, str)>>>): Templates needs { Templates } {
+    fn variable(name: str) -> Option<Value> {
+        match name {
+            "csrf_input" => .Some(.Safe { value: "<input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"secret-csrf-xyz\">" })
+            "csrf_token" => .Some(text("secret-csrf-xyz"))
+            _ => Templates.variable(name)
+        }
+    }
+    fn cache_get(key: str, _tags: Vec<str>) -> Option<str> {
+        Shared.with_mutex(cached) { mut rows =>
+            for r in rows { if r.0 == key { return .Some(r.1.clone()) } }
+            .None
+        }
+    }
+    fn cache_set(key: str, value: str, _ttl_secs: u64, _tags: Vec<str>) {
+        Shared.with_mutex(cached) { mut rows => rows.push((key.clone(), value.clone())) }
+    }
+    fn translate(_ctx: str, msg: str) -> str { if msg == "Hello" { "Hola" } else { msg.clone() } }
+    fn language() -> str { "es" }
+    ..
+}
+
+test "csrf values cannot be smuggled into cache via set or with" {
+    let cached: Shared<Mutex<Vec<(str, str)>>> = Shared.new_mutex([])
+    defer Shared.release_mutex(move cached)
+    provide {
+        Memory([
+            ("smuggle_input.html", "{% set t = csrf_input %}{% cache 'k1', 60 %}{{ t }}{% endcache %}")
+            ("smuggle_token.html", "{% with t = csrf_token %}{% cache 'k2', 60 %}tok={{ t }}{% endcache %}{% endwith %}")
+            ("outside_ok.html", "{% set t = csrf_input %}{{ t }}|{% cache 'k3', 60 %}public{% endcache %}")
+        ])
+        StubCacheAndI18n(cached)
+    } {
+        assert (try render("smuggle_input.html", Value.Map { entries: [] })).ok() is .None
+        assert (try render("smuggle_token.html", Value.Map { entries: [] })).ok() is .None
+        let stored_before: u64 = Shared.with_mutex(cached) { mut rows => rows.len() }
+        assert stored_before == 0
+        let ok = render("outside_ok.html", Value.Map { entries: [] })?
+        assert ok.contains("secret-csrf-xyz") && ok.ends_with("|public")
+    }
+}
+
+test "Filter derive forwards cache and translation ops" {
+    let cached: Shared<Mutex<Vec<(str, str)>>> = Shared.new_mutex([])
+    defer Shared.release_mutex(move cached)
+    provide {
+        Memory([("page.html", "{% cache 'greet', 60 %}{% trans %}Hello{% endtrans %} {{ 'camp'|scream }}{% endcache %}")])
+        StubCacheAndI18n(cached)
+        scream.Filter
+    } {
+        let first = render("page.html", Value.Map { entries: [] })?
+        assert first == "Hola camp!"
+        let stored_count: u64 = Shared.with_mutex(cached) { mut rows => rows.len() }
+        assert stored_count == 1
+        // Cached key includes the forwarded language ("es").
+        let key: str = Shared.with_mutex(cached) { mut rows => rows[0].0.clone() }
+        assert key.contains("es")
+    }
+}

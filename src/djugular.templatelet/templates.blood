@@ -128,6 +128,11 @@ priv fn empty_store(move s: Store) {
     templates.drain_with { move t => Shared.release(move t) }
 }
 
+priv fn has_stored(s: Store, name: str) -> bool {
+    for n in s.names { if n == name { return true } }
+    false
+}
+
 priv fn stored(s: Store, name: str) -> Option<Shared<Template>> {
     for i in 0..s.names.len() { if s.names[i] == name { return .Some(s.templates.view_linear()[i].share()) } }
     .None
@@ -193,6 +198,77 @@ priv fn tidy(path: str) -> Option<str> {
 pub layer Fallback(move files: Vec<(str, str)>): Templates needs { Templates } {
     fn load(name: str) -> Shared<Template> fails { Error } { load_or(files, name)? }
     ..
+}
+
+/// Thread-safe cache of parsed in-memory templates (used for `djugular.App.templates` across all apps).
+pub linear struct TemplateCache {
+    priv files: Vec<(str, str)>
+    priv store: Store
+}
+
+pub fn new_template_cache(move files: Vec<(str, str)>) -> Shared<Mutex<TemplateCache>> {
+    Shared.new_mutex(TemplateCache { files, store: new_store() })
+}
+
+pub fn drop_template_cache(move cache: Shared<Mutex<TemplateCache>>) {
+    Shared.release_mutex_with(move cache) { move c =>
+        let TemplateCache { store, .. } = move c
+        empty_store(move store)
+    }
+}
+
+pub fn clear_template_cache(cache: Shared<Mutex<TemplateCache>>) {
+    let old = Shared.with_mutex(cache) { mut c => std.mem.replace(mut c.store, new_store()) }
+    empty_store(move old)
+}
+
+/// Loads `name` from `cache`, parsing its source once on first access. Returns `.None` if `name` is not registered.
+pub fn load_cached(cache: Shared<Mutex<TemplateCache>>, name: str) -> Option<Shared<Template>> fails { Error } {
+    let known = Shared.with_mutex(cache) { mut c => stored(c.store, name) }
+    match move known { .Some(t) => return .Some(move t), .None => () }
+    let src: Option<str> = Shared.with_mutex(cache) { mut c =>
+        for f in c.files { if f.0 == name { return .Some(f.1.clone()) } }
+        .None
+    }
+    let .Some(source) = src else { return .None }
+    let t = Shared.new(parse(name, source)?)
+    let copy = t.share()
+    Shared.with_mutex(cache) { mut c =>
+        if !has_stored(c.store, name) { keep(mut c.store, name, move copy) } else { Shared.release(move copy) }
+    }
+    .Some(t)
+}
+
+pub fn drop_opt_template_cache(move cache: Option<Shared<Mutex<TemplateCache>>>) {
+    match move cache {
+        .Some(c) => drop_template_cache(move c)
+        .None => ()
+    }
+}
+
+/// Cached embedded-template fallback across all apps; project templates underneath always win.
+pub layer CachedFallback(move cache: Option<Shared<Mutex<TemplateCache>>>): Templates needs { Templates } {
+    defer drop_opt_template_cache(move cache)
+    fn load(name: str) -> Shared<Template> fails { Error } { load_or_cached(cache, name)? }
+    fn forget() {
+        if cache is .Some(c) { clear_template_cache(c) }
+        Templates.forget()
+    }
+    ..
+}
+
+priv fn load_or_cached(cache: Option<Shared<Mutex<TemplateCache>>>, name: str) -> Shared<Template> needs { Templates } fails { Error } {
+    try { Templates.load(name)? } catch {
+        Error.TemplateDoesNotExist { name: missing } => {
+            if missing == name {
+                if cache is .Some(c) {
+                    if load_cached(c, name)? is .Some(t) { return t }
+                }
+            }
+            fail Error.TemplateDoesNotExist { name: missing }
+        }
+        e => fail e
+    }
 }
 
 priv fn load_or(files: Vec<(str, str)>, name: str) -> Shared<Template> needs { Templates } fails { Error } {

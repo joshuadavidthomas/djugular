@@ -57,9 +57,8 @@ pub service Configuration {
     fn app_models() -> Vec<(str, Vec<djugular.hemorm.ModelInfo>)>
     /// Every embedded static file (from `Settings.embedded_static` and each app's `static_assets`), in order.
     fn static_assets() -> Vec<(str, str, Vec<u8>)>
-    /// The apps' own `templates` in the same folder as `name` (`admin/` for `admin/index.html`), for when the project
-    /// doesn't have them.
-    fn templates(name: str) -> Vec<(str, str)>
+    /// Cached embedded `App.templates` across all registered apps, for fallback when the project has no override.
+    fn app_templates() -> Option<std.sync.Shared<std.sync.Mutex<djugular.templatelet.TemplateCache>>>
     /// What bloodline needs to know about each app.
     fn migrations() -> Vec<djugular.bloodline.App>
     /// The address of a view, such as `camp:detail`.
@@ -105,6 +104,8 @@ pub service Configuration {
 
 pub layer Config(move settings: Settings): Configuration needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let precomputed_assets: Vec<(str, str, Vec<u8>)> = combined_static_assets(settings)
+    let app_tpls: std.sync.Shared<std.sync.Mutex<djugular.templatelet.TemplateCache>> = new_app_templates(settings)
+    defer djugular.templatelet.drop_template_cache(move app_tpls)
     let place: std.sync.Shared<std.sync.Mutex<str>> = new_address()
     defer drop_address(move place)
     let statics: std.sync.Shared<std.sync.Mutex<StaticSlot>> = new_static_slot()
@@ -158,7 +159,7 @@ pub layer Config(move settings: Settings): Configuration needs { std.sys.Random,
     fn models() -> Vec<djugular.hemorm.ModelInfo> { all_models(settings.apps) }
     fn app_models() -> Vec<(str, Vec<djugular.hemorm.ModelInfo>)> { [(a.name.clone(), a.models.clone()) for a in settings.apps] }
     fn static_assets() -> Vec<(str, str, Vec<u8>)> { precomputed_assets.clone() }
-    fn templates(name: str) -> Vec<(str, str)> { app_templates(settings.apps, name) }
+    fn app_templates() -> Option<std.sync.Shared<std.sync.Mutex<djugular.templatelet.TemplateCache>>> { .Some(app_tpls.share()) }
     fn migrations() -> Vec<djugular.bloodline.App> { [djugular.bloodline.App { name: a.name.clone(), folder: a.folder.clone(), installed: a.installed, models: a.models.clone(), migrations: a.migrations.clone() } for a in settings.apps] }
     fn url(name: str, args: djugular.templatelet.Args) -> str fails { NoAddress } { address(settings.urls.contract.endpoints, name, args)? }
     fn knows(path: str) -> bool {
@@ -233,7 +234,7 @@ pub layer Config.Default: Configuration {
     fn models() -> Vec<djugular.hemorm.ModelInfo> { [] }
     fn app_models() -> Vec<(str, Vec<djugular.hemorm.ModelInfo>)> { [] }
     fn static_assets() -> Vec<(str, str, Vec<u8>)> { [] }
-    fn templates(_name: str) -> Vec<(str, str)> { [] }
+    fn app_templates() -> Option<std.sync.Shared<std.sync.Mutex<djugular.templatelet.TemplateCache>>> { .None }
     fn migrations() -> Vec<djugular.bloodline.App> { [] }
     fn url(name: str, args: djugular.templatelet.Args) -> str fails { NoAddress } { address([], name, args)? }
     fn knows(_path: str) -> bool { false }
@@ -283,13 +284,11 @@ priv fn safe_embedded_rel_path(p: str) -> bool {
     true
 }
 
-/// The apps' `templates` in the folder `name` is in. A name without a folder gets none.
-priv fn app_templates(apps: [App], name: str) -> Vec<(str, str)> {
-    let slash = name.find("/") ?? return []
-    let folder = name[0..slash + 1].clone()
+/// Every app's embedded `templates`, across all folders, in app order, wrapped in a parsed-template cache.
+priv fn new_app_templates(settings: Settings) -> std.sync.Shared<std.sync.Mutex<djugular.templatelet.TemplateCache>> {
     let out: Vec<(str, str)> = []
-    for a in apps { for t in a.templates { if t.0.starts_with(folder) { out.push(t.clone()) } } }
-    out
+    for a in settings.apps { for t in a.templates { out.push(t.clone()) } }
+    djugular.templatelet.new_template_cache(out)
 }
 
 priv fn app_installed(apps: [App], name: str) -> bool {
