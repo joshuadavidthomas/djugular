@@ -6,6 +6,7 @@ set -euo pipefail
 # No relative chunk imports: works cleanly with hashed production static filenames.
 
 UISDK_VERSION="0.1.0-beta.26"
+ESBUILD_VERSION="0.25.0"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/src/djugular.ui/runtime.blood"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/djugular-ui-sdk.XXXXXX")"
@@ -13,7 +14,10 @@ trap 'rm -rf "$TMP"' EXIT
 
 cd "$TMP"
 npm init -y >/dev/null 2>&1
-npm install --no-audit --no-fund "@ui-sdk/web@${UISDK_VERSION}" "@ui-sdk/core@${UISDK_VERSION}" >/dev/null 2>&1
+npm install --no-audit --no-fund --save-exact \
+  "@ui-sdk/web@${UISDK_VERSION}" \
+  "@ui-sdk/core@${UISDK_VERSION}" \
+  "esbuild@${ESBUILD_VERSION}" >/dev/null 2>&1
 
 cat <<'EOF' > entry.js
 import "@ui-sdk/web/dialog";
@@ -35,7 +39,7 @@ if (typeof window !== "undefined") {
 }
 
 function hydrateToasts(root) {
-  if (!root || root.nodeType !== 1 && root.nodeType !== 9) return;
+  if (!root || (root.nodeType !== 1 && root.nodeType !== 9)) return;
   const templates = [];
   if (root.matches && root.matches("template[data-ui-toast]")) templates.push(root);
   if (root.querySelectorAll) {
@@ -58,16 +62,80 @@ function hydrateToasts(root) {
   }
 }
 
-function wireNavigation() {
-  document.addEventListener("action", (ev) => {
-    const item = ev.target && ev.target.closest ? ev.target.closest("[data-ui-href]") : null;
-    if (!item) return;
-    const href = item.getAttribute("data-ui-href") || "";
-    if (!href || (!href.startsWith("/") && !href.startsWith("#"))) return;
-    const dlg = item.closest("ui-dialog");
+function safeSameOriginUrl(href) {
+  if (!href || typeof href !== "string") return null;
+  const trimmed = href.trim();
+  // Reject protocol-relative (`//evil.com`) and backslash-relative (`/\evil.com`) URLs up front.
+  if (trimmed.startsWith("//") || trimmed.startsWith("/\\") || trimmed.startsWith("\\")) return null;
+  try {
+    const parsed = new URL(trimmed, window.location.href);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.origin !== window.location.origin) return null;
+    return parsed.href;
+  } catch (_) {
+    return null;
+  }
+}
+
+function activateNavItem(item, skipNativeAnchor) {
+  if (!item) return;
+  const innerLink = item.querySelector ? item.querySelector("a[href]") : null;
+  if (innerLink) {
+    if (skipNativeAnchor) return;
+    const dlg = item.closest ? item.closest("ui-dialog") : null;
     if (dlg && typeof dlg.close === "function") dlg.close();
-    window.location.assign(href);
-  });
+    innerLink.click();
+    return;
+  }
+  const href = item.getAttribute ? item.getAttribute("data-ui-href") || "" : "";
+  const dest = safeSameOriginUrl(href);
+  if (!dest) return;
+  const dlg = item.closest ? item.closest("ui-dialog") : null;
+  if (dlg && typeof dlg.close === "function") dlg.close();
+  window.location.assign(dest);
+}
+
+function wireNavigation() {
+  let clickedAnchor = null;
+  document.addEventListener("pointerdown", (ev) => {
+    clickedAnchor = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
+  }, true);
+  document.addEventListener("click", () => {
+    setTimeout(() => { clickedAnchor = null; }, 0);
+  }, true);
+
+  // @ui-sdk/web dispatches `select` (non-bubbling on UI-MENU-ITEM) and `action` (non-bubbling on UI-COMMAND).
+  // Use capture phase so we observe them on document without interfering with stopPropagation or defaultPrevented.
+  document.addEventListener("select", (ev) => {
+    if (ev.defaultPrevented) return;
+    const target = ev.target;
+    const item = target && target.closest ? target.closest("ui-menu-item[data-ui-href], ui-command-item[data-ui-href]") : null;
+    if (!item) return;
+    const skip = !!(clickedAnchor && item.contains(clickedAnchor));
+    activateNavItem(item, skip);
+  }, true);
+
+  document.addEventListener("action", (ev) => {
+    if (ev.defaultPrevented) return;
+    const target = ev.target;
+    if (!target) return;
+    let item = target.closest ? target.closest("ui-command-item[data-ui-href], ui-menu-item[data-ui-href]") : null;
+    if (!item && target.tagName === "UI-COMMAND") {
+      const val = ev.detail && (ev.detail.value ?? (ev.detail.item && ev.detail.item.value));
+      if (val != null) {
+        const candidates = target.querySelectorAll("ui-command-item[data-ui-href]");
+        for (const el of candidates) {
+          if (el.getAttribute("value") === String(val)) { item = el; break; }
+        }
+      }
+      if (!item) {
+        item = target.querySelector("ui-command-item[data-highlighted][data-ui-href]");
+      }
+    }
+    if (!item) return;
+    const skip = !!(clickedAnchor && item.contains(clickedAnchor));
+    activateNavItem(item, skip);
+  }, true);
 }
 
 if (typeof document !== "undefined") {
@@ -100,16 +168,16 @@ if (typeof document !== "undefined") {
 }
 EOF
 
-npx --yes esbuild entry.js \
+./node_modules/.bin/esbuild entry.js \
   --bundle \
   --format=iife \
   --target=es2022 \
   --minify \
   --outfile=ui.js
 
-node - "$TMP/ui.js" "$OUT" "$UISDK_VERSION" <<'NODE'
+node - "$TMP/ui.js" "$OUT" "$UISDK_VERSION" "$ESBUILD_VERSION" <<'NODE'
 const fs = require("fs");
-const [jsPath, outPath, version] = process.argv.slice(2);
+const [jsPath, outPath, version, esbuildVersion] = process.argv.slice(2);
 const js = fs.readFileSync(jsPath, "utf8");
 
 function escapeBlood(s) {
@@ -128,7 +196,12 @@ function escapeBlood(s) {
   return out;
 }
 
-const header = `// Generated by scripts/vendor-ui-sdk.sh from @ui-sdk/web@${version} (Apache-2.0). Do not hand-edit.
+const header = `// Generated by scripts/vendor-ui-sdk.sh from @ui-sdk/web@${version} and @ui-sdk/core@${version}
+// (bundled with esbuild@${esbuildVersion}). Do not hand-edit.
+//
+// Third-Party Notice:
+// @ui-sdk/web and @ui-sdk/core are licensed under the Apache License, Version 2.0
+// (https://www.apache.org/licenses/LICENSE-2.0).
 namespace djugular.ui
 
 /// Pinned \`@ui-sdk/web\` version bundled into \`ui/ui.js\`.

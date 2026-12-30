@@ -37,9 +37,9 @@ priv fn render_value(name: str, context: Value, autoescape: bool) -> str needs {
     let root = context.names()
     let run = Run {
         templates: Vec.new_linear<Shared<Template>>(), names: [], current: 0, parent: .None
-        root, frames: [new_frame()], floor: 0, extra: 0, closures: [], loops: [], macros: [], spaces: [], turns: [], attr_bags: []
+        root, frames: [new_frame()], floor: 0, extra: 0, closures: [], loops: [], macros: [], spaces: [], turns: [], attr_bags: [], slot_bags: []
         blocks: [], block: .None, extended: [], piped: .Null
-        autoescape, strict: Templates.strict(), discarding: block.is_some(), in_component: false, cache_depth: 0u64, csrf_values: [], out: ""
+        autoescape, base_autoescape: autoescape, strict: Templates.strict(), discarding: block.is_some(), in_component: false, cache_depth: 0u64, csrf_values: [], out: ""
     }
     let done = try render_file(mut run, file, block)
     let Run { templates, out, .. } = move run
@@ -86,6 +86,7 @@ priv linear struct Run {
     spaces: Vec<Vec<Entry>>
     turns: Vec<Turns>
     attr_bags: Vec<Vec<Entry>>
+    slot_bags: Vec<Vec<Entry>>
 
     blocks: Vec<BlockState>
     /// The block it's in.
@@ -95,6 +96,9 @@ priv linear struct Run {
     piped: Value
 
     autoescape: bool
+    /// Initial autoescape setting for this render (`true` for HTML, `false` for `render_text`),
+    /// restored inside components so `{% autoescape false %}` in a caller never leaks in.
+    base_autoescape: bool
     strict: bool
     /// Whether what's rendered is thrown away, so that blocks don't need to run.
     discarding: bool
@@ -888,7 +892,10 @@ priv fn run_included(mut run: Run, template: u64, without_context: bool) needs {
         open(mut run, new_frame())?
     }
     start_blocks(mut run, template)
-    let ran = try run_part(mut run, template, .Body { at: 0 })
+    let ran: Result<(), Error> = try {
+        bind_direct_props(mut run, template)?
+        run_part(mut run, template, .Body { at: 0 })?
+    }
     if without_context {
         close(mut run)
         run.floor = prev_floor
@@ -920,7 +927,10 @@ priv fn bind_direct_props(mut run: Run, template: u64) needs { Templates } fails
         else if e.key == "attrs" { has_attrs = true }
     }
     if !has_slot { put(mut run.root, "slot", .Safe { value: "" }) }
-    if !has_slots { put(mut run.root, "slots", .Map { entries: [] }) }
+    if !has_slots {
+        run.slot_bags.push([])
+        put(mut run.root, "slots", .Handle { kind: .Slots, id: run.slot_bags.len() - 1, name: "slots" })
+    }
     if !has_attrs {
         run.attr_bags.push([])
         put(mut run.root, "attrs", .Handle { kind: .Attrs, id: run.attr_bags.len() - 1, name: "attrs" })
@@ -947,6 +957,9 @@ priv fn bind_direct_prop_defs(mut run: Run, t: Template, tname: str, props: [Pro
                 match p.default {
                     .Some(def_expr) => {
                         let def_val = eval(mut run, t, def_expr)?
+                        if (try validate_prop_value(tname, p, def_val)) is .Err(prob) {
+                            fail placed(prob, t, p.line)
+                        }
                         put(mut run.root, p.name, def_val)
                     }
                     .None => {
@@ -1035,6 +1048,10 @@ priv fn run_component(mut run: Run, t: Template, call: ComponentCall) needs { Te
         }
         match matched {
             .Some(p) => {
+                // In non-strict mode, an undefined dynamic binding (`:disabled="missing"`) falls back to the prop's default.
+                if val is .Undefined { .. } && !run.strict && p.default.is_some() {
+                    continue
+                }
                 if bound_props.contains(p.name) {
                     run.extra -= 10
                     fail problem("component $tag received duplicate prop `${p.name}`")
@@ -1062,8 +1079,10 @@ priv fn run_component(mut run: Run, t: Template, call: ComponentCall) needs { Te
 
     run.attr_bags.push(bag)
     let bag_id = run.attr_bags.len() - 1
+    run.slot_bags.push(named_slots.clone())
+    let slot_bag_id = run.slot_bags.len() - 1
     put(mut comp_root, "slot", default_slot)
-    put(mut comp_root, "slots", .Map { entries: named_slots.clone() })
+    put(mut comp_root, "slots", .Handle { kind: .Slots, id: slot_bag_id, name: "slots" })
     put(mut comp_root, "attrs", .Handle { kind: .Attrs, id: bag_id, name: "attrs" })
 
     // 5. Switch into isolated component scope, bind defaults / slot-props, and render.
@@ -1075,6 +1094,7 @@ priv fn run_component(mut run: Run, t: Template, call: ComponentCall) needs { Te
     let prev_root = std.mem.replace(mut run.root, comp_root)
     let prev_floor = run.floor
     let prev_in_comp = run.in_component
+    let prev_autoescape = std.mem.replace(mut run.autoescape, run.base_autoescape)
     run.in_component = true
     run.floor = run.frames.len()
 
@@ -1091,6 +1111,7 @@ priv fn run_component(mut run: Run, t: Template, call: ComponentCall) needs { Te
     }
 
     if run.frames.len() > prev_floor { close(mut run) }
+    run.autoescape = prev_autoescape
     run.in_component = prev_in_comp
     run.floor = prev_floor
     run.root = prev_root
@@ -1127,6 +1148,9 @@ priv fn bind_component_defaults(
         match p.default {
             .Some(def_expr) => {
                 let def_val = eval(mut run, ct, def_expr)?
+                if (try validate_prop_value(ct.name, p, def_val)) is .Err(prob) {
+                    fail placed(prob, ct, p.line)
+                }
                 put(mut run.root, p.name, def_val)
             }
             .None => {

@@ -141,12 +141,9 @@ priv fn add_token(mut l: Lexer, move token: Token, at: u64) {
 
 priv fn slip(mut l: Lexer, at: u64, message: str) -> Slip { Slip { line: line_at(mut l, at), message: message.clone() } }
 
-/// XML, SVG, RSS, Atom, and URI prefixes that are never treated as component tags.
-priv const XML_SKIP_NAMESPACES: [str; 22] = [
-    "xml", "xmlns", "xlink", "xhtml", "svg", "math", "rdf", "dc", "cc"
-    "atom", "content", "media", "itunes", "http", "https", "mailto", "ftp", "tel"
-    "o", "v", "w", "x-slot"
-]
+/// Built-in component tag namespaces (`<x:...>` -> `components/...`, `<ui:...>` -> `ui/...`).
+/// Using an explicit allowlist avoids breaking XML/SVG/RSS/sitemap tags (`<g:id>`, `<image:loc>`) or text templates.
+priv const COMPONENT_NAMESPACES: [str; 2] = ["x", "ui"]
 
 priv enum ScanHit {
     Jinja { at: u64 }
@@ -198,7 +195,7 @@ priv fn match_comp_tag(s: str, at: u64) -> Option<ScanHit> {
         if !is_tag_boundary(byte_at(s, pos)) { return .None }
         return .Some(.SlotOpen { at, end: pos, name: sname })
     }
-    if one_of(XML_SKIP_NAMESPACES, ns) { return .None }
+    if !one_of(COMPONENT_NAMESPACES, ns) { return .None }
     if pos >= len || !is_ascii_lower(s.byte(pos)) { return .None }
     let name_start = pos
     while pos < len && is_comp_name_char(s.byte(pos)) { pos += 1 }
@@ -260,8 +257,8 @@ priv fn scan_text(s: str, from: u64, mut raw_html: str, mut in_comment: bool) ->
                     let nb = byte_at(s, after)
                     if is_tag_boundary(nb) {
                         // Don't jump past `>` in case the opening tag contains `{{ ... }}` (e.g. `<script nonce="{{ csp_nonce }}">`).
-                        let gt: Option<u64> = try s.find_from(">", after)
-                        let self_closing = if gt is .Some(end_gt) { end_gt > after && s.byte(end_gt - 1) == '/' } else { false }
+                        // Scan quote-aware so a `>` inside a quoted attribute doesn't misclassify the tag as self-closing.
+                        let self_closing = is_raw_tag_self_closing(s, after)
                         if !self_closing {
                             raw_html = tag.clone()
                         }
@@ -513,7 +510,8 @@ priv fn lex_comp_attr_val(mut l: Lexer, quote: u8) fails { Slip } {
     fail slip(mut l, len, "unterminated component attribute value")
 }
 
-/// Decodes standard HTML attribute entities once so static attribute values aren't double-escaped.
+/// Decodes HTML entities (core XML entities, common named entities, and decimal/hex numeric references)
+/// once so static component attribute values are not double-escaped on output.
 priv fn decode_html_entities(s: str) -> str {
     if !s.contains("&") { return s.clone() }
     let out = ""
@@ -525,15 +523,71 @@ priv fn decode_html_entities(s: str) -> str {
             if starts_at(s, i, "&lt;") { out.push("<"); i += 4; continue }
             if starts_at(s, i, "&gt;") { out.push(">"); i += 4; continue }
             if starts_at(s, i, "&quot;") { out.push("\""); i += 6; continue }
-            if starts_at(s, i, "&#x27;") || starts_at(s, i, "&#X27;") { out.push("'"); i += 6; continue }
-            if starts_at(s, i, "&#39;") { out.push("'"); i += 5; continue }
             if starts_at(s, i, "&apos;") { out.push("'"); i += 6; continue }
+            if starts_at(s, i, "&nbsp;") { out.push("\u{a0}"); i += 6; continue }
+            if starts_at(s, i, "&mdash;") { out.push("\u{2014}"); i += 7; continue }
+            if starts_at(s, i, "&ndash;") { out.push("\u{2013}"); i += 7; continue }
+            if starts_at(s, i, "&hellip;") { out.push("\u{2026}"); i += 8; continue }
+            if starts_at(s, i, "&rarr;") { out.push("\u{2192}"); i += 6; continue }
+            if starts_at(s, i, "&larr;") { out.push("\u{2190}"); i += 6; continue }
+            if starts_at(s, i, "&times;") { out.push("\u{d7}"); i += 7; continue }
+            if starts_at(s, i, "&copy;") { out.push("\u{a9}"); i += 6; continue }
+            if starts_at(s, i, "&reg;") { out.push("\u{ae}"); i += 5; continue }
+            if starts_at(s, i, "&trade;") { out.push("\u{2122}"); i += 7; continue }
+            if byte_at(s, i + 1) == '#' {
+                let semi: Option<u64> = try s.find_from(";", i + 2)
+                if semi is .Some(end_semi) && end_semi > i + 2 && end_semi - i <= 12 {
+                    let is_hex = byte_at(s, i + 2) == 'x' || byte_at(s, i + 2) == 'X'
+                    let digits_start = if is_hex { i + 3 } else { i + 2 }
+                    if digits_start < end_semi {
+                        let digits: str = s[digits_start..end_semi].clone()
+                        let parsed: Option<u64> = try std.num.parse_u64_radix(digits, if is_hex { 16u8 } else { 10u8 })
+                        if parsed is .Some(cp) && cp > 0 && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF) {
+                            out.push(std.text.from_scalar(cp.to_u32()))
+                            i = end_semi + 1
+                            continue
+                        }
+                    }
+                }
+            }
         }
         let c = std.text.decode_char(s, i)
         out.push(s[i..i + c.len])
         i += c.len
     }
     out
+}
+
+/// Quote-aware scan of an HTML raw-element opening tag (`<script ...>`, `<style ...>`, `<textarea ...>`)
+/// to determine whether it ends in `/>` without being tricked by `>` inside quoted attribute values.
+priv fn is_raw_tag_self_closing(s: str, from: u64) -> bool {
+    let i = from
+    let len = s.len()
+    let quote: u8 = 0
+    while i < len {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if b == '"' || b == '\'' {
+            quote = b
+            i += 1
+            continue
+        }
+        if b == '{' && (byte_at(s, i + 1) == '{' || byte_at(s, i + 1) == '%' || byte_at(s, i + 1) == '#') {
+            let close_mark = if byte_at(s, i + 1) == '{' { "}}" } else if byte_at(s, i + 1) == '%' { "%}" } else { "#}" }
+            let end_j: Option<u64> = try s.find_from(close_mark, i + 2)
+            if end_j is .Some(pos) { i = pos + 2; continue }
+            return false
+        }
+        if b == '>' {
+            return i > from && s.byte(i - 1) == '/'
+        }
+        i += 1
+    }
+    false
 }
 
 @derive(Copy)

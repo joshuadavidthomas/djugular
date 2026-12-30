@@ -65,7 +65,9 @@ Backed by light-DOM custom elements in `ui/ui.js` for keyboard navigation, focus
 | `<ui:popover>` | `id`, `trigger` (`str \| slot \| none`), `title` (`str \| slot \| none`), `open` | Anchored floating panel with auto-flip and light-dismiss |
 | `<ui:combobox>` | `name`, `choices`, `value`, `label`, `placeholder`, `empty_text`, `multiple`, `required` | Form-associated searchable dropdown (`choices` accepts `field.choices` `{ value, label }` items; submits natively in `<form>` and htmx) |
 | `<ui:command>` | `placeholder`, `empty_text` | Fuzzy-filtered command palette (`<ui-command-item data-ui-href="/path/">` navigates on Enter/click) |
-| `<ui:toast-region>` | `messages`, `placement` (`"bottom-end"` \| `"top-end"` \| `"bottom-center"` \| `"top-center"`) | Live-region toast stack; hydrates `djugular.messages` declaratively without inline scripts |
+| `<ui:toast-region>` | `messages`, `placement` (`"top-start"` \| `"top-center"` \| `"top-end"` \| `"bottom-start"` \| `"bottom-center"` \| `"bottom-end"`) | Live-region toast stack; emits `side`/`align` for `@ui-sdk/web` and hydrates `djugular.messages` declaratively without inline scripts |
+
+Note on `{% cache %}`: because `ui:` components use `attrs` and slots (which can carry per-visitor state or CSRF tokens), they are refused inside `{% cache %}` blocks. Cache data or plain HTML fragments instead.
 
 ```html
 <ui:toast-region :messages="messages" />
@@ -131,3 +133,7 @@ Flags:
 - `--force`: overwrite existing local files
 - `--dry-run`: show what would be written without changing files
 - `--diff`: compare your local copy against the built-in template
+
+## Third-party license
+
+`ui/ui.js` bundles `@ui-sdk/web` and `@ui-sdk/core` (`0.1.0-beta.26`), licensed under the Apache License 2.0. Rebuilt via `scripts/vendor-ui-sdk.sh`.

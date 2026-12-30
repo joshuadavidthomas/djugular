@@ -124,38 +124,101 @@ test "components: strict scope isolation, caller-scoped slots, and block partial
 test "components: slot, slots, and attrs are refused inside {% cache %}" {
     let files: Vec<(str, str)> = [
         ("components/cached_slot.html", "{% cache \"k\", 60 %}{{ slot }}{% endcache %}")
+        ("components/cached_filtered_slot.html", "{% cache \"k\", 60 %}{{ slot|trim }}{% endcache %}")
+        ("components/cached_named_slot.html", "{% cache \"k\", 60 %}{{ slots.header }}{% endcache %}")
         ("components/cached_attrs.html", "{% cache \"k\", 60 %}<div {{ attrs }}></div>{% endcache %}")
         ("components/plain.html", "<div>{{ slot }}</div>")
         ("use_slot.html", "<x:cached_slot>{{ csrf_input }}</x:cached_slot>")
+        ("use_filtered_slot.html", "<x:cached_filtered_slot>hi</x:cached_filtered_slot>")
+        ("use_named_slot.html", "<x:cached_named_slot><x-slot:header>H</x-slot:header></x:cached_named_slot>")
         ("use_attrs.html", "<x:cached_attrs id=\"x\" />")
         ("outer_cache.html", "{% cache \"outer\", 60 %}<x:plain>hi</x:plain>{% endcache %}")
+        ("filtered_csrf.html", "{% cache \"csrf\", 60 %}{{ csrf_input|upper }}{% endcache %}")
     ]
     provide { Memory(files), FakeGlobals } {
         assert (try render("use_slot.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("cannot be used inside `{% cache %}`")
+        assert (try render("use_filtered_slot.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("cannot be used inside `{% cache %}`")
+        assert (try render("use_named_slot.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("cannot be used inside `{% cache %}`")
         assert (try render("use_attrs.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("cannot be used inside `{% cache %}`")
         assert (try render("outer_cache.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("cannot be used inside `{% cache %}`")
+        assert (try render("filtered_csrf.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("cannot be used inside `{% cache %}`")
     }
 }
 
 test "components: raw HTML, comments, XML prefixes, and syntax errors" {
     let files: Vec<(str, str)> = [
-        ("safe.html", "{% raw %}<x:none>{% endraw %}<!-- <x:none> --><script nonce=\"{{ csp_nonce }}\">const x = \"<x:none>\";</script><style>/* <x:none> */</style><textarea><x:none></textarea><svg:rect /><atom:link href=\"x\" /><https://example.com>")
+        ("safe.html", "{% raw %}<x:none>{% endraw %}<!-- <x:none> --><script nonce=\"{{ csp_nonce }}\" data-x=\"a/>\">const x = \"<x:none>\";</script><style>/* <x:none> */</style><textarea><x:none></textarea><svg:rect /><atom:link href=\"x\" /><g:id>7</g:id><image:loc>u</image:loc><user:pass><https://example.com>")
         ("bad_tag_block.html", "<x:btn {% if saving %}disabled{% endif %}>Hi</x:btn>")
         ("unclosed.html", "<x:btn>Hi")
         ("mismatch.html", "<x:btn></x:other>")
         ("orphan_slot.html", "<x-slot:header>Hi</x-slot:header>")
+        ("break_in_slot.html", "{% for i in [1] %}<x:btn>{% break %}</x:btn>{% endfor %}")
         ("components/loop.html", "<x:loop />")
         ("recurse.html", "<x:loop />")
     ]
     provide { Memory(files) } {
         let s = render("safe.html", CompPageCtx {})?
-        assert s == "<x:none><!-- <x:none> --><script nonce=\"abc123\">const x = \"<x:none>\";</script><style>/* <x:none> */</style><textarea><x:none></textarea><svg:rect /><atom:link href=\"x\" /><https://example.com>"
+        assert s == "<x:none><!-- <x:none> --><script nonce=\"abc123\" data-x=\"a/>\">const x = \"<x:none>\";</script><style>/* <x:none> */</style><textarea><x:none></textarea><svg:rect /><atom:link href=\"x\" /><g:id>7</g:id><image:loc>u</image:loc><user:pass><https://example.com>"
 
         assert (try render("bad_tag_block.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains(":prop")
         assert (try render("unclosed.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("unclosed component tag")
         assert (try render("mismatch.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("unexpected closing tag")
         assert (try render("orphan_slot.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("only appear directly inside a component")
+        assert (try render("break_in_slot.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("inside a loop")
         assert (try render("recurse.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("recursion limit")
+    }
+}
+
+priv layer StrictMemory(move files: Vec<(str, str)>): Templates {
+    fn load(name: str) -> Shared<Template> fails { Error } {
+        for f in files { if f.0 == name { return Shared.new(parse(name, f.1)?) } }
+        fail Error.TemplateDoesNotExist { name: name.clone() }
+    }
+    fn forget() { () }
+    fn has(kind: Kind, name: str) -> bool { let _ = (kind, name.len()); false }
+    fn run_filter(name: str, value: Value, args: Args) -> Value { .Null }
+    fn run_function(name: str, args: Args) -> Value fails { Refused } { .Null }
+    fn run_test(name: str, value: Value, args: Args) -> bool { false }
+    fn strict() -> bool { true }
+    fn now() -> std.time.Timestamp { std.time.Timestamp { ns: NEW_YEAR } }
+    fn seed() -> u64 { 0 }
+    fn all_sources() -> Vec<(str, str)> { files.clone() }
+}
+
+test "components: strict mode optional slots, falsy class, undefined fallback, entities, autoescape isolation, and include" {
+    let files: Vec<(str, str)> = [
+        ("components/card.html", CARD_TPL)
+        ("components/button.html", BTN_TPL)
+        ("components/bad_def.html", "{% props v: \"a\" | \"b\" = \"zzz\" %}{{ v }}")
+        ("strict_card.html", "<x:card>Body</x:card>")
+        ("falsy_cls.html", "<x:button :class=\"none\">A</x:button><x:button :class=\"false and 'wide'\">B</x:button>")
+        ("undef_prop.html", "<x:button :disabled=\"not_in_ctx\">Go</x:button>")
+        ("entities.html", "<x:card title=\"Camp&nbsp;Lake &rarr; &#8230;\">Body</x:card>")
+        ("noescape.html", "{% autoescape false %}<x:button :href=\"label\">Go</x:button>{% endautoescape %}")
+        ("included.html", "{% include \"components/button.html\" %}")
+        ("use_bad_def.html", "<x:bad_def />")
+    ]
+    provide { StrictMemory(files.clone()) } {
+        let sc = render("strict_card.html", CompPageCtx {})?
+        assert sc == "<section class=\"card\"><div class=\"body\">Body</div></section>"
+    }
+    provide { Memory(files) } {
+        let fc = render("falsy_cls.html", CompPageCtx {})?
+        assert !fc.contains("None") && !fc.contains("False")
+
+        let up = render("undef_prop.html", CompPageCtx {})?
+        assert up == "<button type=\"button\" class=\"btn btn-primary btn-md\">Go</button>"
+
+        let ent = render("entities.html", CompPageCtx {})?
+        assert ent.contains("Camp\u{a0}Lake \u{2192} \u{2026}") && !ent.contains("&amp;nbsp;")
+
+        let ne = render("noescape.html", CompPageCtx { label: "a\" onmouseover=\"x" })?
+        assert ne.contains("href=\"a&quot; onmouseover=&quot;x\"")
+
+        let inc = render("included.html", CompPageCtx {})?
+        assert inc == "<button type=\"button\" class=\"btn btn-primary btn-md\"></button>"
+
+        assert (try render("use_bad_def.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("prop `v` expects")
     }
 }
 
@@ -186,12 +249,15 @@ test "components: static checker catches unknown tags, missing props, bad choice
 
     let broken: Vec<(str, str)> = [
         ("components/button.html", BTN_TPL)
+        ("components/card.html", CARD_TPL)
         ("components/req.html", "{% props title: str, variant: \"primary\" | \"danger\" = \"primary\" %}<h1>{{ title }}</h1>")
+        ("components/bad_def.html", "{% props v: \"a\" | \"b\" = \"zzz\" %}{{ v }}")
         ("ui/button.html", BTN_TPL)
         ("bad_unknown.html", "<x:buton>Hi</x:buton>")
         ("bad_missing.html", "<x:req />")
         ("bad_choice.html", "<x:button variant=\"primry\">Go</x:button>")
         ("bad_typo.html", "<x:button varaint=\"danger\">Go</x:button>")
+        ("bad_slot.html", "<x:card><x-slot:heder>Hi</x-slot:heder>Body</x:card>")
         ("bad_hint.html", "<ui-button>Oops</ui-button>")
     ]
     let issues = check_component_sources(broken)
@@ -199,12 +265,15 @@ test "components: static checker catches unknown tags, missing props, bad choice
     assert codes.contains("component.unknown")
     assert codes.contains("component.missing_prop")
     assert codes.contains("component.invalid_choice")
+    assert codes.contains("component.invalid_default")
     assert codes.contains("component.typo_prop")
+    assert codes.contains("component.unknown_slot")
     assert codes.contains("component.tag_hint")
     for issue in issues {
         if issue.code == "component.unknown" { assert issue.fix.contains("<x:button>") }
         if issue.code == "component.invalid_choice" { assert issue.message.contains("\"primary\"") }
-        if issue.code == "component.typo_prop" { assert issue.fix.contains("`variant`") }
+        if issue.code == "component.typo_prop" { assert issue.severity == "warning" && issue.fix.contains("`variant`") }
+        if issue.code == "component.unknown_slot" { assert issue.severity == "warning" && issue.fix.contains("<x-slot:header>") }
         if issue.code == "component.tag_hint" { assert issue.severity == "warning" && issue.fix.contains("<ui:button>") }
     }
 }

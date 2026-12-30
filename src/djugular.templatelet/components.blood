@@ -142,6 +142,14 @@ priv fn merge_style_values(base: str, extra: str) -> str {
     if a.ends_with(";") { "$a $b" } else { "$a; $b" }
 }
 
+priv fn attr_text_or_empty(v: Value) -> str {
+    match v {
+        .Null | .Undefined { .. } => ""
+        .Bool { value: false } => ""
+        _ => v.to_text()
+    }
+}
+
 priv fn merge_attr_entries(caller: [Entry], defaults: [Entry]) -> Vec<Entry> {
     let out: Vec<Entry> = []
     let used_caller: Vec<str> = []
@@ -157,10 +165,10 @@ priv fn merge_attr_entries(caller: [Entry], defaults: [Entry]) -> Vec<Entry> {
             .Some(cv) => {
                 used_caller.push(d.key.clone())
                 if d.key == "class" {
-                    let merged = merge_class_values(d.value.to_text(), cv.to_text())
+                    let merged = merge_class_values(attr_text_or_empty(d.value), attr_text_or_empty(cv))
                     put(mut out, "class", text(merged))
                 } else if d.key == "style" {
-                    let merged = merge_style_values(d.value.to_text(), cv.to_text())
+                    let merged = merge_style_values(attr_text_or_empty(d.value), attr_text_or_empty(cv))
                     put(mut out, "style", text(merged))
                 } else {
                     // Caller wins for non-class, non-style attributes.
@@ -168,13 +176,23 @@ priv fn merge_attr_entries(caller: [Entry], defaults: [Entry]) -> Vec<Entry> {
                 }
             }
             .None => {
-                put(mut out, d.key, d.value.clone())
+                if d.key == "class" || d.key == "style" {
+                    let s = attr_text_or_empty(d.value)
+                    if !s.is_empty() { put(mut out, d.key, text(s)) }
+                } else {
+                    put(mut out, d.key, d.value.clone())
+                }
             }
         }
     }
     for c in caller {
         if !used_caller.contains(c.key) {
-            put(mut out, c.key, c.value.clone())
+            if c.key == "class" || c.key == "style" {
+                let s = attr_text_or_empty(c.value)
+                if !s.is_empty() { put(mut out, c.key, text(s)) }
+            } else {
+                put(mut out, c.key, c.value.clone())
+            }
         }
     }
     out
@@ -309,6 +327,7 @@ pub fn check_component_sources(files: Vec<(str, str)>) -> Vec<ComponentIssue> {
 
     for i in 0..parsed_templates.len() {
         let t = parsed_templates[i]
+        check_prop_defaults(t, mut issues)
         for call in t.components {
             check_one_call(t.name, call, dedup_names, parsed_names, parsed_templates, mut issues)
         }
@@ -316,6 +335,54 @@ pub fn check_component_sources(files: Vec<(str, str)>) -> Vec<ComponentIssue> {
     }
 
     issues
+}
+
+/// Validates constant default expressions in `{% props %}` against their declared types.
+priv fn check_prop_defaults(t: Template, mut issues: Vec<ComponentIssue>) {
+    for p in t.props {
+        if p.types.is_empty() { continue }
+        if p.default is .Some(def_expr) {
+            if t.exprs[def_expr].kind is .Constant { value } {
+                if (try validate_prop_value(t.name, p, value)) is .Err(prob) {
+                    issues.push(ComponentIssue {
+                        code: "component.invalid_default"
+                        severity: "error"
+                        template: t.name.clone()
+                        line: p.line
+                        message: "Invalid default for prop `${p.name}`: ${prob.message}"
+                        fix: "Change the default to match ${prop_types_summary(p.types)}."
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Collects every named slot a component template accepts (either via `slots.<name>` / `slots["<name>"]`
+/// or via a prop whose type includes `slot`).
+priv fn accepted_slot_names(t: Template) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in t.props {
+        if prop_accepts_slot(p) && !out.contains(p.name) { out.push(p.name.clone()) }
+    }
+    for e in t.exprs {
+        match e.kind {
+            .Attribute { of, name } => {
+                if t.exprs[of].kind is .Name { name: "slots" } && !out.contains(name) {
+                    out.push(name.clone())
+                }
+            }
+            .Item { of, key } => {
+                if t.exprs[of].kind is .Name { name: "slots" } {
+                    if t.exprs[key].kind is .Constant { value: .Str { value: sname } } {
+                        if !out.contains(sname) { out.push(sname.clone()) }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    out
 }
 
 priv fn find_parsed_template(names: [str], templates: [Template], path: str) -> Option<u64> {
@@ -438,7 +505,7 @@ priv fn check_one_call(
                     if closest_name(norm, long_props) is .Some(near) {
                         issues.push(ComponentIssue {
                             code: "component.typo_prop"
-                            severity: "error"
+                            severity: "warning"
                             template: caller_name.clone()
                             line: attr.line
                             message: "Unknown attribute `${attr.name}` on $tag looks like a typo for prop `$near`."
@@ -446,6 +513,27 @@ priv fn check_one_call(
                         })
                     }
                 }
+            }
+        }
+    }
+
+    // Warn on named slots not referenced by the target component.
+    if !call.slots.is_empty() {
+        let accepted = accepted_slot_names(target_t)
+        for s in call.slots {
+            if !accepted.contains(s.name) {
+                let fix = match closest_name(s.name, accepted) {
+                    .Some(near) => "Did you mean <x-slot:$near>?"
+                    .None => "Remove <x-slot:${s.name}> or reference `slots.${s.name}` in `${target_t.name}`."
+                }
+                issues.push(ComponentIssue {
+                    code: "component.unknown_slot"
+                    severity: "warning"
+                    template: caller_name.clone()
+                    line: s.line
+                    message: "Component $tag does not use named slot <x-slot:${s.name}>."
+                    fix
+                })
             }
         }
     }
@@ -508,12 +596,13 @@ priv fn check_custom_element_hints(t: Template, all_names: [str], mut issues: Ve
     }
 }
 
-priv const STANDARD_HTML_ATTRS: [str; 42] = [
+priv const STANDARD_HTML_ATTRS: [str; 53] = [
     "id", "class", "style", "title", "role", "tabindex", "hidden", "disabled", "name", "value", "type"
     "href", "src", "alt", "target", "rel", "method", "action", "for", "placeholder", "autocomplete"
     "autocapitalize", "required", "readonly", "checked", "selected", "multiple", "rows", "cols"
     "min", "max", "step", "pattern", "maxlength", "minlength", "autofocus", "novalidate", "enctype"
     "form", "formaction", "formmethod", "download"
+    "size", "list", "accept", "lang", "dir", "width", "height", "popovertarget", "popovertargetaction", "slot", "part"
 ]
 
 priv fn is_standard_html_attr(name: str) -> bool {

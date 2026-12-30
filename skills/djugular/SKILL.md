@@ -1,6 +1,6 @@
 ---
 name: djugular
-description: Use when building, debugging, testing, or deploying a web application with djugular in Blood (.blood files, workspace.blood, package.blood). Covers the 30 djugular packages and their wiring in main, hemorm models and queries, bloodline migrations, views, intake forms and API schemas, templatelet Jinja templates, Inertia with Vite, pulse SSE/WebSockets, auth, auth.social login, auth.mfa passkeys and 2FA, morgue admin, api tokens and OpenAPI, capillary mail, drip jobs, cache, files, tourniquet flags, ribosome i18n, env secrets, vitals profiling, coroner error tracking, specimens, bloodbank backups, and deploy plugins. Handles compiler errors about unprovided services in needs/provide, ambiguous_provider, moved_read_param, pure traits, and djugular CLI commands.
+description: Use when building, debugging, testing, or deploying a web application with djugular in Blood (.blood files, workspace.blood, package.blood). Covers the 31 djugular packages and their wiring in main, hemorm models and queries, bloodline migrations, views, intake forms and API schemas, templatelet Jinja templates and server components, djugular.ui, Inertia with Vite, pulse SSE/WebSockets, auth, auth.social login, auth.mfa passkeys and 2FA, morgue admin, api tokens and OpenAPI, capillary mail, drip jobs, cache, files, tourniquet flags, ribosome i18n, env secrets, vitals profiling, coroner error tracking, specimens, bloodbank backups, and deploy plugins. Handles compiler errors about unprovided services in needs/provide, ambiguous_provider, moved_read_param, pure traits, and djugular CLI commands.
 ---
 
 # djugular
@@ -28,7 +28,7 @@ If working inside a clone of the djugular repo instead, add your app directory t
 
 ## Wiring a Package
 
-Nothing optional is on by default. A package you use needs up to five things: a `Dep` in `package.blood`, its `app()` in `Settings.apps`, its layers in `main`'s `provide`, a `manage()` call before `djugular.manage()?`, and its services in `needs`. [references/packages.md](references/packages.md) has the row for each of the 30 packages.
+Nothing optional is on by default. A package you use needs up to five things: a `Dep` in `package.blood`, its `app()` in `Settings.apps`, its layers in `main`'s `provide`, a `manage()` call before `djugular.manage()?`, and its services in `needs`. [references/packages.md](references/packages.md) has the row for each of the 31 packages.
 
 **The `needs` trap.** `@derive(djugular.Serve)` expands only the `djugular.Web` and `djugular.Workers` bundles. Every other service that a mounted layer needs must be spelled out, one by one, in the `needs` of that layer, of `Urls`, and of `visitors`:
 

@@ -111,9 +111,8 @@ Tag prefixes map directly to template paths, and dots map to folders:
 | `<x:button>` | `components/button.html` |
 | `<x:card.header>` | `components/card/header.html` |
 | `<ui:button>` | `ui/button.html` |
-| `<ns:item>` | `ns/item.html` |
 
-Standard XML and URI prefixes (`svg:`, `xml:`, `xlink:`, `xhtml:`, `atom:`, `http:`, `https:`, and so on) are left alone as plain text, and component tags are never parsed inside `{% raw %}`, HTML comments, `<script>`, `<style>`, or `<textarea>`.
+Only `x:` and `ui:` (plus `<x-slot:...>`) are parsed as component tags. Other colon prefixes (`svg:`, `xml:`, `atom:`, `image:`, `g:`, `https:`, and so on) are left alone as plain text, and component tags are never parsed inside `{% raw %}`, HTML comments, `<script>`, `<style>`, or `<textarea>`.
 
 ### Props
 
@@ -170,7 +169,7 @@ Boolean `true` renders as presence (`disabled`) and `false` or `none` is omitted
 
 Components run in an isolated scope: they see only their declared props, `slot`, `slots`, `attrs`, template functions (`url`, `static`, `_`, filters), and the active locale (`locale`, `LANGUAGE_CODE`, `LANGUAGE_BIDI`). Parent template variables, `user`, `messages`, and `csrf_input` don't leak in implicitly — pass them as props or inside a slot.
 
-Because slots and attributes can contain per-visitor CSRF tokens, `slot`, `slots`, and `attrs` are refused inside `{% cache %}`.
+Because slots and attributes can contain per-visitor CSRF tokens, `slot`, `slots`, and `attrs` are refused inside `{% cache %}`. Any component that uses `slot`, `slots`, or `attrs` (including the built-in `ui:` components) therefore cannot be rendered inside a `{% cache %}` block.
 
 You can also render any component directly from Blood by passing a `Context` struct whose fields supply its props:
 

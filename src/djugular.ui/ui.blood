@@ -76,7 +76,8 @@ priv fn publish_cli(args: Vec<str>) -> str needs { std.sys.Fs } fails { djugular
         fail djugular.Error.Broken { message: "Specify one or more component names (or `--all`). Available: ${std.text.join(component_names(), ", ")}, css, js." }
     }
 
-    let out_lines: Vec<str> = []
+    // Resolve and validate all targets before writing anything so partial publishes never happen.
+    let plan: Vec<(str, str)> = []
     for raw_name in names {
         let name = if raw_name.starts_with("ui:") { raw_name[3..raw_name.len()].clone() } else { raw_name.clone() }
         let (rel, contents, default_dir): (str, str, str) = if name == "css" {
@@ -91,23 +92,39 @@ priv fn publish_cli(args: Vec<str>) -> str needs { std.sys.Fs } fails { djugular
         }
         let base_dir = dir_opt.clone() ?? default_dir
         let dest = "$base_dir/$rel"
-        let existing: Option<str> = try std.sys.Fs.read_text(dest)
-        if diff {
+        plan.push((dest, contents))
+    }
+
+    if diff {
+        let out_lines: Vec<str> = []
+        for item in plan {
+            let existing = read_existing_file(item.0)?
             match existing {
-                .None => out_lines.push("$dest: not published locally yet")
+                .None => out_lines.push("${item.0}: not published locally yet")
                 .Some(local) => {
-                    if local == contents {
-                        out_lines.push("$dest: matches built-in")
+                    if local == item.1 {
+                        out_lines.push("${item.0}: matches built-in")
                     } else {
-                        out_lines.push(simple_diff(dest, contents, local))
+                        out_lines.push(simple_diff(item.0, item.1, local))
                     }
                 }
             }
-            continue
         }
-        if existing.is_some() && !force {
-            fail djugular.Error.Broken { message: "`$dest` already exists. Pass `--force` to overwrite or `--diff` to compare." }
+        return std.text.join(out_lines, "\n")
+    }
+
+    if !force {
+        for item in plan {
+            if file_exists_checked(item.0)? {
+                fail djugular.Error.Broken { message: "`${item.0}` already exists. Pass `--force` to overwrite or `--diff` to compare." }
+            }
         }
+    }
+
+    let out_lines: Vec<str> = []
+    for item in plan {
+        let dest = item.0
+        let contents = item.1
         if dry_run {
             out_lines.push("would write $dest")
         } else {
@@ -120,6 +137,26 @@ priv fn publish_cli(args: Vec<str>) -> str needs { std.sys.Fs } fails { djugular
         }
     }
     std.text.join(out_lines, "\n")
+}
+
+priv fn file_exists_checked(path: str) -> bool needs { std.sys.Fs } fails { djugular.Error } {
+    try {
+        let _ = std.sys.Fs.stat(path)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        e => fail djugular.Error.Broken { message: "Couldn't inspect `$path`: ${e.kind.message()}" }
+    }
+}
+
+priv fn read_existing_file(path: str) -> Option<str> needs { std.sys.Fs } fails { djugular.Error } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        std.sys.IoError { kind, .. } => fail djugular.Error.Broken { message: "Couldn't read `$path`: ${kind.message()}" }
+        std.Malformed { .. } => fail djugular.Error.Broken { message: "`$path` is not valid UTF-8." }
+    }
 }
 
 priv fn parent_dir(path: str) -> str {

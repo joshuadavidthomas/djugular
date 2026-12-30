@@ -102,11 +102,13 @@ priv fn eval_bound(mut run: Run, t: Template, at: Option<u64>) -> Value needs { 
 priv fn eval_true(mut run: Run, t: Template, at: u64) -> bool needs { Templates } fails { Error } {
     if locate(run, t, at) is .Some(v) {
         if v is .Handle { kind: .Attrs, id, .. } { return !run.attr_bags[id].is_empty() }
+        if v is .Handle { kind: .Slots, id, .. } { return !run.slot_bags[id].is_empty() }
         if !(v is .Undefined { .. }) { return v.is_true() }
     }
     let v = eval(mut run, t, at)?
     if (try check_defined(v, run.strict)) is .Err(p) { fail placed(p, t, t.exprs[at].line) }
     if v is .Handle { kind: .Attrs, id, .. } { return !run.attr_bags[id].is_empty() }
+    if v is .Handle { kind: .Slots, id, .. } { return !run.slot_bags[id].is_empty() }
     v.is_true()
 }
 
@@ -151,9 +153,16 @@ priv fn compare(run: Run, op: Op, a: Value, b: Value) -> bool fails { Problem } 
 // ── Looking things up ───────────────────────────────────────────────────────
 
 /// Finds a value that the render already has, without copying it.
+/// Protected names (`csrf_input`, `csrf_token`, `slot`, `slots`, `attrs`) are never fast-pathed so
+/// `eval_kind` always enforces `{% cache %}` restrictions and CSRF token tracking.
 priv fn locate(run: Run, t: Template, at: u64) -> Option<view Value> from { run } {
     match t.exprs[at].kind {
-        .Name { name } => find(run, name)
+        .Name { name } => {
+            if name == "csrf_input" || name == "csrf_token" || name == "slot" || name == "slots" || name == "attrs" {
+                return .None
+            }
+            find(run, name)
+        }
         .Attribute { of, name } => {
             if locate(run, t, of) is .Some(v) { if v is .Map { entries } { for i in 0..entries.len() { if entries[i].key == name { return .Some(entries[i].value) } } } }
             .None
@@ -191,6 +200,12 @@ priv fn attribute(run: Run, t: Template, at: u64, v: Value, name: str) -> Value 
             .Attrs => {
                 for e in run.attr_bags[id] { if e.key == name { return e.value.clone() } }
                 .None
+            }
+            .Slots => {
+                for e in run.slot_bags[id] { if e.key == name { return e.value.clone() } }
+                // Missing optional named slots evaluate to an empty safe string so `{% if slots.header %}`
+                // works cleanly under both `strict: false` and `strict: true`.
+                .Some(.Safe { value: "" })
             }
             .Loop => loop_field(run.loops[id], name)
             .Macro => macro_field(run, id, name)
@@ -262,6 +277,7 @@ priv fn settle(run: Run, v: Value, loops: bool, depth: u64) -> Value {
     match v {
         .Handle { kind, id, .. } => match kind {
             .Attrs => .Safe { value: render_attr_bag(run.attr_bags[id]) }
+            .Slots => .Map { entries: [Entry { key: e.key.clone(), value: settle(run, e.value, loops, depth + 1) } for e in run.slot_bags[id]] }
             .Namespace => .Map { entries: [Entry { key: e.key.clone(), value: settle(run, e.value, loops, depth + 1) } for e in run.spaces[id]] }
             .Loop if loops => .Map { entries: [Entry { key: n.clone(), value: loop_field(run.loops[id], n) ?? .Null } for n in LOOP_NAMES] }
             _ => v.clone()
@@ -352,7 +368,7 @@ priv fn call(mut run: Run, f: Value, args: Args) -> Value needs { Templates } fa
                 check_args("joiner", args, 0, [])?
                 return take_turn(mut run, id, false)
             }
-            .Attrs | .Cycler | .Namespace => {}
+            .Attrs | .Cycler | .Namespace | .Slots => {}
         }
     }
     fail problem("${kind_of(f)} can't be called")
