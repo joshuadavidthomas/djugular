@@ -94,7 +94,6 @@ Everything unanswered across the project, and every contradiction, by area, with
 
 ## Deployment
 
-- **Cloudflare Workers async binding bridge (Pass 3):** JSPI in a deployed `workerd` Worker vs per-request isolate locking and D1 transaction semantics. → [Deployment](parts/deploy.md#open)
 - **Password hashing on edge Wasm isolates (Pass 3):** WebCrypto PBKDF2 fallback / host-delegated hashing vs requiring passkeys/magic-links/OAuth or Cloudflare Containers for Argon2id password auth. → [Deployment](parts/deploy.md#open)
 
 ## Un-adopted placeholder names
