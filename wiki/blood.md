@@ -27,7 +27,7 @@ Josh decided that djugular stays in lockstep with new Blood releases and recomme
 - **Code generation from a struct.** `@derive` runs an ordinary Blood function at compile time, and outside packages can write their own. This is how a model or a template context can know its fields. *Tested* for both.
 - **SQL.** The `sql` package has SQLite and PostgreSQL adapters, transactions, bound parameters and typed columns. There is no MySQL or Oracle. Both keep a pool, and `sql.tx` starts a transaction as `DEFERRED`, so one that writes should be `sql.tx_write`. *Tested.*
 - **Tests with random values.** `test "…" (seed: u64)` runs with 8 seeds, or as many as `--seeds` says, and `std.tape.fresh(seed)` makes text and numbers from one. A failure names its seed. *Tested.*
-- **HTTP.** The `http` package has a server, routing, forms, and cookies; escaped HTML lives in the separate `html` package (`html.Buffer`). It has no support for file uploads (multipart). Since 0.0.28, `http.derive_api` nests generated route items under `{T}.Http.*`; `djugular.Views` strips that prefix so user route code stays unchanged. *Tested on 0.0.28.*
+- **HTTP.** The `http` package has a server, routing, forms, and cookies; escaped HTML lives in the separate `html` package (`html.Buffer`). It has no support for file uploads (multipart). Since 0.0.28, `http.derive_api` nests generated route items under `{T}.Http.*` (`Routes`, `Url`, `App`, `handle`, `Client`); `djugular.Views` keeps the same `{T}.Http.*` layout (plus `{T}.Http.urls`). *Tested on 0.0.28.*
 
 ## What works differently from Python
 
