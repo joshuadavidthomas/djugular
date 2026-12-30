@@ -5,7 +5,7 @@ description: Use when building, debugging, testing, or deploying a web applicati
 
 # djugular
 
-djugular is a Django-like web framework in [Blood](https://blood-lang.org) `0.0.21`. Each part is its own package and namespace (`djugular.auth`, `djugular.morgue`, ...), and each subsystem is a Blood `service` with `layer`s that `main` provides by name. Models, queries, forms, API schemas, flags, cache keys and translations are checked at compile time.
+djugular is a Django-like web framework in [Blood](https://blood-lang.org) `0.0.28` (djugular tracks new Blood releases in lockstep; stay on the latest release with `blood update`). Each part is its own package and namespace (`djugular.auth`, `djugular.morgue`, ...), and each subsystem is a Blood `service` with `layer`s that `main` provides by name. Models, queries, forms, API schemas, flags, cache keys and translations are checked at compile time.
 
 ## First Step
 
@@ -20,8 +20,8 @@ If `blood` is not on `PATH`, run `export PATH="$HOME/.blood:$PATH"` first.
 
 To start a standalone app:
 
-1. Create a package (`blood new <app> && cd <app>`) and add `djugular` plus any optional `djugular.*` packages from [references/packages.md](references/packages.md) via Git sources (`blood pkg add github:joshuadavidthomas/djugular --branch=main --path=src/<pkg> --name=<pkg> --caps=Clock,Env,Fs,Net,Process,Random,Scheduler,Stdio,Tty`), along with `blood pkg add http sql sql.sqlite`. Paste the `Grant` lines `blood pkg add` prints into `package.blood`, set `toolchain: "0.0.21"`, and run `blood pkg lock`.
-2. Model `main.blood` on `examples/camp/main.blood`, with `migrations: []` on your `djugular.App` so it compiles before any migration exists.
+1. Create a package (`blood new <app> && cd <app>`) and add `djugular` plus any optional `djugular.*` packages from [references/packages.md](references/packages.md) via Git sources (`blood pkg add github:joshuadavidthomas/djugular --branch=main --path=src/<pkg> --name=<pkg> --caps=Clock,Env,Fs,Net,Process,Random,Scheduler,Stdio,Tty`), along with `blood pkg add http tls sql sql.sqlite` (and `crypto` if using `djugular.hemorm.Postgres`). Paste the `Grant` lines `blood pkg add` prints into `package.blood`, set `toolchain: "0.0.28"`, and run `blood pkg lock`.
+2. Model `main.blood` on `examples/camp/main.blood`, providing `tls.Unaudited` (and `crypto.Unaudited` for Postgres) in `provide { ... }` and starting with `migrations: []` on your `djugular.App` so it compiles before any migration exists.
 3. Run `blood run -- makemigrations`, change `migrations: []` to `migrations: <app>.migrations.all()`, then run `blood run -- migrate` and `blood run -- check --json`.
 
 If working inside a clone of the djugular repo instead, add your app directory to `members` in `workspace.blood` and pass its path (`blood run <dir> -- ...`).
@@ -41,7 +41,7 @@ fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugul
 
 Never write `djugular.auth.Defaults` or `djugular.inertia.Web` in `visitors`; list the services instead. If the compiler says a service isn't provided, find the package's row in the map and add what's in its Needs column. When a layer provided inside a function (such as `AdminViews` inside `Urls.admin`) lacks a service, Blood names the service that layer *provides*, not the one it lacks.
 
-## Blood 0.0.21 Traps
+## Blood 0.0.28 Traps
 
 1. **No `needs` on a `trait` method.** Traits are pure (`trait method cannot declare 'needs'`). Use a `service` and `layer`, or return data from the trait and do the effects in a function.
 2. **Clone borrowed `str` before moving it** into a struct, tuple or `Vec`: `title: data.title.clone()` (`moved_read_param`).

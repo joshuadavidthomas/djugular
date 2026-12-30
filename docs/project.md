@@ -24,6 +24,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.env.Error
         allowed_hosts: ["example.com"]
     }
     provide {
+        tls.Unaudited
+        crypto.Unaudited
         djugular.Config(settings)
         djugular.Workers
         djugular.hemorm.Postgres(env.database_url.expose())
@@ -40,7 +42,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.env.Error
 }
 ```
 
-`djugular.Host` is the computer it runs on: files, the network, the clock and random numbers. `djugular.Workers` lets it do [several things at once](#answer-several-visitors-at-once). `djugular.env` reads [the environment](#settings-from-the-environment).
+`djugular.Host` is the computer it runs on: files, the network, the clock and random numbers. `tls.Unaudited` (and `crypto.Unaudited` for PostgreSQL) opt into Blood's TLS and cryptography layers explicitly, as Blood requires. `djugular.Workers` lets it do [several things at once](#answer-several-visitors-at-once). `djugular.env` reads [the environment](#settings-from-the-environment).
 
 `visitors.Server` is your site. It comes from [`visitors`](views.md#mount-an-app), the function that answers everybody who comes to it. If you leave it out, the program doesn't compile.
 
@@ -159,7 +161,7 @@ What [the admin](morgue.md#add-a-model) shows of it goes in `main`, in `djugular
 To add one, look at the command before `manage` does:
 
 ```blood
-fn run() needs { djugular.Host, djugular.Workers, djugular.Website, djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration } fails { djugular.Error, djugular.hemorm.Error } {
+fn run() needs { djugular.Host, tls.Tls, djugular.Workers, djugular.Website, djugular.hemorm.Db, djugular.templatelet.Templates, djugular.Configuration } fails { djugular.Error, djugular.hemorm.Error } {
     match djugular.command() {
         .Some("explain_all") => {
             let _ = Incident.objects().update { i => [i.status.set(.Explained)] }?

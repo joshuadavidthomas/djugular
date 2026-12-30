@@ -277,12 +277,12 @@ priv linear struct Upgraded { flight: http.FlightId, conn: http.Duplex }
 
 priv struct Inbox { inner: std.sync.Shared<std.sync.Channel<Upgraded>> }
 priv fn Inbox.new(cap: u64) -> Inbox { Inbox { inner: std.sync.Shared.new(std.sync.Channel.new<Upgraded>(cap)) } }
-priv fn close_upgraded(move u: Upgraded) needs { std.sys.Net } {
+priv fn close_upgraded(move u: Upgraded) needs { std.sys.Net, tls.Tls } {
     let Upgraded { conn, .. } = move u
     http.Duplex.close(move conn)
 }
 /// Leaves a connection for the tasks. If there's no room, it's closed.
-priv fn Inbox.push(inbox: Inbox, move item: Upgraded) needs { std.sys.Net } {
+priv fn Inbox.push(inbox: Inbox, move item: Upgraded) needs { std.sys.Net, tls.Tls } {
     let holder: Option<Upgraded> = .Some(move item)
     std.sync.Shared.with(inbox.inner) { ch =>
         let .Some(u) = std.mem.replace<Option<Upgraded>>(mut holder, .None) else { return }
@@ -305,7 +305,7 @@ priv fn Inbox.next(inbox: Inbox) -> Option<Upgraded> from {} {
     }
 }
 priv fn Inbox.close(inbox: Inbox) { std.sync.Shared.with(inbox.inner) { ch => ch.close() } }
-priv fn Inbox.release(move inbox: Inbox) needs { std.sys.Net } {
+priv fn Inbox.release(move inbox: Inbox) needs { std.sys.Net, tls.Tls } {
     let Inbox { inner } = move inbox
     std.sync.Shared.release_with(move inner, |move ch: std.sync.Channel<Upgraded>| {
         ch.close_drain(|move u: Upgraded| { close_upgraded(move u) })
@@ -324,7 +324,7 @@ priv layer LoopbackLookup: http.HostLookup {
 
 /// Sends ordinary requests to workers, streams SSE via `SseHub` and NDJSON via `Outcome.Pull`, and leaves the routes,
 /// upgrades, and streams of [[Streams]] to it.
-priv layer AllOfThem(pulls: PullStore, flights: Flights, inbox: Inbox): http.Exchange needs { Streams, std.sys.Net } {
+priv layer AllOfThem(pulls: PullStore, flights: Flights, inbox: Inbox): http.Exchange needs { Streams, std.sys.Net, tls.Tls } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let own = Streams.routes()
         for i in 0..own.len() {
@@ -500,7 +500,7 @@ priv fn work(lane: Lane, router: std.sync.Shared<http.Router>, pulls: PullStore,
 }
 
 /// Talks to the connections [[Streams]] upgraded, on tasks of their own, off the HTTP worker pool.
-priv fn stream_work(inbox: Inbox, stopped: std.sync.Shared<std.sync.Atomic<bool>>) needs { Streams, std.sys.Net } {
+priv fn stream_work(inbox: Inbox, stopped: std.sync.Shared<std.sync.Atomic<bool>>) needs { Streams, std.sys.Net, tls.Tls } {
     loop {
         let next = inbox.next()
         let .Some(u) = move next else { break }
@@ -513,7 +513,7 @@ priv fn stream_work(inbox: Inbox, stopped: std.sync.Shared<std.sync.Atomic<bool>
 }
 
 /// Serves the site until the program is asked to stop. Then it finishes what it has.
-priv fn serve_with_workers(addr: u32, port: u16, workers: u64) needs { http.App, Configuration, http.SseHub, Streams, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+priv fn serve_with_workers(addr: u32, port: u16, workers: u64) needs { http.App, Configuration, http.SseHub, Streams, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _: Option<()> = try signals.close() }
     let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port })?
@@ -567,7 +567,7 @@ priv struct Tasks { workers: u64, streams: u64, local: bool }
 priv fn Tasks.total(t: Tasks) -> u64 { 1 + t.workers + t.streams }
 
 /// Does the job of task number `n` in `tasks`.
-priv fn one_task(tasks: Tasks, n: u64, lane: Lane, router: std.sync.Shared<http.Router>, pulls: PullStore, inbox: Inbox, shutter: http.ServerHandle, asked: std.sync.Shared<std.sync.Atomic<bool>>, stopped: std.sync.Shared<std.sync.Atomic<bool>>) needs { http.App, Streams, std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
+priv fn one_task(tasks: Tasks, n: u64, lane: Lane, router: std.sync.Shared<http.Router>, pulls: PullStore, inbox: Inbox, shutter: http.ServerHandle, asked: std.sync.Shared<std.sync.Atomic<bool>>, stopped: std.sync.Shared<std.sync.Atomic<bool>>) needs { http.App, Streams, std.tasks.Tasks, std.sys.Net, tls.Tls, std.sys.Clock } {
     if n == 0 { return stop_after_grace(shutter, asked, stopped) }
     let i = n - 1
     if i < tasks.workers { return work(lane, router, pulls, tasks.local) }
@@ -576,7 +576,7 @@ priv fn one_task(tasks: Tasks, n: u64, lane: Lane, router: std.sync.Shared<http.
 
 /// `room` is how many requests can wait for a worker. A signal in `signals` other than `SIGHUP` stops the server, after
 /// `/readyz` has answered 503 for a moment.
-pub fn serve_on(move server: http.BoundServer, signals: std.sys.SignalWatcher, workers: u64, room: u64) needs { http.App, Configuration, http.SseHub, Streams, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+pub fn serve_on(move server: http.BoundServer, signals: std.sys.SignalWatcher, workers: u64, room: u64) needs { http.App, Configuration, http.SseHub, Streams, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
     let router = std.sync.Shared.new(try { http.compile_app()? } catch { e => { server.close(); fail e } })
     defer std.sync.Shared.release(move router)
     let lane = Lane.new(workers + room)

@@ -11,7 +11,7 @@ layer TestRoots: std.sys.TlsRoots { fn system_roots() -> std.sys.RootSource fail
 
 /// The real thing, except for looking up names. `Memory` is only there because a function can't bring in a `Mailer` without
 /// having one.
-bundle TestHost = { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, TestRoots, std.tasks.PoolTasks, djugular.Config.Default, Memory }
+bundle TestHost = { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, TestRoots, tls.Unaudited, std.tasks.PoolTasks, djugular.Config.Default, Memory }
 
 struct Script {
     /// What it says it can do, once it's encrypted.
@@ -53,14 +53,14 @@ fn answer_to(mut h: Heard, s: Script, line: str, encrypted: bool) -> str {
     "250 OK"
 }
 
-fn test_tls() -> tls.TlsServer fails { tls.ServerConfigError } {
+fn test_tls() -> tls.Server needs { tls.Tls } fails { tls.Error, tls.ServerConfigError } {
     let raw: Vec<u8> = std.text.from_hex(TEST_KEY) ?? []
     let key = tls.p256_pkcs8_pem(tls.array32(raw.view_of())) ?? []
-    tls.TlsServer.from_config(tls.ServerConfig { identities: [tls.ServerIdentity.from_pem(std.bytes.of_str(TEST_CHAIN), key, ["mail.example.com"])?], fallback: .Some(0) })?
+    tls.Tls.open_server(tls.ServerConfig { identities: [tls.ServerIdentity.from_pem(std.bytes.of_str(TEST_CHAIN), key, ["mail.example.com"])?], fallback: .Some(0) })?
 }
 
 /// Serves one visitor. The first part has no encryption.
-fn serve_one(move fd: std.os.Fd, s: Script, mut h: Heard) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error, tls.ServerConfigError, std.io.TooLong } {
+fn serve_one(move fd: std.os.Fd, s: Script, mut h: Heard) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError, tls.Error, tls.ServerConfigError, std.io.TooLong } {
     h.connections += 1
     h.in_data = false
     h.taken = 0
@@ -85,8 +85,9 @@ fn serve_one(move fd: std.os.Fd, s: Script, mut h: Heard) needs { std.sys.Net, s
     let _: Option<()> = try std.sys.Net.set_nonblocking(fd, true)
     let sock = if s.upgrades || s.from_the_start {
         let server = test_tls() catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
-        defer server.close()
-        http.Socket.handshake(tls.io.Handshake.server_manual(server, move fd, [7u8; 32]), soon(5 * SECOND))?
+        defer tls.Tls.close_server(move server)
+        let hs = tls.io.Handshake.server_manual(server, move fd, [7u8; 32])?
+        http.Socket.handshake(move hs, soon(5 * SECOND))?
     } else { http.Socket.from_fd(move fd)? }
     defer sock.close()
     if !s.upgrades { sock.write_all(std.bytes.of_str("220 mail.example.com ESMTP\r\n"), soon(5 * SECOND))? }
@@ -97,7 +98,7 @@ fn serve_one(move fd: std.os.Fd, s: Script, mut h: Heard) needs { std.sys.Net, s
     }
 }
 
-fn serve_all(listener: std.os.Fd, s: Script, stop: std.sync.Shared<std.sync.Latch>) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn serve_all(listener: std.os.Fd, s: Script, stop: std.sync.Shared<std.sync.Latch>) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let h = Heard {}
     loop {
         match try std.sys.Net.accept_nonblocking(listener) {
@@ -109,7 +110,7 @@ fn serve_all(listener: std.os.Fd, s: Script, stop: std.sync.Shared<std.sync.Latc
 }
 
 /// Sends messages to a server that follows `s`, one after the other, and gives back how each went.
-fn trial(s: Script, url: str, messages: Vec<Message>) -> (Vec<str>, Heard) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, djugular.Configuration, Mailer } fails { std.sys.IoError, djugular.Error } {
+fn trial(s: Script, url: str, messages: Vec<Message>) -> (Vec<str>, Heard) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Stdio, std.tasks.Tasks, djugular.Configuration, Mailer } fails { std.sys.IoError, djugular.Error } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let _ = std.sys.Net.set_nonblocking(listener, true)?
@@ -124,8 +125,8 @@ fn trial(s: Script, url: str, messages: Vec<Message>) -> (Vec<str>, Heard) needs
         (how?, heard)
     }
 }
-fn send_them(url: str, messages: Vec<Message>) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, djugular.Configuration, Mailer } fails { djugular.Error } {
-    provide { djugular.NoExtras, Sender(.Smtp(url.clone()), from: "Camp Redwater <office@example.com>") } {
+fn send_them(url: str, messages: Vec<Message>) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Stdio, djugular.Configuration, Mailer } fails { djugular.Error } {
+    provide { tls.Unaudited, djugular.NoExtras, Sender(.Smtp(url.clone()), from: "Camp Redwater <office@example.com>") } {
         let out = [match try Mailer.send(m) { .Ok(_) => "sent", .Err(e) => shown(e) } for m in messages]
         Mailer.done()
         out
@@ -141,7 +142,7 @@ fn shown(e: Error) -> str {
     }
 }
 /// `mail.example.com` is this computer.
-fn with_names(s: Script, url: str, messages: Vec<Message>) -> (Vec<str>, Heard) needs { std.sys.Net, std.sys.Dns, std.sys.DnsTable, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, djugular.Configuration, Mailer } fails { std.sys.IoError, djugular.Error } {
+fn with_names(s: Script, url: str, messages: Vec<Message>) -> (Vec<str>, Heard) needs { std.sys.Net, std.sys.Dns, std.sys.DnsTable, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Stdio, std.tasks.Tasks, djugular.Configuration, Mailer } fails { std.sys.IoError, djugular.Error } {
     std.sys.DnsTable.set("mail.example.com", ["127.0.0.1"])
     std.sys.DnsTable.set("other.example.com", ["127.0.0.1"])
     trial(s, url, messages)?
@@ -264,4 +265,4 @@ test "mail in the terminal" {
     m.html = .Some("<b>x</b>")
     assert on_screen(m).contains("Subject: Café\n\nhttps://example.com/accounts/reset/abc=/\n\n(There's an HTML version too.)")
 }
-fn console(from: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, djugular.Configuration, Mailer } fails { djugular.Error } { provide { djugular.NoExtras, Sender(.Console, from: from.clone()) } { () } }
+fn console(from: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, djugular.Configuration, Mailer } fails { djugular.Error } { provide { tls.Unaudited, djugular.NoExtras, Sender(.Console, from: from.clone()) } { () } }

@@ -37,6 +37,7 @@ test "staff see the incident list" {
 - The `provide` block must hold every service in `visitors`' `needs`: here camp's `morgue.Registry`, auth's five (from `Defaults`) and `capillary.Mailer`.
 - `client.get(..)` and `client.post(path, [("title", "..")])` return a response and don't fail; `post` sends a CSRF token. `djugular.auth.login_client(mut client, user)?` logs in with no second step; `djugular.auth.mfa.login_2fa_client(mut client, user)?` with one, just taken. For a view called directly, `djugular.auth.as_user(djugular.testing.post(..), user)` logs the request in, and `provide { djugular.Request.Of(request), IncidentViews } { .. }` runs it.
 - `djugular.auth.Middleware` wraps `Host`'s `NoMiddleware`. Without `Host`, provide `djugular.NoMiddleware` beneath it.
+- `sql.sqlite.Memory` / `djugular.hemorm.Memory` need `std.sys.Random` as well as `std.sys.Clock`; in tests without `djugular.Host`, provide `std.sys.Random.Fixed(1)` beside `std.sys.Clock.Fixed(...)`. Tests that run the server, HTTP client, SMTP, or Postgres also provide `tls.Unaudited` (and `crypto.Unaudited` for Postgres).
 - `create_tables()` builds tables from the models; `run_migrations()` runs the migrations. Neither makes permissions: call `djugular.auth.sync_permissions()?` when a test grants some.
 - Inertia: `djugular.testing.inertia_client()` and `djugular.inertia.read_page(res)?`.
 

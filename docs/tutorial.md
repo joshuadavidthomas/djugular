@@ -15,15 +15,15 @@ blood new camp
 cd camp
 ```
 
-Then add what it uses with `blood pkg add` (or list it in `deps` in `package.blood`): `djugular`, `djugular.auth` for logins, `djugular.morgue` and `djugular.files` for [the admin](morgue.md#set-it-up), `djugular.capillary` to [send mail](capillary.md#set-it-up), and Blood's own `http`, `sql` and `sql.sqlite`. Each djugular package is a Git dependency under `src/<name>` in this repository:
+Then add what it uses with `blood pkg add` (or list it in `deps` in `package.blood`): `djugular`, `djugular.env` for reading `.env`, `djugular.auth` for logins, `djugular.morgue` and `djugular.files` for [the admin](morgue.md#set-it-up), `djugular.capillary` to [send mail](capillary.md#set-it-up), and Blood's own `http`, `tls`, `sql` and `sql.sqlite`. Each djugular package is a Git dependency under `src/<name>` in this repository:
 
 ```sh
 blood pkg add github:joshuadavidthomas/djugular --branch=main --path=src/djugular --name=djugular --caps=Clock,Env,Fs,Net,Process,Random,Scheduler,Stdio,Tty
 blood pkg add github:joshuadavidthomas/djugular --branch=main --path=src/djugular.auth --name=djugular.auth --caps=Clock,Env,Fs,Net,Process,Random,Scheduler,Stdio,Tty
-blood pkg add http sql sql.sqlite
+blood pkg add http tls sql sql.sqlite
 ```
 
-Repeat for any other `src/djugular.*` package you want, paste the `Grant` lines `blood pkg add` prints into `package.blood` (along with `toolchain: "0.0.21"`), and run `blood pkg lock`. [examples/camp/package.blood](../examples/camp/package.blood) has the whole list for the finished Camp Redwater inside this repository's workspace.
+Repeat for any other `src/djugular.*` package you want, paste the `Grant` lines `blood pkg add` prints into `package.blood` (along with `toolchain: "0.0.28"`—Blood moves fast, djugular tracks the latest release in lockstep, and we recommend staying current with `blood update`), and run `blood pkg lock`. [examples/camp/package.blood](../examples/camp/package.blood) has the whole list for the finished Camp Redwater inside this repository's workspace.
 
 A djugular project is an ordinary Blood program. Here is where things will go:
 
@@ -344,6 +344,7 @@ pub fn settings(secret_key: str) -> djugular.Settings {
 pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.env.Error, sql.Error } {
     let secret_key = djugular.env.get("SECRET_KEY")?
     provide {
+        tls.Unaudited
         djugular.Config(settings(secret_key))
         djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)

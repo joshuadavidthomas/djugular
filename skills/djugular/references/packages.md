@@ -16,11 +16,11 @@ Caps for each `Dep`: `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .
 
 | Package | App | Provide in `main` | Manage | Needs |
 |---|---|---|---|---|
-| `djugular` | — | `djugular.Config(settings)`, `djugular.Workers`, `visitors.Server`; `main` needs `djugular.Host` | `djugular.manage()?`, always last | `djugular.Web` |
-| `djugular.env` | — | — (no `Dep`: it comes with `djugular`) | `djugular.env.manage<E>()` before `djugular.env.read()` | — |
+| `djugular` | — | `tls.Unaudited`, `djugular.Config(settings)`, `djugular.Workers`, `visitors.Server`; `main` needs `djugular.Host` | `djugular.manage()?`, always last | `djugular.Web` |
+| `djugular.env` | — | — (add `Dep` when calling `djugular.env.*` directly) | `djugular.env.manage<E>()` before `djugular.env.read()` | — |
 | `djugular.telemetry` | — | — (`Host` has `JobTelemetry`; Serve gives each request its own) | — | `djugular.telemetry.Telemetry`, only outside views (jobs, tests); add the `Dep` then |
 | `djugular.templatelet` | — | `djugular.templatelet.Dir("templates")` | — | in `djugular.Web` |
-| `djugular.hemorm` | — | `sql.sqlite.Open(path, readers: 4)` + `djugular.hemorm.Sql`, `djugular.hemorm.Postgres(url)`, `Turso(url, token)` + `Sql`, or `NeonHttp(url)` + `Sql` | — | in `djugular.Web` |
+| `djugular.hemorm` | — | `sql.sqlite.Open(path, readers: 4)` + `djugular.hemorm.Sql`, `crypto.Unaudited` + `djugular.hemorm.Postgres(url)`, `Turso(url, token)` + `Sql`, or `NeonHttp(url)` + `Sql` | — | in `djugular.Web` |
 | `djugular.bloodline` | — | — | — (`djugular.manage()` runs migrations) | — |
 | `djugular.intake` | — | — | — | — |
 

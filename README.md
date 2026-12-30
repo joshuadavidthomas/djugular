@@ -28,11 +28,13 @@ npx @sentry/dotagents add joshuadavidthomas/djugular djugular
 
 ### By hand
 
-Install [Blood](https://blood-lang.org) `0.0.21` (if `blood` isn't on `PATH` afterward, add `export PATH="$HOME/.blood:$PATH"`):
+Install the latest [Blood](https://blood-lang.org) release (currently `0.0.28`; if `blood` isn't on `PATH` afterward, add `export PATH="$HOME/.blood:$PATH"`):
 
 ```sh
-curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION=0.0.21 sh
+curl -fsSL https://blood-lang.org/install.sh | sh
 ```
+
+Blood is a fast-moving new language. djugular tries to stay in lockstep with new Blood releases, and we recommend everyone trying it stay on the latest version too (`blood update` or `blood toolchain install`).
 
 Start a new Blood project and add `djugular` (plus any optional `djugular.*` package from `src/`) with `blood pkg`:
 
@@ -40,7 +42,7 @@ Start a new Blood project and add `djugular` (plus any optional `djugular.*` pac
 blood new myapp
 cd myapp
 blood pkg add github:joshuadavidthomas/djugular --branch=main --path=src/djugular --name=djugular --caps=Clock,Env,Fs,Net,Process,Random,Scheduler,Stdio,Tty
-blood pkg add http sql sql.sqlite
+blood pkg add http tls sql sql.sqlite
 ```
 
 Paste the `Grant` lines `blood pkg add` prints into `package.blood`, run `blood pkg lock`, and follow [the tutorial](docs/tutorial.md).
@@ -133,6 +135,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
         djugular.Config(settings())
         djugular.Workers
+        tls.Unaudited
         sql.sqlite.Open("camp.db", readers: 4)
         djugular.hemorm.Sql
         djugular.templatelet.Dir("templates")

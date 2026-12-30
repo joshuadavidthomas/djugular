@@ -25,6 +25,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.env.Error
     let settings = settings()
     let place: djugular.bloodbank.Place = if settings.debug { .Nowhere } else { .S3(boathouse()?) }
     provide {
+        tls.Unaudited
         djugular.Config(settings)
         djugular.Workers
         djugular.bloodbank.Backups("camp.db", to: place)

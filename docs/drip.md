@@ -161,6 +161,7 @@ pub fn camp_jobs() -> djugular.drip.Setup {
 
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
+        tls.Unaudited
         djugular.Config(settings())
         djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)

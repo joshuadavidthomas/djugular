@@ -12,6 +12,7 @@ A password can be guessed, and the camp's have been. `djugular.auth.mfa` gives p
 ```blood
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
+        tls.Unaudited
         djugular.Config(settings())
         djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)

@@ -33,7 +33,7 @@ fn pages_of(crc: Crc, move bytes: Vec<u8>) -> Vec<(u32, Vec<u8>)> needs { std.sy
 }
 
 test "a file reads back as it was written, and damage shows" (seed: u64) {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         let t = std.tape.fresh(seed)
         let crc = Crc.new()
         let h = Head { page: 512, commit: 12, min: 3, max: 9, ms: 1_798_027_200_123 }
@@ -59,7 +59,7 @@ test "the checksum is the one Litestream uses" {
 }
 
 test "merged files have the newest of each page" (seed: u64) {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         let t = std.tape.fresh(seed)
         let crc = Crc.new()
         let want: Map<u32, Vec<u8>> = Map.new()
@@ -225,7 +225,7 @@ fn a_few_days(seed: u64, dir: str) needs { djugular.hemorm.Db, std.sys.Host, htt
 }
 
 test "a few days of a camp, and back to any of them" (seed: u64) {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         in_a_folder(|dir| { provide { sql.sqlite.Open("$dir/camp.db", readers: 2), djugular.hemorm.Sql } { a_few_days(seed, dir)? } })?
     }
 }
@@ -233,20 +233,18 @@ test "a few days of a camp, and back to any of them" (seed: u64) {
 const NOON: i64 = 1_798_027_200_000
 
 /// A site at `path` that adds some lines, and copies itself to `shelf`.
-fn a_short_day(path: str, shelf: Shelf, lines: [str]) needs { std.sys.Fs, std.sys.Clock, http.Client } fails { djugular.hemorm.Error, Trouble, sql.Error } {
-    provide { sql.sqlite.Open(path, readers: 1), djugular.hemorm.Sql } {
-        write("CREATE TABLE IF NOT EXISTS line (id INTEGER PRIMARY KEY, note TEXT)")?
-        let l = Lines.open(path)?
-        defer l.close()
-        let c = Copier.new(path, shelf, 7)
-        tick_until_done(mut c, mut l, NOON)?
-        for i in 0..lines.len { write("INSERT INTO line (note) VALUES ('${lines[i]}')")?; tick_until_done(mut c, mut l, NOON + (i.to_i64() + 1) * SECOND)? }
-    }
+fn a_short_day(path: str, shelf: Shelf, lines: [str]) needs { djugular.hemorm.Db, std.sys.Fs, std.sys.Clock, http.Client } fails { djugular.hemorm.Error, Trouble, sql.Error } {
+    write("CREATE TABLE IF NOT EXISTS line (id INTEGER PRIMARY KEY, note TEXT)")?
+    let l = Lines.open(path)?
+    defer l.close()
+    let c = Copier.new(path, shelf, 7)
+    tick_until_done(mut c, mut l, NOON)?
+    for i in 0..lines.len { write("INSERT INTO line (note) VALUES ('${lines[i]}')")?; tick_until_done(mut c, mut l, NOON + (i.to_i64() + 1) * SECOND)? }
 }
 fn message<T>(r: Result<T, djugular.Error>) -> str { match r { .Err(.Broken { message }) => message.clone(), .Err(_) => "another error", .Ok(_) => "" } }
 
 test "starting without the database" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         provide { std.sys.Stdio.Capture } {
             in_a_folder(|dir| {
                 let place = Place.Folder("$dir/vault")
@@ -256,7 +254,7 @@ test "starting without the database" {
                 assert (prepare(path, BackupOptions { to: .Nowhere })?) is .None
                 std.sys.Fs.create_dir("$dir/vault")?
                 assert (prepare(path, BackupOptions { to: place.clone() })?) is .Some(_) && !std.sys.Fs.exists(path)?
-                a_short_day(path, Shelf { place: place.clone(), name: "camp.db" }, ["bell", "lights"])?
+                provide { sql.sqlite.Open(path, readers: 1), djugular.hemorm.Sql } { a_short_day(path, Shelf { place: place.clone(), name: "camp.db" }, ["bell", "lights"])? }
                 let before = all_of(path)?
                 let _ = prepare(path, BackupOptions { to: place.clone() })?
                 assert all_of(path)? == before
@@ -286,7 +284,7 @@ test "starting without the database" {
 fn restored(w: Wanted, words: [str]) -> str needs { std.sys.Fs, std.sys.Stdio, http.Client, std.sys.Clock } { match try restore(w, words.to_vec()) { .Ok(_) => "", .Err(t) => t.message() } }
 
 test "going back" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         provide { std.sys.Stdio.Capture } {
             in_a_folder(|dir| {
                 std.sys.Fs.create_dir("$dir/vault")?
@@ -294,7 +292,7 @@ test "going back" {
                 show(w)?
                 assert std.sys.Stdio.Capture.stdout_text()?.contains("There are no copies")
                 assert restored(w, ["$dir/a.db"]).contains("there are no copies")
-                a_short_day(w.path, w.shelf, ["bell", "lights", "cabin"])?
+                provide { sql.sqlite.Open(w.path, readers: 1), djugular.hemorm.Sql } { a_short_day(w.path, w.shelf, ["bell", "lights", "cabin"])? }
                 show(w)?
                 let said = std.sys.Stdio.Capture.stdout_text()?
                 assert said.contains("Newest: 2026-12-23 12:00:03 UTC") && said.contains("Oldest: 2026-12-23 12:00:00 UTC") && said.contains("Full copies: 1")
@@ -325,12 +323,12 @@ fn named_like(dir: str, start: str) -> Vec<str> needs { std.sys.Fs } fails { std
 }
 
 test "a restore puts the copy together beside its own name, and leaves anything called .restoring alone" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         provide { std.sys.Stdio.Capture } {
             in_a_folder(|dir| {
                 std.sys.Fs.create_dir("$dir/vault")?
                 let w = Wanted { path: "$dir/camp.db", shelf: Shelf { place: .Folder("$dir/vault"), name: "camp.db" }, keep_days: 7 }
-                a_short_day(w.path, w.shelf, ["bell", "lights", "cabin"])?
+                provide { sql.sqlite.Open(w.path, readers: 1), djugular.hemorm.Sql } { a_short_day(w.path, w.shelf, ["bell", "lights", "cabin"])? }
                 std.sys.write_text("$dir/c.db.restoring", "somebody's notes")?
                 assert restored(w, ["$dir/c.db"]) == "" && all_of("$dir/c.db")? == all_of(w.path)?
                 assert std.sys.Fs.read_text("$dir/c.db.restoring")? == "somebody's notes"
@@ -354,12 +352,12 @@ test "a restore puts the copy together beside its own name, and leaves anything 
 }
 
 test "a gap in the copies stops a restore, instead of putting back less" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         provide { std.sys.Stdio.Capture } {
             in_a_folder(|dir| {
                 std.sys.Fs.create_dir("$dir/vault")?
                 let w = Wanted { path: "$dir/camp.db", shelf: Shelf { place: .Folder("$dir/vault"), name: "camp.db" }, keep_days: 7 }
-                a_short_day(w.path, w.shelf, ["bell", "lights", "cabin", "lake", "fire"])?
+                provide { sql.sqlite.Open(w.path, readers: 1), djugular.hemorm.Sql } { a_short_day(w.path, w.shelf, ["bell", "lights", "cabin", "lake", "fire"])? }
                 let files = plan(everything(w.shelf)?, std.u64.MAX)?
                 assert files.len() >= 3
                 // Every file with the first changes after the whole copy in it is lost, and later ones are still there.
@@ -386,7 +384,7 @@ test "a gap in the copies stops a restore, instead of putting back less" {
 }
 
 test "two uploads of the same copy can't replace each other" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         in_a_folder(|dir| {
             std.sys.Fs.create_dir("$dir/vault")?
             let shelf = Shelf { place: .Folder("$dir/vault"), name: "camp.db" }
@@ -466,13 +464,13 @@ fn a_big_camp(dir: str) needs { djugular.hemorm.Db, std.sys.Host, http.Client } 
 }
 
 test "a big database, and a place that comes and goes" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         in_a_folder(|dir| { provide { sql.sqlite.Open("$dir/camp.db", readers: 2), djugular.hemorm.Sql } { a_big_camp(dir)? } })?
     }
 }
 
 /// Runs the real thing beside a site, stops it, and looks at what got copied.
-fn until_the_end(w: Wanted) needs { djugular.hemorm.Db, std.sys.Host, std.tasks.Tasks } fails { djugular.hemorm.Error } {
+fn until_the_end(w: Wanted) needs { djugular.hemorm.Db, std.sys.Host, tls.Tls, std.tasks.Tasks } fails { djugular.hemorm.Error } {
     let stop = std.sync.Shared.new(std.sync.Latch.new(1))
     defer std.sync.Shared.release(move stop)
     scope {
@@ -485,7 +483,7 @@ fn until_the_end(w: Wanted) needs { djugular.hemorm.Db, std.sys.Host, std.tasks.
 }
 
 test "copying until the site stops" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         in_a_folder(|dir| {
             std.sys.Fs.create_dir("$dir/vault")?
             let w = Wanted { path: "$dir/camp.db", shelf: Shelf { place: .Folder("$dir/vault"), name: "camp.db" }, keep_days: 7 }
@@ -546,13 +544,13 @@ fn odd_moments(dir: str) needs { djugular.hemorm.Db, std.sys.Host, http.Client }
 }
 
 test "late merges, and somebody else at the last moment" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         in_a_folder(|dir| { provide { sql.sqlite.Open("$dir/camp.db", readers: 2), djugular.hemorm.Sql } { odd_moments(dir)? } })?
     }
 }
 
 test "restore_if_missing restores absent db, no-ops when present, and refuses blank db over existing backup" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         in_a_folder(|dir| {
             std.sys.Fs.create_dir("$dir/vault")?
             let opts = BackupOptions { to: .Folder("$dir/vault") }
@@ -582,7 +580,7 @@ test "restore_if_missing restores absent db, no-ops when present, and refuses bl
 }
 
 /// What `manage` does when the command line says `word`: `.None` when it fails.
-fn manage_says(word: str) -> Option<bool> needs { Copies, djugular.Background, std.sys.Host, std.tasks.Tasks } {
+fn manage_says(word: str) -> Option<bool> needs { Copies, djugular.Background, std.sys.Host, tls.Tls, std.tasks.Tasks } {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.push_arg(word)
         let said: Option<bool> = try manage()
@@ -602,7 +600,7 @@ fn beside_a_site() needs { djugular.Background, djugular.hemorm.Db, std.sys.Host
 }
 
 test "Copying is runserver's Background work, and manage wants it beside Backups" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()), NoBackups, djugular.NoBackground } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(http.ClientReactorConfig.default()), NoBackups, djugular.NoBackground } {
         in_a_folder(|dir| {
             std.sys.Fs.create_dir("$dir/vault")?
             let path = "$dir/camp.db"

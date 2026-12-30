@@ -6,10 +6,10 @@ Provenance and design notes for `skills/djugular/SKILL.md`. Agents don't load th
 
 | Source | Trust | Contribution |
 |--------|-------|--------------|
-| `docs/*.md` and `README.md` (219 examples on 31 pages, compiled by `tools/doctest/check.blood`) | Primary | Public API, signatures, wiring, CLI commands and settings |
+| `docs/*.md` and `README.md` (220 examples on 31 pages, compiled by `tools/doctest/check.blood`) | Primary | Public API, signatures, wiring, CLI commands and settings |
 | `src/djugular*/` (30 packages) and `examples/camp/` | Primary | Bundle contents, the Serve derive's bundle expansion (`in_bundle` in `src/djugular/project.blood`), `manage()` signatures, CLI flags |
-| `wiki/blood.md` | Primary | Blood 0.0.21 traps: `UseUninit` after `blood check`, `tests.blood` skipped by `blood run`, closures in `if` headers, misleading unprovided-service errors |
-| Blind A/B agent evaluations on Blood 0.0.21 (`files`, `tourniquet`, `specimens`, `social`, `2fa`, `auth`, `ribosome`, `deploy`) | Empirical | Pure traits rejecting `needs`, `moved_read_param`, `ambiguous_provider` beside `djugular.Host`, no `default` layers in tests, enum inference in generic calls, `sql.sqlite.Open` ordering |
+| `wiki/blood.md` | Primary | Blood 0.0.28 traps: `tls.Unaudited`/`crypto.Unaudited`, `UseUninit` after `blood check`, `tests.blood` skipped by `blood run`, closures in `if` headers, misleading unprovided-service errors |
+| Blind A/B agent evaluations on Blood (`files`, `tourniquet`, `specimens`, `social`, `2fa`, `auth`, `ribosome`, `deploy`) | Empirical | Pure traits rejecting `needs`, `moved_read_param`, `ambiguous_provider` beside `djugular.Host`, no `default` layers in tests, enum inference in generic calls, `sql.sqlite.Open` ordering |
 
 ## Design Decisions
 

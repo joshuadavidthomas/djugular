@@ -37,7 +37,7 @@ pub fn camp_manifest() -> djugular.deploy.Manifest {
 Call both before you read production secrets or open SQLite, so `deploy list`, `doctor`, `init` and `diff` work on a laptop without production credentials. Once `Config` is provided, `djugular.deploy.check_manifest(manifest)` checks that the `Manifest` and your `Settings` agree. List `djugular.deploy.Platforms` in `main`'s `needs`. Unless you provide [your own](#write-a-platform-plugin), it's `djugular.deploy.Builtins`, the targets below:
 
 ```blood
-pub fn deploy_main() needs { djugular.Host, djugular.Workers, djugular.deploy.Platforms } fails { djugular.Error, djugular.env.Error } {
+pub fn deploy_main() needs { djugular.Host, djugular.Workers, djugular.deploy.Platforms, tls.Tls } fails { djugular.Error, djugular.env.Error } {
     let manifest = camp_manifest()
     if djugular.env.manage<CampEnv>()? { return }
     if djugular.deploy.manage(manifest)? { return }
@@ -182,7 +182,7 @@ On `SIGINT` or `SIGTERM`, djugular shuts down in order:
 Restore before you open SQLite: `sql.sqlite.Open` makes an empty file before the `provide` body runs. Place `djugular.bloodbank.Backups(path, opts)` before `sql.sqlite.Open` (with `djugular.bloodbank.Copying` after it), or call `djugular.bloodbank.restore_if_missing(path, opts)` before `provide`:
 
 ```blood
-pub fn restore_before_open(db_path: str, bucket: djugular.storage.Bucket) needs { djugular.Host, djugular.Workers } fails { djugular.Error } {
+pub fn restore_before_open(db_path: str, bucket: djugular.storage.Bucket) needs { djugular.Host, djugular.Workers, tls.Tls } fails { djugular.Error } {
     let _ = djugular.bloodbank.restore_if_missing(db_path, .{ to: .S3(bucket.clone()) })?
 }
 ```
@@ -200,7 +200,7 @@ blood run -- transfusion /data/camp.db --if-missing
 For Lambda, build an entry point into a binary named `bootstrap`, and call `djugular.lambda.serve()` instead of `runserver`:
 
 ```blood
-pub fn lambda_main() needs { djugular.Host, djugular.Workers, djugular.Website } fails { djugular.Error } {
+pub fn lambda_main() needs { djugular.Host, djugular.Workers, djugular.Website, tls.Tls } fails { djugular.Error } {
     djugular.lambda.serve()?
 }
 ```
@@ -353,7 +353,7 @@ Provide it in `main`, around `djugular.deploy.manage(manifest)`:
 
 ```blood
 pub fn main_with_hetzner() needs { djugular.Host, djugular.Workers, djugular.deploy.Platforms } fails { djugular.Error } {
-    provide { HetznerBox("cx22") } {
+    provide { tls.Unaudited, HetznerBox("cx22") } {
         if djugular.deploy.manage(camp_manifest())? { return }
     }
 }

@@ -18,9 +18,9 @@ fn latest_rss() -> http.Response needs { djugular.Web } fails { djugular.hemorm.
         description: "What happened, once we've explained it"
         language: "en"
         items: [djugular.feeds.Item {
-            title: incident.title
+            title: incident.title.clone()
             link: "https://example.com${Incidents.Url {}.detail(incident.id)}"
-            description: incident.report
+            description: incident.report.clone()
             published_at: incident.explained_at
             categories: ["incidents"]
         } for incident in incidents]

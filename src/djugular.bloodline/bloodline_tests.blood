@@ -98,7 +98,7 @@ fn unnamed(part: str) -> str {
 }
 
 /// The same tables, made straight from the models.
-fn fresh_shape(models: Vec<djugular.hemorm.ModelInfo>) -> str needs { djugular.hemorm.Db, std.sys.Clock } fails { djugular.hemorm.Error, sql.Error } {
+fn fresh_shape(models: Vec<djugular.hemorm.ModelInfo>) -> str needs { djugular.hemorm.Db, sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { djugular.hemorm.Error, sql.Error } {
     if djugular.hemorm.dialect()? == .Sqlite { return memory_shape(models)? }
     for sql in ["CREATE SCHEMA expected", "SET search_path TO expected"] { let _ = djugular.hemorm.execute(sql, [])? }
     djugular.hemorm.create_tables(models)?
@@ -106,7 +106,7 @@ fn fresh_shape(models: Vec<djugular.hemorm.ModelInfo>) -> str needs { djugular.h
     for sql in ["SET search_path TO public", "DROP SCHEMA expected CASCADE"] { let _ = djugular.hemorm.execute(sql, [])? }
     found
 }
-fn memory_shape(models: Vec<djugular.hemorm.ModelInfo>) -> str needs { std.sys.Clock } fails { djugular.hemorm.Error, sql.Error } { provide { djugular.hemorm.Memory } { djugular.hemorm.create_tables(models)?; shape()? } }
+fn memory_shape(models: Vec<djugular.hemorm.ModelInfo>) -> str needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { djugular.hemorm.Error, sql.Error } { provide { djugular.hemorm.Memory } { djugular.hemorm.create_tables(models)?; shape()? } }
 
 /// Stops with what's different.
 fn same(got: str, want: str) fails { Error } {
@@ -120,7 +120,7 @@ fn ask(sql: str) -> str needs { djugular.hemorm.Db } fails { djugular.hemorm.Err
 fn shown(v: djugular.hemorm.Val) -> str { match v { .Null => "-", .Int { value } => "$value", .Text { value } => value.clone(), _ => "$v" } }
 
 /// Goes through the whole summer, and back to the start.
-fn a_summer() needs { djugular.hemorm.Db, std.sys.Clock } fails { Error, djugular.hemorm.Error, sql.Error } {
+fn a_summer() needs { djugular.hemorm.Db, sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { Error, djugular.hemorm.Error, sql.Error } {
     provide { std.sys.Stdio.Capture, std.sys.Fs.Empty } {
         let app = App { name: "camp" }
         let shapes: Vec<str> = []
@@ -158,7 +158,7 @@ fn a_summer() needs { djugular.hemorm.Db, std.sys.Clock } fails { Error, djugula
 }
 
 test "seven versions, there and back" {
-    let why = provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } { try { a_summer()?; "" } catch { Error.Stopped { message } | djugular.hemorm.Error.DatabaseError { message } | djugular.hemorm.Error.IntegrityError { message } => message, _ => "something else" } }
+    let why = provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, djugular.hemorm.Memory } { try { a_summer()?; "" } catch { Error.Stopped { message } | djugular.hemorm.Error.DatabaseError { message } | djugular.hemorm.Error.IntegrityError { message } => message, _ => "something else" } }
     assert why == ""
 }
 
@@ -167,11 +167,11 @@ test "seven versions on PostgreSQL" {
     provide { std.sys.Host } {
         let url = djugular.hemorm.test_postgres()?
         if url.is_empty() { return }
-        provide { djugular.hemorm.Postgres(url) } {
+        provide { sql.sqlite.Memory } { provide { tls.Unaudited, crypto.Unaudited, djugular.hemorm.Postgres(url) } {
             for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = djugular.hemorm.execute(sql, [])? }
             let why = try { a_summer()?; "" } catch { Error.Stopped { message } | djugular.hemorm.Error.DatabaseError { message } | djugular.hemorm.Error.IntegrityError { message } => message, _ => "something else" }
             assert why == ""
-        }
+        } }
     }
 }
 
@@ -192,7 +192,7 @@ fn said(name: str, args: Vec<str>, apps: Vec<App>) -> str needs { djugular.hemor
 }
 
 test "a migration that fails leaves nothing behind" {
-    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, djugular.hemorm.Memory } {
         let apps: Vec<App> = [camp_with([
             step_of("camp", "0001_initial", [], [one_model("Cabin")])
             step_of("camp", "0002_bad", [("camp", "0001_initial")], [one_model("Lake"), .RunSql { sql: "INSERT INTO camp_cabin (name) VALUES ('a;b'); -- not; this\nINSERT INTO nowhere VALUES (1)", reverse: .None }])
@@ -206,7 +206,7 @@ test "a migration that fails leaves nothing behind" {
 }
 
 test "a key that points nowhere stops a migration" {
-    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, djugular.hemorm.Memory } {
         let key: Kind = .ForeignKey { to: "camp.Lake", on_delete: .Cascade }
         let apps: Vec<App> = [camp_with([
             step_of("camp", "0001_initial", [], [one_model("Lake"), one_model("Cabin"), .RunSql { sql: "INSERT INTO camp_cabin (name) VALUES ('Heron')", reverse: .None }])
@@ -219,7 +219,7 @@ test "a key that points nowhere stops a migration" {
 }
 
 test "a key in another app that points nowhere stops a migration" {
-    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, djugular.hemorm.Memory } {
         let key: Kind = .ForeignKey { to: "camp.Lake", on_delete: .Cascade }
         let apps: Vec<App> = [
             camp_with([
@@ -251,7 +251,7 @@ test "SQL is split where its statements end" {
 
 test "a migration can't end its own transaction" {
     for bad in ["COMMIT", "commit;", "END TRANSACTION", "ROLLBACK TO x", "begin immediate", "SAVEPOINT x", "RELEASE x", "/* hush */ -- shh\n COMMIT", "ABORT/* now */", "START TRANSACTION"] {
-        provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, djugular.hemorm.Memory } {
             let apps: Vec<App> = [camp_with([
                 step_of("camp", "0001_initial", [], [one_model("Cabin")])
                 step_of("camp", "0002_bad", [("camp", "0001_initial")], [.RunSql { sql: "INSERT INTO camp_cabin (name) VALUES ('Heron'); $bad; INSERT INTO nowhere VALUES (1)", reverse: .None }])
@@ -262,7 +262,7 @@ test "a migration can't end its own transaction" {
             assert got == "! camp.0002_bad has a `$word` in a `RunSql`. All of a migration is saved, or none of it, so it can't have a transaction of its own. Nothing was changed"
         }
     }
-    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, djugular.hemorm.Memory } {
         // The words are fine anywhere else, such as in a trigger.
         let trigger = "CREATE TRIGGER t AFTER INSERT ON camp_cabin BEGIN UPDATE camp_cabin SET name = CASE WHEN id = 9 THEN 'COMMIT; END' ELSE name END; SELECT 1; END"
         let apps: Vec<App> = [camp_with([step_of("camp", "0001_initial", [], [one_model("Cabin"), .RunSql { sql: trigger, reverse: .Some("DROP TRIGGER t") }, .RunSql { sql: "INSERT INTO camp_cabin (name) VALUES ('commit;'); UPDATE camp_cabin SET name = CASE WHEN id = 1 THEN 'x' END", reverse: .Some("ROLLBACK") }])])]
@@ -272,7 +272,7 @@ test "a migration can't end its own transaction" {
 }
 
 test "deleting rows in a migration takes the ones that point at them" {
-    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, djugular.hemorm.Memory } {
         let key: Kind = .ForeignKey { to: "camp.Lake", on_delete: .Cascade }
         let apps: Vec<App> = [camp_with([
             step_of("camp", "0001_initial", [], [one_model("Lake"), .CreateModel { name: "Cabin", fields: [id(), Column { name: "lake", kind: key }] }])
@@ -293,7 +293,7 @@ fn lake_with_a_cabin() -> Vec<App> {
 }
 
 test "making a table again inside a transaction stops before it deletes the rows that point at it" {
-    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, djugular.hemorm.Memory } {
         let apps = lake_with_a_cabin()
         assert said("migrate", ["camp", "0001"], apps)?.ends_with("Done.") && ask("SELECT COUNT(*) FROM camp_cabin")? == "1"
         // SQLite won't turn foreign keys off in a transaction, so `DROP TABLE camp_lake` would cascade to the cabin.
@@ -309,7 +309,7 @@ test "making a table again inside a transaction stops before it deletes the rows
 }
 
 test "plans, fakes and SQL" {
-    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, djugular.hemorm.Memory } {
         let apps: Vec<App> = [camp_with([
             step_of("camp", "0001_initial", [], [one_model("Cabin")])
             step_of("camp", "0002_more", [("camp", "0001_initial")], [.AddField { model: "Cabin", field: Column { name: "beds", kind: .BigInt, null: true } }, .AddIndex { model: "Cabin", name: "by_beds", fields: ["beds", "name"] }, .RunSql { sql: "UPDATE camp_cabin SET beds = 1", reverse: .Some("") }])
@@ -328,7 +328,7 @@ test "plans, fakes and SQL" {
 }
 
 test "two branches" {
-    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, djugular.hemorm.Memory } {
         let first = step_of("camp", "0001_initial", [], [one_model("Cabin")])
         let apps: Vec<App> = [camp_with([first, step_of("camp", "0002_a", [("camp", "0001_initial")], []), step_of("camp", "0002_b", [("camp", "0001_initial")], [])])]
         assert said("migrate", [], apps)? == "! 0002_a and 0002_b in camp both come last. Run `makemigrations --merge`"
@@ -352,7 +352,7 @@ test "migrations that can't be put in order" {
 fn why_not(apps: Vec<App>) -> str { try { let _ = graph(apps)?; "" } catch { Error.Stopped { message } => message } }
 
 test "models that point at each other" {
-    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, djugular.hemorm.Memory, std.sys.Stdio.Capture } {
         // Two apps, and a circle inside one of them.
         let post = model("Post", [text("title", 9), points("author", "auth_user", .Cascade)])
         post.unique_together = ["title", "author_id"]
@@ -380,7 +380,7 @@ test "models that point at each other" {
 }
 
 test "questions it can't ask" {
-    provide { std.sys.Stdio.Capture, std.sys.Fs.Empty, std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+    provide { std.sys.Stdio.Capture, std.sys.Fs.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, djugular.hemorm.Memory } {
         let app = App { name: "camp", models: [model("Cabin", [text("name", 20), plain("beds", .I64)])], migrations: [step_of("camp", "0001_initial", [], [.CreateModel { name: "Cabin", fields: [id(), Column { name: "title", kind: .Char { max_length: 20 } }] }])] }
         let why = try { let _ = changes([app.clone()], [], "", .Stop)?; "" } catch { Error.Stopped { message } => message }
         assert why == "camp.Cabin.name can't be empty, so the rows you already have need a value for it. Give the field a default, or make it an Option"
@@ -455,7 +455,7 @@ test "a migration can spell out a table's usual name" {
 }
 
 test "migration lock prevents concurrent migrate and --force-unlock clears a stale lock" {
-    provide { std.sys.Clock.Fixed, djugular.hemorm.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, djugular.hemorm.Memory } {
         let apps: Vec<App> = [camp_with([step_of("camp", "0001_initial", [], [one_model("Cabin")])])]
         // Hold the lock as if another server is migrating
         acquire_migration_lock()?
@@ -476,7 +476,7 @@ test "the migration lock on PostgreSQL ends with each migration" {
     provide { std.sys.Host } {
         let url = djugular.hemorm.test_postgres()?
         if url.is_empty() { return }
-        provide { djugular.hemorm.Postgres(url) } {
+        provide { tls.Unaudited, crypto.Unaudited, djugular.hemorm.Postgres(url) } {
             for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = djugular.hemorm.execute(sql, [])? }
             let apps = lake_with_a_cabin()
             // Taking it twice works, because nothing is left holding it on some connection in the pool.

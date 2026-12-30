@@ -2,7 +2,7 @@
 
 Keep passwords, API keys and anything that changes from one computer to the next out of your code. Say what your site needs in a Blood struct, and djugular checks every variable at once when the site starts. It writes a [Varlock](https://varlock.dev) `.env.schema` that people and agents can read without seeing a secret, and stops secrets from leaking into pages, error reports or the [debug toolbar](vitals.md).
 
-`djugular.env` comes with `djugular`, which is built on it so it can read the environment before anything else starts. There's nothing to add to `deps`. It fails with `djugular.env.Error`, so a `main` that reads the environment lists that beside `djugular.Error`:
+`djugular.env` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.env", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps` in your site's `package.blood`. It fails with `djugular.env.Error`, so a `main` that reads the environment lists that beside `djugular.Error`:
 
 | Variant | When |
 |---|---|
@@ -111,6 +111,8 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.env.Error
         allowed_hosts: ["example.com"]
     }
     provide {
+        tls.Unaudited
+        crypto.Unaudited
         djugular.Config(settings)
         djugular.Workers
         djugular.hemorm.Postgres(env.database_url.expose())

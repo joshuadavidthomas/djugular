@@ -14,6 +14,7 @@ Views that take and return schema structs come with `djugular`, and so do [the f
 ```blood
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
+        tls.Unaudited
         djugular.Config(settings())
         djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)
@@ -322,6 +323,7 @@ Both wrap the site in `main`, after `visitors.Server`, so `OPTIONS` preflights w
 
 ```blood
 provide {
+    tls.Unaudited
     djugular.Config(settings())
     djugular.Workers
     sql.sqlite.Open("camp.db", readers: 4)

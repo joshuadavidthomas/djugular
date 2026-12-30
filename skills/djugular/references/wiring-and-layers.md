@@ -14,6 +14,8 @@ pub fn main() needs { djugular.Host, djugular.Workers, djugular.deploy.Platforms
 
     let env: CampEnv = djugular.env.read()?
     provide {
+        tls.Unaudited
+        // Optional (PostgreSQL): crypto.Unaudited
         djugular.Config(build_settings(env))
         djugular.Workers
         // Optional: djugular.bloodbank.Backups("camp.db", to: .S3(bucket))   // before sql.sqlite.Open

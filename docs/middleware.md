@@ -38,6 +38,7 @@ If a rule is only for one app, write it where you [mount the app](views.md#mount
 ```blood
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
     provide {
+        tls.Unaudited
         djugular.Config(settings())
         djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)
@@ -131,6 +132,7 @@ The `..` passes everything else through. Put them in `main` after `visitors.Serv
 
 ```blood
 provide {
+    tls.Unaudited
     djugular.Config(settings())
     djugular.Workers
     sql.sqlite.Open("camp.db", readers: 4)
@@ -202,6 +204,7 @@ A browser won't let a script on another site read your answers. `djugular.Cors` 
 
 ```blood
 provide {
+    tls.Unaudited
     djugular.Config(settings())
     djugular.Workers
     sql.sqlite.Open("camp.db", readers: 4)

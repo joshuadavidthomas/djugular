@@ -39,6 +39,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.env.Error
     let settings = settings()
     let way: djugular.capillary.Way = if settings.debug { .Console } else { .Smtp(djugular.env.get("EMAIL_URL")?) }
     provide {
+        tls.Unaudited
         djugular.Config(settings)
         djugular.Workers
         sql.sqlite.Open("camp.db", readers: 4)
@@ -175,6 +176,7 @@ When a page fails with a 500, `runserver` prints why. `ErrorReports` also writes
 let settings = settings()
 let way: djugular.capillary.Way = if settings.debug { .Console } else { .Smtp(djugular.env.get("EMAIL_URL")?) }
 provide {
+    tls.Unaudited
     djugular.Config(settings)
     djugular.Workers
     sql.sqlite.Open("camp.db", readers: 4)
