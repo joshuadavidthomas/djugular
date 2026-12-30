@@ -1,6 +1,10 @@
 # Blood
 
-The parts of [Blood](https://blood-lang.org) that shape djugular, as of v0.0.21, from 2026-12-23. Blood is changing daily, so check a fact here against the pinned version before relying on it. Most of this comes from [Blood's docs and source](raw/2026-12-23-blood.md). Bullets marked *tested* were compiled with 0.0.19 ([first set](raw/2026-12-23-blood-api-probes.md#results), [second set](raw/2026-12-23-blood-api-probes-2.md#results), [building templatelet](raw/2026-12-23-templatelet-first-slice.md#blood)), or came up in building [src/](../src).
+The parts of [Blood](https://blood-lang.org) that shape djugular, as of v0.0.28, updated 2026-12-30. Blood is changing daily, so check a fact here against the pinned version in [workspace.blood](../workspace.blood) before relying on it. Most of the baseline comes from [Blood's docs and source](raw/2026-12-23-blood.md). Bullets marked *tested* were compiled with 0.0.19 ([first set](raw/2026-12-23-blood-api-probes.md#results), [second set](raw/2026-12-23-blood-api-probes-2.md#results), [building templatelet](raw/2026-12-23-templatelet-first-slice.md#blood)), or came up in building and upgrading [src/](../src).
+
+## Version policy
+
+Josh decided that djugular stays in lockstep with new Blood releases and recommends everyone trying djugular stay on the latest Blood version too, since Blood is a fast-moving new language. Upgrades land in their own commit (`workspace.blood`, `package.lock`, CI, generated Dockerfiles, docs, and skills together).
 
 ## Before relying on it
 
@@ -13,7 +17,9 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of v0.0.21,
 - **Its SQLite handles the write-ahead log differently.** A connection that has run `BEGIN`, or waits its turn to write, holds a place in the log, so a checkpoint that restarts it fails as busy. Starting the log again empties the file first. [*Tested*](sources/2026-12-24-backup-copying-test.md) on 0.0.21.
 - **Its SQLite looks through the whole file before the next write,** if another connection has started the log again. That's about 90 ms for 1 GB. Doing it on the connection that writes avoids it. [*Tested*](sources/2026-12-24-bloodbank-tests.md) on 0.0.21.
 - **On Linux, a signal can end the program even if it listens for it.** Only threads that start after `std.sys.Signals.open` leave signals alone. A Mac doesn't show it. [*Tested*](sources/2026-12-24-bloodbank-tests.md) on 0.0.21.
-- Its cryptography and TLS are unaudited. Blood's own advice for a production server is to handle TLS in front of it with something like Caddy or nginx. Django's signing, sessions and password hashing would rest on the same cryptography. It does have Argon2 for passwords, marked as not for production.
+- Its cryptography and TLS are unaudited. Blood's own advice for a production server is to handle TLS in front of it with something like Caddy or nginx. Django's signing, sessions and password hashing would rest on the same cryptography. It does have Argon2 for passwords, marked as not for production. Since 0.0.27, `tls.Tls` and `crypto.Crypto` are explicit capabilities with no `default` layer, so `djugular.Host` cannot provide them; apps provide `tls.Unaudited` (and `crypto.Unaudited` for PostgreSQL) in `main` and tests. *Tested on 0.0.28.*
+- **Strict direct dependencies (`undeclared_dep`).** A package must declare every package whose symbols it names directly (including `djugular.env`, `html`, `tls`, `tls.io`, `crypto`, and `sql.sqlite`), rather than relying on transitive dependencies through `djugular`. Root `Grant` entries also require `source: .Blood` or `.Git { ... }`, and `bsqlite` / `sql.sqlite` require `.Random` in `caps` and `std.sys.Random` in scope (`std.sys.Random.Fixed` in deterministic tests). *Tested on 0.0.28.*
+- **Non-entry helpers cannot provide `sql.sqlite.Memory` or `sql.sqlite.Open`** unless they hold `sql.Db, sql.sqlite.Sqlite` in `needs`; database layers belong in `main` or `test`. *Tested on 0.0.28.*
 
 ## What it gives djugular
 
@@ -21,7 +27,7 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of v0.0.21,
 - **Code generation from a struct.** `@derive` runs an ordinary Blood function at compile time, and outside packages can write their own. This is how a model or a template context can know its fields. *Tested* for both.
 - **SQL.** The `sql` package has SQLite and PostgreSQL adapters, transactions, bound parameters and typed columns. There is no MySQL or Oracle. Both keep a pool, and `sql.tx` starts a transaction as `DEFERRED`, so one that writes should be `sql.tx_write`. *Tested.*
 - **Tests with random values.** `test "…" (seed: u64)` runs with 8 seeds, or as many as `--seeds` says, and `std.tape.fresh(seed)` makes text and numbers from one. A failure names its seed. *Tested.*
-- **HTTP.** The `http` package has a server, routing, forms, cookies and an escaped-HTML type. It has no support for file uploads (multipart).
+- **HTTP.** The `http` package has a server, routing, forms, and cookies; escaped HTML lives in the separate `html` package (`html.Buffer`). It has no support for file uploads (multipart). Since 0.0.28, `http.derive_api` nests generated route items under `{T}.Http.*`; `djugular.Views` strips that prefix so user route code stays unchanged. *Tested on 0.0.28.*
 
 ## What works differently from Python
 
@@ -61,13 +67,10 @@ The parts of [Blood](https://blood-lang.org) that shape djugular, as of v0.0.21,
 - **Its TLS can take over an open connection,** as SMTP needs, but it only speaks TLS 1.3. *Tested.*
 - **`blood run` leaves out a file named `tests.blood`,** as it does `*_tests.blood`, but `blood check` and `blood test` read it. Code in one passes every check and then won't build. *Tested.*
 - **No arithmetic operator overloading,** so expressions like Django's `F("votes") + 1` become method calls.
+- **Generic storage and derives (0.0.28):** generic functions storing or returning `T` inside containers or structs require `T: std.Storable`, and `std.meta.block_stmts` always produces `()` (use `std.meta.block_tail` when a generated block returns a value). *Tested on 0.0.28.*
 
 ## Where to look things up
 
 - [Guides and reference, by topic](raw/2026-12-23-blood.md#language)
 - `blood guide <topic>` prints the guides offline.
 - [Artery's porting playbook](raw/2026-12-23-artery-porting-playbook.md) lists pitfalls its author ran into with 0.0.19.
-
-## Open
-
-- **How often to move to a new version of Blood.** The lock file pins its packages, and the README names the compiler. Proposed: update on purpose, in its own commit.
