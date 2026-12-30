@@ -499,7 +499,7 @@ Any function that queries says `needs { djugular.hemorm.Db }`. Provide it once, 
 | A SQLite file | `sql.sqlite.Open("camp.db", readers: 4)`, then `djugular.hemorm.Sql` |
 | PostgreSQL | `djugular.hemorm.Postgres("postgres://camp@localhost/camp")` |
 | Turso / libSQL over HTTP | `djugular.hemorm.Turso("libsql://...", auth_token)` (needs `http.Client`), then `djugular.hemorm.Sql` |
-| Neon serverless Postgres over HTTP | `djugular.hemorm.NeonHttp("postgres://...")` (needs `http.Client`), then `djugular.hemorm.Sql` |
+| Neon serverless Postgres over HTTP | `djugular.hemorm.NeonHttp("postgres://...")` (needs `http.Client`), then `djugular.hemorm.Sql` (single-statement HTTP: interactive `atomic()` fails closed, so migrations, M2M sync, admin saves, and DB-backed `drip` require `Postgres`, SQLite, or `Turso`) |
 | An empty database in memory, for tests | `djugular.hemorm.Memory` |
 
 **SQLite** is opened when your program starts, and created if it isn't there. Blood's own `sql` package does that, and `djugular.hemorm.Sql` goes on top. [SQLite in production](sqlite.md) has the options, and [backups](bloodbank.md) are built in.

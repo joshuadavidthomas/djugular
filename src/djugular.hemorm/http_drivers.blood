@@ -61,10 +61,18 @@ pub layer Turso(url: str, auth_token: str): sql.Db needs { http.Client } {
                 let (baton, base) = turso_get_tx(state, tx_id)?
                 let target = if base.is_empty() { endpoint.clone() } else { turso_pipeline_url(base) }
                 let body = "{\"baton\":${std.json.encode(baton)},\"requests\":[{\"type\":\"execute\",\"stmt\":${hrana_stmt_json(s, params, want_rows)}}]}"
-                let doc = turso_post(target, auth_token, body)?
+                let doc = turso_post(target, auth_token, body) catch {
+                    e => {
+                        let _ = turso_take_tx(state, tx_id)
+                        fail e
+                    }
+                }
                 if http_json_str(doc, "baton") is .Some(next_baton) && !next_baton.is_empty() {
                     let next_base = http_json_str(doc, "base_url") ?? base
                     turso_update_tx(state, tx_id, next_baton, next_base)
+                } else {
+                    // Server closed the stream: invalidate the stored baton so it can never be reused.
+                    let _ = turso_take_tx(state, tx_id)
                 }
                 hrana_decode_first_result(doc, want_rows)?
             }
@@ -314,7 +322,8 @@ pub layer NeonHttp(connection_url: str): sql.Db needs { http.Client } {
 
     fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
 
-    fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if tx is .In(_) { fail sql.Error.Transaction }
         let want_rows = !(kind is .Exec)
         neon_exec(endpoint, connection_url, s, params, want_rows)?
     }
@@ -336,7 +345,8 @@ pub layer NeonHttp(connection_url: str): sql.Db needs { http.Client } {
 pub layer NeonHttpAt(endpoint: str, connection_url: str): sql.Db needs { http.Client } {
     fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
 
-    fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if tx is .In(_) { fail sql.Error.Transaction }
         let want_rows = !(kind is .Exec)
         neon_exec(endpoint, connection_url, s, params, want_rows)?
     }
@@ -373,7 +383,7 @@ priv fn neon_exec(endpoint: str, connection_url: str, s: str, params: [sql.Val],
         hdrs.set("Content-Type", "application/json")?
         hdrs.set("Neon-Connection-String", connection_url.trim())?
         hdrs.set("Neon-Array-Mode", "true")?
-        hdrs.set("Neon-Raw-Text-Output", "false")?
+        hdrs.set("Neon-Raw-Text-Output", "true")?
     } catch { _ => fail sql.Error.Connection }
     let req = http.ClientRequest {
         method: .Post
@@ -430,11 +440,17 @@ priv fn neon_cell_to_val(v: std.json.Value, oid: i64) -> sql.Val {
             sql.Val.Real(parsed_f ?? 0.0)
         }
         .Str { value } => {
-            // OID 16 = bool, 20 = int8 (often stringified in JSON for 64-bit precision), 17 = bytea (`\x...`).
+            // With `Neon-Raw-Text-Output: true`, SQL NULL is JSON null while every non-null value is
+            // Postgres text format: OID 16=bool, 20/21/23=int8/int2/int4, 700/701=float4/float8,
+            // 17=bytea (`\x...`), 114/3802=json/jsonb (raw JSON text, preserving `"null"`/`"hi"`/`"5"`/`"true"`).
             if oid == 16 { return sql.Val.Bool(value == "t" || value == "true" || value == "1") }
             if oid == 20 || oid == 21 || oid == 23 {
                 let parsed: Option<i64> = try std.num.parse_i64(value)
                 if parsed is .Some(n) { return sql.Val.Int(n) }
+            }
+            if oid == 700 || oid == 701 {
+                let parsed_f: Option<f64> = try std.num.parse_f64(value)
+                if parsed_f is .Some(f) { return sql.Val.Real(f) }
             }
             if oid == 17 && value.starts_with("\\x") {
                 if decode_hex_bytes(value[2..value.len()].clone()) is .Some(bs) { return sql.Val.Bytes(bs.clone()) }
@@ -472,8 +488,12 @@ priv fn map_neon_error(body: str) -> sql.Error {
 priv fn decode_b64_bytes(text: str) -> Option<Vec<u8>> {
     let clean = text.trim()
     if clean.is_empty() { return .Some([]) }
-    let out = Vec.filled<u8>((clean.len() / 4u64 + 1u64) * 3u64, 0u8)
-    let n = std.enc.base64_decode_into(clean, .Standard, mut out) ?? return .None
+    // Turso/libSQL Hrana sends unpadded base64 (`STANDARD_NO_PAD`); normalize padding before decoding.
+    let rem = clean.len() % 4u64
+    if rem == 1u64 { return .None }
+    let padded = if rem == 2u64 { "${clean}==" } else if rem == 3u64 { "${clean}=" } else { clean }
+    let out = Vec.filled<u8>((padded.len() / 4u64 + 1u64) * 3u64, 0u8)
+    let n = std.enc.base64_decode_into(padded, .Standard, mut out) ?? return .None
     out.truncate(n)
     .Some(out)
 }

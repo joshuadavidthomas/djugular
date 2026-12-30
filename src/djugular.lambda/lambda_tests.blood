@@ -212,5 +212,54 @@ test "lambda load_ssm_env fetches via Parameters Extension and falls back to Sig
             std.sys.Env.Test.set("MISSING_SSM_PARAMETER", "/camp/MISSING")
             assert (try load_ssm_env()) is .Err(_)
         }
+
+        // 4. Custom AWS_SSM_ENDPOINT signs the endpoint's host & URI (not default ssm.<region>.amazonaws.com),
+        //    batches >10 parameters (12 -> 2 requests), and skips vars already set directly in OS env.
+        let batch_params_1: Vec<str> = []
+        for i in 1..11 { batch_params_1.push("{\"Name\":\"/camp/P$i\",\"Value\":\"v$i\"}") }
+        let batch_params_2: Vec<str> = [
+            "{\"Name\":\"/camp/P11\",\"Value\":\"v11\"}"
+            "{\"Name\":\"/camp/P12\",\"Value\":\"v12\"}"
+        ]
+        let custom_st = std.sync.Shared.new_mutex(FakeSsmState {
+            answers: [
+                (200u16, "{\"Parameters\":[${std.text.join(batch_params_1, ",")}],\"InvalidParameters\":[]}")
+                (200u16, "{\"Parameters\":[${std.text.join(batch_params_2, ",")}],\"InvalidParameters\":[]}")
+            ]
+        })
+        defer std.sync.Shared.release_mutex(move custom_st)
+        provide { std.sys.Clock.Fixed, std.sys.Env.Test, FakeSsmClient(custom_st) } {
+            std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
+            std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+            std.sys.Env.Test.set("AWS_REGION", "us-east-1")
+            std.sys.Env.Test.set("AWS_SSM_ENDPOINT", "http://127.0.0.1:4566/ssm-proxy")
+            // Existing direct OS env var MUST NOT be fetched from SSM.
+            std.sys.Env.Test.set("OVERRIDE_ME", "direct-value")
+            std.sys.Env.Test.set("OVERRIDE_ME_SSM_PARAMETER", "/camp/OVERRIDE")
+            for i in 1..13 { std.sys.Env.Test.set("P${i}_SSM_PARAMETER", "/camp/P$i") }
+
+            let resolved = load_ssm_env()?
+            assert resolved.len() == 12
+            let (urls, auths) = std.sync.Shared.with_mutex<FakeSsmState, (Vec<str>, Vec<str>)>(custom_st) { mut s =>
+                (s.seen_urls.clone(), s.seen_auth.clone())
+            }
+            assert urls.len() == 2
+            assert urls[0] == "http://127.0.0.1:4566/ssm-proxy"
+            // Verify custom endpoint host & URI actually changed the signature vs default host/path!
+            let default_body_hash = ssm_sha256_hex(std.bytes.of_str("{\"Names\":[\"/camp/P11\",\"/camp/P12\"],\"WithDecryption\":true}").view_of())
+            let when = ssm_amz_date(std.sys.Clock.wall())
+            let day = when[0..8].clone()
+            let wrong_sig = ssm_sigv4(
+                "AKIAEXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "us-east-1", day, when, "/",
+                [("content-type", "application/x-amz-json-1.1"), ("host", "ssm.us-east-1.amazonaws.com"), ("x-amz-date", when.clone()), ("x-amz-target", "AmazonSSM.GetParameters")],
+                default_body_hash,
+            )
+            let right_sig = ssm_sigv4(
+                "AKIAEXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "us-east-1", day, when, "/ssm-proxy",
+                [("content-type", "application/x-amz-json-1.1"), ("host", "127.0.0.1:4566"), ("x-amz-date", when.clone()), ("x-amz-target", "AmazonSSM.GetParameters")],
+                default_body_hash,
+            )
+            assert auths[1] == right_sig && auths[1] != wrong_sig
+        }
     }
 }

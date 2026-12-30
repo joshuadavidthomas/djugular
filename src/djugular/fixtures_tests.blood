@@ -13,6 +13,13 @@ struct FixCabin {
 }
 
 @derive(djugular.hemorm.Model)
+struct FixNode {
+    id: i64 = 0
+    @djugular.hemorm.Model(max_length: 60) label: str
+    @djugular.hemorm.Model(on_delete: .Restrict) parent: Option<djugular.hemorm.ForeignKey<FixNode>> = .None
+}
+
+@derive(djugular.hemorm.Model)
 struct FixIncident {
     id: i64 = 0
     @djugular.hemorm.Model(max_length: 120) title: str
@@ -21,6 +28,9 @@ struct FixIncident {
     active: bool = true
     cost: djugular.hemorm.Decimal = djugular.hemorm.Decimal.from_cents(0)
     day: djugular.hemorm.Date = djugular.hemorm.Date.from_timestamp(std.time.Timestamp { ns: 0 })
+    happened_at: Option<std.time.Timestamp> = .None
+    code: djugular.hemorm.Uuid = djugular.hemorm.Uuid { value: "00000000-0000-0000-0000-000000000000" }
+    meta: djugular.hemorm.Json = djugular.hemorm.Json { raw: "{}" }
     note: Option<str> = .None
 }
 
@@ -37,21 +47,21 @@ fn fixture_settings() -> Settings {
             App {
                 name: "camp"
                 // Deliberately register child (FixIncident) BEFORE parent (FixCabin) to prove topological sort!
-                models: [FixIncident.info(), FixCabin.info(), FixTag.info()]
+                models: [FixIncident.info(), FixCabin.info(), FixTag.info(), FixNode.info()]
             }
         ]
         secret_key: "fixture-test-secret-key-that-is-plenty-long-1234567890"
     }
 }
 
-test "dumpdata, flush, and loaddata round-trip FKs, M2M links, exact PKs, and selectors" {
+test "dumpdata, flush, and loaddata round-trip timestamps, bools, self-FKs, M2M links, exact PKs, and reject bad fixtures" {
     provide {
         Host
         sql.sqlite.Memory
         djugular.hemorm.Sql
         Config(fixture_settings())
     } {
-        djugular.hemorm.create_tables([FixTag.info(), FixCabin.info(), FixIncident.info()])?
+        djugular.hemorm.create_tables([FixTag.info(), FixCabin.info(), FixNode.info(), FixIncident.info()])?
 
         let t1 = FixTag { name: "wildlife" }
         t1.save()?
@@ -59,25 +69,43 @@ test "dumpdata, flush, and loaddata round-trip FKs, M2M links, exact PKs, and se
         t2.save()?
         let cab = FixCabin { name: "Pine" }
         cab.save()?
+        let ts = std.time.parse_rfc3339("2026-07-04T21:15:30.123456Z")?
+        let uid = djugular.hemorm.Uuid.parse("550e8400-e29b-41d4-a716-446655440000") ?? djugular.hemorm.Uuid { value: "550e8400-e29b-41d4-a716-446655440000" }
+        let meta = djugular.hemorm.Json.parse("{\"place\":\"Café\",\"count\":3}") ?? djugular.hemorm.Json { raw: "{}" }
         let inc = FixIncident {
             title: "Bear in mess hall — Café"
             cabin: djugular.hemorm.key(cab.id)
             active: true
             cost: djugular.hemorm.Decimal.from_cents(1990)
             day: djugular.hemorm.Date.parse("2026-07-04") ?? djugular.hemorm.Date.from_timestamp(std.time.Timestamp { ns: 0 })
+            happened_at: .Some(ts)
+            code: uid
+            meta
             note: .Some("ate the syrup")
         }
         inc.save()?
         inc.tags.add(t1)?
         inc.tags.add(t2)?
 
-        // 1. dumpdata orders FixCabin BEFORE FixIncident even though FixIncident was registered first.
+        // Self-referencing FK where child has LOWER pk (1) than parent (2) AND ON DELETE RESTRICT!
+        let child = FixNode { label: "leaf" }
+        child.save()?
+        let parent = FixNode { label: "root" }
+        parent.save()?
+        assert child.id < parent.id
+        child.parent = .Some(djugular.hemorm.key(parent.id))
+        child.save()?
+
+        // 1. dumpdata writes RFC 3339 timestamps, JSON booleans (`true`, not `1`), and orders parents before children.
         let dumped = dump_data(.{ indent: 2 })?
         let pos_cab = dumped.find("\"camp.FixCabin\"") ?? 999999
         let pos_inc = dumped.find("\"camp.FixIncident\"") ?? 0
         assert pos_cab < pos_inc
         assert dumped.contains("Bear in mess hall — Café")
+        assert dumped.contains("\"active\": true")
+        assert dumped.contains("2026-07-04T21:15:30")
         assert dumped.contains("\"19.90\"")
+        assert dumped.contains("550e8400-e29b-41d4-a716-446655440000")
         assert dumped.contains("[${t1.id},${t2.id}]") || dumped.contains("[${t1.id}, ${t2.id}]")
 
         // 2. Selector & exclude filtering work, and unknown labels fail loudly.
@@ -89,31 +117,48 @@ test "dumpdata, flush, and loaddata round-trip FKs, M2M links, exact PKs, and se
         assert excl.contains("\"camp.FixCabin\"")
         assert (try dump_data(.{ labels: ["camp.NoSuchModel"] })) is .Err(_)
 
-        // 3. flush_data deletes M2M links and children before parents (even under ON DELETE RESTRICT).
+        // 3. flush_data succeeds under ON DELETE RESTRICT including self-referencing FK rows!
         let flushed = flush_data()?
-        assert flushed >= 6u64
+        assert flushed >= 8u64
         assert FixIncident.objects().all()?.is_empty()
+        assert FixNode.objects().all()?.is_empty()
         assert FixCabin.objects().all()?.is_empty()
         assert FixTag.objects().all()?.is_empty()
 
-        // 4. load_data restores exact PKs, fields, FKs, and M2M links.
+        // 4. load_data restores exact PKs, populated timestamps, booleans, UUID, JSON, self-FK (pk 1 -> pk 2), and M2M links.
         let loaded = load_data(dumped)?
-        assert loaded == 4u64
+        assert loaded == 6u64
         let restored = FixIncident.objects().all()?
         assert restored.len() == 1
         assert restored[0].id == inc.id
         assert restored[0].title == "Bear in mess hall — Café"
+        assert restored[0].active
+        assert restored[0].happened_at == .Some(ts)
+        assert restored[0].code.value == "550e8400-e29b-41d4-a716-446655440000"
+        assert restored[0].meta.raw.contains("Café")
         assert restored[0].cabin.get()?.id == cab.id
         assert restored[0].cost.as_str() == "19.90"
         assert restored[0].day.to_iso() == "2026-07-04"
         assert restored[0].note == .Some("ate the syrup")
-        let restored_tags = restored[0].tags.all()?
-        assert restored_tags.len() == 2
+        assert restored[0].tags.all()?.len() == 2
 
-        // 5. Re-loading the same fixture is idempotent (ON CONFLICT DO UPDATE).
-        let reloaded = load_data(dumped)?
-        assert reloaded == 4u64
-        assert FixIncident.objects().all()?.len() == 1
-        assert FixCabin.objects().all()?.len() == 1
+        let nodes = FixNode.objects().order_by { n => [n.id.asc()] }.all()?
+        assert nodes.len() == 2
+        assert nodes[0].id == child.id && nodes[0].parent is .Some(p) && p.get()?.id == parent.id
+        assert nodes[1].id == parent.id && nodes[1].parent is .None
+
+        // 5. Legacy space-separated SQLite timestamps also load cleanly.
+        let legacy = "[{\"model\":\"camp.FixIncident\",\"pk\":${inc.id},\"fields\":{\"title\":\"Legacy\",\"cabin\":${cab.id},\"active\":false,\"cost\":\"1.00\",\"day\":\"2026-07-04\",\"happened_at\":\"2026-07-04 21:15:30.123456\",\"code\":\"550e8400-e29b-41d4-a716-446655440000\",\"meta\":\"{}\",\"note\":null}}]"
+        assert load_data(legacy)? == 1u64
+        assert FixIncident.objects().get()?.happened_at == .Some(ts)
+        assert !FixIncident.objects().get()?.active
+
+        // 6. Malformed `fields: false` and unknown field names are rejected, and multi-file loads roll back atomically!
+        assert (try load_data("[{\"model\":\"camp.FixTag\",\"pk\":99,\"fields\":false}]")) is .Err(_)
+        assert (try load_data("[{\"model\":\"camp.FixTag\",\"pk\":99,\"fields\":{\"name\":\"ok\",\"typo_field\":1}}]")) is .Err(_)
+        let good_doc = "[{\"model\":\"camp.FixTag\",\"pk\":500,\"fields\":{\"name\":\"rollback_me\"}}]"
+        let bad_doc = "[{\"model\":\"camp.FixTag\",\"pk\":501,\"fields\":{\"typo\":1}}]"
+        assert (try load_data_files([good_doc, bad_doc])) is .Err(_)
+        assert FixTag.objects().filter { t => t.id.eq(500) }.all()?.is_empty()
     }
 }

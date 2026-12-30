@@ -125,8 +125,8 @@ priv fn parse_memory_po(po_files: [(str, str)]) -> Vec<LoadedLang> {
     [LoadedLang { code: p.0.clone(), catalog: parse_po(p.1) } for p in po_files]
 }
 
-/// In-memory translation catalog for tests, after `Configured(..)`: `djugular.ribosome.Memory([("es", po_source)])`.
-pub layer Memory(po_files: [(str, str)]): Catalog, djugular.Translator needs { Settings } {
+/// In-memory translation catalog for tests or embedded assets, after `Configured(..)`: `djugular.ribosome.Memory([("es", po_source)])`.
+pub layer Memory(po_files: [(str, str)]): Catalog, djugular.Translator, djugular.Extras needs { djugular.Extras, Settings } {
     let loaded: Vec<LoadedLang> = parse_memory_po(po_files)
     fn is_disabled() -> bool { false }
     fn has_lang(lang: str) -> bool { loaded_has_lang(loaded, lang) }
@@ -139,6 +139,15 @@ pub layer Memory(po_files: [(str, str)]): Catalog, djugular.Translator needs { S
     fn find(code: str) -> Option<djugular.Speaking> { find_in(Settings.setup(), code) }
     fn translate(code: str, ctx: str, msg: str) -> str { translate_in(loaded, code, ctx, msg) }
     fn ntranslate(code: str, ctx: str, one: str, many: str, n: u64) -> str { ntranslate_in(loaded, code, ctx, one, many, n) }
+    fn typescript() -> Vec<djugular.TypescriptPart> { djugular.Extras.typescript() }
+    fn listed() -> Vec<djugular.InspectExtra> {
+        let all = djugular.Extras.listed()
+        all.push(djugular.InspectExtra { kind: "service", name: "ribosome", path: "memory" })
+        all
+    }
+    fn checks(deploy: bool) -> Vec<djugular.CheckFinding> {
+        merge_catalog_checks(djugular.Extras.checks(deploy), loaded, Settings.setup(), deploy)
+    }
 }
 
 priv fn load_disk_catalogs() -> Vec<LoadedLang> needs { Settings, djugular.Configuration, std.sys.Fs } {
@@ -197,33 +206,39 @@ pub layer Compiled: Catalog, djugular.Translator, djugular.Extras needs { djugul
         all
     }
     fn checks(deploy: bool) -> Vec<djugular.CheckFinding> {
-        let findings = djugular.Extras.checks(deploy)
-        let opts = Settings.setup()
-        for err in validate_loaded_catalogs(loaded, opts.messages) {
-            findings.push(djugular.CheckFinding {
-                code: "ribosome.catalog"
-                area: "ribosome"
-                severity: "error"
-                message: err.clone()
-                fix: "Fix the translation plural rule or placeholders in the `.po` file and run `compilemessages`."
-            })
-        }
-        if (!djugular.Configuration.debug() || deploy) && opts.languages.len() > 1 {
-            let def_norm = norm_lang_tag(opts.default_language)
-            for l in opts.languages {
-                if norm_lang_tag(l.code) != def_norm && !loaded_has_lang(loaded, l.code) {
-                    findings.push(djugular.CheckFinding {
-                        code: "ribosome.missing_mo"
-                        area: "ribosome"
-                        severity: "error"
-                        message: "Missing compiled `.mo` catalog for language `${l.code}`. Run `blood run -- compilemessages`."
-                        fix: "Run `blood run -- compilemessages` before deploying."
-                    })
-                }
+        merge_catalog_checks(djugular.Extras.checks(deploy), loaded, Settings.setup(), deploy)
+    }
+}
+
+priv fn merge_catalog_checks(inner: Vec<djugular.CheckFinding>, loaded: [LoadedLang], opts: Setup, deploy: bool) -> Vec<djugular.CheckFinding> {
+    let findings: Vec<djugular.CheckFinding> = []
+    for f in inner {
+        if f.code != "ribosome.missing_catalog" { findings.push(f.clone()) }
+    }
+    for err in validate_loaded_catalogs(loaded, opts.messages) {
+        findings.push(djugular.CheckFinding {
+            code: "ribosome.catalog"
+            area: "ribosome"
+            severity: "error"
+            message: err.clone()
+            fix: "Fix the translation plural rule or placeholders in the `.po` file and run `compilemessages`."
+        })
+    }
+    if deploy && opts.languages.len() > 1 {
+        let def_norm = norm_lang_tag(opts.default_language)
+        for l in opts.languages {
+            if norm_lang_tag(l.code) != def_norm && !loaded_has_lang(loaded, l.code) {
+                findings.push(djugular.CheckFinding {
+                    code: "ribosome.missing_mo"
+                    area: "ribosome"
+                    severity: "error"
+                    message: "Missing compiled `.mo` catalog for language `${l.code}`. Run `blood run -- compilemessages`."
+                    fix: "Run `blood run -- compilemessages` (or pass `${l.code}` to `djugular.ribosome.Memory`) before deploying."
+                })
             }
         }
-        findings
     }
+    findings
 }
 
 // ── What `Compiled` and `Memory` tell djugular ──────────────────────────────

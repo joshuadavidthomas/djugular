@@ -25,7 +25,7 @@ pub fn main() needs { djugular.Host, djugular.Workers, djugular.deploy.Platforms
         // Optional: djugular.auth.Defaults, djugular.auth.Configured(.{ login_redirect_url: "/camp/" }), djugular.auth.Middleware, djugular.auth.Letters
         // Optional: djugular.auth.social.Live(providers), djugular.auth.social.Enabled, djugular.auth.social.DefaultHook
         // Optional: djugular.auth.mfa.DefaultConfig, djugular.auth.mfa.Enabled
-        // Optional: djugular.tourniquet.Database
+        // Optional: djugular.tourniquet.Database, djugular.tourniquet.Registered(Flag.specs())
         // Optional: djugular.cache.Memory(.{}), djugular.cache.Fragments
         // Optional: djugular.files.Dir("media"), djugular.files.Serve, djugular.files.Links
         // Optional: djugular.ribosome.Configured(camp_languages()), djugular.ribosome.Compiled
@@ -58,7 +58,7 @@ pub fn main() needs { djugular.Host, djugular.Workers, djugular.deploy.Platforms
 }
 ```
 
-Without `djugular.deploy`, drop the manifest lines and `djugular.Workers, djugular.deploy.Platforms` from `needs`. If the app doesn't read its environment, drop the env lines and `djugular.env.Error`. Each `manage()` returns `true` when it ran a command, so `main` stops; before `runserver` and `check` it runs its package's startup checks and returns `false`.
+Without `djugular.deploy`, drop the manifest lines and `djugular.Workers, djugular.deploy.Platforms` from `needs`. If the app doesn't read its environment, drop the env lines and `djugular.env.Error`. Each `manage()` returns `true` when it ran a command, so `main` stops; before `runserver` it runs its package's startup checks and returns `false`, while `check [--json]` collects every wired package's structured findings through `djugular.Extras`.
 
 ## Bundles
 

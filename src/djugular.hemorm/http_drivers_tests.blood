@@ -89,6 +89,78 @@ test "Turso Hrana HTTP v2 driver runs hemorm queries, updates, blobs, and intera
     }
 }
 
+@derive(Model)
+struct HttpJsonDoc {
+    id: i64 = 0
+    active: bool = false
+    payload: Json = Json { raw: "null" }
+    extra: Option<Json> = .None
+}
+
+test "Turso Hrana HTTP v2 driver decodes unpadded base64 BLOBs and invalidates closed tx batons" {
+    let st = std.sync.Shared.new_mutex(FakeSqlHttp {
+        answers: [
+            // 1. Query sending a BLOB param and receiving an UNPADDED 2-byte base64 BLOB ("AQI" = [1, 2])
+            (200u16, "{\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":{\"cols\":[{\"name\":\"b\"}],\"rows\":[[{\"type\":\"blob\",\"base64\":\"AQI\"}]]}}},{\"type\":\"ok\"}]}")
+            // 2. BEGIN returns baton "b-close"
+            (200u16, "{\"baton\":\"b-close\",\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":{\"affected_row_count\":0}}}]}")
+            // 3. Query inside tx returns NO baton (stream closed by server)
+            (200u16, "{\"results\":[{\"type\":\"ok\",\"response\":{\"type\":\"execute\",\"result\":{\"cols\":[],\"rows\":[]}}}]}")
+        ]
+    })
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Host, FakeSqlClient(st), Turso("libsql://camp-redwater.turso.io", "tok") } {
+        let out = sql.Db.run(.Auto, .Query, "SELECT ? AS b", [sql.Val.Bytes([1u8, 2u8])], 0u64)?
+        match out {
+            .Rows { rows } => {
+                assert rows.items.len() == 1
+                assert rows.items[0].vals[0] == sql.Val.Bytes([1u8, 2u8])
+            }
+            _ => assert false
+        }
+
+        // Start tx, run a statement whose response omits `baton` (closed stream), then verify reuse fails closed.
+        let tx_id = sql.Db.begin(.Immediate)?
+        let _ = sql.Db.run(.In(tx_id), .Query, "SELECT 1", [], 0u64)?
+        let stale: Result<sql.BatchOut, sql.Error> = try sql.Db.run(.In(tx_id), .Query, "SELECT 2", [], 0u64)
+        assert stale is .Err(.Transaction)
+
+        let bodies = std.sync.Shared.with_mutex<FakeSqlHttp, Vec<str>>(st) { mut s => s.seen_bodies.clone() }
+        assert bodies[0].contains("\"type\":\"blob\"") && bodies[0].contains("\"base64\":\"AQI=\"")
+    }
+}
+
+test "NeonHttp decodes raw-text scalar JSONB, SQL NULL vs JSON null, bools, bytea, and rejects .In tx scope" {
+    let conn = "postgres://camp:pw@ep-redwater-123.us-east-2.aws.neon.tech/campdb?sslmode=require"
+    let st = std.sync.Shared.new_mutex(FakeSqlHttp {
+        answers: [
+            // Scalar JSONB rows under Neon-Raw-Text-Output: true: string "hi", number 5, bool true, JSON null vs SQL NULL!
+            (200u16, "{\"fields\":[{\"name\":\"id\",\"dataTypeID\":20},{\"name\":\"active\",\"dataTypeID\":16},{\"name\":\"payload\",\"dataTypeID\":3802},{\"name\":\"extra\",\"dataTypeID\":3802}],\"rows\":[[\"1\",\"t\",\"\\\"hi\\\"\",null],[\"2\",\"f\",\"5\",\"null\"],[\"3\",\"t\",\"true\",\"{\\\"k\\\":1}\"]],\"rowCount\":3}")
+            // bytea (\xdeadbeef)
+            (200u16, "{\"fields\":[{\"name\":\"raw\",\"dataTypeID\":17}],\"rows\":[[\"\\\\xdeadbeef\"]],\"rowCount\":1}")
+        ]
+    })
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Host, FakeSqlClient(st), NeonHttp(conn), Sql } {
+        let docs = HttpJsonDoc.objects().all()?
+        assert docs.len() == 3
+        assert docs[0].active && docs[0].payload.raw == "\"hi\"" && docs[0].extra is .None
+        assert !docs[1].active && docs[1].payload.raw == "5" && docs[1].extra == .Some(Json { raw: "null" })
+        assert docs[2].active && docs[2].payload.raw == "true" && docs[2].extra == .Some(Json { raw: "{\"k\":1}" })
+
+        // Raw bytea decode + explicit rejection of .In(tx) scope
+        let b_out = sql.Db.run(.Auto, .Query, "SELECT $1::bytea AS raw", [sql.Val.Bytes([0xdeu8, 0xadu8, 0xbeu8, 0xefu8])], 0u64)?
+        match b_out {
+            .Rows { rows } => assert rows.items[0].vals[0] == sql.Val.Bytes([0xdeu8, 0xadu8, 0xbeu8, 0xefu8])
+            _ => assert false
+        }
+        let in_tx: Result<sql.BatchOut, sql.Error> = try sql.Db.run(.In(1u64), .Query, "SELECT 1", [], 0u64)
+        assert in_tx is .Err(.Transaction)
+    }
+}
+
 test "NeonHttp Serverless Postgres driver runs hemorm queries, exec counts, SQLSTATE errors, and refuses interactive tx" {
     let conn = "postgres://camp:pw@ep-redwater-123.us-east-2.aws.neon.tech/campdb?sslmode=require"
     assert neon_http_endpoint(conn) == "https://ep-redwater-123.us-east-2.aws.neon.tech/sql"

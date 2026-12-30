@@ -336,15 +336,48 @@ test "vitals isolates concurrent requests, records redirects/JSON/queued jobs in
     }
 }
 
-test "vitals read-only EXPLAIN plans slow SELECTs, serves on-demand explain, and refuses writes/CTEs" {
-    // Guard rejects non-SELECT, multi-statement, and write CTEs.
+priv layer FakePgExplainSql(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): sql.Db {
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+    fn run(_tx: sql.TxScope, _kind: sql.BatchKind, s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        std.sync.Shared.with_mutex(seen) { mut list => list.push(s.clone()) }
+        sql.BatchOut.Rows {
+            rows: sql.Rows {
+                columns: ["QUERY PLAN"]
+                items: [sql.Record { vals: [sql.Val.Text("Index Scan using vcamp_vitalsreporter_pkey on vcamp_vitalsreporter")] }]
+            }
+        }
+    }
+    fn exec_script(_s: str) fails { sql.Error } { () }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { 1u64 }
+    fn commit(_tx_id: u64) fails { sql.Error } { () }
+    fn rollback(_tx_id: u64) fails { sql.Error } { () }
+}
+
+test "vitals read-only EXPLAIN plans slow SELECTs, serves on-demand explain, uses PG GENERIC_PLAN, and refuses unsafe SQL" {
+    // Guard accepts plain SELECTs (including scalar replace(...) calls) and refuses CTEs, writes, MERGE, and comment-masked stacked SQL.
     assert is_explainable_select("SELECT * FROM \"vcamp_vitalsincident\" WHERE \"id\" = ?")
-    assert is_explainable_select("  /* comment */ WITH a AS (SELECT 1) SELECT * FROM a")
+    assert is_explainable_select("SELECT replace(name, 'a', 'b') FROM \"vcamp_vitalsreporter\"")
+    assert !is_explainable_select("WITH a AS (SELECT 1) SELECT * FROM a")
+    assert !is_explainable_select("WITH a AS (SELECT 1) VALUES (1)")
+    assert !is_explainable_select("WITH a AS (SELECT 1) MERGE INTO t USING a ON t.id = 1 WHEN MATCHED THEN DELETE")
+    assert !is_explainable_select("SELECT 1 /* ' */; DELETE FROM t /* ' */")
     assert !is_explainable_select("INSERT INTO t VALUES (1)")
     assert !is_explainable_select("UPDATE t SET x = 1")
     assert !is_explainable_select("DELETE FROM t")
     assert !is_explainable_select("SELECT 1; DROP TABLE t")
     assert !is_explainable_select("WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d")
+
+    // Postgres native EXPLAIN uses EXPLAIN (GENERIC_PLAN, FORMAT TEXT) through real hemorm.Sql and keeps $1 intact (never substituting NULL).
+    let seen_pg: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move seen_pg)
+    provide { std.sys.Clock.Fixed, FakePgExplainSql(seen_pg), djugular.hemorm.Sql } {
+        let pg_plan = explain_query("SELECT \"id\", \"name\" FROM \"vcamp_vitalsreporter\" WHERE \"id\" = $1")
+        assert pg_plan == .Some("Index Scan using vcamp_vitalsreporter_pkey on vcamp_vitalsreporter")
+        let captured = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(seen_pg) { mut list => list.clone() }
+        assert captured.len() == 1
+        assert captured[0].starts_with("EXPLAIN (GENERIC_PLAN, FORMAT TEXT) SELECT ")
+        assert captured[0].contains("$1") && !captured[0].contains("NULL")
+    }
 
     provide { djugular.Host, djugular.auth.Defaults } {
         provide {
@@ -357,19 +390,24 @@ test "vitals read-only EXPLAIN plans slow SELECTs, serves on-demand explain, and
             djugular.testing.create_tables()?
             seed_incidents()?
 
-            // Direct explain_query returns real plan for SELECT (PK SEARCH vs full SCAN) and None for DELETE.
-            let tbl = VitalsReporter.model().table
-            let plan_pk = explain_query("SELECT \"id\", \"name\" FROM \"$tbl\" WHERE \"id\" = ?")
-            assert plan_pk is .Some(_)
-            if plan_pk is .Some(p) {
-                assert p.contains("SEARCH") && p.contains("PRIMARY KEY")
-            }
-            let plan_scan = explain_query("SELECT \"id\", \"name\" FROM \"$tbl\"")
-            assert plan_scan is .Some(_)
-            if plan_scan is .Some(p) {
-                assert p.contains("SCAN")
-            }
-            assert explain_query("DELETE FROM \"$tbl\"") is .None
+            let rep_tbl = VitalsReporter.model().table
+            let inc_tbl = VitalsIncident.model().table
+
+            // Exact top-level PK equality -> SEARCH PRIMARY KEY; FK `reporter_id` -> NEVER falsely claims PRIMARY KEY;
+            // unindexed `title`, `<>`, `OR`, and subquery `id = ?` on unindexed outer column -> SCAN!
+            let plan_pk = explain_query("SELECT \"id\", \"name\" FROM \"$rep_tbl\" WHERE \"id\" = ?")
+            assert plan_pk is .Some(p) && p.contains("SEARCH") && p.contains("PRIMARY KEY")
+            let plan_fk = explain_query("SELECT \"id\", \"title\" FROM \"$inc_tbl\" WHERE \"reporter_id\" = ?")
+            assert plan_fk is .Some(p) && !p.contains("PRIMARY KEY")
+            let plan_unindexed = explain_query("SELECT \"id\", \"title\" FROM \"$inc_tbl\" WHERE \"title\" = ?")
+            assert plan_unindexed is .Some(p) && p.contains("SCAN")
+            let plan_neq = explain_query("SELECT \"id\" FROM \"$rep_tbl\" WHERE \"id\" <> ?")
+            assert plan_neq is .Some(p) && p.contains("SCAN")
+            let plan_or = explain_query("SELECT \"id\" FROM \"$rep_tbl\" WHERE \"id\" = ? OR \"name\" = ?")
+            assert plan_or is .Some(p) && p.contains("SCAN")
+            let plan_subq = explain_query("SELECT \"id\" FROM \"$inc_tbl\" WHERE \"title\" IN (SELECT \"name\" FROM \"$rep_tbl\" WHERE \"id\" = ?)")
+            assert plan_subq is .Some(p) && p.contains("SCAN") && !p.contains("PRIMARY KEY")
+            assert explain_query("DELETE FROM \"$rep_tbl\"") is .None
 
             // explain_slow: true populates plans automatically on captured slow queries and renders them in /__vitals/{id}.
             let c = djugular.testing.client().from_ip("127.0.0.1")

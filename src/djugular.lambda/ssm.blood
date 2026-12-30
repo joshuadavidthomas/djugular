@@ -123,8 +123,9 @@ priv fn fetch_via_ssm_api(wanted: Vec<(str, str)>) -> Vec<(str, str)> needs { ht
     let secret_key = std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? fail djugular.Error.Broken { message: "lambda ssm: AWS_SECRET_ACCESS_KEY is not set" }
     let session_token = std.sys.Env.var("AWS_SESSION_TOKEN") ?? ""
     let aws_region = std.sys.Env.var("AWS_REGION") ?? std.sys.Env.var("AWS_DEFAULT_REGION") ?? "us-east-1"
-    let host = "ssm.$aws_region.amazonaws.com"
-    let endpoint = std.sys.Env.var("AWS_SSM_ENDPOINT") ?? "https://$host/"
+    let default_host = "ssm.${aws_region.trim()}.amazonaws.com"
+    let endpoint = (std.sys.Env.var("AWS_SSM_ENDPOINT") ?? "https://$default_host/").trim()
+    let (host, canonical_uri) = ssm_endpoint_host_and_path(endpoint, default_host)
 
     let resolved_by_path: Vec<(str, str)> = []
     let start: u64 = 0u64
@@ -147,7 +148,7 @@ priv fn fetch_via_ssm_api(wanted: Vec<(str, str)>) -> Vec<(str, str)> needs { ht
         }
         sign_headers.push(("x-amz-target", "AmazonSSM.GetParameters"))
 
-        let auth_header = ssm_sigv4(access_key.trim(), secret_key.trim(), aws_region.trim(), day, when, sign_headers, body_hash)
+        let auth_header = ssm_sigv4(access_key.trim(), secret_key.trim(), aws_region.trim(), day, when, canonical_uri, sign_headers, body_hash)
         let hdrs = http.ClientHeaders.new()
         try {
             hdrs.set("Content-Type", "application/x-amz-json-1.1")?
@@ -213,10 +214,30 @@ priv fn ssm_hmac(key: [u8], text: str) -> Vec<u8> {
     m.finish()[..].to_vec()
 }
 
-priv fn ssm_sigv4(access_key: str, secret_key: str, aws_region: str, day: str, when: str, headers: Vec<(str, str)>, body_hash: str) -> str {
+priv fn ssm_endpoint_host_and_path(endpoint: str, fallback_host: str) -> (str, str) {
+    let rest = if endpoint.starts_with("https://") {
+        endpoint[8..endpoint.len()].clone()
+    } else if endpoint.starts_with("http://") {
+        endpoint[7..endpoint.len()].clone()
+    } else {
+        endpoint.clone()
+    }
+    let slash: Option<u64> = try rest.find("/")
+    let (raw_host, raw_path) = match slash {
+        .Some(at) => (rest[0..at].clone(), rest[at..rest.len()].clone())
+        .None => (rest, "/")
+    }
+    let q: Option<u64> = try raw_path.find("?")
+    let path = match q { .Some(at) => raw_path[0..at].clone(), .None => raw_path }
+    let clean_host = if raw_host.is_empty() { fallback_host.clone() } else { raw_host }
+    let clean_path = if path.is_empty() { "/" } else { path }
+    (clean_host, clean_path)
+}
+
+priv fn ssm_sigv4(access_key: str, secret_key: str, aws_region: str, day: str, when: str, canonical_uri: str, headers: Vec<(str, str)>, body_hash: str) -> str {
     let names = std.text.join([h.0.clone() for h in headers], ";")
     let lines = std.text.join(["${h.0}:${h.1.trim()}\n" for h in headers], "")
-    let canonical = "POST\n/\n\n$lines\n$names\n$body_hash"
+    let canonical = "POST\n$canonical_uri\n\n$lines\n$names\n$body_hash"
     let scope = "$day/$aws_region/ssm/aws4_request"
     let string_to_sign = "AWS4-HMAC-SHA256\n$when\n$scope\n${ssm_sha256_hex(std.bytes.of_str(canonical).view_of())}"
     let key = ssm_hmac(std.bytes.of_str("AWS4$secret_key").view_of(), day)

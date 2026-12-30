@@ -142,7 +142,7 @@ What [the admin](morgue.md#add-a-model) shows of it goes in `main`, in `djugular
 | `inspect [--json]` | Lists every app, model, migration status, mounted route, and everything wired packages register: admin models, pages, SSE streams, WebSockets, jobs, schedules, feature flags, languages, and active services (`--json` for scripts and agents) |
 | `dumpdata [app[.Model]] [-o file]` | Exports rows as Django-compatible JSON fixtures, topologically ordered by foreign keys (`--exclude` skips an app or model, `--indent N` pretty-prints) |
 | `loaddata <file.json> [...]` | Loads JSON fixtures into the database, preserving primary keys, syncing many-to-many tables, and resetting PostgreSQL sequences |
-| `flush [--no-input]` | Deletes all rows from every registered model in child-before-parent order |
+| `flush [--no-input]` | Deletes all rows from every registered model in child-before-parent order (including `auth_permission`; run `migrate` or `djugular.auth.sync_permissions()` to recreate permissions) |
 | `collectstatic` | Export hashed and compressed static files to `static_root` for nginx, Caddy or a bucket. See [static files](#static-files) |
 | `build` | Regenerate TypeScript types, run `vite build` (and `--ssr` if enabled), and export static files. Run by `djugular.vite.manage()` |
 | `backups`, `transfusion` | See [backups](bloodbank.md) (`restore` works as an alias for `transfusion`). Run by `djugular.bloodbank.manage()` |

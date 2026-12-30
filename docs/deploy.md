@@ -220,13 +220,13 @@ It preserves `rawPath` and `rawQueryString` (including repeated query parameters
 ```sh
 blood run -- deploy embed \
   --templates templates \
-  --static staticfiles \
+  --static static \
   --locale locale \
   --namespace camp.assets \
   --out embedded_assets.blood
 ```
 
-Wire the generated module in `main`: pass `embedded_static: camp.assets.static_files()` in `djugular.Settings` (djugular hashes, rewrites CSS URLs, compresses, and serves them with `ETag`/`304`/`HEAD` directly from memory without touching the disk), `djugular.templatelet.Memory(camp.assets.templates())` for templates, and `djugular.ribosome.Memory(camp.assets.catalogs())` for translations.
+Wire the generated module in `main`: pass `embedded_static: camp.assets.static_files()` in `djugular.Settings` (pass your source `static/` folder to `--static`, not `collectstatic`'s `staticfiles/`, so djugular hashes, rewrites CSS URLs, compresses, and serves them once with `ETag`/`304`/`HEAD` directly from memory without touching the disk), `djugular.templatelet.Memory(camp.assets.templates())` for templates, and `djugular.ribosome.Memory(camp.assets.po_catalogs())` for translations.
 
 In tests or build scripts, `djugular.deploy.render_embedded_module(ns, templates, static_files, catalogs)` produces the same deterministic Blood source in memory:
 
