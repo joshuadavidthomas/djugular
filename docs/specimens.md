@@ -2,7 +2,7 @@
 
 specimens makes sample rows for tests, so you can save an incident without building its counselor and cabin by hand.
 
-`M.specimen(n)` comes with `@derive(djugular.hemorm.Model)`. To save them, with `djugular.specimens.create` and `djugular.specimens.tray`, add `Dep { name: "djugular.specimens", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` or `test_deps` in your site's `package.blood`.
+`M.specimen(n)` comes with `@derive(djugular.hemorm.Model)`. To save them, with `djugular.specimens.create` and `djugular.specimens.tray`, add `Dep { name: "djugular.specimens", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps` or `test_deps` in your site's `package.blood`.
 
 ## Unsaved deterministic rows
 

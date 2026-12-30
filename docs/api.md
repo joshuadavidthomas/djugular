@@ -6,7 +6,7 @@ Some of the people asking about Camp Redwater are programs. A view for them take
 
 Views that take and return schema structs come with `djugular`, and so do [the formats](#formats), `djugular.check` and [Problem Details](#when-it-fails). Pagination, Bearer tokens and scopes, `rate_limit`, the OpenAPI document and the `typescript` command are in `djugular.api`, a package of its own, next to `djugular`.
 
-1. Add `Dep { name: "djugular.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+1. Add `Dep { name: "djugular.api", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps` in your site's `package.blood`.
 2. Add `djugular.api.app()` to `apps` in your [settings](project.md#settings). It has the table tokens are kept in.
 3. Provide `djugular.api.Tokens`, its [token settings](#scoped-personal-access-tokens) and `djugular.api.Docs` before `visitors.Server` in `main`.
 4. Let `djugular.api.manage()` go before `djugular.manage()`, so it can run `typescript`.

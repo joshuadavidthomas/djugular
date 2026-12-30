@@ -107,7 +107,7 @@ createInertiaApp()
 </html>
 ```
 
-`djugular.inertia` and `djugular.vite` are packages of their own, next to `djugular`. Add `Dep { name: "djugular.inertia", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` and `Dep { name: "djugular.vite", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+`djugular.inertia` and `djugular.vite` are packages of their own, next to `djugular`. Add `Dep { name: "djugular.inertia", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` and `Dep { name: "djugular.vite", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps` in your site's `package.blood`.
 
 Then provide, in `main`:
 

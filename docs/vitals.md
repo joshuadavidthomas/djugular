@@ -7,7 +7,7 @@ vitals is a debug toolbar, a list of recent requests, and a query profiler for t
 
 ## Set it up
 
-`djugular.vitals` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.vitals", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+`djugular.vitals` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.vitals", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps` in your site's `package.blood`.
 
 Provide `djugular.vitals.Monitor(...)` before `visitors.Server` in `main`. It's a `djugular.Observer`, which the server asks about each request, so the server has to see it:
 
@@ -73,7 +73,7 @@ fn bylines_slow() -> Vec<str> needs { djugular.hemorm.Db, djugular.telemetry.Tel
 }
 ```
 
-Even without a span, vitals points out the same table looked up by id again and again (`auth_user queried by id 4 times, consider .select_related(...)`). `djugular.vitals.span("name", || { ... })` and `djugular.vitals.note("cache", "miss")` label queries, and add to the Pulse panel's waterfall. Both do nothing when no trace is kept. They need `djugular.telemetry.Telemetry`, which a view has in `djugular.Web`. To name it in a `needs` of your own, as below, add `Dep { name: "djugular.telemetry", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps`.
+Even without a span, vitals points out the same table looked up by id again and again (`auth_user queried by id 4 times, consider .select_related(...)`). `djugular.vitals.span("name", || { ... })` and `djugular.vitals.note("cache", "miss")` label queries, and add to the Pulse panel's waterfall. Both do nothing when no trace is kept. They need `djugular.telemetry.Telemetry`, which a view has in `djugular.Web`. To name it in a `needs` of your own, as below, add `Dep { name: "djugular.telemetry", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps`.
 
 Load the rows together with [`select_related`](hemorm.md#follow-a-foreign-key) so one query answers the loop:
 

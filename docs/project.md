@@ -213,7 +213,7 @@ If you want nginx, Caddy, or a bucket (S3, R2) to serve your static files direct
 
 Plain files in `static/` need no building. For TypeScript, React, Vue, Svelte or Tailwind, there's `djugular.vite`, a package of its own, next to `djugular`:
 
-1. Add `Dep { name: "djugular.vite", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+1. Add `Dep { name: "djugular.vite", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps` in your site's `package.blood`.
 2. In `main`, provide `djugular.vite.Assets(..)`, and `djugular.vite.Dev` after it.
 3. Let `djugular.vite.manage()` go before `djugular.manage()`.
 4. Load your entry in a template with `vite_head`:

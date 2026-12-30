@@ -4,7 +4,7 @@ Handle browser uploads and object storage without trusting the browser's filenam
 
 ## Set it up
 
-`djugular.files` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.files", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`, and `Dep { name: "djugular.storage", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` too if you name a [`djugular.storage.Bucket`](#configure-stores) yourself.
+`djugular.files` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.files", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps` in your site's `package.blood`, and `Dep { name: "djugular.storage", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` too if you name a [`djugular.storage.Bucket`](#configure-stores) yourself.
 
 Provide a [store](#configure-stores) in `main`. After it, provide `djugular.files.Serve`, which answers `/media/...` (with `debug` on), signed private downloads at `/__files/signed/...` and direct uploads at `PUT /__files/upload/...` before CSRF and your views, and `djugular.files.Links` after your templates, which gives them [`file_url`](#urls-and-private-downloads). `djugular.Web` doesn't include the store, so a view that saves or links files lists `djugular.files.Storage` in `needs`, and so does the function with `@derive(djugular.Serve)`:
 

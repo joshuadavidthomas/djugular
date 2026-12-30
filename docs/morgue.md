@@ -8,7 +8,7 @@ Only the package is called morgue. Its options have the names they have in Djang
 
 `djugular.morgue` is a package of its own, next to `djugular`. What the admin shows is a list of `djugular.morgue.ModelAdmin`s, plain data that you give `djugular.morgue.Registered` in `main`. [The tutorial](tutorial.md#put-it-together) shows it all in place:
 
-1. Add `Dep { name: "djugular.morgue", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`, and `Dep { name: "djugular.files", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` for [its uploads](#the-form).
+1. Add `Dep { name: "djugular.morgue", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps` in your site's `package.blood`, and `Dep { name: "djugular.files", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` for [its uploads](#the-form).
 
 2. Add `djugular.auth.app()` and `djugular.morgue.app()` (in that order) to `apps` in your settings. `morgue` has the table that keeps [history](#history), and its templates and static files.
 3. Mount `djugular.morgue.Admin` at `/admin`, or wherever you like, with `djugular.morgue.AdminViews`. It keeps what's uploaded to `.Image` and `.File` fields in `djugular.files.Storage`, so provide [a store](files.md#configure-stores) in `main`, or `djugular.files.Disabled` next to `AdminViews` if your models have no such fields. It reads the models it shows from `djugular.morgue.Registry`, so list that next to `djugular.Web` in the `needs` of the layer that mounts it, and of the function with `@derive(djugular.Serve)`.

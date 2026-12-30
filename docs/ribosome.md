@@ -4,7 +4,7 @@ ribosome is translation for Blood and templates. Declare your strings as a check
 
 ## Set it up
 
-`djugular.ribosome` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.ribosome", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+`djugular.ribosome` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.ribosome", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps` in your site's `package.blood`.
 
 Declare your message enums, and list your languages and messages in a `djugular.ribosome.Setup`:
 

@@ -25,7 +25,7 @@ A message that was taken can still bounce, or land in spam.
 
 ## Set it up
 
-1. `djugular.capillary` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.capillary", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+1. `djugular.capillary` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.capillary", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps` in your site's `package.blood`.
 2. Add `djugular.capillary.app()` to `apps` in your [settings](project.md#settings). It has the table where messages wait.
 3. Set `site_url` to your site's address, such as `https://camp.example.com`. Links in mail start with it. With `debug` on you can leave it out, and they go to your own computer.
 4. Provide `djugular.capillary.Sender` in `main`, and tell it which way your mail goes and who it's from.

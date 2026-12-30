@@ -15,7 +15,15 @@ blood new camp
 cd camp
 ```
 
-Then list what it uses in `deps`, in `package.blood`: `djugular`, `djugular.auth` for logins, `djugular.morgue` and `djugular.files` for [the admin](morgue.md#set-it-up), `djugular.capillary` to [send mail](capillary.md#set-it-up), and Blood's own `http`, `sql` and `sql.sqlite`. [examples/camp/package.blood](../examples/camp/package.blood) has the whole list, with what each one is allowed to do. djugular isn't published as a package yet, so that example is a member of this repository's workspace, and yours can be too until it is.
+Then add what it uses with `blood pkg add` (or list it in `deps` in `package.blood`): `djugular`, `djugular.auth` for logins, `djugular.morgue` and `djugular.files` for [the admin](morgue.md#set-it-up), `djugular.capillary` to [send mail](capillary.md#set-it-up), and Blood's own `http`, `sql` and `sql.sqlite`. Each djugular package is a Git dependency under `src/<name>` in this repository:
+
+```sh
+blood pkg add github:joshuadavidthomas/djugular --branch=main --path=src/djugular --name=djugular --caps=Clock,Env,Fs,Net,Process,Random,Scheduler,Stdio,Tty
+blood pkg add github:joshuadavidthomas/djugular --branch=main --path=src/djugular.auth --name=djugular.auth --caps=Clock,Env,Fs,Net,Process,Random,Scheduler,Stdio,Tty
+blood pkg add http sql sql.sqlite
+```
+
+Repeat for any other `src/djugular.*` package you want, paste the `Grant` lines `blood pkg add` prints into `package.blood` (along with `toolchain: "0.0.21"`), and run `blood pkg lock`. [examples/camp/package.blood](../examples/camp/package.blood) has the whole list for the finished Camp Redwater inside this repository's workspace.
 
 A djugular project is an ordinary Blood program. Here is where things will go:
 

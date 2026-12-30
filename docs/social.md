@@ -4,7 +4,7 @@ Some counselors would rather not remember another password. `djugular.auth.socia
 
 ## Set it up
 
-1. Add `Dep { name: "djugular.auth.social", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`, next to `djugular.auth`.
+1. Add `Dep { name: "djugular.auth.social", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps` in your site's `package.blood`, next to `djugular.auth`.
 2. Add `djugular.auth.social.app()` to `apps` in your settings, after `djugular.auth.app()`. It has the table for linked accounts and the page that lists them.
 3. Provide `djugular.auth.social.Live([...])` with your providers, then `djugular.auth.social.Enabled` and `djugular.auth.social.DefaultHook`, in `main` after `djugular.auth.Defaults`. They need an `http.Client` to talk to the providers with.
 4. [Mount](views.md#mount-an-app) `djugular.auth.social.Social` at `/accounts/social` with `djugular.auth.social.SocialViews`, next to `djugular.auth.Accounts` at `/accounts`.

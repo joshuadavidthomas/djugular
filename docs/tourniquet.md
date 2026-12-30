@@ -27,7 +27,7 @@ pub enum Flag {
 
 ## Set it up
 
-1. `djugular.tourniquet` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.tourniquet", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+1. `djugular.tourniquet` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.tourniquet", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps` in your site's `package.blood`.
 2. Add `djugular.tourniquet.app()` to `apps`, and run `migrate` (tourniquet ships its own initial migration for `tourniquet_flagrule`). For [the admin](morgue.md#whats-already-in-the-admin), add `djugular.tourniquet.admins()` to what `main` gives `djugular.morgue.Registered`.
 3. Provide `djugular.tourniquet.Database` (or `djugular.tourniquet.DatabaseWith(.{ cache_ttl_secs: 5 })`) and `djugular.tourniquet.Registered(Flag.specs())` (so `inspect --json` lists your flags and `check --json` validates them) in `main`, and give your flags to `djugular.tourniquet.manage` before `djugular.manage()`. If several enums have flags, put their `specs()` together; duplicate keys are rejected at startup.
 

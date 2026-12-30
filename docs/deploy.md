@@ -7,7 +7,7 @@ It works like [`django-simple-deploy`](https://django-simple-deploy.readthedocs.
 > [!WARNING]
 > **Cloudflare Workers (`cloudflare-workers`) is verified end to end on live Cloudflare Workers** (D1, KV, R2, secrets, templates, and `/readyz`). The other seven built-in targets write configuration and run their provider's command-line tools, and their plans are tested offline, but have not been tried end to end in a live cloud yet. Read what `deploy init` writes, and what `deploy up --dry-run` would do, before you point them at production. See [current limitations](#current-limitations).
 
-`djugular.deploy`, [`djugular.lambda`](#aws-lambda-djugularlambda), [`djugular.edge`](#cloudflare-workers-djugularedge) and [`djugular.bloodbank`](bloodbank.md) are packages of their own, next to `djugular`. Add the ones your site uses to `deps` in its `package.blood`, such as `Dep { name: "djugular.deploy", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }`.
+`djugular.deploy`, [`djugular.lambda`](#aws-lambda-djugularlambda), [`djugular.edge`](#cloudflare-workers-djugularedge) and [`djugular.bloodbank`](bloodbank.md) are packages of their own, next to `djugular`. Add the ones your site uses to `deps` in its `package.blood`, such as `Dep { name: "djugular.deploy", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }`.
 
 ## Describe your deployment
 
@@ -261,14 +261,14 @@ Put your `@export("djugular_fetch")` entrypoint in a small sibling package (for 
 Package {
     name: "camp_worker"
     deps: [
-        Dep { name: "camp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio], allow_ffi: true }
-        Dep { name: "djugular", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio] }
-        Dep { name: "djugular.edge", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
-        Dep { name: "djugular.hemorm", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "camp", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty], allow_ffi: true }
+        Dep { name: "djugular", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "djugular.edge", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty], allow_ffi: true }
+        Dep { name: "djugular.hemorm", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
         Dep { name: "djugular.templatelet" }
-        Dep { name: "djugular.cache", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "djugular.storage", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "djugular.telemetry", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "djugular.cache", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "djugular.storage", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "djugular.telemetry", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
     ]
     ffi: Ffi {
         symbols: ["djugular_fetch"]

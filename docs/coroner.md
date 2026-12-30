@@ -8,7 +8,7 @@ If you already use Sentry, GlitchTip or Bugsink, [send reports there](#send-repo
 
 ## Set it up
 
-`djugular.coroner` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.coroner", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+`djugular.coroner` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.coroner", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps` in your site's `package.blood`.
 
 Provide `djugular.coroner.Sqlite`, `djugular.coroner.IdentityScrubber` and `djugular.coroner.Capture` before `visitors.Server` in `main`, and let `djugular.coroner.manage()` go before `djugular.manage()`, so it can run the `coroner` command. `Sqlite` keeps its own file, apart from your site's database, so a locked `camp.db` never stops an error being written down:
 
@@ -47,7 +47,7 @@ Without coroner, djugular reports through `djugular.PrintCoroner`, which prints 
 
 Leave breadcrumbs and tags as a request or a job goes along. On a 500, or a [drip](drip.md) job that fails for good, they go on the report. They're kept in `djugular.telemetry.Telemetry`: each request `Capture` watches gets one of its own, and outside a request `djugular.Host` provides `djugular.telemetry.JobTelemetry`, which `runworker` empties around each job.
 
-A view has `Telemetry` in `djugular.Web`. To name it in a `needs` of your own, as below, add `Dep { name: "djugular.telemetry", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` too:
+A view has `Telemetry` in `djugular.Web`. To name it in a `needs` of your own, as below, add `Dep { name: "djugular.telemetry", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps` too:
 
 ```blood
 fn check_boathouse(cabin: str) needs { djugular.Configuration, djugular.telemetry.Telemetry, djugular.coroner.Store, djugular.coroner.Scrubber } {

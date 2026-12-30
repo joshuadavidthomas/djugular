@@ -10,7 +10,7 @@ Every package is one Blood namespace in `src/<name>/`, listed in `workspace.bloo
 4. **Manage:** add `if <pkg>.manage()? { return }` before `djugular.manage()?`.
 5. **Needs:** list its services in the `needs` of each view or `Urls` layer that uses them, and of the `@derive(djugular.Serve)` function (`visitors`). The Serve derive expands only `djugular.Web` and `djugular.Workers`.
 
-Caps for each `Dep`: `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`. The only exceptions are `djugular` (add `.Env`) and `djugular.templatelet` (no caps). Copy them from [examples/camp/package.blood](../../../examples/camp/package.blood).
+Caps for each `Dep`: `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` (except `djugular.templatelet`, which needs no caps). For standalone apps outside this workspace, add each package with `blood pkg add github:joshuadavidthomas/djugular --branch=main --path=src/<name> --name=<name> --caps=Clock,Env,Fs,Net,Process,Random,Scheduler,Stdio,Tty` and paste the printed `Grant` lines before running `blood pkg lock`. Inside this workspace, copy from [examples/camp/package.blood](../../../examples/camp/package.blood).
 
 ## Core
 

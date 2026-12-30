@@ -104,7 +104,7 @@ Messages can arrive in fragments, which djugular puts back together. A message l
 
 ## Set it up
 
-`djugular.pulse` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.pulse", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+`djugular.pulse` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.pulse", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps` in your site's `package.blood`.
 
 `djugular.Host` leaves real-time off. To turn it on, provide in `main`:
 

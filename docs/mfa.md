@@ -4,7 +4,7 @@ A password can be guessed, and the camp's have been. `djugular.auth.mfa` gives p
 
 ## Set it up
 
-1. Add `Dep { name: "djugular.auth.mfa", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`, next to `djugular.auth`.
+1. Add `Dep { name: "djugular.auth.mfa", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps` in your site's `package.blood`, next to `djugular.auth`.
 2. Add `djugular.auth.mfa.app()` to `apps` in your settings, after `djugular.auth.app()`. It has the tables for devices, passkeys and recovery codes, their pages' plain templates, and `/static/auth/passkeys.js`.
 3. Provide `djugular.auth.mfa.DefaultConfig` (or `Configured(...)`, [below](#settings)) and `djugular.auth.mfa.Enabled` in `main`, after `djugular.auth.Defaults`, and let `djugular.auth.mfa.manage()` answer `reset2fa`.
 4. [Mount](views.md#mount-an-app) `djugular.auth.mfa.TwoFactor` at `/accounts/two_factor` with `djugular.auth.mfa.TwoFactorViews`, next to `djugular.auth.Accounts` at `/accounts`. Its pages mail a [security alert](auth.md#security-alerts-and-account-hooks) when somebody adds or removes a factor, so they need [a way to send mail](capillary.md#set-it-up).

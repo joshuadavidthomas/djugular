@@ -4,7 +4,7 @@ Keep the answer to something slow. Typed keys check their placeholders at compil
 
 ## Set it up
 
-`djugular.cache` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.cache", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+`djugular.cache` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.cache", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps` in your site's `package.blood`.
 
 Provide a [backend](#backends) in `main`, and `djugular.cache.Fragments` after your templates if they use [`{% cache %}`](#cache-parts-of-a-template). `djugular.Web` doesn't include the cache, so a view that uses it lists `djugular.cache.Cache` in `needs`, and so does the function with `@derive(djugular.Serve)`. Provide `djugular.cache.WatchCache` inside that function, so [vitals](#see-it-in-vitals) sees each request's cache operations:
 

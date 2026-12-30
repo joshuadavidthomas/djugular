@@ -18,11 +18,13 @@ blood run examples/camp -- check --json     # multi-pass startup, migration, pac
 
 If `blood` is not on `PATH`, run `export PATH="$HOME/.blood:$PATH"` first.
 
-To start an app in a clone of the djugular repo:
+To start a standalone app:
 
-1. Add `"src/<app>"` to `members` in `workspace.blood`. Copy `examples/camp/package.blood`, change `name` and `entry`, and add a `Dep` for each package the app uses ([references/packages.md](references/packages.md)).
-2. Model `src/<app>/main.blood` on `examples/camp/main.blood`, with `migrations: []` on your `djugular.App` so it compiles before any migration exists.
-3. Run `blood run src/<app> -- makemigrations`, change `migrations: []` to `migrations: <app>.migrations.all()`, then run `blood run src/<app> -- migrate` and `blood run src/<app> -- check --json`.
+1. Create a package (`blood new <app> && cd <app>`) and add `djugular` plus any optional `djugular.*` packages from [references/packages.md](references/packages.md) via Git sources (`blood pkg add github:joshuadavidthomas/djugular --branch=main --path=src/<pkg> --name=<pkg> --caps=Clock,Env,Fs,Net,Process,Random,Scheduler,Stdio,Tty`), along with `blood pkg add http sql sql.sqlite`. Paste the `Grant` lines `blood pkg add` prints into `package.blood`, set `toolchain: "0.0.21"`, and run `blood pkg lock`.
+2. Model `main.blood` on `examples/camp/main.blood`, with `migrations: []` on your `djugular.App` so it compiles before any migration exists.
+3. Run `blood run -- makemigrations`, change `migrations: []` to `migrations: <app>.migrations.all()`, then run `blood run -- migrate` and `blood run -- check --json`.
+
+If working inside a clone of the djugular repo instead, add your app directory to `members` in `workspace.blood` and pass its path (`blood run <dir> -- ...`).
 
 ## Wiring a Package
 

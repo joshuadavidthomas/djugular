@@ -34,22 +34,26 @@ Install [Blood](https://blood-lang.org) `0.0.21` (if `blood` isn't on `PATH` aft
 curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION=0.0.21 sh
 ```
 
-djugular isn't published to a package registry yet, so clone this repository and work inside its workspace:
+Start a new Blood project and add `djugular` (plus any optional `djugular.*` package from `src/`) with `blood pkg`:
 
 ```sh
-git clone https://github.com/joshuadavidthomas/djugular.git
-cd djugular
+blood new myapp
+cd myapp
+blood pkg add github:joshuadavidthomas/djugular --branch=main --path=src/djugular --name=djugular --caps=Clock,Env,Fs,Net,Process,Random,Scheduler,Stdio,Tty
+blood pkg add http sql sql.sqlite
 ```
 
-To start your own app, add its folder to `members` in [`workspace.blood`](workspace.blood) and copy [`examples/camp/package.blood`](examples/camp/package.blood) as a starting manifest, or follow [the tutorial](docs/tutorial.md).
+Paste the `Grant` lines `blood pkg add` prints into `package.blood`, run `blood pkg lock`, and follow [the tutorial](docs/tutorial.md).
 
 ## Try it
 
 Camp Redwater has a lake, eleven cabins and trouble keeping counselors. Management wants every incident logged.
 
-[examples/camp](examples/camp) is a working version you can run: models, migrations, queries, templates, forms, views, logins, mail, the admin, error tracking and a WebSocket. From the top of this repository:
+[examples/camp](examples/camp) is a working version you can run: models, migrations, queries, templates, forms, views, logins, mail, the admin, error tracking and a WebSocket. Clone this repository and run it from the top level:
 
 ```sh
+git clone https://github.com/joshuadavidthomas/djugular.git
+cd djugular
 blood run examples/camp -- migrate && \
   blood run examples/camp -- createsuperuser && \
   blood run examples/camp -- runserver

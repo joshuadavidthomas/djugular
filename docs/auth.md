@@ -5,7 +5,7 @@
 
 ## Set it up
 
-1. `djugular.auth` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.auth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }` to `deps` in your site's `package.blood`.
+1. `djugular.auth` is a package of its own, next to `djugular`. Add `Dep { name: "djugular.auth", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }` to `deps` in your site's `package.blood`.
 2. Add `djugular.auth.app()` to `apps` in your settings. It has the tables for users, groups, permissions and sessions, and the login pages' plain templates.
 3. Provide its layers in `main`, and let `djugular.auth.manage()` answer its commands, as below.
 4. Run `blood run -- migrate`, then `blood run -- createsuperuser`.
