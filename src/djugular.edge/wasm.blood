@@ -1,0 +1,269 @@
+namespace djugular.edge
+
+// Cloudflare Workers WebAssembly host imports (`WasmHost`), the live `WasmBindings` layer,
+// and the `dispatch_wasm` entrypoint helper. Zero `std.Unsafe`: every cross-boundary buffer
+// uses safe Blood slices (`[u8]` / `mut [u8]`) and a two-step length + read handshake so
+// `memory.grow` can never invalidate a host pointer.
+
+/// Raw Wasm host imports supplied by the Cloudflare Workers JS shim (`worker/index.mjs`).
+/// `edge_call` is wrapped in `WebAssembly.Suspending` on the JS side so synchronous Blood
+/// service calls suspend cleanly across async D1, KV, R2, and `fetch` promises via JSPI.
+pub shareable extern service WasmHost {
+    fn now_ms() -> i64 = "edge_now_ms"
+    fn random_into(mut buf: [u8]) = "edge_random_into"
+    fn log(msg: [u8]) = "edge_log"
+    fn env_var(name: [u8]) -> i32 = "edge_env_var"
+    fn call(op: [u8], payload: [u8]) -> u32 = "edge_call"
+    fn read_result(mut buf: [u8]) = "edge_read_result"
+    fn set_response(resp: [u8]) = "edge_set_response"
+}
+
+/// Live `Bindings` layer for `wasm32-unknown-unknown` Cloudflare Workers builds.
+pub layer WasmBindings: Bindings needs { WasmHost } {
+    fn now_ms() -> i64 { WasmHost.now_ms() }
+
+    fn random_bytes(n: u64) -> Vec<u8> {
+        let out = Vec.filled<u8>(n, 0u8)
+        if n > 0u64 { WasmHost.random_into(mut out) }
+        out
+    }
+
+    fn log(line: str) {
+        WasmHost.log(std.bytes.of_str(line).view_of())
+    }
+
+    fn env_var(name: str) -> Option<str> {
+        let n = WasmHost.env_var(std.bytes.of_str(name).view_of())
+        if n < 0 { return .None }
+        let len = n.to_u64()
+        let buf = Vec.filled<u8>(len, 0u8)
+        if len > 0u64 { WasmHost.read_result(mut buf) }
+        .Some(std.text.from_utf8_lossy(buf))
+    }
+
+    fn d1_query(binding: str, sql: str, params_json: str, want_rows: bool) -> Result<str, str> {
+        let raw = wasm_call("d1_query", encode_d1_call(binding, sql, params_json, want_rows))
+        decode_wasm_d1(raw)
+    }
+
+    fn kv_get(binding: str, key: str) -> Result<Option<str>, str> {
+        let raw = wasm_call("kv_get", encode_binding_key_call(binding, key))
+        decode_wasm_opt_str(raw)
+    }
+
+    fn kv_put(binding: str, key: str, value: str, ttl_secs: u64) -> Result<(), str> {
+        let raw = wasm_call("kv_put", encode_kv_put_call(binding, key, value, ttl_secs))
+        decode_wasm_unit(raw)
+    }
+
+    fn kv_delete(binding: str, key: str) -> Result<(), str> {
+        let raw = wasm_call("kv_delete", encode_binding_key_call(binding, key))
+        decode_wasm_unit(raw)
+    }
+
+    fn r2_get(binding: str, key: str) -> Result<Option<Vec<u8>>, str> {
+        let raw = wasm_call("r2_get", encode_binding_key_call(binding, key))
+        decode_wasm_opt_bytes(raw)
+    }
+
+    fn r2_put(binding: str, key: str, data: Vec<u8>, content_type: str) -> Result<(), str> {
+        let raw = wasm_call("r2_put", encode_r2_put_call(binding, key, data, content_type))
+        decode_wasm_unit(raw)
+    }
+
+    fn r2_head(binding: str, key: str) -> Result<Option<djugular.storage.ObjectMeta>, str> {
+        let raw = wasm_call("r2_head", encode_binding_key_call(binding, key))
+        decode_wasm_opt_meta(raw)
+    }
+
+    fn r2_delete(binding: str, key: str) -> Result<(), str> {
+        let raw = wasm_call("r2_delete", encode_binding_key_call(binding, key))
+        decode_wasm_unit(raw)
+    }
+
+    fn r2_list(binding: str, prefix: str) -> Result<Vec<djugular.storage.ObjectMeta>, str> {
+        let raw = wasm_call("r2_list", encode_r2_list_call(binding, prefix))
+        decode_wasm_meta_list(raw)
+    }
+
+    fn http_fetch(req_json: str) -> Result<str, str> {
+        let raw = wasm_call("http_fetch", req_json)
+        decode_wasm_str_value(raw)
+    }
+}
+
+/// Dispatches an incoming Worker Fetch JSON buffer against `djugular.Website` and writes
+/// the JSON response back to the JS shim via `WasmHost.set_response`.
+/// Call this inside your `@export("djugular_fetch")` entrypoint after providing your layers.
+pub fn dispatch_wasm(req: [u8]) -> i32 needs { WasmHost, djugular.Website } {
+    let req_json = std.text.from_utf8_lossy(req.to_vec())
+    let resp_json = match try handle_fetch(req_json) {
+        .Ok(body) => body
+        .Err(e) => {
+            WasmHost.log("djugular.edge: ${format_edge_error(e)}")
+            "{\"status\":500,\"headers\":[[\"content-type\",\"text/plain; charset=utf-8\"]],\"body_b64\":\"SW50ZXJuYWwgU2VydmVyIEVycm9y\"}"
+        }
+    }
+    WasmHost.set_response(std.bytes.of_str(resp_json).view_of())
+    0
+}
+
+priv fn format_edge_error(e: djugular.Error) -> str {
+    match e {
+        .NotFound => "not found"
+        .PermissionDenied => "permission denied"
+        .Unauthorized => "unauthorized"
+        .BadRequest => "bad request"
+        .Validation { errors } => "validation error (${errors.len()} field(s))"
+        .Answered { response } => "answered (${response.status})"
+        .Broken { message } => message.clone()
+    }
+}
+
+// ── Internal JSPI Call Bridge & Pure-Blood Codecs ───────────────────────────
+
+priv fn wasm_call(op: str, payload: str) -> str needs { WasmHost } {
+    let op_bytes = std.bytes.of_str(op)
+    let pay_bytes = std.bytes.of_str(payload)
+    let n = WasmHost.call(op_bytes.view_of(), pay_bytes.view_of())
+    if n == 0u32 { return "" }
+    let buf = Vec.filled<u8>(n.to_u64(), 0u8)
+    WasmHost.read_result(mut buf)
+    std.text.from_utf8_lossy(buf)
+}
+
+priv fn encode_d1_call(binding: str, sql: str, params_json: str, want_rows: bool) -> str {
+    let wr = if want_rows { "true" } else { "false" }
+    "{\"binding\":${std.json.encode(binding)},\"sql\":${std.json.encode(sql)},\"params\":$params_json,\"want_rows\":$wr}"
+}
+
+priv fn encode_binding_key_call(binding: str, key: str) -> str {
+    "{\"binding\":${std.json.encode(binding)},\"key\":${std.json.encode(key)}}"
+}
+
+priv fn encode_kv_put_call(binding: str, key: str, value: str, ttl_secs: u64) -> str {
+    "{\"binding\":${std.json.encode(binding)},\"key\":${std.json.encode(key)},\"value\":${std.json.encode(value)},\"ttl_secs\":$ttl_secs}"
+}
+
+priv fn encode_r2_put_call(binding: str, key: str, data: Vec<u8>, content_type: str) -> str {
+    let b64 = if data.is_empty() { "" } else { std.enc.base64_str(data.view_of(), .Standard) }
+    "{\"binding\":${std.json.encode(binding)},\"key\":${std.json.encode(key)},\"body_b64\":${std.json.encode(b64)},\"content_type\":${std.json.encode(content_type)}}"
+}
+
+priv fn encode_r2_list_call(binding: str, prefix: str) -> str {
+    "{\"binding\":${std.json.encode(binding)},\"prefix\":${std.json.encode(prefix)}}"
+}
+
+priv fn parse_wasm_envelope(raw: str) -> Result<std.json.Value, str> {
+    let doc = std.json.Value.parse(raw) catch {
+        _ => return .Err("edge host returned invalid JSON")
+    }
+    let ok = match edge_obj_field(doc, "ok") {
+        .Some(.Bool { value }) => value
+        _ => false
+    }
+    if !ok {
+        let msg = edge_str_field(doc, "error") ?? "edge host call failed"
+        return .Err(msg)
+    }
+    .Ok(doc)
+}
+
+priv fn decode_wasm_d1(raw: str) -> Result<str, str> {
+    let _ = match parse_wasm_envelope(raw) {
+        .Ok(doc) => doc
+        .Err(msg) => return .Err(msg)
+    }
+    // Top-level envelope carries `columns`, `rows`, and `changes` for `decode_d1_response`.
+    .Ok(raw.clone())
+}
+
+priv fn decode_wasm_unit(raw: str) -> Result<(), str> {
+    match parse_wasm_envelope(raw) {
+        .Ok(_) => .Ok(())
+        .Err(msg) => .Err(msg)
+    }
+}
+
+priv fn decode_wasm_str_value(raw: str) -> Result<str, str> {
+    let doc = match parse_wasm_envelope(raw) {
+        .Ok(d) => d
+        .Err(msg) => return .Err(msg)
+    }
+    match edge_str_field(doc, "value") {
+        .Some(v) => .Ok(v)
+        .None => .Err("edge host response missing `value`")
+    }
+}
+
+priv fn decode_wasm_opt_str(raw: str) -> Result<Option<str>, str> {
+    let doc = match parse_wasm_envelope(raw) {
+        .Ok(d) => d
+        .Err(msg) => return .Err(msg)
+    }
+    let found = match edge_obj_field(doc, "found") {
+        .Some(.Bool { value }) => value
+        _ => false
+    }
+    if !found { return .Ok(.None) }
+    .Ok(.Some(edge_str_field(doc, "value") ?? ""))
+}
+
+priv fn decode_wasm_opt_bytes(raw: str) -> Result<Option<Vec<u8>>, str> {
+    let doc = match parse_wasm_envelope(raw) {
+        .Ok(d) => d
+        .Err(msg) => return .Err(msg)
+    }
+    let found = match edge_obj_field(doc, "found") {
+        .Some(.Bool { value }) => value
+        _ => false
+    }
+    if !found { return .Ok(.None) }
+    let b64 = edge_str_field(doc, "body_b64") ?? ""
+    match edge_decode_b64_opt(b64) {
+        .Some(bs) => .Ok(.Some(bs))
+        .None => .Err("edge host returned invalid base64 for R2 object")
+    }
+}
+
+priv fn decode_wasm_meta(obj: std.json.Value) -> djugular.storage.ObjectMeta {
+    let size_i64 = edge_int_field(obj, "size") ?? 0
+    let size: u64 = if size_i64 < 0 { 0u64 } else { size_i64.to_u64() }
+    djugular.storage.ObjectMeta {
+        key: edge_str_field(obj, "key") ?? ""
+        size
+        content_type: edge_str_field(obj, "content_type") ?? "application/octet-stream"
+        modified_ms: edge_int_field(obj, "modified_ms") ?? 0
+        etag: edge_str_field(obj, "etag") ?? ""
+    }
+}
+
+priv fn decode_wasm_opt_meta(raw: str) -> Result<Option<djugular.storage.ObjectMeta>, str> {
+    let doc = match parse_wasm_envelope(raw) {
+        .Ok(d) => d
+        .Err(msg) => return .Err(msg)
+    }
+    let found = match edge_obj_field(doc, "found") {
+        .Some(.Bool { value }) => value
+        _ => false
+    }
+    if !found { return .Ok(.None) }
+    match edge_obj_field(doc, "meta") {
+        .Some(meta_val) => .Ok(.Some(decode_wasm_meta(meta_val)))
+        .None => .Err("edge host response missing `meta`")
+    }
+}
+
+priv fn decode_wasm_meta_list(raw: str) -> Result<Vec<djugular.storage.ObjectMeta>, str> {
+    let doc = match parse_wasm_envelope(raw) {
+        .Ok(d) => d
+        .Err(msg) => return .Err(msg)
+    }
+    let out: Vec<djugular.storage.ObjectMeta> = []
+    if edge_obj_field(doc, "items") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            out.push(decode_wasm_meta(items[i]))
+        }
+    }
+    .Ok(out)
+}

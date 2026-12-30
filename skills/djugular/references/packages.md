@@ -53,7 +53,7 @@ Caps for each `Dep`: `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 | `djugular.bloodbank` | — | `Backups(path, to: ..)` before `sql.sqlite.Open`, `Copying` after it | `bloodbank.manage()`, first | — |
 | `djugular.deploy` | — | — (`Platforms` defaults to `Builtins`) | `deploy.manage(manifest)` before `env.read()` | `main`: `djugular.Workers, djugular.deploy.Platforms` |
 | `djugular.lambda` | — | — | — | call `djugular.lambda.serve()?` in place of `runserver` |
-| `djugular.edge` | — | `Clock`, `Random`, `Console`, `D1(..)`, `Kv(..)`, `R2(..)` | — | entry: `djugular.edge.handle_fetch(req_json)` |
+| `djugular.edge` | — | `WasmHost`, `WasmBindings` (or `MemoryBindings` in tests), `Clock`, `Random`, `Console`, `Env`, `D1(..)`, `Kv(..)`, `R2(..)` (needs `allow_ffi: true` on `Dep`) | — | `@export("djugular_fetch")` in a separate Wasm package calls `djugular.edge.dispatch_wasm(req)` |
 | `djugular.feeds` | — | — (pure functions) | — | — |
 | `djugular.specimens` | — | — (`deps` or `test_deps`) | — | — |
 

@@ -34,6 +34,31 @@ pub layer Console: std.sys.Stdio needs { Bindings } {
     fn is_tty(_fd: i32) -> bool { false }
 }
 
+/// `std.sys.Env` backed by `Bindings.env_var()` (reads Cloudflare Worker `env` secrets and text vars, zero POSIX `getenv`).
+pub layer Env: std.sys.Env needs { Bindings } {
+    fn var(name: str) -> Option<str> { Bindings.env_var(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        match Bindings.env_var(name) {
+            .Some(v) => {
+                let b = std.bytes.Bytes.with_capacity(v.len())
+                b.push_str(v)
+                .Some(b)
+            }
+            .None => .None
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "cloudflare-worker" }
+}
+
+/// Reads a single Worker `env` variable or secret through `Bindings`.
+pub fn env_var(name: str) -> Option<str> needs { Bindings } {
+    Bindings.env_var(name)
+}
+
 /// Cloudflare D1 `sql.Db` layer (SQLite dialect). Pair with `djugular.hemorm.Sql` to run ordinary
 /// `hemorm` queries against D1 with zero `sql.sqlite` linked into Wasm.
 /// Interactive multi-statement transactions (`begin`/`commit`/`rollback`) fail closed
@@ -411,8 +436,8 @@ priv fn encode_sql_params(params: [sql.Val]) -> str {
             .Int(n) => parts.push("$n")
             .Real(f) => parts.push("$f")
             .Text(s) => parts.push(std.json.encode(s))
-            .Bytes(bs) => parts.push(std.json.encode(std.enc.base64_str(bs.view_of(), .Standard)))
-            .Ext { bytes, .. } => parts.push(std.json.encode(std.enc.base64_str(bytes.view_of(), .Standard)))
+            .Bytes(bs) => parts.push("{\"__b64__\":${std.json.encode(std.enc.base64_str(bs.view_of(), .Standard))}}")
+            .Ext { bytes, .. } => parts.push("{\"__b64__\":${std.json.encode(std.enc.base64_str(bytes.view_of(), .Standard))}}")
         }
     }
     "[${std.text.join(parts, ",")}]"
@@ -458,6 +483,14 @@ priv fn json_to_sql_val(v: std.json.Value) -> sql.Val {
             sql.Val.Real(f_opt ?? 0.0)
         }
         .Str { value } => sql.Val.Text(value.clone())
+        .Object { .. } => {
+            if edge_str_field(v, "__b64__") is .Some(b64) {
+                if edge_decode_b64_opt(b64) is .Some(bs) {
+                    return sql.Val.Bytes(bs)
+                }
+            }
+            sql.Val.Text(std.text.show(v))
+        }
         other => sql.Val.Text(std.text.show(other))
     }
 }
@@ -479,12 +512,16 @@ priv fn map_d1_error(msg: str) -> sql.Error {
 }
 
 priv fn edge_decode_b64(text: str) -> Vec<u8> fails { djugular.Error } {
+    edge_decode_b64_opt(text) ?? fail djugular.Error.Broken { message: "edge: invalid base64 body" }
+}
+
+priv fn edge_decode_b64_opt(text: str) -> Option<Vec<u8>> {
     let clean = text.trim()
-    if clean.is_empty() { return [] }
+    if clean.is_empty() { return .Some([]) }
     let out = Vec.filled<u8>((clean.len() / 4 + 1) * 3, 0u8)
-    let n = std.enc.base64_decode_into(clean, .Standard, mut out) ?? fail djugular.Error.Broken { message: "edge: invalid base64 body" }
+    let n = std.enc.base64_decode_into(clean, .Standard, mut out) ?? return .None
     out.truncate(n)
-    out
+    .Some(out)
 }
 
 priv fn parse_edge_method(m: str) -> http.Method {

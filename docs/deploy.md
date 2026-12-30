@@ -5,7 +5,7 @@ Camp Redwater runs on one computer in the office, and the office floods. `djugul
 It works like [`django-simple-deploy`](https://django-simple-deploy.readthedocs.io/)'s plugins. Each target (`vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`, `cloudflare-workers`, or a layer of your own) looks at your project without changing anything, and returns a `DeployPlan`. One engine carries out every plan: it checks git, writes files without overwriting your edits, sends secrets on stdin, keeps them out of the log, and checks that the site came up.
 
 > [!WARNING]
-> **Experimental scaffolding.** Every built-in target writes configuration and runs its provider's command-line tools, and the plans are tested offline, but none has been tried end to end in a live cloud yet. Read what `deploy init` writes, and what `deploy up --dry-run` would do, before you point it at production. See [current limitations](#current-limitations).
+> **Cloudflare Workers (`cloudflare-workers`) is verified end to end on live Cloudflare Workers** (D1, KV, R2, secrets, templates, and `/readyz`). The other seven built-in targets write configuration and run their provider's command-line tools, and their plans are tested offline, but have not been tried end to end in a live cloud yet. Read what `deploy init` writes, and what `deploy up --dry-run` would do, before you point them at production. See [current limitations](#current-limitations).
 
 `djugular.deploy`, [`djugular.lambda`](#aws-lambda-djugularlambda), [`djugular.edge`](#cloudflare-workers-djugularedge) and [`djugular.bloodbank`](bloodbank.md) are packages of their own, next to `djugular`. Add the ones your site uses to `deps` in its `package.blood`, such as `Dep { name: "djugular.deploy", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }`.
 
@@ -82,8 +82,8 @@ blood run -- deploy embed --templates templates --out embedded_assets.blood
 | Command | What it does |
 |---|---|
 | `deploy list [--json]` | Lists every registered platform (built-ins plus custom layers) with its tier and summary. |
-| `deploy doctor <target> [--json]` | Runs read-only probes (git state, local CLIs such as `docker`/`flyctl`/`wrangler`, `Manifest` compatibility) and reports pass/warn/fail checks without modifying anything. Each missing CLI gets an install hint (`[HINT]`, or `hints` in `--json`). |
-| `deploy init <target>` | Writes or updates the target's config files (`Dockerfile`, `fly.toml`, systemd unit, `Caddyfile`, `wrangler.jsonc`) and prints `next_steps`. Makes no provider calls. |
+| `deploy doctor <target> [--json]` | Runs read-only probes (git state, local CLIs such as `docker`/`flyctl`/`cf`, `Manifest` compatibility) and reports pass/warn/fail checks without modifying anything. Each missing CLI gets an install hint (`[HINT]`, or `hints` in `--json`). |
+| `deploy init <target>` | Writes or updates the target's config files (`Dockerfile`, `fly.toml`, systemd unit, `Caddyfile`, `worker/worker.config.json`) and prints `next_steps`. Makes no provider calls. |
 | `deploy diff <target>` | Shows unified diffs between what `init` would write and what is on disk. |
 | `deploy env push <target> [--env-file .env.prod]` | Pushes `required_secrets` straight to the target's secret store over stdin (never in CLI arguments and never logged). Targets without a remote store fail with what to do instead: `docker` reads `.env`, and `kamal` reads `.kamal/secrets`. It also fails when `env_schema` declares no secrets. |
 | `deploy up <target>` | Runs `init`, executes build, secret push, migrate, and deploy steps in order, writes redacted output to `.djugular/deploy.log`, and verifies `/readyz`. |
@@ -112,7 +112,7 @@ A path with `..` or a backslash, or one that starts at `/`, is refused. File mod
 | `cloudflare-containers` | `Container` | `Dockerfile`, `.dockerignore`, `wrangler.jsonc`, `worker/index.ts` Container router (native Linux binary on Cloudflare's network with no Wasm limits). Worker secrets aren't visible inside the container, so the generated `AppContainer` forwards each `env_schema` secret through `envVars` |
 | `lambda` | `Serverless` | `deploy/Dockerfile.lambda` (compiles `bootstrap` for `provided.al2023`, built with `--platform linux/arm64` or `linux/amd64` to match `--set arch=arm64\|x86_64`), `template.yaml` (AWS SAM Function URL / HTTP API v2), `aws ssm put-parameter --value file:///dev/stdin` secret push. See [Lambda secrets](#aws-lambda-djugularlambda) |
 | `cloud-run` | `Serverless` | `Dockerfile`, `.dockerignore`, `service.yaml` (Knative/Cloud Run service with a `/readyz` startup probe and a `/healthz` liveness probe, so a database blip doesn't restart a running container), `gcloud secrets versions add --data-file=-` stdin secret push |
-| `cloudflare-workers` | `EdgeWasm` | `wrangler.jsonc` (D1/KV/R2 bindings), `worker/index.ts` (JSPI-capable Worker shim), `deploy/build-wasm.sh` (`--target wasm32-unknown-unknown --emit cdylib`), `wrangler secret put` stdin secret push |
+| `cloudflare-workers` | `EdgeWasm` | `worker/worker.config.json` (Cloudflare Build Output v0 config with D1/KV/R2/secret bindings), `worker/index.mjs` (complete JSPI shim bridging `env`, D1, KV, R2, and `fetch`), `deploy/build-wasm.sh` (`--target wasm32-unknown-unknown --emit cdylib` + `.cloudflare/output/v0/` staging), `cf deploy --prebuilt` deploy step, and `npx wrangler secret put` stdin secret push (or `cf deploy --prebuilt --secrets-file .env.prod`) |
 
 The generated `Dockerfile` ends with the runnable `runtime` stage, so a plain `docker build .` (Docker, Compose, Fly, Kamal, Cloud Run, Cloudflare Containers) builds the container image; its `export` stage holds only the binary, for `docker build --target export` (as `vps` uses). The runtime image creates `/data` (and the SQLite directory) owned by the unprivileged `app` user, so a mounted volume is writable.
 
@@ -122,13 +122,13 @@ Targets reject incompatible topologies during `doctor` and `init`. For example, 
 
 ## Current limitations
 
-- **Not yet verified live.** Every target above is scaffolding tested offline only; expect to adjust generated files on first deploy.
+- **Only `cloudflare-workers` has been verified live so far.** The other seven targets (`vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`) are tested offline only; expect to adjust generated files on first deploy.
 - **`.Turso` and `.NeonHttp`** are accepted in a `Manifest` as placeholders, but Blood has no SQL driver for either yet, so a site can't open them.
 - **Fly with SQLite** migrates in the `app` process at boot, not in `release_command` (Fly's release Machine doesn't mount volumes).
 - **Cloudflare Containers** only see Worker secrets that `worker/index.ts` forwards through `envVars`; secrets you add outside `env_schema` need adding there too.
 - **Lambda** gets SSM parameter names, not values; your code reads them at startup.
 - **`deploy embed`** writes a Blood module, but `static.blood` doesn't serve its embedded static files yet.
-- **Cloudflare Workers** (`cloudflare-workers`) host bindings and the `djugular_fetch` export aren't wired for a production `wrangler deploy`.
+- **Cloudflare Workers** run in a Wasm isolate with no interactive SQL transactions on D1 (`begin`/`commit`/`rollback` fail closed), no bulk `Cache.clear()` on Workers KV (and a 60-second minimum TTL), and tight CPU budgets for Argon2id password hashing on Workers Free.
 
 ## Health checks
 
@@ -246,29 +246,56 @@ fn build_embedded_source() -> str {
 
 ## Cloudflare Workers (`djugular.edge`)
 
-> [!WARNING]
-> **Experimental scaffolding.** `djugular.edge` builds for `wasm32-unknown-unknown` and passes its offline tests with `djugular.edge.MemoryBindings`, and `deploy init cloudflare-workers` writes a starting `wrangler.jsonc`, `worker/index.ts` and `deploy/build-wasm.sh`. The Worker's JSPI bindings and the `djugular_fetch` export aren't wired up for a production `wrangler deploy` yet. To run a site on Cloudflare today, use `cloudflare-containers`.
-
-On Cloudflare Workers, a site is WebAssembly in an isolate, with no files and no SQLite. `djugular.edge` swaps the layers that would need them for the Worker's bindings (`djugular.edge.Bindings`), so the `wasm32-unknown-unknown` module imports nothing from POSIX or SQLite:
+On Cloudflare Workers, a site is WebAssembly (`wasm32-unknown-unknown`) in an isolate, with no files and no SQLite. `djugular.edge` swaps the layers that would need them for the Worker's host bindings (`djugular.edge.WasmHost` + `djugular.edge.WasmBindings`), so the compiled `.wasm` module imports only the seven `env.edge_*` host functions — nothing from POSIX, WASI, or SQLite:
 
 | Layer or function | Role |
 |---|---|
-| `djugular.edge.Clock`, `Random`, `Console` (with `std.sys.MemFs()`) | Satisfy `djugular.Config` and `djugular.Serve` without WASI clock, `getentropy`, or POSIX file calls |
-| `djugular.edge.D1("DB")` | Implements `sql.Db` (`Dialect.Sqlite`) over `Bindings.d1_query`, running `hemorm` queries without linking `sql.sqlite`. Multi-statement `begin`/`commit`/`rollback` fail closed with `sql.Error.Transaction` because D1 is non-interactive |
-| `djugular.edge.Kv("CACHE")` | Implements `djugular.cache.Cache` (not atomic `Counters`) over Workers KV. Workers KV has no bulk delete, so `Cache.clear()` fails with `djugular.Error.Broken` |
-| `djugular.edge.R2("MEDIA")` | Implements `djugular.storage.ObjectStore` over Cloudflare R2 |
-| `djugular.edge.handle_fetch(req_json)` | Parses the Worker shim's JSON fetch envelope and returns the JSON response envelope, preserving repeated headers (`Set-Cookie`) and binary bodies |
+| `djugular.edge.WasmHost`, `WasmBindings` | Bridges `djugular.edge.Bindings` to the generated `worker/index.mjs` JSPI shim with zero `std.Unsafe` |
+| `djugular.edge.Clock`, `Random`, `Console`, `Env` (with `std.sys.MemFs()`) | Satisfy `djugular.Config`, `djugular.Serve`, and `std.sys.Env` (reading Worker secrets and text vars from `env`) without WASI clock, `getentropy`, `getenv`, or POSIX file calls |
+| `djugular.edge.D1("DB")` | Implements `sql.Db` (`Dialect.Sqlite`) over Cloudflare D1, running `hemorm` queries, `INSERT ... RETURNING`, `BLOB` columns, and real affected-row `changes` counts without linking `sql.sqlite`. Interactive `begin`/`commit`/`rollback` fail closed with `sql.Error.Transaction` because D1 is non-interactive |
+| `djugular.edge.Kv("CACHE")` | Implements `djugular.cache.Cache` (not atomic `Counters`) over Workers KV, clamping non-zero TTLs to Cloudflare's 60-second minimum. Workers KV has no bulk delete, so `Cache.clear()` fails with `djugular.Error.Broken` |
+| `djugular.edge.R2("MEDIA")` / `R2Public` | Implements `djugular.storage.ObjectStore` (`put`, `get`, `get_range`, `head`, `copy`, `list`, `delete`, `if_none_match`) over Cloudflare R2 |
+| `djugular.edge.dispatch_wasm(req)` | Parses the Worker shim's JSON fetch envelope, dispatches against `djugular.Website`, and returns the JSON response envelope via `WasmHost.set_response` (preserving repeated `Set-Cookie` headers, binary bodies, and `204`/`HEAD` empty bodies) |
+| `djugular.edge.handle_fetch(req_json)` | Pure Blood dispatcher used by `dispatch_wasm` and offline `MemoryBindings` tests |
 
-Test edge handlers, D1 queries, KV caches, and R2 objects offline with `djugular.edge.MemoryBindings`:
+Put your `@export("djugular_fetch")` entrypoint in a small sibling package (for example `edge/package.blood`) with Wasm linker flags, so your main app package still runs `blood run` and `blood test` natively on macOS and Linux without passing Wasm flags to the native linker:
+
+```text
+Package {
+    name: "camp_worker"
+    deps: [
+        Dep { name: "camp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio], allow_ffi: true }
+        Dep { name: "djugular", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio] }
+        Dep { name: "djugular.edge", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "djugular.hemorm", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "djugular.templatelet" }
+        Dep { name: "djugular.cache", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "djugular.storage", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "djugular.telemetry", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+    ]
+    ffi: Ffi {
+        symbols: ["djugular_fetch"]
+        common: Link { ld_flags: ["--allow-undefined", "--export-memory"] }
+    }
+}
+```
+
+In `edge/worker.blood`, wire `djugular.edge.WasmHost`, `WasmBindings`, and your site's `visitors.Server` inside a needs-free `@export("djugular_fetch")` function, and set `Manifest.entry` to `"camp_worker.djugular_fetch"`. Deploy with `cf deploy --prebuilt` (generated by `deploy init cloudflare-workers` with zero `node_modules` or Wrangler dependency; upload secrets with `cf deploy --prebuilt --secrets-file .env.prod` or `deploy env push cloudflare-workers`).
+
+Test edge handlers, D1 queries, KV caches, R2 objects, and Worker `env` vars offline with `djugular.edge.MemoryBindings`:
 
 ```blood
 pub fn edge_request(req_json: str) -> str needs { djugular.Website } fails { djugular.Error } {
     djugular.edge.handle_fetch(req_json)?
 }
+
+pub fn edge_wasm_entry(req: [u8]) -> i32 needs { djugular.edge.WasmHost, djugular.Website } {
+    djugular.edge.dispatch_wasm(req)
+}
 ```
 
 > [!NOTE]
-> Linking the module (`--emit cdylib`) needs `wasm-ld` (`brew install lld`, or set `BLOOD_WASM_LD`). The Worker's bindings (`D1`, `KV`, `R2` and `fetch`) are asynchronous in JavaScript, and the generated `worker/index.ts` uses WebAssembly JSPI to let the module wait for them. For SQLite, Argon2id password hashing without an isolate's CPU limits, SQL transactions, or SSE and WebSockets on Cloudflare's network, use `cloudflare-containers`.
+> Linking the module (`--emit cdylib`) needs `wasm-ld` (`brew install lld`, `nix`, or `BLOOD_WASM_LD`). The generated `worker/index.mjs` uses WebAssembly JSPI (`WebAssembly.Suspending` and `WebAssembly.promising`, enabled on Workers `compatibilityDate: "2026-12-01"`) to suspend synchronous Blood calls across async `D1`, `KV`, `R2`, and `fetch` promises, instantiating a fresh per-request linear memory over the pre-compiled `WebAssembly.Module` for concurrent isolate safety. For SQLite, Argon2id password hashing without an isolate's CPU limits, SQL transactions, or SSE and WebSockets on Cloudflare's network, use `cloudflare-containers`.
 
 ## Write a platform plugin
 

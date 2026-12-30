@@ -57,6 +57,7 @@ fn edge_settings() -> djugular.Settings {
 test "djugular.edge runs hemorm over D1, Workers KV, R2, and handle_fetch with zero std.sys.Host or sql.sqlite" {
     let seed = MemoryEdgeState {
         now_ms: 1798027200000
+        env: [("APP_ENV", "production"), ("SECRET_KEY", "super-secret-edge-key")]
         d1_stubs: [
             D1Stub {
                 binding: "DB"
@@ -77,6 +78,7 @@ test "djugular.edge runs hemorm over D1, Workers KV, R2, and handle_fetch with z
         Clock
         Random
         Console
+        Env
         std.sys.MemFs()
         D1("DB")
         djugular.hemorm.Sql
@@ -145,5 +147,52 @@ test "djugular.edge runs hemorm over D1, Workers KV, R2, and handle_fetch with z
         assert djugular.storage.ObjectStore.list("photos/")?.len() == 2
         djugular.storage.ObjectStore.delete("photos/copy.txt")?
         assert djugular.storage.ObjectStore.list("photos/")?.len() == 1
+
+        // 7. Worker env vars flow through both `env_var` and `std.sys.Env`
+        assert env_var("APP_ENV") == .Some("production")
+        assert std.sys.Env.var("SECRET_KEY") == .Some("super-secret-edge-key")
+        assert std.sys.Env.var("MISSING_VAR") == .None
     }
+}
+
+test "djugular.edge Wasm JSON codecs roundtrip D1 blobs/changes, KV, R2, and errors" {
+    // D1 BLOB parameter encoding and decoding
+    let blob: Vec<u8> = [0x00u8, 0x01u8, 0xfe, 0xff]
+    let encoded_params = encode_sql_params([sql.Val.Int(7), sql.Val.Text("hi"), sql.Val.Bytes(blob.clone())])
+    assert encoded_params.contains("\"__b64__\"")
+    let d1_row = decode_d1_response("{\"ok\":true,\"columns\":[\"id\",\"raw\"],\"rows\":[[7,{\"__b64__\":\"AAH+/w==\"}]],\"changes\":0}", true)?
+    assert d1_row is .Rows { .. }
+    if d1_row is .Rows { rows } {
+        assert rows.items.len() == 1
+        assert rows.items[0].vals[1] == sql.Val.Bytes(blob)
+    }
+
+    // D1 Exec returns real affected-row `changes` count
+    let d1_exec = decode_d1_response("{\"ok\":true,\"columns\":[],\"rows\":[],\"changes\":3}", false)?
+    assert d1_exec is .Exec { changes: 3 }
+    assert decode_wasm_d1("{\"ok\":false,\"error\":\"UNIQUE constraint failed\"}") is .Err("UNIQUE constraint failed")
+
+    // KV codecs
+    assert encode_kv_put_call("CACHE", "k", "v", 60u64).contains("\"ttl_secs\":60")
+    assert decode_wasm_opt_str("{\"ok\":true,\"found\":true,\"value\":\"hello\"}") == .Ok(.Some("hello"))
+    assert decode_wasm_opt_str("{\"ok\":true,\"found\":false}") == .Ok(.None)
+    assert decode_wasm_opt_str("{\"ok\":false,\"error\":\"kv down\"}") == .Err("kv down")
+    assert decode_wasm_unit("{\"ok\":true}") is .Ok(_)
+    assert decode_wasm_unit("{\"ok\":false,\"error\":\"boom\"}") is .Err("boom")
+
+    // R2 codecs
+    let r2_bytes = decode_wasm_opt_bytes("{\"ok\":true,\"found\":true,\"body_b64\":\"aGVsbG8=\"}")
+    assert r2_bytes == .Ok(.Some(std.bytes.of_str("hello")))
+    assert decode_wasm_opt_bytes("{\"ok\":true,\"found\":false}") == .Ok(.None)
+    let r2_meta = decode_wasm_opt_meta("{\"ok\":true,\"found\":true,\"meta\":{\"key\":\"a.txt\",\"size\":5,\"content_type\":\"text/plain\",\"modified_ms\":1700000000000,\"etag\":\"abc\"}}")
+    assert r2_meta is .Ok(.Some(_))
+    if r2_meta is .Ok(.Some(m)) {
+        assert m.key == "a.txt"
+        assert m.size == 5
+        assert m.etag == "abc"
+    }
+    let r2_list = decode_wasm_meta_list("{\"ok\":true,\"items\":[{\"key\":\"p/1\",\"size\":1,\"content_type\":\"text/plain\",\"modified_ms\":1,\"etag\":\"e1\"},{\"key\":\"p/2\",\"size\":2,\"content_type\":\"text/plain\",\"modified_ms\":2,\"etag\":\"e2\"}]}")
+    assert r2_list is .Ok(_)
+    if r2_list is .Ok(items) { assert items.len() == 2 }
+    assert decode_wasm_str_value("{\"ok\":true,\"value\":\"{\\\"status\\\":200}\"}") == .Ok("{\"status\":200}")
 }

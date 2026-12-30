@@ -79,9 +79,9 @@ Open when configuring `auth`, `auth.social`, `auth.mfa`, the `morgue` admin, `ap
 ## Deployment (`djugular.deploy`, `djugular.lambda`, `djugular.edge`)
 
 - Build a `djugular.deploy.Manifest` with `env_schema: .Some(CampEnv.schema())`, call `djugular.deploy.manage(manifest)` before `djugular.env.read()`, and `check_manifest(manifest)` once `Config` is provided.
-- Targets: `vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`, `cloudflare-workers`. All are experimental, tested offline only; read the generated files and run `deploy up --dry-run` first. A plugin is a layer around `djugular.deploy.Platforms`.
+- Targets: `vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`, `cloudflare-workers`. `cloudflare-workers` is verified live on Cloudflare Workers via `cf deploy --prebuilt`; the other seven targets are tested offline only, so read their generated files and run `deploy up --dry-run` first. A plugin is a layer around `djugular.deploy.Platforms`.
 - `Manifest.entry`: `"main"` builds `package_dir`; anything else is qualified (`"camp.lambda_main"`). Container targets need an absolute SQLite path (default `/data/app.db`). `.Turso` and `.NeonHttp` are placeholders.
 - `deploy env push docker|kamal` refuses on purpose (Compose reads `.env`, Kamal `.kamal/secrets`). Lambda gets SSM parameter names (`<NAME>_SSM_PARAMETER`), not values.
 - One binary: provide `djugular.drip.Alongside(djugular.drip.worker_options())` (after `bloodbank.Copying`), then `runserver 0.0.0.0:8080 --with-worker`. On `SIGTERM` it drains HTTP, then capillary, then drip, then the `djugular.Background` beneath.
 - `/healthz` and `/readyz` match exactly and answer before `allowed_hosts`, CSRF and auth.
-- Cloudflare Workers: `djugular.edge.Clock`, `Random`, `Console` (with `std.sys.MemFs()`), `D1`, `Kv`, `R2`, and `handle_fetch(req_json)`; no SQLite or POSIX imports.
+- Cloudflare Workers: `djugular.edge.WasmHost`, `WasmBindings`, `Clock`, `Random`, `Console`, `Env` (with `std.sys.MemFs()`), `D1`, `Kv`, `R2`, and `dispatch_wasm(req)` (or `MemoryBindings` + `handle_fetch(req_json)` in offline tests); put `@export("djugular_fetch")` and `ld_flags: ["--allow-undefined", "--export-memory"]` in a sibling Wasm package so native `blood run`/`blood test` keep working. Zero SQLite or POSIX imports.
