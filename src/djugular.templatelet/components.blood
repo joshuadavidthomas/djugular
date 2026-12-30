@@ -1,0 +1,563 @@
+namespace djugular.templatelet
+
+/// Maps a component tag `<ns:name>` to its template path (`<x:button>` -> `components/button.html`,
+/// `<x:card.header>` -> `components/card/header.html`, `<ui:button>` -> `ui/button.html`).
+pub fn component_template_path(ns: str, name: str) -> str {
+    let folder = if ns == "x" { "components" } else { ns.clone() }
+    let rel = name.replace(".", "/")
+    "$folder/$rel.html"
+}
+
+/// Safe template variables exposed inside isolated component scopes (in addition to declared props,
+/// `slot`, `slots`, `attrs`, and template functions such as `url`, `static`, and `_`).
+priv const COMPONENT_SAFE_VARS: [str; 3] = ["locale", "LANGUAGE_CODE", "LANGUAGE_BIDI"]
+
+priv fn prop_accepts_slot(p: PropDef) -> bool {
+    for pt in p.types {
+        if pt == .Slot { return true }
+    }
+    false
+}
+
+priv fn prop_type_label(pt: PropType) -> str {
+    match pt {
+        .Any => "any"
+        .Str => "str"
+        .Int => "int"
+        .Float => "float"
+        .Bool => "bool"
+        .Null => "none"
+        .List => "list"
+        .Map => "map"
+        .Slot => "slot"
+        .Literal { value } => "\"$value\""
+    }
+}
+
+priv fn prop_types_summary(types: [PropType]) -> str {
+    std.text.join([prop_type_label(pt) for pt in types], " | ")
+}
+
+priv fn value_matches_prop_type(v: Value, pt: PropType) -> bool {
+    match pt {
+        .Any => true
+        .Str => v is .Str { .. } | .Safe { .. }
+        .Int => v is .Int { .. }
+        .Float => v is .Float { .. } | .Int { .. }
+        .Bool => v is .Bool { .. }
+        .Null => v is .Null | .Undefined { .. }
+        .List => v is .List { .. } | .Tuple { .. } | .Named { .. }
+        .Map => v is .Map { .. } | .Row { .. } | .Named { .. }
+        .Slot => v is .Safe { .. } | .Str { .. }
+        .Literal { value: expected } => {
+            if string(v) is .Some(actual) { actual == expected } else { false }
+        }
+    }
+}
+
+priv fn validate_prop_value(comp_label: str, p: PropDef, v: Value) fails { Problem } {
+    if p.types.is_empty() { return }
+    for pt in p.types {
+        if value_matches_prop_type(v, pt) { return }
+    }
+    let expected = prop_types_summary(p.types)
+    let got = match v {
+        .Str { value } | .Safe { value } => "\"$value\""
+        _ => kind_of(v)
+    }
+    let hint = ""
+    if string(v) is .Some(actual) {
+        let choices: Vec<str> = []
+        for pt in p.types {
+            if pt is .Literal { value } { choices.push(value.clone()) }
+        }
+        if closest_name(actual, choices) is .Some(near) {
+            hint = " (did you mean \"$near\"?)"
+        }
+    }
+    fail problem("$comp_label: prop `${p.name}` expects $expected, got $got$hint")
+}
+
+// ── Attribute bag (`attrs`) ─────────────────────────────────────────────────
+
+priv fn is_valid_html_attr_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= 32u8 || b == 127u8 || b == '"' || b == '\'' || b == '=' || b == '<' || b == '>' || b == '/' {
+            return false
+        }
+    }
+    true
+}
+
+/// Attributes where boolean `false` is emitted as `"false"` rather than omitted.
+priv fn is_explicit_bool_attr(name: str) -> bool {
+    let low = std.text.lower(name)
+    low.starts_with("aria-") || low.starts_with("data-") || low == "draggable" || low == "contenteditable" || low == "spellcheck" || low == "translate"
+}
+
+/// Renders an attribute bag into an HTML attribute string, escaping every value for quoted attributes.
+priv fn render_attr_bag(entries: [Entry]) -> str {
+    let parts: Vec<str> = []
+    for e in entries {
+        if !is_valid_html_attr_name(e.key) { continue }
+        match e.value {
+            .Null | .Undefined { .. } => continue
+            .Bool { value: b } => {
+                if is_explicit_bool_attr(e.key) {
+                    parts.push("${e.key}=\"${if b { "true" } else { "false" }}\"")
+                } else if b {
+                    parts.push(e.key.clone())
+                }
+            }
+            _ => {
+                parts.push("${e.key}=\"${escape_attr(e.value)}\"")
+            }
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn normalize_kwarg_attr_name(key: str) -> str {
+    if key.starts_with("aria_") || key.starts_with("data_") || key.starts_with("hx_") {
+        return key.replace("_", "-")
+    }
+    key.clone()
+}
+
+priv fn merge_class_values(base: str, extra: str) -> str {
+    let a = base.trim()
+    let b = extra.trim()
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    "$a $b"
+}
+
+priv fn merge_style_values(base: str, extra: str) -> str {
+    let a = base.trim()
+    let b = extra.trim()
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    if a.ends_with(";") { "$a $b" } else { "$a; $b" }
+}
+
+priv fn merge_attr_entries(caller: [Entry], defaults: [Entry]) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let used_caller: Vec<str> = []
+    for d in defaults {
+        let caller_val: Option<Value> = .None
+        for c in caller {
+            if c.key == d.key {
+                caller_val = .Some(c.value.clone())
+                break
+            }
+        }
+        match caller_val {
+            .Some(cv) => {
+                used_caller.push(d.key.clone())
+                if d.key == "class" {
+                    let merged = merge_class_values(d.value.to_text(), cv.to_text())
+                    put(mut out, "class", text(merged))
+                } else if d.key == "style" {
+                    let merged = merge_style_values(d.value.to_text(), cv.to_text())
+                    put(mut out, "style", text(merged))
+                } else {
+                    // Caller wins for non-class, non-style attributes.
+                    put(mut out, d.key, cv)
+                }
+            }
+            .None => {
+                put(mut out, d.key, d.value.clone())
+            }
+        }
+    }
+    for c in caller {
+        if !used_caller.contains(c.key) {
+            put(mut out, c.key, c.value.clone())
+        }
+    }
+    out
+}
+
+priv fn call_attrs(mut run: Run, id: u64, name: str, args: Args) -> Value fails { Problem } {
+    let current = run.attr_bags[id].clone()
+    match name {
+        "merge" => {
+            if args.list.len() > 1 { fail problem("attrs.merge() takes at most one positional map argument") }
+            let defaults: Vec<Entry> = []
+            if args.list.len() == 1 {
+                let first = args.list[0].clone()
+                if first is .Map { entries } {
+                    for e in entries { put(mut defaults, e.key, e.value.clone()) }
+                } else if !(first is .Null | .Undefined { .. }) {
+                    fail problem("attrs.merge() positional argument must be a map, got ${kind_of(first)}")
+                }
+            }
+            for n in args.named {
+                put(mut defaults, normalize_kwarg_attr_name(n.key), n.value.clone())
+            }
+            let merged = merge_attr_entries(current, defaults)
+            run.attr_bags.push(merged)
+            .Handle { kind: .Attrs, id: run.attr_bags.len() - 1, name: "attrs" }
+        }
+        "without" | "except" => {
+            if !args.named.is_empty() { fail problem("attrs.$name() takes attribute names as positional arguments") }
+            let drop: Vec<str> = [a.to_text() for a in args.list]
+            let kept: Vec<Entry> = [e.clone() for e in current if !drop.contains(e.key)]
+            run.attr_bags.push(kept)
+            .Handle { kind: .Attrs, id: run.attr_bags.len() - 1, name: "attrs" }
+        }
+        "only" => {
+            if !args.named.is_empty() { fail problem("attrs.only() takes attribute names as positional arguments") }
+            let keep: Vec<str> = [a.to_text() for a in args.list]
+            let kept: Vec<Entry> = [e.clone() for e in current if keep.contains(e.key)]
+            run.attr_bags.push(kept)
+            .Handle { kind: .Attrs, id: run.attr_bags.len() - 1, name: "attrs" }
+        }
+        "get" => {
+            check_args("attrs.get", args, 2, ["name", "default"])?
+            let key = (args.get(0, "name") ?? fail problem("attrs.get() requires an attribute name")).to_text()
+            let fallback = args.get(1, "default") ?? .Null
+            for e in current {
+                if e.key == key { return e.value.clone() }
+            }
+            fallback
+        }
+        "has" => {
+            check_args("attrs.has", args, 1, ["name"])?
+            let key = (args.get(0, "name") ?? fail problem("attrs.has() requires an attribute name")).to_text()
+            for e in current {
+                if e.key == key {
+                    return match e.value {
+                        .Null | .Undefined { .. } => .Bool { value: false }
+                        .Bool { value: b } => .Bool { value: b || is_explicit_bool_attr(e.key) }
+                        _ => .Bool { value: true }
+                    }
+                }
+            }
+            .Bool { value: false }
+        }
+        _ => fail problem("attrs has no method named $name")
+    }
+}
+
+// ── Static component checker ────────────────────────────────────────────────
+
+/// One static issue found by [[check_templates]] / [[check_component_sources]].
+@derive(Eq, Show)
+pub struct ComponentIssue {
+    pub code: str
+    pub severity: str
+    pub template: str
+    pub line: u64
+    pub message: str
+    pub fix: str
+}
+
+/// Checks every template visible through the active [[Templates]] layer (project files and app fallbacks).
+pub fn check_templates() -> Vec<ComponentIssue> needs { Templates } {
+    check_component_sources(Templates.all_sources())
+}
+
+/// Checks a list of `(name, source)` templates for syntax errors, unknown components, missing required props,
+/// invalid string-literal choices, near-miss prop typos, duplicate props, and `<ui-foo>` vs `<ui:foo>` hints.
+/// When a name appears more than once, the first entry wins (matching project-overrides-app precedence).
+pub fn check_component_sources(files: Vec<(str, str)>) -> Vec<ComponentIssue> {
+    let dedup_names: Vec<str> = []
+    let dedup_sources: Vec<str> = []
+    for f in files {
+        if !dedup_names.contains(f.0) {
+            dedup_names.push(f.0.clone())
+            dedup_sources.push(f.1.clone())
+        }
+    }
+
+    let issues: Vec<ComponentIssue> = []
+    let parsed_names: Vec<str> = []
+    let parsed_templates: Vec<Template> = []
+    for i in 0..dedup_names.len() {
+        let name = dedup_names[i].clone()
+        let src = dedup_sources[i].clone()
+        try {
+            let t = parse(name.clone(), src)?
+            parsed_names.push(name)
+            parsed_templates.push(t)
+        } catch {
+            Error.TemplateSyntaxError { template, line, message } => {
+                issues.push(ComponentIssue {
+                    code: "component.syntax_error"
+                    severity: "error"
+                    template
+                    line
+                    message
+                    fix: "Fix the template syntax error."
+                })
+            }
+            e => {
+                issues.push(ComponentIssue {
+                    code: "component.syntax_error"
+                    severity: "error"
+                    template: name
+                    line: 1
+                    message: e.message()
+                    fix: "Fix the template error."
+                })
+            }
+        }
+    }
+
+    for i in 0..parsed_templates.len() {
+        let t = parsed_templates[i]
+        for call in t.components {
+            check_one_call(t.name, call, dedup_names, parsed_names, parsed_templates, mut issues)
+        }
+        check_custom_element_hints(t, dedup_names, mut issues)
+    }
+
+    issues
+}
+
+priv fn find_parsed_template(names: [str], templates: [Template], path: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == path { return .Some(i) }
+    }
+    .None
+}
+
+priv fn check_one_call(
+    caller_name: str,
+    call: ComponentCall,
+    all_names: [str],
+    parsed_names: [str],
+    parsed_templates: [Template],
+    mut issues: Vec<ComponentIssue>,
+) {
+    let target = component_template_path(call.ns, call.name)
+    let tag = "<${call.ns}:${call.name}>"
+    if !one_of(all_names, target) {
+        let prefix = if call.ns == "x" { "components/" } else { "${call.ns}/" }
+        let candidates: Vec<str> = []
+        for n in all_names {
+            if n.starts_with(prefix) && n.ends_with(".html") {
+                let inner: str = n[prefix.len()..n.len() - 5].clone().replace("/", ".")
+                candidates.push(inner)
+            }
+        }
+        let fix = match closest_name(call.name, candidates) {
+            .Some(near) => "Did you mean <${call.ns}:$near>? Or create `templates/$target`."
+            .None => "Create `templates/$target` (or check the component namespace/name)."
+        }
+        issues.push(ComponentIssue {
+            code: "component.unknown"
+            severity: "error"
+            template: caller_name.clone()
+            line: call.line
+            message: "Unknown component $tag (template `$target` not found)."
+            fix
+        })
+        return
+    }
+    let .Some(target_idx) = find_parsed_template(parsed_names, parsed_templates, target) else { return }
+    let target_t = parsed_templates[target_idx]
+    let prop_names: Vec<str> = [p.name.clone() for p in target_t.props]
+    let seen_props: Vec<str> = []
+    let slot_names: Vec<str> = [s.name.clone() for s in call.slots]
+
+    for attr in call.attrs {
+        let norm = attr.name.replace("-", "_")
+        let matched: Option<PropDef> = .None
+        for p in target_t.props {
+            if p.name == attr.name || p.name == norm {
+                matched = .Some(p.clone())
+                break
+            }
+        }
+        match matched {
+            .Some(p) => {
+                if seen_props.contains(p.name) {
+                    issues.push(ComponentIssue {
+                        code: "component.duplicate_prop"
+                        severity: "error"
+                        template: caller_name.clone()
+                        line: attr.line
+                        message: "Component $tag received duplicate prop `${p.name}`."
+                        fix: "Remove the duplicate `${attr.name}` attribute."
+                    })
+                    continue
+                }
+                seen_props.push(p.name.clone())
+                if prop_accepts_slot(p) && slot_names.contains(p.name) {
+                    issues.push(ComponentIssue {
+                        code: "component.duplicate_prop"
+                        severity: "error"
+                        template: caller_name.clone()
+                        line: attr.line
+                        message: "Component $tag received `${p.name}` as both an attribute and <x-slot:${p.name}>."
+                        fix: "Pass `${p.name}` either as an attribute or as a named slot, not both."
+                    })
+                }
+                // Static validation of literal values against declared prop types.
+                match attr.value {
+                    .Static { text: val } => {
+                        if !p.types.is_empty() {
+                            let v = Value.Str { value: val.clone() }
+                            if (try validate_prop_value(tag, p, v)) is .Err(prob) {
+                                issues.push(ComponentIssue {
+                                    code: "component.invalid_choice"
+                                    severity: "error"
+                                    template: caller_name.clone()
+                                    line: attr.line
+                                    message: prob.message
+                                    fix: "Use one of: ${prop_types_summary(p.types)}."
+                                })
+                            }
+                        }
+                    }
+                    .BoolTrue => {
+                        if !p.types.is_empty() {
+                            if (try validate_prop_value(tag, p, .Bool { value: true })) is .Err(prob) {
+                                issues.push(ComponentIssue {
+                                    code: "component.invalid_choice"
+                                    severity: "error"
+                                    template: caller_name.clone()
+                                    line: attr.line
+                                    message: prob.message
+                                    fix: "Provide a value matching ${prop_types_summary(p.types)}."
+                                })
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            .None => {
+                // Near-miss typo check against declared props (skipping known HTML/ARIA/data/htmx attrs).
+                if !prop_names.is_empty() && norm.len() >= 4 && !is_standard_html_attr(attr.name) {
+                    let long_props: Vec<str> = [pn.clone() for pn in prop_names if pn.len() >= 4]
+                    if closest_name(norm, long_props) is .Some(near) {
+                        issues.push(ComponentIssue {
+                            code: "component.typo_prop"
+                            severity: "error"
+                            template: caller_name.clone()
+                            line: attr.line
+                            message: "Unknown attribute `${attr.name}` on $tag looks like a typo for prop `$near`."
+                            fix: "Rename `${attr.name}` to `$near`."
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    for p in target_t.props {
+        if seen_props.contains(p.name) { continue }
+        if prop_accepts_slot(p) && slot_names.contains(p.name) { continue }
+        if p.default.is_none() {
+            let ty_hint = if p.types.is_empty() { "" } else { " (${prop_types_summary(p.types)})" }
+            issues.push(ComponentIssue {
+                code: "component.missing_prop"
+                severity: "error"
+                template: caller_name.clone()
+                line: call.line
+                message: "Component $tag is missing required prop `${p.name}`$ty_hint."
+                fix: "Add `${p.name}=\"...\"` or `:${p.name}=\"...\"` to $tag."
+            })
+        }
+    }
+}
+
+/// Warns when plain HTML contains `<ui-foo>` and a matching `ui/foo.html` server component exists.
+priv fn check_custom_element_hints(t: Template, all_names: [str], mut issues: Vec<ComponentIssue>) {
+    let ui_components: Vec<str> = []
+    for n in all_names {
+        if n.starts_with("ui/") && n.ends_with(".html") {
+            let stem: str = n[3..n.len() - 5].clone()
+            if !stem.contains("/") { ui_components.push(stem) }
+        }
+    }
+    if ui_components.is_empty() { return }
+    for body in t.bodies {
+        for node in body {
+            if node.kind is .Text { text } {
+                let at: u64 = 0
+                while at < text.len() {
+                    let found = text.find_from("<ui-", at) ?? break
+                    let start = found + 4
+                    let end = start
+                    while end < text.len() && is_comp_name_char(text.byte(end)) { end += 1 }
+                    if end > start && is_tag_boundary(byte_at(text, end)) {
+                        let cname: str = text[start..end].clone()
+                        if ui_components.contains(cname) {
+                            issues.push(ComponentIssue {
+                                code: "component.tag_hint"
+                                severity: "warning"
+                                template: t.name.clone()
+                                line: node.line
+                                message: "Found `<ui-$cname>`, which is a plain HTML custom element, while server component `<ui:$cname>` exists."
+                                fix: "Use `<ui:$cname>` (with a colon) if you meant the server component."
+                            })
+                        }
+                    }
+                    at = found + 4
+                }
+            }
+        }
+    }
+}
+
+priv const STANDARD_HTML_ATTRS: [str; 42] = [
+    "id", "class", "style", "title", "role", "tabindex", "hidden", "disabled", "name", "value", "type"
+    "href", "src", "alt", "target", "rel", "method", "action", "for", "placeholder", "autocomplete"
+    "autocapitalize", "required", "readonly", "checked", "selected", "multiple", "rows", "cols"
+    "min", "max", "step", "pattern", "maxlength", "minlength", "autofocus", "novalidate", "enctype"
+    "form", "formaction", "formmethod", "download"
+]
+
+priv fn is_standard_html_attr(name: str) -> bool {
+    let low = std.text.lower(name)
+    if low.starts_with("data-") || low.starts_with("aria-") || low.starts_with("hx-") || low.starts_with("on") || low.starts_with("@") {
+        return true
+    }
+    one_of(STANDARD_HTML_ATTRS, low)
+}
+
+/// Returns the closest candidate within Levenshtein edit distance <= 2 (and <= 1 for short names).
+priv fn closest_name(word: str, candidates: [str]) -> Option<str> {
+    let best: Option<str> = .None
+    let max_dist: u64 = if word.len() <= 4 { 1 } else { 2 }
+    let best_dist: u64 = max_dist + 1
+    for c in candidates {
+        if c == word { continue }
+        let d = edit_distance(word, c)
+        if d <= max_dist && d < best_dist {
+            best_dist = d
+            best = .Some(c.clone())
+        }
+    }
+    best
+}
+
+priv fn edit_distance(a: str, b: str) -> u64 {
+    let n = a.len()
+    let m = b.len()
+    if n == 0 { return m }
+    if m == 0 { return n }
+    if n > 64 || m > 64 { return 99 }
+    let prev: Vec<u64> = [j for j in 0..m + 1]
+    let curr: Vec<u64> = [0u64 for _ in 0..m + 1]
+    for i in 1..n + 1 {
+        curr[0] = i
+        for j in 1..m + 1 {
+            let cost: u64 = if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+            let del = prev[j] + 1
+            let ins = curr[j - 1] + 1
+            let sub = prev[j - 1] + cost
+            let best = if del < ins { del } else { ins }
+            if sub < best { best = sub }
+            curr[j] = best
+        }
+        for j in 0..m + 1 { prev[j] = curr[j] }
+    }
+    prev[m]
+}

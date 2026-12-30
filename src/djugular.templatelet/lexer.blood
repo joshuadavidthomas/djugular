@@ -13,6 +13,24 @@ priv enum Token {
     Int { value: i64 }
     Float { value: f64 }
     Mark { mark: str }
+    /// `<x:button` or `<ui:card.header`
+    CompOpen { ns: str, name: str }
+    /// Attribute inside a component tag head.
+    CompAttr { name: str, dynamic: bool }
+    /// Start/end of a static or `{{ ... }}`-interpolated component attribute value.
+    CompAttrValStart
+    CompAttrValEnd
+    /// Start/end of a dynamic `:prop="expr"` expression.
+    CompExprOpen
+    CompExprClose
+    /// `>` or `/>` ending a component or slot opening tag.
+    CompTagEnd { self_closing: bool }
+    /// `</x:button>`
+    CompClose { ns: str, name: str }
+    /// `<x-slot:header`
+    SlotOpen { name: str }
+    /// `</x-slot:header>`
+    SlotClose { name: str }
     /// What's wrong with the template from here on.
     Bad { message: str }
     End
@@ -32,6 +50,16 @@ priv fn describe(t: Token) -> str {
         .Int { .. } => "integer"
         .Float { .. } => "float"
         .Mark { mark } => "`$mark`"
+        .CompOpen { ns, name } => "<$ns:$name>"
+        .CompAttr { name, .. } => "attribute `$name`"
+        .CompAttrValStart => "attribute value"
+        .CompAttrValEnd => "end of attribute value"
+        .CompExprOpen => "attribute expression"
+        .CompExprClose => "end of attribute expression"
+        .CompTagEnd { self_closing } => if self_closing { "`/>`" } else { "`>`" }
+        .CompClose { ns, name } => "</$ns:$name>"
+        .SlotOpen { name } => "<x-slot:$name>"
+        .SlotClose { name } => "</x-slot:$name>"
         .Bad { message } => message.clone()
         .End => "end of input"
     }
@@ -113,13 +141,138 @@ priv fn add_token(mut l: Lexer, move token: Token, at: u64) {
 
 priv fn slip(mut l: Lexer, at: u64, message: str) -> Slip { Slip { line: line_at(mut l, at), message: message.clone() } }
 
-/// Where the next `{{`, `{%` or `{#` is.
-priv fn next_tag(s: str, from: u64) -> Option<u64> {
+/// XML, SVG, RSS, Atom, and URI prefixes that are never treated as component tags.
+priv const XML_SKIP_NAMESPACES: [str; 22] = [
+    "xml", "xmlns", "xlink", "xhtml", "svg", "math", "rdf", "dc", "cc"
+    "atom", "content", "media", "itunes", "http", "https", "mailto", "ftp", "tel"
+    "o", "v", "w", "x-slot"
+]
+
+priv enum ScanHit {
+    Jinja { at: u64 }
+    CompOpen { at: u64, end: u64, ns: str, name: str }
+    CompClose { at: u64, end: u64, ns: str, name: str }
+    SlotOpen { at: u64, end: u64, name: str }
+    SlotClose { at: u64, end: u64, name: str }
+    None
+}
+
+priv fn is_ascii_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn is_ascii_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+priv fn is_tag_boundary(b: u8) -> bool { b == 0 || std.text.is_ascii_space(b) || b == '>' || b == '/' }
+priv fn is_ns_char(b: u8) -> bool { is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' || b == '-' }
+priv fn is_comp_name_char(b: u8) -> bool { is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' || b == '-' || b == '.' }
+priv fn is_slot_name_char(b: u8) -> bool { is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '_' || b == '-' }
+
+priv fn starts_at_ci(s: str, at: u64, lower_word: str) -> bool {
+    if at + lower_word.len() > s.len() { return false }
+    for i in 0..lower_word.len() {
+        let b = s.byte(at + i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lb != lower_word.byte(i) { return false }
+    }
+    true
+}
+
+/// Checks if `s` at `at` (which points at `<`) is a component or slot opening/closing tag.
+priv fn match_comp_tag(s: str, at: u64) -> Option<ScanHit> {
+    let len = s.len()
+    let closing = byte_at(s, at + 1) == '/'
+    let pos = if closing { at + 2 } else { at + 1 }
+    if pos >= len || !is_ascii_lower(s.byte(pos)) { return .None }
+    let ns_start = pos
+    while pos < len && is_ns_char(s.byte(pos)) { pos += 1 }
+    if pos >= len || s.byte(pos) != ':' { return .None }
+    let ns: str = s[ns_start..pos].clone()
+    pos += 1
+    if ns == "x-slot" {
+        if pos >= len || !(is_ascii_alpha(s.byte(pos)) || s.byte(pos) == '_') { return .None }
+        let name_start = pos
+        while pos < len && is_slot_name_char(s.byte(pos)) { pos += 1 }
+        let sname: str = s[name_start..pos].clone()
+        if closing {
+            let end = after_ascii_space(s, pos)
+            if byte_at(s, end) != '>' { return .None }
+            return .Some(.SlotClose { at, end: end + 1, name: sname })
+        }
+        if !is_tag_boundary(byte_at(s, pos)) { return .None }
+        return .Some(.SlotOpen { at, end: pos, name: sname })
+    }
+    if one_of(XML_SKIP_NAMESPACES, ns) { return .None }
+    if pos >= len || !is_ascii_lower(s.byte(pos)) { return .None }
+    let name_start = pos
+    while pos < len && is_comp_name_char(s.byte(pos)) { pos += 1 }
+    let cname: str = s[name_start..pos].clone()
+    if cname.ends_with(".") { return .None }
+    if closing {
+        let end = after_ascii_space(s, pos)
+        if byte_at(s, end) != '>' { return .None }
+        return .Some(.CompClose { at, end: end + 1, ns, name: cname })
+    }
+    if !is_tag_boundary(byte_at(s, pos)) { return .None }
+    .Some(.CompOpen { at, end: pos, ns, name: cname })
+}
+
+/// Scans text from `from` until the next Jinja delimiter or component/slot tag, tracking HTML comments
+/// and raw HTML elements (`<script>`, `<style>`, `<textarea>`) so tags inside them stay plain text.
+priv fn scan_text(s: str, from: u64, mut raw_html: str, mut in_comment: bool) -> ScanHit {
+    let len = s.len()
     let at = from
-    while true {
-        at = s.find_from("{", at) ?? return .None
-        let b = byte_at(s, at + 1)
-        if b == '{' || b == '%' || b == '#' { return .Some(at) }
+    while at < len {
+        let b = s.byte(at)
+        if b == '{' {
+            let n = byte_at(s, at + 1)
+            if n == '{' || n == '%' || n == '#' { return .Jinja { at } }
+            at += 1
+            continue
+        }
+        if in_comment {
+            if b == '-' && starts_at(s, at, "-->") {
+                in_comment = false
+                at += 3
+                continue
+            }
+            at += 1
+            continue
+        }
+        if !raw_html.is_empty() {
+            if b == '<' && byte_at(s, at + 1) == '/' && starts_at_ci(s, at + 2, raw_html) {
+                let after = at + 2 + raw_html.len()
+                let nb = byte_at(s, after)
+                if nb == '>' || std.text.is_ascii_space(nb) {
+                    raw_html = ""
+                    at = after
+                    continue
+                }
+            }
+            at += 1
+            continue
+        }
+        if b == '<' {
+            if starts_at(s, at, "<!--") {
+                in_comment = true
+                at += 4
+                continue
+            }
+            for tag in ["script", "style", "textarea"] {
+                if starts_at_ci(s, at + 1, tag) {
+                    let after = at + 1 + tag.len()
+                    let nb = byte_at(s, after)
+                    if is_tag_boundary(nb) {
+                        // Don't jump past `>` in case the opening tag contains `{{ ... }}` (e.g. `<script nonce="{{ csp_nonce }}">`).
+                        let gt: Option<u64> = try s.find_from(">", after)
+                        let self_closing = if gt is .Some(end_gt) { end_gt > after && s.byte(end_gt - 1) == '/' } else { false }
+                        if !self_closing {
+                            raw_html = tag.clone()
+                        }
+                        at = after
+                        break
+                    }
+                }
+            }
+            if !raw_html.is_empty() { continue }
+            if match_comp_tag(s, at) is .Some(hit) { return hit }
+        }
         at += 1
     }
     .None
@@ -129,38 +282,258 @@ priv fn lex(mut l: Lexer) fails { Slip } {
     let len = l.source.len()
     // Whether the last tag ended in `-`, which takes the white space after it.
     let trim = false
+    let raw_html = ""
+    let in_comment = false
     while l.at < len {
         let from = if trim { after_space(l.source, l.at) } else { l.at }
         trim = false
-        let open = next_tag(l.source, from)
-        let at = open ?? len
-        let control = byte_at(l.source, at + 2)
-        let to = if open.is_some() && control == '-' { before_space(l.source, from, at) } else { at }
-        if to > from {
-            let text: str = l.source[from..to].clone()
-            add_token(mut l, .Text { text }, from)
-        }
-        if open.is_none() { return }
-        let inside = at + if control == '-' || control == '+' { 3 } else { 2 }
-        let kind = byte_at(l.source, at + 1)
-        if kind == '#' {
-            let end = l.source.find_from("#}", inside) ?? fail slip(mut l, len, "unexpected end of comment")
-            trim = l.source.byte(end - 1) == '-'
-            l.at = end + 2
-        } else if kind == '%' {
-            if raw_tag(l.source, inside, "raw", false) is .Some(start) {
-                trim = lex_raw(mut l, start)?
-            } else {
-                add_token(mut l, .Open { block: true }, at)
-                l.at = inside
-                trim = lex_tag(mut l, true)?
+        let hit = scan_text(l.source, from, mut raw_html, mut in_comment)
+        match hit {
+            .None => {
+                if len > from {
+                    let text: str = l.source[from..len].clone()
+                    add_token(mut l, .Text { text }, from)
+                }
+                return
             }
-        } else {
-            add_token(mut l, .Open { block: false }, at)
-            l.at = inside
-            trim = lex_tag(mut l, false)?
+            .Jinja { at } => {
+                let control = byte_at(l.source, at + 2)
+                let to = if control == '-' { before_space(l.source, from, at) } else { at }
+                if to > from {
+                    let text: str = l.source[from..to].clone()
+                    add_token(mut l, .Text { text }, from)
+                }
+                let inside = at + if control == '-' || control == '+' { 3 } else { 2 }
+                let kind = byte_at(l.source, at + 1)
+                if kind == '#' {
+                    let end = l.source.find_from("#}", inside) ?? fail slip(mut l, len, "unexpected end of comment")
+                    trim = l.source.byte(end - 1) == '-'
+                    l.at = end + 2
+                } else if kind == '%' {
+                    if raw_tag(l.source, inside, "raw", false) is .Some(start) {
+                        trim = lex_raw(mut l, start)?
+                    } else {
+                        add_token(mut l, .Open { block: true }, at)
+                        l.at = inside
+                        trim = lex_tag(mut l, true)?
+                    }
+                } else {
+                    add_token(mut l, .Open { block: false }, at)
+                    l.at = inside
+                    trim = lex_tag(mut l, false)?
+                }
+            }
+            .CompOpen { at, end, ns, name } => {
+                if at > from {
+                    let text: str = l.source[from..at].clone()
+                    add_token(mut l, .Text { text }, from)
+                }
+                add_token(mut l, .CompOpen { ns, name }, at)
+                l.at = end
+                lex_comp_tag_head(mut l)?
+            }
+            .CompClose { at, end, ns, name } => {
+                if at > from {
+                    let text: str = l.source[from..at].clone()
+                    add_token(mut l, .Text { text }, from)
+                }
+                add_token(mut l, .CompClose { ns, name }, at)
+                l.at = end
+            }
+            .SlotOpen { at, end, name } => {
+                if at > from {
+                    let text: str = l.source[from..at].clone()
+                    add_token(mut l, .Text { text }, from)
+                }
+                add_token(mut l, .SlotOpen { name }, at)
+                l.at = end
+                lex_comp_tag_head(mut l)?
+            }
+            .SlotClose { at, end, name } => {
+                if at > from {
+                    let text: str = l.source[from..at].clone()
+                    add_token(mut l, .Text { text }, from)
+                }
+                add_token(mut l, .SlotClose { name }, at)
+                l.at = end
+            }
         }
     }
+}
+
+priv fn is_attr_name_char(b: u8) -> bool {
+    is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '_' || b == '-' || b == '.' || b == ':' || b == '@'
+}
+
+/// Lexes the attribute list and closing `>` or `/>` of a component or slot opening tag.
+priv fn lex_comp_tag_head(mut l: Lexer) fails { Slip } {
+    let len = l.source.len()
+    while true {
+        l.at = after_space(l.source, l.at)
+        let at = l.at
+        if at >= len { fail slip(mut l, len, "unterminated component tag") }
+        let b = l.source.byte(at)
+        if b == '>' {
+            add_token(mut l, .CompTagEnd { self_closing: false }, at)
+            l.at = at + 1
+            return
+        }
+        if b == '/' && byte_at(l.source, at + 1) == '>' {
+            add_token(mut l, .CompTagEnd { self_closing: true }, at)
+            l.at = at + 2
+            return
+        }
+        if b == '{' && byte_at(l.source, at + 1) == '#' {
+            let end = l.source.find_from("#}", at + 2) ?? fail slip(mut l, len, "unexpected end of comment")
+            l.at = end + 2
+            continue
+        }
+        if b == '{' && (byte_at(l.source, at + 1) == '%' || byte_at(l.source, at + 1) == '{') {
+            fail slip(mut l, at, "Jinja tags are not allowed directly inside a component tag; use a :prop expression (for example :disabled=\"cond\") instead")
+        }
+        let dynamic = b == ':'
+        let name_start = if dynamic { at + 1 } else { at }
+        if name_start >= len || !(is_ascii_alpha(l.source.byte(name_start)) || l.source.byte(name_start) == '_' || l.source.byte(name_start) == '@') {
+            fail slip(mut l, at, "unexpected character in component tag attribute")
+        }
+        let name_end_at = name_start + 1
+        while name_end_at < len && is_attr_name_char(l.source.byte(name_end_at)) { name_end_at += 1 }
+        let attr_name: str = l.source[name_start..name_end_at].clone()
+        add_token(mut l, .CompAttr { name: attr_name.clone(), dynamic }, at)
+        l.at = after_space(l.source, name_end_at)
+        if byte_at(l.source, l.at) != '=' {
+            continue
+        }
+        l.at = after_space(l.source, l.at + 1)
+        if l.at >= len { fail slip(mut l, len, "expected attribute value after `=`") }
+        let vb = l.source.byte(l.at)
+        if dynamic {
+            if vb != '"' && vb != '\'' {
+                fail slip(mut l, l.at, "dynamic attribute `:$attr_name` must be quoted")
+            }
+            add_token(mut l, .CompExprOpen, l.at)
+            l.at += 1
+            lex_comp_expr(mut l, vb)?
+        } else if vb == '"' || vb == '\'' {
+            add_token(mut l, .CompAttrValStart, l.at)
+            l.at += 1
+            lex_comp_attr_val(mut l, vb)?
+        } else {
+            let vstart = l.at
+            while l.at < len && !std.text.is_ascii_space(l.source.byte(l.at)) && l.source.byte(l.at) != '>' && !(l.source.byte(l.at) == '/' && byte_at(l.source, l.at + 1) == '>') {
+                l.at += 1
+            }
+            let raw: str = l.source[vstart..l.at].clone()
+            add_token(mut l, .CompAttrValStart, vstart)
+            add_token(mut l, .Text { text: decode_html_entities(raw) }, vstart)
+            add_token(mut l, .CompAttrValEnd, l.at)
+        }
+    }
+}
+
+/// Lexes a Jinja expression inside `:prop="..."` or `:prop='...'` up to the matching outer `quote`.
+priv fn lex_comp_expr(mut l: Lexer, quote: u8) fails { Slip } {
+    let len = l.source.len()
+    let depth: i64 = 0
+    while true {
+        l.at = after_space(l.source, l.at)
+        let at = l.at
+        if at >= len { fail slip(mut l, len, "unterminated dynamic attribute expression") }
+        let b = l.source.byte(at)
+        if depth <= 0 && b == quote {
+            add_token(mut l, .CompExprClose, at)
+            l.at = at + 1
+            return
+        }
+        if b == '"' || b == '\'' {
+            lex_string(mut l, b)?
+        } else if std.text.is_ascii_digit(b) {
+            lex_number(mut l)?
+        } else if mark_at(l.source, at) is .Some(mark) {
+            if mark == "(" || mark == "[" || mark == "{" { depth += 1 }
+            if mark == ")" || mark == "]" || mark == "}" { depth -= 1 }
+            l.at = at + mark.len()
+            add_token(mut l, .Mark { mark }, at)
+        } else {
+            let end = name_end(l.source, at)
+            if end == at { fail slip(mut l, at, "unexpected character in attribute expression") }
+            let name: str = l.source[at..end].clone()
+            add_token(mut l, .Name { name }, at)
+            l.at = end
+        }
+    }
+}
+
+/// Lexes a quoted static/interpolated component attribute value (`attr="a {{ b("c") }} d"`).
+/// Quotes inside `{{ ... }}` belong to the Jinja expression and do not end the outer attribute.
+priv fn lex_comp_attr_val(mut l: Lexer, quote: u8) fails { Slip } {
+    let len = l.source.len()
+    let seg_start = l.at
+    while l.at < len {
+        let b = l.source.byte(l.at)
+        if b == quote {
+            if l.at > seg_start {
+                let raw: str = l.source[seg_start..l.at].clone()
+                add_token(mut l, .Text { text: decode_html_entities(raw) }, seg_start)
+            }
+            add_token(mut l, .CompAttrValEnd, l.at)
+            l.at += 1
+            return
+        }
+        if b == '{' {
+            let n = byte_at(l.source, l.at + 1)
+            if n == '{' {
+                if l.at > seg_start {
+                    let raw: str = l.source[seg_start..l.at].clone()
+                    add_token(mut l, .Text { text: decode_html_entities(raw) }, seg_start)
+                }
+                let at = l.at
+                let control = byte_at(l.source, at + 2)
+                let inside = at + if control == '-' || control == '+' { 3 } else { 2 }
+                add_token(mut l, .Open { block: false }, at)
+                l.at = inside
+                let _ = lex_tag(mut l, false)?
+                seg_start = l.at
+                continue
+            } else if n == '#' {
+                if l.at > seg_start {
+                    let raw: str = l.source[seg_start..l.at].clone()
+                    add_token(mut l, .Text { text: decode_html_entities(raw) }, seg_start)
+                }
+                let end = l.source.find_from("#}", l.at + 2) ?? fail slip(mut l, len, "unexpected end of comment")
+                l.at = end + 2
+                seg_start = l.at
+                continue
+            } else if n == '%' {
+                fail slip(mut l, l.at, "Jinja block tags ({% ... %}) are not allowed inside a component attribute; use {{ ... }} or a :prop expression instead")
+            }
+        }
+        l.at += 1
+    }
+    fail slip(mut l, len, "unterminated component attribute value")
+}
+
+/// Decodes standard HTML attribute entities once so static attribute values aren't double-escaped.
+priv fn decode_html_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    let len = s.len()
+    while i < len {
+        if s.byte(i) == '&' {
+            if starts_at(s, i, "&amp;") { out.push("&"); i += 5; continue }
+            if starts_at(s, i, "&lt;") { out.push("<"); i += 4; continue }
+            if starts_at(s, i, "&gt;") { out.push(">"); i += 4; continue }
+            if starts_at(s, i, "&quot;") { out.push("\""); i += 6; continue }
+            if starts_at(s, i, "&#x27;") || starts_at(s, i, "&#X27;") { out.push("'"); i += 6; continue }
+            if starts_at(s, i, "&#39;") { out.push("'"); i += 5; continue }
+            if starts_at(s, i, "&apos;") { out.push("'"); i += 6; continue }
+        }
+        let c = std.text.decode_char(s, i)
+        out.push(s[i..i + c.len])
+        i += c.len
+    }
+    out
 }
 
 @derive(Copy)

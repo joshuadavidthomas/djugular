@@ -29,6 +29,8 @@ pub service Templates {
     fn ntranslate(_ctx: str, one: str, many: str, n: u64) -> str { if n == 1 { one.clone() } else { many.clone() } }
     /// Active normalized language code (automatically added to `{% cache %}` keys when non-empty).
     fn language() -> str { "" }
+    /// Every `(name, source)` template visible to this layer, in lookup order (for static checking).
+    fn all_sources() -> Vec<(str, str)> { [] }
 }
 
 /// Why a function couldn't answer. The template that called it fails with this message.
@@ -49,6 +51,7 @@ pub layer Memory(move files: Vec<(str, str)>): Templates {
     fn strict() -> bool { false }
     fn now() -> std.time.Timestamp { std.time.Timestamp { ns: NEW_YEAR } }
     fn seed() -> u64 { 0 }
+    fn all_sources() -> Vec<(str, str)> { files.clone() }
 }
 
 priv const NEW_YEAR: i64 = 1_767_225_600_000_000_000
@@ -79,6 +82,7 @@ pub layer Dir(dir: str): Templates needs { std.sys.Fs, std.sys.Clock, std.sys.Ra
     fn strict() -> bool { false }
     fn now() -> std.time.Timestamp { std.sys.Clock.wall() }
     fn seed() -> u64 { any_number() }
+    fn all_sources() -> Vec<(str, str)> { read_all_dirs([dir.clone()]) }
 }
 
 pub struct Options {
@@ -105,6 +109,48 @@ pub layer Engine(move options: Options): Templates needs { std.sys.Fs, std.sys.C
     fn strict() -> bool { options.strict }
     fn now() -> std.time.Timestamp { std.sys.Clock.wall() }
     fn seed() -> u64 { any_number() }
+    fn all_sources() -> Vec<(str, str)> { read_all_dirs(options.dirs) }
+}
+
+priv fn read_all_dirs(dirs: [str]) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let seen: Vec<str> = []
+    let out: Vec<(str, str)> = []
+    for dir in dirs {
+        walk_template_dir(dir, "", mut seen, mut out)
+    }
+    out
+}
+
+priv fn walk_template_dir(dir: str, rel: str, mut seen: Vec<str>, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    let full_dir = if rel.is_empty() { dir.clone() } else { "$dir/$rel" }
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(full_dir)
+    let .Some(list) = entries else { return }
+    for ent in list {
+        if ent.name.starts_with(".") { continue }
+        let next_rel = if rel.is_empty() { ent.name.clone() } else { "$rel/${ent.name}" }
+        if ent.kind is .Dir {
+            walk_template_dir(dir, next_rel, mut seen, mut out)
+        } else if ent.name.ends_with(".html") || ent.name.ends_with(".htm") || ent.name.ends_with(".txt") {
+            if seen.contains(next_rel) { continue }
+            let src: Option<str> = try std.sys.Fs.read_text("$dir/$next_rel")
+            if src is .Some(text) {
+                seen.push(next_rel.clone())
+                out.push((next_rel, text))
+            }
+        }
+    }
+}
+
+priv fn merge_sources(primary: Vec<(str, str)>, extra: [(str, str)]) -> Vec<(str, str)> {
+    let seen: Vec<str> = [p.0.clone() for p in primary]
+    let out = primary.clone()
+    for f in extra {
+        if !seen.contains(f.0) {
+            seen.push(f.0.clone())
+            out.push((f.0.clone(), f.1.clone()))
+        }
+    }
+    out
 }
 
 /// Not for secrets: when the system has no random bytes to give, it's the time.
@@ -197,6 +243,7 @@ priv fn tidy(path: str) -> Option<str> {
 /// Templates to fall back on when the ones underneath don't have one by that name.
 pub layer Fallback(move files: Vec<(str, str)>): Templates needs { Templates } {
     fn load(name: str) -> Shared<Template> fails { Error } { load_or(files, name)? }
+    fn all_sources() -> Vec<(str, str)> { merge_sources(Templates.all_sources(), files) }
     ..
 }
 
@@ -253,6 +300,14 @@ pub layer CachedFallback(move cache: Option<Shared<Mutex<TemplateCache>>>): Temp
     fn forget() {
         if cache is .Some(c) { clear_template_cache(c) }
         Templates.forget()
+    }
+    fn all_sources() -> Vec<(str, str)> {
+        let base = Templates.all_sources()
+        if cache is .Some(c) {
+            let extra = Shared.with_mutex(c) { mut tc => tc.files.clone() }
+            return merge_sources(base, extra)
+        }
+        base
     }
     ..
 }

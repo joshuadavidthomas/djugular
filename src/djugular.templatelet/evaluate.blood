@@ -15,6 +15,9 @@ priv fn eval_kind(mut run: Run, t: Template, at: u64) -> Value needs { Templates
             if run.cache_depth > 0 && (name == "csrf_input" || name == "csrf_token") {
                 fail problem("`$name` cannot be used inside `{% cache %}` because CSRF tokens are per-visitor and must never be shared")
             }
+            if run.cache_depth > 0 && (name == "slot" || name == "slots" || name == "attrs") {
+                fail problem("`$name` cannot be used inside `{% cache %}` because component slots and attributes may contain per-visitor CSRF tokens or state")
+            }
             let v = value_of(run, name)
             if name == "csrf_input" || name == "csrf_token" { record_csrf(mut run, name, v) }
             v
@@ -97,9 +100,13 @@ priv fn eval_bound(mut run: Run, t: Template, at: Option<u64>) -> Value needs { 
 
 /// Whether an expression counts as true.
 priv fn eval_true(mut run: Run, t: Template, at: u64) -> bool needs { Templates } fails { Error } {
-    if locate(run, t, at) is .Some(v) { if !(v is .Undefined { .. }) { return v.is_true() } }
+    if locate(run, t, at) is .Some(v) {
+        if v is .Handle { kind: .Attrs, id, .. } { return !run.attr_bags[id].is_empty() }
+        if !(v is .Undefined { .. }) { return v.is_true() }
+    }
     let v = eval(mut run, t, at)?
     if (try check_defined(v, run.strict)) is .Err(p) { fail placed(p, t, t.exprs[at].line) }
+    if v is .Handle { kind: .Attrs, id, .. } { return !run.attr_bags[id].is_empty() }
     v.is_true()
 }
 
@@ -181,6 +188,10 @@ priv fn attribute(run: Run, t: Template, at: u64, v: Value, name: str) -> Value 
         // What `groupby` makes.
         .Tuple { items } => if items.len() == 2 && name == "grouper" { .Some(items[0].clone()) } else if items.len() == 2 && name == "list" { .Some(items[1].clone()) } else { .None }
         .Handle { kind, id, .. } => match kind {
+            .Attrs => {
+                for e in run.attr_bags[id] { if e.key == name { return e.value.clone() } }
+                .None
+            }
             .Loop => loop_field(run.loops[id], name)
             .Macro => macro_field(run, id, name)
             .Namespace => {
@@ -250,6 +261,7 @@ priv fn settle(run: Run, v: Value, loops: bool, depth: u64) -> Value {
     if depth > 20 { return .Null }
     match v {
         .Handle { kind, id, .. } => match kind {
+            .Attrs => .Safe { value: render_attr_bag(run.attr_bags[id]) }
             .Namespace => .Map { entries: [Entry { key: e.key.clone(), value: settle(run, e.value, loops, depth + 1) } for e in run.spaces[id]] }
             .Loop if loops => .Map { entries: [Entry { key: n.clone(), value: loop_field(run.loops[id], n) ?? .Null } for n in LOOP_NAMES] }
             _ => v.clone()
@@ -303,6 +315,7 @@ priv fn eval_call(mut run: Run, t: Template, at: u64, caller: Option<Value>) -> 
             }
             let v = eval(mut run, t, of)?
             if v is .Handle { kind, id, .. } {
+                if kind == .Attrs { return call_attrs(mut run, id, name, args)? }
                 if kind == .Loop { return call_loop(mut run, id, name, args)? }
                 if kind == .Cycler { return call_cycler(mut run, id, name, args)? }
             }
@@ -339,7 +352,7 @@ priv fn call(mut run: Run, f: Value, args: Args) -> Value needs { Templates } fa
                 check_args("joiner", args, 0, [])?
                 return take_turn(mut run, id, false)
             }
-            .Cycler | .Namespace => {}
+            .Attrs | .Cycler | .Namespace => {}
         }
     }
     fail problem("${kind_of(f)} can't be called")

@@ -75,6 +75,119 @@ For a piece you repeat, write a macro, and import it where you need it:
 
 `{% include %}` works too. To render one block by itself, add `#` and its name to the template's: `"camp/index.html#noticeboard"`. That's how you [answer htmx](views.md#answer-htmx).
 
+## Components
+
+For reusable HTML with props, slots and extra attributes, write a component template under `templates/components/`:
+
+```html
+{# templates/components/button.html #}
+{% props
+  variant: "primary" | "danger" | "ghost" = "primary",
+  size: "sm" | "md" = "md",
+  type: "button" | "submit" | "reset" = "button",
+  disabled: bool = false,
+  href: str | none = none
+%}
+{%- set look = attrs.merge(class="btn btn-" ~ variant ~ " btn-" ~ size) -%}
+{% if href and not disabled -%}
+  <a href="{{ href }}" {{ look }}>{{ slot }}</a>
+{%- else -%}
+  <button type="{{ type }}"{% if disabled %} disabled{% endif %} {{ look }}>{{ slot }}</button>
+{%- endif %}
+```
+
+Call it as an HTML tag with the `x:` prefix:
+
+```html
+<x:button variant="danger" :disabled="saving" class="wide" hx-post="{{ url("camp:create") }}">
+  File the report
+</x:button>
+```
+
+Tag prefixes map directly to template paths, and dots map to folders:
+
+| Tag | Template |
+|---|---|
+| `<x:button>` | `components/button.html` |
+| `<x:card.header>` | `components/card/header.html` |
+| `<ui:button>` | `ui/button.html` |
+| `<ns:item>` | `ns/item.html` |
+
+Standard XML and URI prefixes (`svg:`, `xml:`, `xlink:`, `xhtml:`, `atom:`, `http:`, `https:`, and so on) are left alone as plain text, and component tags are never parsed inside `{% raw %}`, HTML comments, `<script>`, `<style>`, or `<textarea>`.
+
+### Props
+
+Declare a component's inputs at the top with `{% props %}`. A prop without `=` is required. Types are optional and can be combined with `|`: `str`, `int`, `float`, `bool`, `none`, `list`, `map`, `slot`, `any`, or quoted string choices such as `"primary" | "danger" | "ghost"`.
+
+When calling a component:
+
+- **Plain attributes** pass text: `variant="danger"`. `{{ ... }}` works inside quotes: `hx-post="{{ url("camp:create") }}"`.
+- **Colon attributes** evaluate a Jinja expression: `:disabled="saving"`, `:count="incidents|length"`. Shorthand `:disabled` is the same as `:disabled="disabled"`.
+- **Bare attributes** pass `true`: `disabled`.
+- **Block tags aren't allowed inside a component tag.** Write `:disabled="saving"` instead of `{% if saving %}disabled{% endif %}`.
+
+### Slots
+
+Everything inside `<x:card>...</x:card>` is rendered in the caller's scope and passed as `{{ slot }}`. For named slots, use `<x-slot:name>` and read `{{ slots.name }}`:
+
+```html
+{# templates/components/card.html #}
+{% props title: str | slot | none = none %}
+<section {{ attrs.merge(class="card") }}>
+  {% if slots.header %}<header>{{ slots.header }}</header>
+  {% elif title %}<header><h2>{{ title }}</h2></header>{% endif %}
+  <div class="card-body">{{ slot }}</div>
+  {% if slots.footer %}<footer>{{ slots.footer }}</footer>{% endif %}
+</section>
+```
+
+```html
+<x:card title="Blood in the boathouse">
+  <p>{{ incident.report }}</p>
+  <x-slot:footer><x:button variant="ghost">Blame raccoons</x:button></x-slot:footer>
+</x:card>
+
+<x:card>
+  <x-slot:title>Lights <em>under</em> the lake</x-slot:title>
+  <p>Under review.</p>
+</x:card>
+```
+
+When a prop's type includes `slot` (such as `title: str | slot | none = none`), callers can pass it either as a short attribute (`title="..."`) or as `<x-slot:title>...</x-slot:title>`. Passing both is an error.
+
+### Extra attributes (`attrs`)
+
+Any attribute not declared in `{% props %}` goes into `attrs`:
+
+- `{{ attrs }}` prints the attributes, always escaped for quoted HTML attributes.
+- `attrs.merge(class="btn", role="button")` returns a new attribute bag: `class` values concatenate (defaults first, caller classes after), `style` values join with `; `, and caller values win for every other attribute. You can also pass a map for hyphenated names: `attrs.merge({"aria-live": "polite"})`.
+- `attrs.without("id", "class")` and `attrs.only("hx-post", "hx-target")` return filtered bags.
+- `attrs.get("id")` and `attrs.has("disabled")` inspect individual attributes.
+
+Boolean `true` renders as presence (`disabled`) and `false` or `none` is omitted, except on `aria-*`, `data-*`, `draggable`, `contenteditable`, `spellcheck`, and `translate`, where `"true"` and `"false"` are always kept.
+
+### Scope, caching, and static checks
+
+Components run in an isolated scope: they see only their declared props, `slot`, `slots`, `attrs`, template functions (`url`, `static`, `_`, filters), and the active locale (`locale`, `LANGUAGE_CODE`, `LANGUAGE_BIDI`). Parent template variables, `user`, `messages`, and `csrf_input` don't leak in implicitly — pass them as props or inside a slot.
+
+Because slots and attributes can contain per-visitor CSRF tokens, `slot`, `slots`, and `attrs` are refused inside `{% cache %}`.
+
+You can also render any component directly from Blood by passing a `Context` struct whose fields supply its props:
+
+```blood
+@derive(djugular.templatelet.Context)
+struct ButtonProps {
+    variant: str = "primary"
+    disabled: bool = false
+}
+
+fn button_fragment() -> str needs { djugular.templatelet.Templates } fails { djugular.templatelet.Error } {
+    djugular.templatelet.render("components/button.html", ButtonProps { variant: "danger" })?
+}
+```
+
+`blood run -- check --json` checks all project and app templates statically for unknown components, missing required props, invalid choice literals, near-miss prop typos, and syntax errors. In tests, call `djugular.testing.check_templates()` (or `djugular.templatelet.check_templates()`).
+
 ## What djugular adds
 
 In a djugular project, every template also has:

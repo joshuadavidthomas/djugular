@@ -17,7 +17,7 @@ priv const MAX_NESTING: u64 = 150
 priv const RESERVED: [str; 8] = ["true", "True", "false", "False", "none", "None", "loop", "self"]
 
 priv fn parse(name: str, source: str) -> Template fails { Error } {
-    let t = Template { name: name.clone(), exprs: [], bodies: [[]], blocks: [], loops: [], macros: [], trans_blocks: [] }
+    let t = Template { name: name.clone(), exprs: [], bodies: [[]], blocks: [], loops: [], macros: [], trans_blocks: [], props: [], has_props: false, components: [] }
     let p = Parser { spots: tokenize(source), at: 0, last: 1, depth: 0, in_loop: false, in_macro: false, t }
     try {
         let nodes = parse_nodes(mut p, [])?
@@ -450,22 +450,52 @@ priv fn parse_brackets(mut p: Parser, line: u64) -> u64 fails { Slip } {
 
 /// Everything up to a tag whose name is in `ends`. That name is the token here afterwards.
 priv fn parse_nodes(mut p: Parser, ends: [str]) -> Vec<Node> fails { Slip } {
+    let ignored_slots: Vec<ComponentSlot> = []
+    parse_nodes_until(mut p, ends, .None, .None, false, mut ignored_slots)?
+}
+
+priv fn parse_nodes_until(
+    mut p: Parser,
+    ends: [str],
+    stop_comp: Option<(str, str)>,
+    stop_slot: Option<str>,
+    allow_slots: bool,
+    mut slots: Vec<ComponentSlot>,
+) -> Vec<Node> fails { Slip } {
     let nodes: Vec<Node> = []
     while true {
         check_token(p)?
         let line = here(p)
         let token = p.spots[p.at].token.clone()
-        if token is .End { return nodes }
+        if token is .End {
+            if stop_comp is .Some(sc) { fail wrong(p, "unclosed component tag <${sc.0}:${sc.1}>") }
+            if stop_slot is .Some(sn) { fail wrong(p, "unclosed slot tag <x-slot:$sn>") }
+            return nodes
+        }
         advance(mut p)
         match token {
             .Text { text } => nodes.push(Node { kind: .Text { text: text.clone() }, line })
             .Open { block } => {
                 if block {
                     check_token(p)?
-                    if p.spots[p.at].token is .Name { name } { if one_of(ends, name) { return nodes } }
+                    let is_props = false
+                    if p.spots[p.at].token is .Name { name } {
+                        if one_of(ends, name) { return nodes }
+                        if name == "props" { is_props = true }
+                    }
                     let node = parse_tag(mut p)?
                     need_block_end(mut p)?
-                    nodes.push(node)
+                    if is_props {
+                        if p.spots[p.at].token is .Text { text } {
+                            if text.starts_with("\r\n") {
+                                p.spots[p.at].token = .Text { text: text[2..text.len()].clone() }
+                            } else if text.starts_with("\n") {
+                                p.spots[p.at].token = .Text { text: text[1..text.len()].clone() }
+                            }
+                        }
+                    } else {
+                        nodes.push(node)
+                    }
                 } else {
                     let at = here(p)
                     let value = parse_expr(mut p)?
@@ -475,10 +505,206 @@ priv fn parse_nodes(mut p: Parser, ends: [str]) -> Vec<Node> fails { Slip } {
                     nodes.push(Node { kind: .Print { value }, line: at })
                 }
             }
+            .CompOpen { ns, name } => {
+                let at = parse_component(mut p, ns, name, line)?
+                nodes.push(Node { kind: .Component { at }, line })
+            }
+            .CompClose { ns, name } => {
+                if stop_comp is .Some(sc) {
+                    if sc.0 == ns && sc.1 == name { return nodes }
+                    fail wrong(p, "unexpected closing tag </$ns:$name>, expected </${sc.0}:${sc.1}>")
+                }
+                fail wrong(p, "unexpected closing tag </$ns:$name>")
+            }
+            .SlotOpen { name } => {
+                if !allow_slots { fail wrong(p, "named slot <x-slot:$name> can only appear directly inside a component tag") }
+                parse_slot(mut p, name, line, mut slots)?
+            }
+            .SlotClose { name } => {
+                if stop_slot is .Some(sn) {
+                    if sn == name { return nodes }
+                    fail wrong(p, "unexpected closing tag </x-slot:$name>, expected </x-slot:$sn>")
+                }
+                fail wrong(p, "unexpected closing tag </x-slot:$name>")
+            }
             other => fail wrong(p, "unexpected ${describe(other)}")
         }
     }
     nodes
+}
+
+priv fn parse_component(mut p: Parser, ns: str, name: str, line: u64) -> u64 fails { Slip } {
+    deeper(mut p)?
+    let attrs: Vec<ComponentAttr> = []
+    let self_closing = false
+    while true {
+        check_token(p)?
+        let aline = here(p)
+        match p.spots[p.at].token.clone() {
+            .CompTagEnd { self_closing: sc } => {
+                advance(mut p)
+                self_closing = sc
+                break
+            }
+            .CompAttr { name: aname, dynamic } => {
+                advance(mut p)
+                check_token(p)?
+                let val: ComponentAttrValue = if dynamic {
+                    if p.spots[p.at].token is .CompExprOpen {
+                        advance(mut p)
+                        let expr = parse_expr(mut p)?
+                        check_token(p)?
+                        if !(p.spots[p.at].token is .CompExprClose) {
+                            fail unexpected(mut p, "end of attribute expression")
+                        }
+                        advance(mut p)
+                        .Expr { expr }
+                    } else {
+                        // Shorthand `:disabled` is equivalent to `:disabled="disabled"`.
+                        let var_name = aname.replace("-", "_")
+                        let expr = add_expr(mut p, .Name { name: var_name }, aline)
+                        .Expr { expr }
+                    }
+                } else if p.spots[p.at].token is .CompAttrValStart {
+                    advance(mut p)
+                    parse_comp_attr_val(mut p)?
+                } else {
+                    .BoolTrue
+                }
+                attrs.push(ComponentAttr { name: aname, dynamic, value: val, line: aline })
+            }
+            other => fail wrong(p, "unexpected ${describe(other)} inside <$ns:$name>")
+        }
+    }
+    let slots: Vec<ComponentSlot> = []
+    let body: Option<u64> = if self_closing {
+        .None
+    } else {
+        let body_nodes = parse_nodes_until(mut p, [], .Some((ns.clone(), name.clone())), .None, true, mut slots)?
+        p.t.bodies.push(body_nodes)
+        .Some(p.t.bodies.len() - 1)
+    }
+    p.depth -= 1
+    p.t.components.push(ComponentCall { ns: ns.clone(), name: name.clone(), attrs, body, slots, line })
+    p.t.components.len() - 1
+}
+
+priv fn parse_comp_attr_val(mut p: Parser) -> ComponentAttrValue fails { Slip } {
+    let parts: Vec<AttrPart> = []
+    while true {
+        check_token(p)?
+        let tok = p.spots[p.at].token.clone()
+        match tok {
+            .CompAttrValEnd => {
+                advance(mut p)
+                break
+            }
+            .Text { text } => {
+                advance(mut p)
+                parts.push(.Text { text: text.clone() })
+            }
+            .Open { block: false } => {
+                advance(mut p)
+                let expr = parse_expr(mut p)?
+                check_token(p)?
+                if !(p.spots[p.at].token is .Close { block: false }) {
+                    fail unexpected(mut p, "end of variable block")
+                }
+                advance(mut p)
+                parts.push(.Expr { expr })
+            }
+            other => fail wrong(p, "unexpected ${describe(other)} in component attribute value")
+        }
+    }
+    if parts.is_empty() { return .Static { text: "" } }
+    if parts.len() == 1 {
+        if parts[0] is .Text { text } { return .Static { text: text.clone() } }
+    }
+    .Interpolated { parts }
+}
+
+priv fn parse_slot(mut p: Parser, sname: str, line: u64, mut slots: Vec<ComponentSlot>) fails { Slip } {
+    deeper(mut p)?
+    check_token(p)?
+    let self_closing = match p.spots[p.at].token {
+        .CompTagEnd { self_closing: sc } => {
+            advance(mut p)
+            sc
+        }
+        .CompAttr { name, .. } => fail wrong(p, "named slot <x-slot:$sname> does not accept attributes (got `$name`)")
+        other => fail wrong(p, "unexpected ${describe(other)} inside <x-slot:$sname>")
+    }
+    for existing in slots {
+        if existing.name == sname { fail wrong(p, "duplicate named slot <x-slot:$sname>") }
+    }
+    let body_nodes: Vec<Node> = if self_closing {
+        []
+    } else {
+        let nested: Vec<ComponentSlot> = []
+        parse_nodes_until(mut p, [], .None, .Some(sname.clone()), false, mut nested)?
+    }
+    p.depth -= 1
+    p.t.bodies.push(body_nodes)
+    slots.push(ComponentSlot { name: sname.clone(), body: p.t.bodies.len() - 1, line })
+}
+
+priv fn parse_props(mut p: Parser, _line: u64) fails { Slip } {
+    if p.t.has_props { fail wrong(p, "`{% props %}` can only appear once per template") }
+    if p.depth > 1 || p.in_loop || p.in_macro { fail wrong(p, "`{% props %}` must be at the top level of a template") }
+    p.t.has_props = true
+    while !is_block_end(p) {
+        check_token(p)?
+        let pline = here(p)
+        let pname = any_name(mut p)?
+        if one_of(RESERVED, pname) || pname == "slot" || pname == "slots" || pname == "attrs" {
+            fail wrong(p, "cannot declare reserved prop name `$pname`")
+        }
+        for existing in p.t.props {
+            if existing.name == pname { fail wrong(p, "duplicate prop `$pname` in `{% props %}`") }
+        }
+        let types: Vec<PropType> = []
+        if skip_mark(mut p, ":")? {
+            types.push(parse_prop_type(mut p)?)
+            while skip_mark(mut p, "|")? {
+                types.push(parse_prop_type(mut p)?)
+            }
+        }
+        let default: Option<u64> = if skip_mark(mut p, "=")? {
+            .Some(parse_expr(mut p)?)
+        } else {
+            .None
+        }
+        p.t.props.push(PropDef { name: pname, types, default, line: pline })
+        if !is_block_end(p) {
+            need_mark(mut p, ",")?
+        }
+    }
+}
+
+priv fn parse_prop_type(mut p: Parser) -> PropType fails { Slip } {
+    check_token(p)?
+    match p.spots[p.at].token.clone() {
+        .Str { value } => {
+            advance(mut p)
+            .Literal { value }
+        }
+        .Name { name } => {
+            advance(mut p)
+            match name {
+                "any" => .Any
+                "str" => .Str
+                "int" => .Int
+                "float" => .Float
+                "bool" => .Bool
+                "none" | "None" => .Null
+                "list" => .List
+                "map" => .Map
+                "slot" => .Slot
+                _ => fail wrong(p, "unknown prop type `$name` (expected str, int, float, bool, none, list, map, slot, any, or a quoted string choice)")
+            }
+        }
+        other => fail wrong(p, "unexpected ${describe(other)} in prop type")
+    }
 }
 
 /// The rest of a tag that has something in it, up to the tag that ends it.
@@ -621,6 +847,10 @@ priv fn parse_tag(mut p: Parser) -> Node fails { Slip } {
             let at = p.t.trans_blocks.len()
             p.t.trans_blocks.push(TransBlock { ctx, bindings, vars, singular, plural, count_var })
             .Trans { at }
+        }
+        "props" => {
+            parse_props(mut p, line)?
+            .Text { text: "" }
         }
         "break" => {
             if !p.in_loop { fail wrong(p, "'break' must be placed inside a loop") }

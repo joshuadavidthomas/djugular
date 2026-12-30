@@ -1,0 +1,210 @@
+namespace djugular.templatelet
+
+@derive(Context)
+priv struct CompPageCtx {
+    saving: bool = false
+    disabled: bool = false
+    label: str = "File it"
+    secret_parent: str = "do-not-leak"
+    safe_quote: Safe = Safe { html: "a\" onmouseover=\"alert(1)" }
+    csp_nonce: str = "abc123"
+    csrf_input: Safe = Safe { html: "<input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"tok-999\">" }
+}
+
+@derive(Context)
+priv struct DirectBtnCtx {
+    variant: str = "danger"
+    extra_shared_key: str = "ignored-on-direct-render"
+}
+
+@derive(Context)
+priv struct BadDirectBtnCtx {
+    variant: str = "nope"
+}
+
+priv layer FakeGlobals: Templates needs { Templates } {
+    fn variable(name: str) -> Option<Value> {
+        match name {
+            "user" => .Some(text("admin_secret"))
+            "messages" => .Some(text("flash_secret"))
+            "csrf_input" => .Some(.Safe { value: "<input name=\"csrf\" value=\"tok-1\">" })
+            "locale" => .Some(text("en-US"))
+            "LANGUAGE_CODE" => .Some(text("en"))
+            _ => Templates.variable(name)
+        }
+    }
+    fn has(kind: Kind, name: str) -> bool {
+        if kind == .Function && name == "url" { return true }
+        Templates.has(kind, name)
+    }
+    fn run_function(name: str, args: Args) -> Value fails { Refused } {
+        if name == "url" {
+            let target = (args.get(0, "name") ?? text("")).to_text()
+            return text("/route/$target/")
+        }
+        Templates.run_function(name, args)?
+    }
+    ..
+}
+
+priv const BTN_TPL: str = "{% props\n  variant: \"primary\" | \"danger\" | \"ghost\" = \"primary\",\n  size: \"sm\" | \"md\" = \"md\",\n  type: \"button\" | \"submit\" = \"button\",\n  disabled: bool = false,\n  href: str | none = none\n%}\n{%- set look = attrs.merge(class=\"btn btn-\" ~ variant ~ \" btn-\" ~ size) -%}\n{% if href and not disabled -%}\n<a href=\"{{ href }}\" {{ look }}>{{ slot }}</a>\n{%- else -%}\n<button type=\"{{ type }}\"{% if disabled %} disabled{% endif %} {{ look }}>{{ slot }}</button>\n{%- endif %}"
+
+priv const CARD_TPL: str = "{% props title: str | slot | none = none %}\n<section {{ attrs.merge(class=\"card\") }}>{% if slots.header %}<header>{{ slots.header }}</header>{% elif title %}<header><h2>{{ title }}</h2></header>{% endif %}<div class=\"body\">{{ slot }}</div>{% if slots.footer %}<footer>{{ slots.footer }}</footer>{% endif %}</section>"
+
+test "components: props, defaults, dynamic attrs, slots, and attrs.merge" {
+    let files: Vec<(str, str)> = [
+        ("components/button.html", BTN_TPL)
+        ("components/card.html", CARD_TPL)
+        ("components/card/header.html", "<h3>{{ slot }}</h3>")
+        ("ui/badge.html", "{% props tone: \"info\" | \"warn\" = \"info\" %}<span {{ attrs.merge(class=\"badge badge-\" ~ tone) }}>{{ slot }}</span>")
+        ("page.html", "<x:button variant=\"danger\" :disabled=\"saving\" class=\"wide\" hx-post=\"{{ url(\"camp:create\") }}\" autofocus>{{ label }}</x:button>")
+        ("shorthand.html", "<x:button :disabled>{{ label }}</x:button>")
+        ("nested.html", "<x:card title=\"Camp &amp; Lake\" class=\"featured\"><x:card.header>Inside</x:card.header><ui:badge tone=\"warn\">Alert</ui:badge><x-slot:footer><x:button variant=\"ghost\">Close</x:button></x-slot:footer></x:card>")
+        ("slot_prop.html", "<x:card><x-slot:title>Lights <em>under</em> the lake</x-slot:title>Body</x:card>")
+    ]
+    provide { Memory(files), FakeGlobals } {
+        let out = render("page.html", CompPageCtx { saving: true })?
+        assert out == "<button type=\"button\" disabled class=\"btn btn-danger btn-md wide\" hx-post=\"/route/camp:create/\" autofocus>File it</button>"
+
+        let sh = render("shorthand.html", CompPageCtx { disabled: true })?
+        assert sh == "<button type=\"button\" disabled class=\"btn btn-primary btn-md\">File it</button>"
+
+        // Static entity decoding: `Camp &amp; Lake` must escape ONCE, not double-escape to `&amp;amp;`.
+        let nested = render("nested.html", CompPageCtx {})?
+        assert nested == "<section class=\"card featured\"><header><h2>Camp &amp; Lake</h2></header><div class=\"body\"><h3>Inside</h3><span class=\"badge badge-warn\">Alert</span></div><footer><button type=\"button\" class=\"btn btn-ghost btn-md\">Close</button></footer></section>"
+
+        // Prop-or-slot symmetry: `<x-slot:title>` fills `title: str | slot | none`.
+        let sp = render("slot_prop.html", CompPageCtx {})?
+        assert sp == "<section class=\"card\"><header><h2>Lights <em>under</em> the lake</h2></header><div class=\"body\">Body</div></section>"
+    }
+}
+
+test "components: attrs escaping, boolean semantics, and immutability" {
+    let files: Vec<(str, str)> = [
+        ("components/box.html", "{% set merged = attrs.merge({\"aria-live\": \"polite\", \"role\": \"region\"}, class=\"box\", style=\"color:red\") %}{% set trimmed = attrs.without(\"id\") %}{% set only_hx = attrs.only(\"hx-get\") %}{% if attrs %}Y{% else %}N{% endif %}|{{ merged }}|{{ trimmed }}|{{ only_hx }}|{{ attrs.get(\"id\", \"none\") }}|{{ attrs.has(\"hidden\") }}|{{ attrs.has(\"disabled\") }}")
+        ("empty.html", "<x:box />")
+        ("rich.html", "<x:box id=\"b1\" class=\"extra\" style=\"margin:0\" role=\"dialog\" :title=\"safe_quote\" :disabled=\"false\" hidden aria-expanded=\"false\" :aria-hidden=\"false\" :data-open=\"true\" hx-get=\"/x\" />")
+    ]
+    provide { Memory(files) } {
+        let e = render("empty.html", CompPageCtx {})?
+        assert e == "N|aria-live=\"polite\" role=\"region\" class=\"box\" style=\"color:red\"|||none|False|False"
+
+        let r = render("rich.html", CompPageCtx {})?
+        // Safe value in `:title` MUST be attribute-escaped (`&quot;`), `role` caller wins, `disabled=false` omitted,
+        // `hidden` kept as bare boolean, `aria-*` and `data-*` keep explicit `"false"`/`"true"`, original `attrs` untouched.
+        assert r.starts_with("Y|")
+        assert r.contains("aria-live=\"polite\" role=\"dialog\" class=\"box extra\" style=\"color:red; margin:0\"")
+        assert r.contains("title=\"a&quot; onmouseover=&quot;alert(1)\"")
+        assert !r.contains("disabled")
+        assert r.contains(" hidden ")
+        assert r.contains("aria-expanded=\"false\"")
+        assert r.contains("aria-hidden=\"false\"")
+        assert r.contains("data-open=\"true\"")
+        assert r.contains("|hx-get=\"/x\"|b1|True|False")
+    }
+}
+
+test "components: strict scope isolation, caller-scoped slots, and block partials" {
+    let files: Vec<(str, str)> = [
+        ("components/iso.html", "[p={{ secret_parent }}][u={{ user }}][m={{ messages }}][c={{ csrf_input }}][l={{ locale }}][fn={{ url(\"ok\") }}][slot={{ slot }}]")
+        ("page.html", "<x:iso>{% block part %}Hi {{ secret_parent }} {{ user }}{% endblock %}</x:iso>")
+    ]
+    provide { Memory(files), FakeGlobals } {
+        let full = render("page.html", CompPageCtx {})?
+        // Component body sees NONE of parent vars, `user`, `messages`, or `csrf_input`,
+        // but DOES see `locale`, `url(...)`, and caller-evaluated `slot`.
+        assert full == "[p=][u=][m=][c=][l=en-US][fn=/route/ok/][slot=Hi do-not-leak admin_secret]"
+
+        // `#part` htmx partial rendering works for a block nested inside a component call.
+        let partial = render("page.html#part", CompPageCtx {})?
+        assert partial == "Hi do-not-leak admin_secret"
+    }
+}
+
+test "components: slot, slots, and attrs are refused inside {% cache %}" {
+    let files: Vec<(str, str)> = [
+        ("components/cached_slot.html", "{% cache \"k\", 60 %}{{ slot }}{% endcache %}")
+        ("components/cached_attrs.html", "{% cache \"k\", 60 %}<div {{ attrs }}></div>{% endcache %}")
+        ("components/plain.html", "<div>{{ slot }}</div>")
+        ("use_slot.html", "<x:cached_slot>{{ csrf_input }}</x:cached_slot>")
+        ("use_attrs.html", "<x:cached_attrs id=\"x\" />")
+        ("outer_cache.html", "{% cache \"outer\", 60 %}<x:plain>hi</x:plain>{% endcache %}")
+    ]
+    provide { Memory(files), FakeGlobals } {
+        assert (try render("use_slot.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("cannot be used inside `{% cache %}`")
+        assert (try render("use_attrs.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("cannot be used inside `{% cache %}`")
+        assert (try render("outer_cache.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("cannot be used inside `{% cache %}`")
+    }
+}
+
+test "components: raw HTML, comments, XML prefixes, and syntax errors" {
+    let files: Vec<(str, str)> = [
+        ("safe.html", "{% raw %}<x:none>{% endraw %}<!-- <x:none> --><script nonce=\"{{ csp_nonce }}\">const x = \"<x:none>\";</script><style>/* <x:none> */</style><textarea><x:none></textarea><svg:rect /><atom:link href=\"x\" /><https://example.com>")
+        ("bad_tag_block.html", "<x:btn {% if saving %}disabled{% endif %}>Hi</x:btn>")
+        ("unclosed.html", "<x:btn>Hi")
+        ("mismatch.html", "<x:btn></x:other>")
+        ("orphan_slot.html", "<x-slot:header>Hi</x-slot:header>")
+        ("components/loop.html", "<x:loop />")
+        ("recurse.html", "<x:loop />")
+    ]
+    provide { Memory(files) } {
+        let s = render("safe.html", CompPageCtx {})?
+        assert s == "<x:none><!-- <x:none> --><script nonce=\"abc123\">const x = \"<x:none>\";</script><style>/* <x:none> */</style><textarea><x:none></textarea><svg:rect /><atom:link href=\"x\" /><https://example.com>"
+
+        assert (try render("bad_tag_block.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains(":prop")
+        assert (try render("unclosed.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("unclosed component tag")
+        assert (try render("mismatch.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("unexpected closing tag")
+        assert (try render("orphan_slot.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("only appear directly inside a component")
+        assert (try render("recurse.html", CompPageCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("recursion limit")
+    }
+}
+
+test "components: direct rendering from Blood applies defaults and ignores extra context" {
+    let files: Vec<(str, str)> = [
+        ("components/button.html", BTN_TPL)
+        ("components/req.html", "{% props title: str %}<h1>{{ title }}</h1>")
+    ]
+    provide { Memory(files) } {
+        let html = render("components/button.html", DirectBtnCtx {})?
+        assert html == "<button type=\"button\" class=\"btn btn-danger btn-md\"></button>"
+
+        assert (try render("components/button.html", BadDirectBtnCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("prop `variant` expects")
+        assert (try render("components/req.html", DirectBtnCtx {})) is .Err(.TemplateSyntaxError { message, .. }) && message.contains("missing required prop `title`")
+    }
+}
+
+test "components: static checker catches unknown tags, missing props, bad choices, typos, and tag hints" {
+    let clean: Vec<(str, str)> = [
+        ("components/button.html", BTN_TPL)
+        ("components/card.html", CARD_TPL)
+        ("ui/button.html", BTN_TPL)
+        ("ok.html", "<x:card title=\"Hi\" class=\"c\" hx-get=\"/\" aria-label=\"Card\" data-id=\"1\"><x:button variant=\"danger\">Go</x:button></x:card>")
+    ]
+    provide { Memory(clean) } {
+        assert check_templates().is_empty()
+    }
+
+    let broken: Vec<(str, str)> = [
+        ("components/button.html", BTN_TPL)
+        ("components/req.html", "{% props title: str, variant: \"primary\" | \"danger\" = \"primary\" %}<h1>{{ title }}</h1>")
+        ("ui/button.html", BTN_TPL)
+        ("bad_unknown.html", "<x:buton>Hi</x:buton>")
+        ("bad_missing.html", "<x:req />")
+        ("bad_choice.html", "<x:button variant=\"primry\">Go</x:button>")
+        ("bad_typo.html", "<x:button varaint=\"danger\">Go</x:button>")
+        ("bad_hint.html", "<ui-button>Oops</ui-button>")
+    ]
+    let issues = check_component_sources(broken)
+    let codes: Vec<str> = [i.code.clone() for i in issues]
+    assert codes.contains("component.unknown")
+    assert codes.contains("component.missing_prop")
+    assert codes.contains("component.invalid_choice")
+    assert codes.contains("component.typo_prop")
+    assert codes.contains("component.tag_hint")
+    for issue in issues {
+        if issue.code == "component.unknown" { assert issue.fix.contains("<x:button>") }
+        if issue.code == "component.invalid_choice" { assert issue.message.contains("\"primary\"") }
+        if issue.code == "component.typo_prop" { assert issue.fix.contains("`variant`") }
+        if issue.code == "component.tag_hint" { assert issue.severity == "warning" && issue.fix.contains("<ui:button>") }
+    }
+}

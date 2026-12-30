@@ -37,9 +37,9 @@ priv fn render_value(name: str, context: Value, autoescape: bool) -> str needs {
     let root = context.names()
     let run = Run {
         templates: Vec.new_linear<Shared<Template>>(), names: [], current: 0, parent: .None
-        root, frames: [new_frame()], floor: 0, extra: 0, closures: [], loops: [], macros: [], spaces: [], turns: []
+        root, frames: [new_frame()], floor: 0, extra: 0, closures: [], loops: [], macros: [], spaces: [], turns: [], attr_bags: []
         blocks: [], block: .None, extended: [], piped: .Null
-        autoescape, strict: Templates.strict(), discarding: block.is_some(), cache_depth: 0u64, csrf_values: [], out: ""
+        autoescape, strict: Templates.strict(), discarding: block.is_some(), in_component: false, cache_depth: 0u64, csrf_values: [], out: ""
     }
     let done = try render_file(mut run, file, block)
     let Run { templates, out, .. } = move run
@@ -50,6 +50,7 @@ priv fn render_value(name: str, context: Value, autoescape: bool) -> str needs {
 
 priv fn render_file(mut run: Run, file: str, block: Option<str>) needs { Templates } fails { Error } {
     let t = load(mut run, file)?
+    bind_direct_props(mut run, t)?
     start_blocks(mut run, t)
     run_part(mut run, t, .Body { at: 0 })?
     if block is .Some(name) {
@@ -84,6 +85,7 @@ priv linear struct Run {
     macros: Vec<MacroState>
     spaces: Vec<Vec<Entry>>
     turns: Vec<Turns>
+    attr_bags: Vec<Vec<Entry>>
 
     blocks: Vec<BlockState>
     /// The block it's in.
@@ -96,6 +98,8 @@ priv linear struct Run {
     strict: bool
     /// Whether what's rendered is thrown away, so that blocks don't need to run.
     discarding: bool
+    /// Whether currently rendering inside a `<ns:name>` component tag (restricts global variable lookup).
+    in_component: bool
     /// Nesting depth inside `{% cache %} ... {% endcache %}` (blocks `csrf_input` / `csrf_token`).
     cache_depth: u64
     /// Non-empty CSRF input/token values evaluated during this render (never allowed inside cached fragments).
@@ -365,6 +369,7 @@ priv fn run_node(mut run: Run, t: Template, node: Node) -> Flow needs { Template
             }
         }
         .Trans { at } => run_trans(mut run, t, at)?
+        .Component { at } => run_component(mut run, t, t.components[at])?
         .Break => return .Break
         .Continue => return .Continue
     }
@@ -480,6 +485,10 @@ priv fn not_a_name(v: Value) -> Problem {
 
 priv fn print(mut run: Run, v: Value) fails { Problem } {
     check_defined(v, run.strict)?
+    if v is .Handle { kind: .Attrs, id, .. } {
+        run.out.push(render_attr_bag(run.attr_bags[id]))
+        return
+    }
     if has_handle(v) {
         let shown = settle(run, v, false, 0)
         run.out.push(if run.autoescape { escaped(shown) } else { shown.to_text() })
@@ -571,6 +580,7 @@ priv const FUNCTIONS: [str; 6] = ["cycler", "dict", "joiner", "lipsum", "namespa
 priv fn value_of(run: Run, name: str) -> Value needs { Templates } {
     if find(run, name) is .Some(v) { return v.to_owned() }
     if one_of(FUNCTIONS, name) || Templates.has(.Function, name) { return .Handle { kind: .Function, id: 0, name: name.clone() } }
+    if run.in_component && !one_of(COMPONENT_SAFE_VARS, name) { return .Undefined { name: name.clone() } }
     Templates.variable(name) ?? .Undefined { name: name.clone() }
 }
 
@@ -889,6 +899,245 @@ priv fn run_included(mut run: Run, template: u64, without_context: bool) needs {
     run.frames[top].closure = closure
     run.extra -= 10
     let _ = ran?
+}
+
+/// When a template with `{% props %}` is rendered directly from Blood (`render("components/foo.html", ctx)`),
+/// validates required props, applies defaults, and supplies empty `slot`, `slots`, and `attrs` if absent.
+/// Extra keys in `run.root` (such as `djugular.Shared` globals) are left untouched.
+priv fn bind_direct_props(mut run: Run, template: u64) needs { Templates } fails { Error } {
+    let shared = run.templates.view_linear()[template].share()
+    let info = Shared.with(shared) { t => (t.name.clone(), t.has_props, t.props.clone()) }
+    Shared.release(move shared)
+    if !info.1 { return }
+    let tname = info.0
+    let props = info.2
+    let has_slot = false
+    let has_slots = false
+    let has_attrs = false
+    for e in run.root {
+        if e.key == "slot" { has_slot = true }
+        else if e.key == "slots" { has_slots = true }
+        else if e.key == "attrs" { has_attrs = true }
+    }
+    if !has_slot { put(mut run.root, "slot", .Safe { value: "" }) }
+    if !has_slots { put(mut run.root, "slots", .Map { entries: [] }) }
+    if !has_attrs {
+        run.attr_bags.push([])
+        put(mut run.root, "attrs", .Handle { kind: .Attrs, id: run.attr_bags.len() - 1, name: "attrs" })
+    }
+    let shared2 = run.templates.view_linear()[template].share()
+    let res = Shared.with(shared2) { t => try bind_direct_prop_defs(mut run, t, tname, props) }
+    Shared.release(move shared2)
+    res?
+}
+
+priv fn bind_direct_prop_defs(mut run: Run, t: Template, tname: str, props: [PropDef]) needs { Templates } fails { Error } {
+    for p in props {
+        let existing: Option<Value> = .None
+        for e in run.root {
+            if e.key == p.name { existing = .Some(e.value.clone()); break }
+        }
+        match existing {
+            .Some(val) => {
+                if (try validate_prop_value(tname, p, val)) is .Err(prob) {
+                    fail placed(prob, t, p.line)
+                }
+            }
+            .None => {
+                match p.default {
+                    .Some(def_expr) => {
+                        let def_val = eval(mut run, t, def_expr)?
+                        put(mut run.root, p.name, def_val)
+                    }
+                    .None => {
+                        fail Error.TemplateSyntaxError {
+                            template: tname.clone()
+                            line: p.line
+                            message: "template `$tname` is missing required prop `${p.name}`"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates attributes and slots in the caller's scope, then renders the component template in an isolated scope.
+priv fn run_component(mut run: Run, t: Template, call: ComponentCall) needs { Templates } fails { Problem, Error } {
+    if run.discarding { return }
+    let tag = "<${call.ns}:${call.name}>"
+    let target_path = component_template_path(call.ns, call.name)
+
+    // 1. Evaluate all attributes in caller scope.
+    let evaluated_attrs: Vec<(str, Value)> = []
+    for attr in call.attrs {
+        let val: Value = match attr.value {
+            .BoolTrue => .Bool { value: true }
+            .Static { text: s } => text(s)
+            .Interpolated { parts } => {
+                let buf = ""
+                for part in parts {
+                    match part {
+                        .Text { text: s } => buf.push(s)
+                        .Expr { expr } => {
+                            let ev = eval(mut run, t, expr)?
+                            check_defined(ev, run.strict)?
+                            buf.push(ev.to_text())
+                        }
+                    }
+                }
+                text(buf)
+            }
+            .Expr { expr } => {
+                let ev = eval(mut run, t, expr)?
+                check_defined(ev, run.strict)?
+                ev
+            }
+        }
+        evaluated_attrs.push((attr.name.clone(), val))
+    }
+
+    // 2. Capture default slot and named slots in caller scope.
+    let default_slot: Value = match call.body {
+        .Some(body_idx) => capture_body(mut run, t, body_idx)?
+        .None => markup(run.autoescape, "")
+    }
+    let named_slots: Vec<Entry> = []
+    for s in call.slots {
+        let sv = capture_body(mut run, t, s.body)?
+        put(mut named_slots, s.name, sv)
+    }
+
+    // 3. Load component template and check recursion depth.
+    let comp_tpl = load(mut run, target_path)?
+    run.extra += 10
+    check_depth(run)?
+
+    let shared = run.templates.view_linear()[comp_tpl].share()
+    let props = Shared.with(shared) { ct => ct.props.clone() }
+    Shared.release(move shared)
+
+    // 4. Partition caller attributes into declared props vs `attrs` bag.
+    let comp_root: Vec<Entry> = []
+    let bag: Vec<Entry> = []
+    let bound_props: Vec<str> = []
+
+    for pair in evaluated_attrs {
+        let attr_name = pair.0
+        let val = pair.1.clone()
+        let norm = attr_name.replace("-", "_")
+        let matched: Option<PropDef> = .None
+        for p in props {
+            if p.name == attr_name || p.name == norm {
+                matched = .Some(p.clone())
+                break
+            }
+        }
+        match matched {
+            .Some(p) => {
+                if bound_props.contains(p.name) {
+                    run.extra -= 10
+                    fail problem("component $tag received duplicate prop `${p.name}`")
+                }
+                if prop_accepts_slot(p) {
+                    for ns_entry in named_slots {
+                        if ns_entry.key == p.name {
+                            run.extra -= 10
+                            fail problem("component $tag received `${p.name}` as both an attribute and <x-slot:${p.name}>")
+                        }
+                    }
+                }
+                if (try validate_prop_value(tag, p, val)) is .Err(prob) {
+                    run.extra -= 10
+                    fail prob
+                }
+                bound_props.push(p.name.clone())
+                put(mut comp_root, p.name, val)
+            }
+            .None => {
+                put(mut bag, attr_name, val)
+            }
+        }
+    }
+
+    run.attr_bags.push(bag)
+    let bag_id = run.attr_bags.len() - 1
+    put(mut comp_root, "slot", default_slot)
+    put(mut comp_root, "slots", .Map { entries: named_slots.clone() })
+    put(mut comp_root, "attrs", .Handle { kind: .Attrs, id: bag_id, name: "attrs" })
+
+    // 5. Switch into isolated component scope, bind defaults / slot-props, and render.
+    let top = run.frames.len() - 1
+    let closure = std.mem.replace(mut run.frames[top].closure, .None)
+    let blocks = std.mem.replace(mut run.blocks, [])
+    let extended = std.mem.replace(mut run.extended, [])
+    let prev_parent = std.mem.replace(mut run.parent, .None)
+    let prev_root = std.mem.replace(mut run.root, comp_root)
+    let prev_floor = run.floor
+    let prev_in_comp = run.in_component
+    run.in_component = true
+    run.floor = run.frames.len()
+
+    let ran: Result<(), Error> = try {
+        let opened = try open(mut run, new_frame())
+        if opened is .Err(prob) { fail placed(prob, t, call.line) }
+        // Evaluate missing defaults and slot-props inside component scope.
+        let shared_def = run.templates.view_linear()[comp_tpl].share()
+        let def_res = Shared.with(shared_def) { ct => try bind_component_defaults(mut run, ct, t.name, call.line, tag, props, bound_props, named_slots) }
+        Shared.release(move shared_def)
+        let _ = def_res?
+        start_blocks(mut run, comp_tpl)
+        run_part(mut run, comp_tpl, .Body { at: 0 })?
+    }
+
+    if run.frames.len() > prev_floor { close(mut run) }
+    run.in_component = prev_in_comp
+    run.floor = prev_floor
+    run.root = prev_root
+    run.parent = prev_parent
+    run.extended = extended
+    run.blocks = blocks
+    run.frames[top].closure = closure
+    run.extra -= 10
+    ran?
+}
+
+priv fn bind_component_defaults(
+    mut run: Run,
+    ct: Template,
+    caller_name: str,
+    caller_line: u64,
+    tag: str,
+    props: [PropDef],
+    bound_props: [str],
+    named_slots: [Entry],
+) needs { Templates } fails { Error } {
+    for p in props {
+        if one_of(bound_props, p.name) { continue }
+        if prop_accepts_slot(p) {
+            let slot_val: Option<Value> = .None
+            for ns_entry in named_slots {
+                if ns_entry.key == p.name { slot_val = .Some(ns_entry.value.clone()); break }
+            }
+            if slot_val is .Some(sv) {
+                put(mut run.root, p.name, sv)
+                continue
+            }
+        }
+        match p.default {
+            .Some(def_expr) => {
+                let def_val = eval(mut run, ct, def_expr)?
+                put(mut run.root, p.name, def_val)
+            }
+            .None => {
+                fail Error.TemplateSyntaxError {
+                    template: caller_name.clone()
+                    line: caller_line
+                    message: "component $tag is missing required prop `${p.name}`"
+                }
+            }
+        }
+    }
 }
 
 /// The names that a template sets, without what it renders. Those that start with `_` are its own.
