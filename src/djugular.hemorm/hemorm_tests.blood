@@ -107,23 +107,26 @@ fn leaving_rows_out_keeps_the_ones_with_nothing_there() needs { Db } fails { Err
 }
 test "leaving rows out keeps the ones with nothing there" { provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, Memory } { leaving_rows_out_keeps_the_ones_with_nothing_there()? } }
 
-fn by_title() -> QuerySet<Incident, Incident.Fields> { Incident.objects().order_by { i => [i.title.asc()] } }
+fn by_screams() -> QuerySet<Incident, Incident.Fields> { Incident.objects().order_by { i => [i.screams.asc()] } }
 fn order_limit_and_offset() needs { Db } fails { Error } {
     let _ = camp()?
 
-    assert titles(by_title())? == "Blood,bell,lights"
-    assert titles(Incident.objects().order_by { i => [i.title.desc()] })? == "lights,bell,Blood"
-    assert titles(by_title().limit(1))? == "Blood"
-    assert titles(by_title().offset(1))? == "bell,lights"
-    assert titles(by_title().offset(1).limit(1))? == "bell"
-    assert by_title().first()? is .Some(i) && i.title == "Blood"
-    assert by_title().last()? is .Some(i) && i.title == "lights"
+    // Text ordering on collation-independent strings (`casey` < `robin`), and numeric ordering for limit/offset/slice.
+    assert std.text.join(Counselor.objects().order_by { c => [c.username.asc()] }.values_list { c => c.username }?, ",") == "casey,robin"
+    assert std.text.join(Counselor.objects().order_by { c => [c.username.desc()] }.values_list { c => c.username }?, ",") == "robin,casey"
+    assert titles(by_screams())? == "lights,Blood,bell"
+    assert titles(Incident.objects().order_by { i => [i.screams.desc()] })? == "bell,Blood,lights"
+    assert titles(by_screams().limit(1))? == "lights"
+    assert titles(by_screams().offset(1))? == "Blood,bell"
+    assert titles(by_screams().offset(1).limit(1))? == "Blood"
+    assert by_screams().first()? is .Some(i) && i.title == "lights"
+    assert by_screams().last()? is .Some(i) && i.title == "bell"
     assert Weapon.objects().first()? is .None
-    assert by_title().limit(2).count()? == 2
+    assert by_screams().limit(2).count()? == 2
     // A slice stays inside what's there already.
-    assert titles(by_title().slice(1, 3))? == "bell,lights" && titles(by_title().slice(1, 2))? == "bell"
-    assert titles(by_title().limit(2).slice(1, 99))? == "bell" && titles(by_title().offset(1).slice(1, 9))? == "lights"
-    assert titles(by_title().limit(2).slice(2, 4))? == "" && titles(by_title().slice(3, 1))? == "" && titles(by_title().slice(0, std.u64.MAX))? == "Blood,bell,lights"
+    assert titles(by_screams().slice(1, 3))? == "Blood,bell" && titles(by_screams().slice(1, 2))? == "Blood"
+    assert titles(by_screams().limit(2).slice(1, 99))? == "Blood" && titles(by_screams().offset(1).slice(1, 9))? == "bell"
+    assert titles(by_screams().limit(2).slice(2, 4))? == "" && titles(by_screams().slice(3, 1))? == "" && titles(by_screams().slice(0, std.u64.MAX))? == "lights,Blood,bell"
     assert Incident.objects().count()? == 3
     assert Incident.objects().exists()?
     assert !Incident.objects().filter { i => i.screams.gt(99) }.exists()?
@@ -165,8 +168,8 @@ fn many_rows_at_once() needs { Db } fails { Error } {
     assert Incident.objects().filter { i => i.screams.lt(5) }.update { i => [i.screams.add(1), i.status.set(.Explained)] }? == 2
     assert Incident.objects().values_list { i => i.screams }? == [13, 4, 1]
     assert Incident.objects().update { i => [i.explained_at.set(.None)] }? == 3
-    assert Incident.objects().order_by { i => [i.title.asc()] }.limit(1).update { i => [i.screams.set(0)] }? == 1
-    assert Incident.objects().filter { i => i.title.eq("Blood") }.get()?.screams == 0
+    assert Incident.objects().order_by { i => [i.id.asc()] }.limit(1).update { i => [i.screams.set(0)] }? == 1
+    assert Incident.objects().filter { i => i.title.eq("lights") }.get()?.screams == 0
     assert Incident.objects().filter { i => i.screams.gt(5) }.delete()? == 1
     let lots: Vec<Weapon> = []
     for n in 0..20000 { lots.push(Weapon { name: "arrow $n" }) }
@@ -833,6 +836,8 @@ test "PostgreSQL agrees" {
                 fresh()?
                 try { in_a_block("saved")? } catch { e => assert "in_a_block: $e" == "" }
             }
+            fresh()?
+            try { decimals_come_back_as_they_went_in()? } catch { e => assert "decimals_come_back_as_they_went_in: $e" == "" }
             // The server's own zone doesn't matter.
             let _ = execute("DO $$$$ BEGIN EXECUTE format('ALTER DATABASE %I SET timezone = %L', current_database(), 'America/Chicago'); END $$$$", [])?
         }
@@ -845,7 +850,7 @@ test "PostgreSQL agrees" {
         }
     }
 }
-fn fresh() needs { Db } fails { Error } { for sql in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] { let _ = execute(sql, [])? } }
+fn fresh() needs { Db } fails { Error } { for sql in ["DROP SCHEMA IF EXISTS public CASCADE", "CREATE SCHEMA public"] { let _ = execute(sql, [])? } }
 
 test "PostgreSQL connects when it's asked, and says what's wrong with an address" {
     provide { std.sys.Host } {
@@ -1015,15 +1020,6 @@ test "a decimal keeps all its digits on SQLite" {
             for r in raw_rows("SELECT DISTINCT typeof(amount) FROM ${quoted(LedgerEntry.model().table)}", [])? { kinds.push(Column.from_val<str>(r[0])?) }
             assert kinds == ["text"]
         }
-    }
-}
-
-/// Needs a PostgreSQL with nothing in it worth keeping.
-test "a decimal keeps all its digits on PostgreSQL" {
-    provide { std.sys.Host } {
-        let url = test_postgres()?
-        if url.is_empty() { return }
-        provide { tls.Unaudited, crypto.Unaudited, Postgres(url) } { fresh()?; decimals_come_back_as_they_went_in()? }
     }
 }
 
