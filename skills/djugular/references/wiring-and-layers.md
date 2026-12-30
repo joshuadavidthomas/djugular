@@ -81,32 +81,32 @@ Mount app services on a root `Site`, implement it in `Urls`, and serve it with `
 @derive(djugular.Views)
 pub service Site {
     @http.mount(path: "/camp")
-    fn camp(mut r: http.At<Incidents.Routes>) -> http.Response
+    fn camp(mut r: http.At<Incidents.Http.Routes>) -> http.Response
     @http.mount(path: "/accounts")
-    fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response
+    fn accounts(mut r: http.At<djugular.auth.Accounts.Http.Routes>) -> http.Response
     @http.mount(path: "/admin")
-    fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
+    fn admin(mut r: http.At<djugular.morgue.Admin.Http.Routes>) -> http.Response
 }
 
 layer Urls: Site needs { djugular.Web, djugular.morgue.Registry, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
-    fn camp(mut r: http.At<Incidents.Routes>) -> http.Response {
-        provide { IncidentViews } { Incidents.handle(mut r) }
+    fn camp(mut r: http.At<Incidents.Http.Routes>) -> http.Response {
+        provide { IncidentViews } { Incidents.Http.handle(mut r) }
     }
-    fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response {
-        provide { djugular.auth.AccountsViews } { djugular.auth.Accounts.handle(mut r) }
+    fn accounts(mut r: http.At<djugular.auth.Accounts.Http.Routes>) -> http.Response {
+        provide { djugular.auth.AccountsViews } { djugular.auth.Accounts.Http.handle(mut r) }
     }
-    fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
-        provide { djugular.files.Disabled, djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
+    fn admin(mut r: http.At<djugular.morgue.Admin.Http.Routes>) -> http.Response {
+        provide { djugular.files.Disabled, djugular.morgue.AdminViews } { djugular.morgue.Admin.Http.handle(mut r) }
     }
 }
 
 @derive(djugular.Serve)
 fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.morgue.Registry, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
-    provide { Urls, Site.App } { http.App.handle(mut req) }
+    provide { Urls, Site.Http.App } { http.App.handle(mut req) }
 }
 ```
 
-Per-request layers that need each request's own telemetry, such as `djugular.cache.WatchCache`, go in `visitors`: `provide { djugular.cache.WatchCache, Urls, Site.App } { .. }`. Template globals (`djugular.Shared`) go there too, before `Urls`.
+Per-request layers that need each request's own telemetry, such as `djugular.cache.WatchCache`, go in `visitors`: `provide { djugular.cache.WatchCache, Urls, Site.Http.App } { .. }`. Template globals (`djugular.Shared`) go there too, before `Urls`.
 
 ## `Settings.apps`
 

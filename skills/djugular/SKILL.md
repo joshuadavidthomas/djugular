@@ -35,7 +35,7 @@ Nothing optional is on by default. A package you use needs up to five things: a 
 ```blood
 @derive(djugular.Serve)
 fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.morgue.Registry, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
-    provide { Urls, Site.App } { http.App.handle(mut req) }
+    provide { Urls, Site.Http.App } { http.App.handle(mut req) }
 }
 ```
 

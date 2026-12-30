@@ -27,17 +27,17 @@ fn camp_providers(github_id: str, github_secret: djugular.env.Secret, sso_id: st
 @derive(djugular.Views)
 pub service Site {
     @http.mount(path: "/accounts/social")
-    fn social(mut r: http.At<djugular.auth.social.Social.Routes>) -> http.Response
+    fn social(mut r: http.At<djugular.auth.social.Social.Http.Routes>) -> http.Response
     @http.mount(path: "/accounts")
-    fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response
+    fn accounts(mut r: http.At<djugular.auth.Accounts.Http.Routes>) -> http.Response
 }
 
 layer Urls: Site needs { djugular.Web, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.auth.social.Providers, djugular.auth.social.Hook, djugular.capillary.Mailer } {
-    fn social(mut r: http.At<djugular.auth.social.Social.Routes>) -> http.Response {
-        provide { djugular.auth.social.SocialViews } { djugular.auth.social.Social.handle(mut r) }
+    fn social(mut r: http.At<djugular.auth.social.Social.Http.Routes>) -> http.Response {
+        provide { djugular.auth.social.SocialViews } { djugular.auth.social.Social.Http.handle(mut r) }
     }
-    fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response {
-        provide { djugular.auth.AccountsViews } { djugular.auth.Accounts.handle(mut r) }
+    fn accounts(mut r: http.At<djugular.auth.Accounts.Http.Routes>) -> http.Response {
+        provide { djugular.auth.AccountsViews } { djugular.auth.Accounts.Http.handle(mut r) }
     }
 }
 ```

@@ -19,7 +19,7 @@ fn latest_rss() -> http.Response needs { djugular.Web } fails { djugular.hemorm.
         language: "en"
         items: [djugular.feeds.Item {
             title: incident.title.clone()
-            link: "https://example.com${Incidents.Url {}.detail(incident.id)}"
+            link: "https://example.com${Incidents.Http.Url {}.detail(incident.id)}"
             description: incident.report.clone()
             published_at: incident.explained_at
             categories: ["incidents"]
@@ -52,7 +52,7 @@ Return an XML sitemap (`application/xml; charset=utf-8`) from a list of `djugula
 fn sitemap() -> http.Response needs { djugular.Web } fails { djugular.hemorm.Error, djugular.Error } {
     let incidents = Incident.objects().all()?
     let pages = [djugular.feeds.Page {
-        url: "https://example.com${Incidents.Url {}.detail(incident.id)}"
+        url: "https://example.com${Incidents.Http.Url {}.detail(incident.id)}"
         changed_at: incident.explained_at
         changefreq: .Some(.Weekly)
         priority: .Some(0.8)

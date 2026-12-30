@@ -101,13 +101,9 @@ pub service Configuration {
     fn set_draining(v: bool)
     fn health_cached_ready(now_ms: i64) -> Option<bool>
     fn health_cache_store(now_ms: i64, ok: bool)
-    /// True when standard output (fd 1) was closed at process startup.
-    fn stdout_closed() -> bool
 }
 
 pub layer Config(move settings: Settings): Configuration needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let stdout_guard: std.sync.Shared<std.sync.Mutex<StdoutGuard>> = open_stdout_guard()
-    defer close_stdout_guard(move stdout_guard)
     let precomputed_assets: Vec<(str, str, Vec<u8>)> = combined_static_assets(settings)
     let place: std.sync.Shared<std.sync.Mutex<str>> = new_address()
     defer drop_address(move place)
@@ -198,7 +194,6 @@ pub layer Config(move settings: Settings): Configuration needs { std.sys.Random,
     fn set_draining(v: bool) { health_set_draining(health_slot, v) }
     fn health_cached_ready(now_ms: i64) -> Option<bool> { health_read_cache(health_slot, now_ms, settings.health.cache_ms.to_i64()) }
     fn health_cache_store(now_ms: i64, ok: bool) { health_write_cache(health_slot, now_ms, ok) }
-    fn stdout_closed() -> bool { stdout_is_closed(stdout_guard) }
 }
 
 /// A project with no apps and no URLs.
@@ -263,55 +258,6 @@ pub layer Config.Default: Configuration {
     fn set_draining(_v: bool) { () }
     fn health_cached_ready(_now_ms: i64) -> Option<bool> { .None }
     fn health_cache_store(_now_ms: i64, _ok: bool) { () }
-    fn stdout_closed() -> bool { false }
-}
-
-priv linear struct StdoutGuard {
-    closed: bool
-    fd0: Option<std.os.Fd>
-    fd1: Option<std.os.Fd>
-    fd2: Option<std.os.Fd>
-}
-
-priv fn reserve_one_stdio(mut closed: bool) -> Option<std.os.Fd> needs { std.sys.Fs } {
-    let opened: Option<std.os.Fd> = try std.sys.Fs.open("/dev/null", .Read)
-    match move opened {
-        .None => .None
-        .Some(fd) => {
-            let n = fd.borrow().raw_fd()
-            if n == 1 { closed = true }
-            if n >= 0 && n <= 2 {
-                .Some(move fd)
-            } else {
-                std.sys.Fs.close_quiet(move fd)
-                .None
-            }
-        }
-    }
-}
-
-priv fn open_stdout_guard() -> std.sync.Shared<std.sync.Mutex<StdoutGuard>> needs { std.sys.Fs } {
-    // POSIX `open()` always returns the lowest unused file descriptor. Probing `/dev/null`
-    // read-only before `sql.sqlite.Open` runs catches closed fd 0/1/2 (zero bytes written) and
-    // keeps those low descriptors reserved so SQLite cannot steal fd 1 for a live database.
-    let closed = false
-    let fd0: Option<std.os.Fd> = reserve_one_stdio(mut closed)
-    let fd1: Option<std.os.Fd> = if fd0.is_some() { reserve_one_stdio(mut closed) } else { .None }
-    let fd2: Option<std.os.Fd> = if fd1.is_some() { reserve_one_stdio(mut closed) } else { .None }
-    std.sync.Shared.new_mutex(StdoutGuard { closed, fd0, fd1, fd2 })
-}
-
-priv fn stdout_is_closed(g: std.sync.Shared<std.sync.Mutex<StdoutGuard>>) -> bool {
-    std.sync.Shared.with_mutex<StdoutGuard, bool>(g) { mut s => s.closed }
-}
-
-priv fn close_stdout_guard(move g: std.sync.Shared<std.sync.Mutex<StdoutGuard>>) needs { std.sys.Fs } {
-    std.sync.Shared.release_mutex_with(move g) { move s =>
-        let StdoutGuard { fd0, fd1, fd2, .. } = move s
-        match move fd2 { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () }
-        match move fd1 { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () }
-        match move fd0 { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () }
-    }
 }
 
 /// Every embedded static file from `Settings.embedded_static` followed by each app's `static_assets`,

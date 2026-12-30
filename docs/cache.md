@@ -11,7 +11,7 @@ Provide a [backend](#backends) in `main`, and `djugular.cache.Fragments` after y
 ```blood
 @derive(djugular.Serve)
 fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.cache.Cache, std.sys.Clock } {
-    provide { djugular.cache.WatchCache, Urls, Site.App } { http.App.handle(mut req) }
+    provide { djugular.cache.WatchCache, Urls, Site.Http.App } { http.App.handle(mut req) }
 }
 
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {

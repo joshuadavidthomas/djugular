@@ -51,7 +51,7 @@ The views that mount `Accounts` need those services, and so does [the admin](mor
 ```blood
 @derive(djugular.Serve)
 fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
-    provide { Urls, Site.App } { http.App.handle(mut req) }
+    provide { Urls, Site.Http.App } { http.App.handle(mut req) }
 }
 ```
 

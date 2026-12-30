@@ -43,23 +43,23 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 @derive(djugular.Views)
 pub service Site {
     @http.mount(path: "/accounts/two_factor")
-    fn two_factor(mut r: http.At<djugular.auth.mfa.TwoFactor.Routes>) -> http.Response
+    fn two_factor(mut r: http.At<djugular.auth.mfa.TwoFactor.Http.Routes>) -> http.Response
     @http.mount(path: "/accounts")
-    fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response
+    fn accounts(mut r: http.At<djugular.auth.Accounts.Http.Routes>) -> http.Response
 }
 
 layer Urls: Site needs { djugular.Web, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.auth.mfa.Config, djugular.capillary.Mailer } {
-    fn two_factor(mut r: http.At<djugular.auth.mfa.TwoFactor.Routes>) -> http.Response {
-        provide { djugular.auth.mfa.TwoFactorViews } { djugular.auth.mfa.TwoFactor.handle(mut r) }
+    fn two_factor(mut r: http.At<djugular.auth.mfa.TwoFactor.Http.Routes>) -> http.Response {
+        provide { djugular.auth.mfa.TwoFactorViews } { djugular.auth.mfa.TwoFactor.Http.handle(mut r) }
     }
-    fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response {
-        provide { djugular.auth.AccountsViews } { djugular.auth.Accounts.handle(mut r) }
+    fn accounts(mut r: http.At<djugular.auth.Accounts.Http.Routes>) -> http.Response {
+        provide { djugular.auth.AccountsViews } { djugular.auth.Accounts.Http.handle(mut r) }
     }
 }
 
 @derive(djugular.Serve)
 fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.auth.mfa.Config, djugular.capillary.Mailer } {
-    provide { Urls, Site.App } { http.App.handle(mut req) }
+    provide { Urls, Site.Http.App } { http.App.handle(mut req) }
 }
 ```
 

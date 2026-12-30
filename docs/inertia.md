@@ -143,12 +143,12 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 
 ```blood
 layer InertiaUrls: Site needs { djugular.Web, djugular.inertia.Web } {
-    fn camp(mut r: http.At<Incidents.Routes>) -> http.Response { provide { IncidentViews } { Incidents.handle(mut r) } }
+    fn camp(mut r: http.At<Incidents.Http.Routes>) -> http.Response { provide { IncidentViews } { Incidents.Http.handle(mut r) } }
 }
 
 @derive(djugular.Serve)
 fn inertia_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.inertia.Setup, djugular.inertia.Shared, djugular.vite.Runtime } {
-    provide { InertiaUrls, Site.App } { http.App.handle(mut req) }
+    provide { InertiaUrls, Site.Http.App } { http.App.handle(mut req) }
 }
 ```
 
@@ -208,7 +208,7 @@ blood run -- typescript
 blood run -- typescript --check
 ```
 
-`typescript` writes one `frontend/djugular.ts` containing Inertia page prop types (`export type` aliases with `?` on `defer` and `optional` props, plus `SharedProps` and `FlashMessage`), typed route helpers (`routes`) built from `Site.urls()`, and the [API client](api.md#typescript-client) (`createApiClient`, SSE subscriptions, and WebSocket message unions):
+`typescript` writes one `frontend/djugular.ts` containing Inertia page prop types (`export type` aliases with `?` on `defer` and `optional` props, plus `SharedProps` and `FlashMessage`), typed route helpers (`routes`) built from `Site.Http.urls()`, and the [API client](api.md#typescript-client) (`createApiClient`, SSE subscriptions, and WebSocket message unions):
 
 ```ts
 export type ShowIncident = {

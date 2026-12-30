@@ -11,7 +11,7 @@ Provide a [store](#configure-stores) in `main`. After it, provide `djugular.file
 ```blood
 @derive(djugular.Serve)
 fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.files.Storage } {
-    provide { Urls, Site.App } { http.App.handle(mut req) }
+    provide { Urls, Site.Http.App } { http.App.handle(mut req) }
 }
 
 pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {

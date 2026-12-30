@@ -20,12 +20,12 @@ Only the package is called morgue. Its options have the names they have in Djang
 @derive(djugular.Views)
 pub service Backroom {
     @http.mount(path: "/admin")
-    fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
+    fn admin(mut r: http.At<djugular.morgue.Admin.Http.Routes>) -> http.Response
 }
 
 pub layer BackroomUrls: Backroom needs { djugular.Web, djugular.morgue.Registry, djugular.auth.AccountHook, djugular.auth.SecondStep, djugular.auth.Config } {
-    fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
-        provide { djugular.files.Disabled, djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
+    fn admin(mut r: http.At<djugular.morgue.Admin.Http.Routes>) -> http.Response {
+        provide { djugular.files.Disabled, djugular.morgue.AdminViews } { djugular.morgue.Admin.Http.handle(mut r) }
     }
 }
 
@@ -258,12 +258,12 @@ Permissions say who may open a model. To limit which of its rows they see or cha
 @derive(djugular.Views)
 pub service Office {
     @http.mount(path: "/admin")
-    fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
+    fn admin(mut r: http.At<djugular.morgue.Admin.Http.Routes>) -> http.Response
 }
 
 pub layer OfficeUrls: Office needs { djugular.Web, djugular.morgue.Registry, djugular.files.Storage, djugular.auth.AccountHook, djugular.auth.SecondStep, djugular.auth.Config } {
-    fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
-        provide { OwnSightings(), djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
+    fn admin(mut r: http.At<djugular.morgue.Admin.Http.Routes>) -> http.Response {
+        provide { OwnSightings(), djugular.morgue.AdminViews } { djugular.morgue.Admin.Http.handle(mut r) }
     }
 }
 ```

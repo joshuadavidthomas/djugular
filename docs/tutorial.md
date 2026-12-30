@@ -188,7 +188,7 @@ pub layer IncidentViews: Incidents needs { djugular.Web, djugular.auth.Config } 
                     reporter: user.key()
                 })?
                 djugular.messages.success("Your report is filed. Lock your cabin door.")?
-                djugular.redirect(Incidents.Url {}.edit(incident.id))
+                djugular.redirect(Incidents.Http.Url {}.edit(incident.id))
             }
             .None => djugular.render("camp/form.html", FormPage { form })?
         }
@@ -210,7 +210,7 @@ pub layer IncidentViews: Incidents needs { djugular.Web, djugular.auth.Config } 
                 incident.status = data.status
                 incident.save()?
                 djugular.messages.success("Your report is updated.")?
-                djugular.redirect(Incidents.Url {}.edit(incident.id))
+                djugular.redirect(Incidents.Http.Url {}.edit(incident.id))
             }
             .None => djugular.render("camp/form.html", FormPage { form })?
         }
@@ -285,25 +285,25 @@ pub fn app() -> djugular.App {
 @derive(djugular.Views)
 pub service Site {
     @http.mount(path: "/")
-    fn camp(mut r: http.At<Incidents.Routes>) -> http.Response
+    fn camp(mut r: http.At<Incidents.Http.Routes>) -> http.Response
     @http.mount(path: "/accounts")
-    fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response
+    fn accounts(mut r: http.At<djugular.auth.Accounts.Http.Routes>) -> http.Response
     @http.mount(path: "/admin")
-    fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response
+    fn admin(mut r: http.At<djugular.morgue.Admin.Http.Routes>) -> http.Response
 }
 
 layer Urls: Site needs { djugular.Web, djugular.morgue.Registry, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
-    fn camp(mut r: http.At<Incidents.Routes>) -> http.Response {
-        provide { IncidentViews } { Incidents.handle(mut r) }
+    fn camp(mut r: http.At<Incidents.Http.Routes>) -> http.Response {
+        provide { IncidentViews } { Incidents.Http.handle(mut r) }
     }
 
-    fn accounts(mut r: http.At<djugular.auth.Accounts.Routes>) -> http.Response {
-        provide { djugular.auth.AccountsViews } { djugular.auth.Accounts.handle(mut r) }
+    fn accounts(mut r: http.At<djugular.auth.Accounts.Http.Routes>) -> http.Response {
+        provide { djugular.auth.AccountsViews } { djugular.auth.Accounts.Http.handle(mut r) }
     }
 
     // Incidents have no uploaded files, so the admin has nowhere to keep them.
-    fn admin(mut r: http.At<djugular.morgue.Admin.Routes>) -> http.Response {
-        provide { djugular.files.Disabled, djugular.morgue.AdminViews } { djugular.morgue.Admin.handle(mut r) }
+    fn admin(mut r: http.At<djugular.morgue.Admin.Http.Routes>) -> http.Response {
+        provide { djugular.files.Disabled, djugular.morgue.AdminViews } { djugular.morgue.Admin.Http.handle(mut r) }
     }
 }
 ```
@@ -323,7 +323,7 @@ Every request goes through one function, which passes it on to those URLs:
 ```blood
 @derive(djugular.Serve)
 fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.morgue.Registry, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
-    provide { Urls, Site.App } { http.App.handle(mut req) }
+    provide { Urls, Site.Http.App } { http.App.handle(mut req) }
 }
 ```
 
@@ -335,7 +335,7 @@ Then the settings, and `main`:
 pub fn settings(secret_key: str) -> djugular.Settings {
     djugular.Settings {
         apps: [djugular.auth.app(), djugular.capillary.app(), djugular.morgue.app(), app()]
-        urls: Site.urls()
+        urls: Site.Http.urls()
         secret_key: secret_key.clone()
         debug: true
     }

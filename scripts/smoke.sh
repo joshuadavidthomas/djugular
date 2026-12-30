@@ -81,8 +81,7 @@ echo "2. Checking migrations, migrating, and inspecting examples/camp..."
 "$BIN" inspect --json | grep -q '"name":"coroner"' || fail "inspect --json: missing wired package extras"
 "$BIN" check --json | grep -q '"ok":true' || fail "check --json: not ok"
 # Closed stdout must NEVER corrupt the live SQLite database (Blood 0.0.28 sanitizes closed fd 1
-# to /dev/null at startup, so `1>&-` may exit 0 writing to /dev/null or fail via stdout_guard).
-# Read-only stdout (`1</dev/null`) must still fail loudly on write.
+# to /dev/null at startup). Read-only stdout (`1</dev/null`) must still fail loudly on write.
 "$BIN" dumpdata 1>&- 2>/dev/null || true
 if "$BIN" dumpdata 1</dev/null 2>/dev/null; then
     fail "dumpdata with read-only stdout unexpectedly exited 0"

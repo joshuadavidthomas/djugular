@@ -72,12 +72,12 @@ To let visitors switch languages, mount `djugular.ribosome.I18n` at `/i18n` (whi
 @derive(djugular.Views)
 pub service I18nSite {
     @http.mount(path: "/i18n")
-    fn i18n(mut r: http.At<djugular.ribosome.I18n.Routes>) -> http.Response
+    fn i18n(mut r: http.At<djugular.ribosome.I18n.Http.Routes>) -> http.Response
 }
 
 layer I18nUrls: I18nSite needs { djugular.Web } {
-    fn i18n(mut r: http.At<djugular.ribosome.I18n.Routes>) -> http.Response {
-        provide { djugular.ribosome.I18nViews } { djugular.ribosome.I18n.handle(mut r) }
+    fn i18n(mut r: http.At<djugular.ribosome.I18n.Http.Routes>) -> http.Response {
+        provide { djugular.ribosome.I18nViews } { djugular.ribosome.I18n.Http.handle(mut r) }
     }
 }
 ```

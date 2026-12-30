@@ -56,7 +56,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, sql.Error } {
 
 ```blood
 @derive(djugular.Serve)
-fn lake_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.tourniquet.Switches } { provide { Urls, Site.App } { http.App.handle(mut req) } }
+fn lake_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.tourniquet.Switches } { provide { Urls, Site.Http.App } { http.App.handle(mut req) } }
 ```
 
 ## Check flags in views, jobs, and entities

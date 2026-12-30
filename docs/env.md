@@ -104,7 +104,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.env.Error
     let env: AppEnvConfig = djugular.env.read()?
     let settings = djugular.Settings {
         apps: [djugular.auth.app(), djugular.morgue.app(), app()]
-        urls: Site.urls()
+        urls: Site.Http.urls()
         secret_key: env.secret_key.expose()
         env_secrets: env.secrets()
         debug: env.debug

@@ -10,7 +10,7 @@ fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugul
     if !djugular.Request.path().starts_with("/accounts/") {
         if djugular.auth.turned_away() is .Some(answer) { return answer }
     }
-    provide { Urls, Site.App } { http.App.handle(mut req) }
+    provide { Urls, Site.Http.App } { http.App.handle(mut req) }
 }
 ```
 
@@ -22,7 +22,7 @@ To change what goes back, keep the answer:
 
 ```blood
 fn from_the_camp(mut req: http.Request) -> http.Response needs { djugular.Web } {
-    let answer = provide { Urls, Site.App } { http.App.handle(mut req) }
+    let answer = provide { Urls, Site.Http.App } { http.App.handle(mut req) }
     answer.with_header("X-Camp", "Redwater")
 }
 ```
@@ -160,7 +160,7 @@ A package gives you a layer. What it wraps says where it goes:
 
 | It wraps | Put it | It sees |
 |---|---|---|
-| `http.App` | In `visitors`, after `Site.App` | What your views get, with the request and the user |
+| `http.App` | In `visitors`, after `Site.Http.App` | What your views get, with the request and the user |
 | `djugular.Website` | In `main`, after `visitors.Server` | Every request and every finished answer |
 
 ## Give every template a value

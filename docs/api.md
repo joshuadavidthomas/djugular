@@ -304,7 +304,6 @@ fn write_incident_user() -> djugular.auth.User needs { djugular.Web, djugular.au
 | `scopes` | `[]` | The `djugular.api.ScopeSpec`s a token can be given, `Scope.specs()` |
 | `max_per_user` | `25` | Live tokens one person can have |
 | `max_lifetime_days`, `default_lifetime_days` | `365`, `90` | How long a token can last, and lasts unless they say. `0` allows tokens that never expire |
-| `allow_unscoped_legacy` | `false` | Lets `create_token`'s unscoped tokens through `require_scope` |
 
 | Helper | What it does |
 |---|---|
@@ -313,7 +312,7 @@ fn write_incident_user() -> djugular.auth.User needs { djugular.Web, djugular.au
 | `rotate_token(user, token_id)?` | Atomically revokes an existing token and mints a replacement with the same name, scopes, and expiry |
 | `user_tokens(user)?` | Lists `djugular.auth.TokenInfo` summaries without hashes. `revoke_user_token`, `revoke_all_tokens` and `prune_expired_tokens` clear them out, and a password reset or `reset2fa` revokes all of them |
 
-`djugular.api.create_token(user, name)?` makes a token with no scopes, for your own scripts. `require_scope(...)` turns it away unless `allow_unscoped_legacy: true` is in the token settings. In [the admin](morgue.md#whats-already-in-the-admin), `djugular.morgue.api_admins()` shows `ApiToken` read-only, with a **Revoke selected** action.
+`djugular.api.create_token(user, name)?` makes a token with no scopes, for scripts and WebSockets; `require_scope(...)` always turns it away. In [the admin](morgue.md#whats-already-in-the-admin), `djugular.morgue.api_admins()` shows `ApiToken` read-only, with a **Revoke selected** action.
 
 [Permissions](auth.md#permissions) work the same way for both session and Bearer users. To require authentication for an entire mounted API before any request body is parsed, check `djugular.api.login_required()` or `djugular.api.require_scope(...)` inside the mount handler in `Urls` or in `visitors`.
 
@@ -374,7 +373,7 @@ Every `@derive(djugular.Views)` service generates a typed Blood client with a me
 
 ```blood
 fn first_title() -> str needs { http.Call } fails { http.ClientError } {
-    let camp = IncidentApi.Client { base: "http://localhost:8000/api" }
+    let camp = IncidentApi.Http.Client { base: "http://localhost:8000/api" }
     camp.detail(1)?.title.clone()
 }
 ```

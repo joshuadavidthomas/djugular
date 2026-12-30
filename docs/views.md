@@ -118,11 +118,11 @@ A view that lists an error with no answer doesn't compile.
 
 ## Link to a view
 
-`Incidents.Url` has a function for each view, so a link to a view that isn't there doesn't compile:
+`Incidents.Http.Url` has a function for each view, so a link to a view that isn't there doesn't compile:
 
 ```blood
 fn after_saving(incident: Incident) -> http.Response {
-    djugular.redirect(Incidents.Url { prefix: "/camp" }.detail(incident.id))
+    djugular.redirect(Incidents.Http.Url { prefix: "/camp" }.detail(incident.id))
 }
 ```
 
@@ -140,11 +140,11 @@ The project's URLs say where each app goes, like `include` in Django:
 @derive(djugular.Views)
 pub service Site {
     @http.mount(path: "/camp")
-    fn camp(mut r: http.At<Incidents.Routes>) -> http.Response
+    fn camp(mut r: http.At<Incidents.Http.Routes>) -> http.Response
 }
 
 layer Urls: Site needs { djugular.Web } {
-    fn camp(mut r: http.At<Incidents.Routes>) -> http.Response { provide { IncidentViews } { Incidents.handle(mut r) } }
+    fn camp(mut r: http.At<Incidents.Http.Routes>) -> http.Response { provide { IncidentViews } { Incidents.Http.handle(mut r) } }
 }
 ```
 
@@ -152,9 +152,9 @@ The name of the function, `camp`, is the name `url` uses. What you `provide` the
 
 ```blood
 layer CounselorsOnly: Site needs { djugular.Web, djugular.auth.Config } {
-    fn camp(mut r: http.At<Incidents.Routes>) -> http.Response {
+    fn camp(mut r: http.At<Incidents.Http.Routes>) -> http.Response {
         if djugular.auth.turned_away() is .Some(answer) { return answer }
-        provide { IncidentViews } { Incidents.handle(mut r) }
+        provide { IncidentViews } { Incidents.Http.handle(mut r) }
     }
 }
 ```
@@ -164,11 +164,11 @@ Then write the function that answers your visitors. This one only passes them on
 ```blood
 @derive(djugular.Serve)
 fn visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
-    provide { Urls, Site.App } { http.App.handle(mut req) }
+    provide { Urls, Site.Http.App } { http.App.handle(mut req) }
 }
 ```
 
-`Site.urls()` goes in your [settings](project.md#settings), and `visitors.Server` in [`main`](project.md). Code that should run around every view goes in `visitors`: see [middleware](middleware.md).
+`Site.Http.urls()` goes in your [settings](project.md#settings), and `visitors.Server` in [`main`](project.md). Code that should run around every view goes in `visitors`: see [middleware](middleware.md).
 
 ## Split into pages
 

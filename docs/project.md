@@ -17,7 +17,7 @@ pub fn main() needs { djugular.Host } fails { djugular.Error, djugular.env.Error
     let env: Env = djugular.env.read()?
     let settings = djugular.Settings {
         apps: [djugular.auth.app(), djugular.morgue.app(), app()]
-        urls: Site.urls()
+        urls: Site.Http.urls()
         secret_key: env.secret_key.expose()
         env_secrets: env.secrets()
         debug: env.debug
@@ -76,7 +76,7 @@ There's no settings module. Settings are a struct, and the parts you can swap ar
 | Setting | Default | |
 |---|---|---|
 | `apps` | | Every app, as in `INSTALLED_APPS` |
-| `urls` | | The project's URLs, as in `ROOT_URLCONF`, such as `Site.urls()` |
+| `urls` | | The project's URLs, as in `ROOT_URLCONF`, such as `Site.Http.urls()` |
 | `secret_key` | | Signs sessions and tokens. Keep it out of your code. Changing it logs everybody out. `runserver` stops if it's empty |
 | `secret_key_fallbacks` | `[]` | Old secret keys, still accepted for [authenticator app secrets and recovery codes](mfa.md#how-the-factors-work) while you change `secret_key` |
 | `env_secrets`, `secret_guard` | `[]`, on | Your secrets, from `env.secrets()`, and the options for [Secret Guard](env.md#secret-guard), which keeps them out of pages and reports |
