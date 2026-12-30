@@ -18,6 +18,7 @@ New here? Start with [the tutorial](tutorial.md), and bring a flashlight. The ex
 - [APIs](api.md): JSON, MessagePack, CBOR, OpenAPI and TypeScript clients
 - [Real-time and streaming](pulse.md), with pulse: SSE, NDJSON streams and WebSockets
 - [Templates](templatelet.md), in Jinja, with templatelet
+- [UI components](ui.md), with `djugular.ui`
 - [React, Vue and Svelte pages](inertia.md), with Inertia
 - [Forms](intake.md), with intake
 - [Testing](testing.md), and [sample rows](specimens.md), with specimens

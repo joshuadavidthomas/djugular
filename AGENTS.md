@@ -4,7 +4,7 @@ An arteries included web framework written in [Blood](https://blood-lang.org).
 
 ## Layout
 
-- `src/`: the framework, 30 packages listed in `workspace.blood`. `src/djugular` is the core; each other part is a sibling package with a namespace of its own, such as `src/djugular.auth` for `djugular.auth` and `src/djugular.auth.mfa` for `djugular.auth.mfa`.
+- `src/`: the framework, 31 packages listed in `workspace.blood`. `src/djugular` is the core; each other part is a sibling package with a namespace of its own, such as `src/djugular.auth` for `djugular.auth` and `src/djugular.auth.mfa` for `djugular.auth.mfa`.
 - `examples/camp`: the runnable example site.
 - `tools/doctest`: checks that the docs' examples compile.
 

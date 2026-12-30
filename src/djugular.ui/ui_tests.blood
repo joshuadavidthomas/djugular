@@ -1,0 +1,106 @@
+namespace djugular.ui
+
+@derive(djugular.intake.Form)
+priv struct ReportForm {
+    @djugular.intake.Form(max_length: 80, help_text: "Keep it brief.")
+    pub title: str
+    @djugular.intake.Form(widget: .Password)
+    pub code: str
+    pub urgent: bool = false
+}
+
+@derive(djugular.templatelet.Context)
+priv struct ItemRow {
+    pub name: str
+}
+
+@derive(djugular.templatelet.Context)
+priv struct UiDemoCtx {
+    pub form: djugular.intake.Bound<ReportForm>
+    pub page: djugular.Page<ItemRow>
+    pub messages: Vec<djugular.messages.Message>
+}
+
+test "all built-in djugular.ui components pass static check cleanly" {
+    let files = component_templates()
+    assert djugular.templatelet.check_component_sources(files) == []
+}
+
+test "button, badge, card, alert, table, dialog, disclosure, and empty render cleanly" {
+    let files: Vec<(str, str)> = [
+        ("page.html", "<ui:card title=\"Incidents\" subtitle=\"Lakefront\"><x-slot:actions><ui:button href=\"/new/\" size=\"sm\">New</ui:button></x-slot:actions><ui:table dense striped><x-slot:head><tr><th>Item</th><th>Status</th></tr></x-slot:head><tr><td>Dock</td><td><ui:badge tone=\"danger\">Open</ui:badge></td></tr></ui:table><x-slot:footer><ui:disclosure summary=\"Details\">More info</ui:disclosure></x-slot:footer></ui:card><ui:dialog id=\"confirm\" title=\"Delete?\"><p>Sure?</p><x-slot:footer><ui:button variant=\"danger\">Yes</ui:button></x-slot:footer></ui:dialog><ui:empty title=\"Nothing here\" description=\"All quiet.\"><ui:button variant=\"ghost\">Refresh</ui:button></ui:empty>")
+    ]
+    provide { djugular.templatelet.Memory(files), djugular.templatelet.Fallback(component_templates()) } {
+        assert djugular.templatelet.check_templates() == []
+        let html = djugular.templatelet.render("page.html", djugular.templatelet.Value.Map { entries: [] })?
+        assert html.contains("class=\"ui-card ui-card-pad-md\"")
+        assert html.contains("<h2 class=\"ui-card-title\">Incidents</h2>")
+        assert html.contains("<p class=\"ui-card-subtitle\">Lakefront</p>")
+        assert html.contains("<a href=\"/new/\" class=\"ui-btn ui-btn-primary ui-btn-sm\">New</a>")
+        assert html.contains("class=\"ui-table ui-table-dense ui-table-striped\"")
+        assert html.contains("<span class=\"ui-badge ui-badge-danger ui-badge-md\">Open</span>")
+        assert html.contains("<details class=\"ui-disclosure\">")
+        assert html.contains("<dialog id=\"confirm\" class=\"ui-dialog\">")
+        assert html.contains("class=\"ui-empty-title\">Nothing here</h3>")
+    }
+}
+
+test "field, error-summary, messages, and pagination integrate with intake, messages, and Page" {
+    let bound = ReportForm.bind([("title", ""), ("code", "top-secret-pw")])
+    let _ = bound.clean()
+    let page = djugular.Page<ItemRow> { object_list: [ItemRow { name: "Dock" }], number: 2, num_pages: 3, count: 25, per_page: 10 }
+    let msgs: Vec<djugular.messages.Message> = [
+        djugular.messages.Message { level: "success", message: "Saved." }
+        djugular.messages.Message { level: "error", message: "Bear spotted." }
+    ]
+    let files: Vec<(str, str)> = [
+        ("form.html", "<ui:messages :messages=\"messages\" /><ui:error-summary :form=\"form\" /><ui:field :field=\"form.title\" /><ui:field :field=\"form.code\" /><ui:field :field=\"form.urgent\" /><ui:pagination :page=\"page\" base_query=\"q=dock\" />")
+    ]
+    provide { djugular.templatelet.Memory(files), djugular.templatelet.Fallback(component_templates()) } {
+        assert djugular.templatelet.check_templates() == []
+        let html = djugular.templatelet.render("form.html", UiDemoCtx { form: bound, page, messages: msgs })?
+        assert html.contains("ui-alert ui-alert-success") && html.contains("Saved.")
+        assert html.contains("ui-alert ui-alert-danger") && html.contains("Bear spotted.")
+        assert html.contains("ui-field ui-field-invalid")
+        assert html.contains("id=\"id_title_error\"")
+        assert html.contains("Keep it brief.")
+        // Password value must NEVER leak into the rendered HTML.
+        assert !html.contains("top-secret-pw")
+        assert html.contains("ui-field-checkbox")
+        assert html.contains("href=\"?q=dock&amp;page=1\"")
+        assert html.contains("href=\"?q=dock&amp;page=3\"")
+        assert html.contains("Page 2 of 3 (25 total)")
+    }
+}
+
+test "ui CLI list, publish, dry-run, diff, and force" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/djugular-ui-cli-test"
+        let _: Option<()> = try std.sys.Fs.remove_tree(dir)
+        defer { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
+
+        let listed = run_cli(["list"])?
+        assert listed.contains("<ui:button>") && listed.contains("ui/ui.css")
+
+        let dry = run_cli(["publish", "button", "--dry-run", "--dir", dir.clone()])?
+        assert dry == "would write $dir/ui/button.html"
+        let missing: Option<str> = try std.sys.Fs.read_text("$dir/ui/button.html")
+        assert missing is .None
+
+        let wrote = run_cli(["publish", "ui:button", "css", "--dir", dir.clone()])?
+        assert wrote.contains("wrote $dir/ui/button.html") && wrote.contains("wrote $dir/ui/ui.css")
+        let local = std.sys.Fs.read_text("$dir/ui/button.html")?
+        assert local.contains("ui-btn")
+
+        // Diff reports matches when unchanged, and shows changes when edited.
+        assert run_cli(["publish", "button", "--diff", "--dir", dir.clone()])? == "$dir/ui/button.html: matches built-in"
+        std.sys.write_text("$dir/ui/button.html", "<button>Custom</button>")?
+        let d = run_cli(["publish", "button", "--diff", "--dir", dir.clone()])?
+        assert d.contains("+<button>Custom</button>")
+
+        // Refuses overwrite without --force, overwrites with --force.
+        assert (try run_cli(["publish", "button", "--dir", dir.clone()])) is .Err(_)
+        assert run_cli(["publish", "button", "--force", "--dir", dir.clone()])? == "wrote $dir/ui/button.html"
+        assert std.sys.Fs.read_text("$dir/ui/button.html")?.contains("ui-btn")
+    }
+}

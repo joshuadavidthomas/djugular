@@ -1,0 +1,151 @@
+namespace djugular.ui
+
+/// Registers the built-in `ui:*` templates and `ui/ui.css` stylesheet. Add to `Settings.apps`.
+pub fn app() -> djugular.App {
+    djugular.App {
+        name: "ui"
+        models: []
+        migrations: []
+        installed: false
+        templates: component_templates()
+        static_assets: static_files()
+    }
+}
+
+/// Handles `ui list` and `ui publish <names...> [--all] [--dir templates] [--force] [--dry-run] [--diff]`.
+/// Call `if djugular.ui.manage()? { return }` before `djugular.manage()?` in `main`.
+pub fn manage() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { djugular.Error } {
+    let .Some(name) = std.sys.Env.arg(0) else { return false }
+    if name != "ui" { return false }
+    let sub: Vec<str> = []
+    let i: u64 = 1
+    while std.sys.Env.arg(i) is .Some(a) { sub.push(a); i += 1 }
+    let output = run_cli(sub)?
+    if !output.is_empty() { write_line(output) }
+    true
+}
+
+/// Runs the `ui` CLI subcommand and returns its text output (testable directly without `Args`).
+pub fn run_cli(args: Vec<str>) -> str needs { std.sys.Fs } fails { djugular.Error } {
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+        return "Usage:\n  ui list\n  ui publish <name...> [--all] [--dir templates] [--force] [--dry-run] [--diff]"
+    }
+    match args[0] {
+        "list" => {
+            let lines: Vec<str> = ["<ui:$n>  (ui/$n.html)" for n in component_names()]
+            lines.push("css  (ui/ui.css)")
+            std.text.join(lines, "\n")
+        }
+        "publish" => publish_cli([args[i].clone() for i in 1..args.len()])?
+        other => fail djugular.Error.Broken { message: "Unknown `ui` subcommand `$other`. Try `ui list` or `ui publish <name...>`." }
+    }
+}
+
+priv fn publish_cli(args: Vec<str>) -> str needs { std.sys.Fs } fails { djugular.Error } {
+    let names: Vec<str> = []
+    let all = false
+    let dir_opt: Option<str> = .None
+    let force = false
+    let dry_run = false
+    let diff = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--all" { all = true }
+        else if a == "--force" { force = true }
+        else if a == "--dry-run" { dry_run = true }
+        else if a == "--diff" { diff = true }
+        else if a == "--dir" {
+            if i + 1 >= args.len() { fail djugular.Error.Broken { message: "`--dir` needs a path." } }
+            i += 1
+            dir_opt = .Some(args[i].clone())
+        } else if a.starts_with("--") {
+            fail djugular.Error.Broken { message: "Unknown flag `$a` for `ui publish`." }
+        } else {
+            names.push(a.clone())
+        }
+        i += 1
+    }
+    if all {
+        for n in component_names() {
+            if !names.contains(n) { names.push(n.clone()) }
+        }
+    }
+    if names.is_empty() {
+        fail djugular.Error.Broken { message: "Specify one or more component names (or `--all`). Available: ${std.text.join(component_names(), ", ")}, css." }
+    }
+
+    let out_lines: Vec<str> = []
+    for raw_name in names {
+        let name = if raw_name.starts_with("ui:") { raw_name[3..raw_name.len()].clone() } else { raw_name.clone() }
+        let (rel, contents, default_dir): (str, str, str) = if name == "css" {
+            ("ui/ui.css", UI_CSS.clone(), "static")
+        } else {
+            match template_for(name) {
+                .Some(src) => ("ui/$name.html", src, "templates")
+                .None => fail djugular.Error.Broken { message: "Unknown UI component `$name`. Available: ${std.text.join(component_names(), ", ")}, css." }
+            }
+        }
+        let base_dir = dir_opt.clone() ?? default_dir
+        let dest = "$base_dir/$rel"
+        let existing: Option<str> = try std.sys.Fs.read_text(dest)
+        if diff {
+            match existing {
+                .None => out_lines.push("$dest: not published locally yet")
+                .Some(local) => {
+                    if local == contents {
+                        out_lines.push("$dest: matches built-in")
+                    } else {
+                        out_lines.push(simple_diff(dest, contents, local))
+                    }
+                }
+            }
+            continue
+        }
+        if existing.is_some() && !force {
+            fail djugular.Error.Broken { message: "`$dest` already exists. Pass `--force` to overwrite or `--diff` to compare." }
+        }
+        if dry_run {
+            out_lines.push("would write $dest")
+        } else {
+            let parent = parent_dir(dest)
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent) catch { e => fail djugular.Error.Broken { message: "Couldn't create `$parent`: ${e.kind.message()}" } }
+            }
+            std.sys.write_text(dest, contents) catch { e => fail djugular.Error.Broken { message: "Couldn't write `$dest`: ${e.kind.message()}" } }
+            out_lines.push("wrote $dest")
+        }
+    }
+    std.text.join(out_lines, "\n")
+}
+
+priv fn parent_dir(path: str) -> str {
+    let at: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { at = .Some(i) }
+    }
+    match at {
+        .Some(pos) => path[0..pos].clone()
+        .None => ""
+    }
+}
+
+priv fn simple_diff(path: str, builtin: str, local: str) -> str {
+    let b_lines = builtin.split("\n")
+    let l_lines = local.split("\n")
+    let out: Vec<str> = ["--- built-in $path", "+++ local $path"]
+    let max_len = if b_lines.len() > l_lines.len() { b_lines.len() } else { l_lines.len() }
+    for i in 0..max_len {
+        let b: Option<str> = if i < b_lines.len() { .Some(b_lines[i].clone()) } else { .None }
+        let l: Option<str> = if i < l_lines.len() { .Some(l_lines[i].clone()) } else { .None }
+        if b != l {
+            if b is .Some(bl) { out.push("-$bl") }
+            if l is .Some(ll) { out.push("+$ll") }
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } {
+    let _: Option<()> = try std.sys.Stdio.write_out("$text\n")
+}
