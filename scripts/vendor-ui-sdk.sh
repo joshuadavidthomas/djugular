@@ -21,10 +21,12 @@ npm install --no-audit --no-fund --save-exact \
 
 cat <<'EOF' > entry.js
 import "@ui-sdk/web/dialog";
+import "@ui-sdk/web/alert-dialog";
 import "@ui-sdk/web/drawer";
 import "@ui-sdk/web/menu";
 import "@ui-sdk/web/tabs";
 import "@ui-sdk/web/popover";
+import "@ui-sdk/web/tooltip";
 import "@ui-sdk/web/combobox";
 import "@ui-sdk/web/command";
 import { toast, createToaster } from "@ui-sdk/web/toast";
@@ -109,6 +111,28 @@ function wireNavigation() {
   document.addEventListener("select", (ev) => {
     if (ev.defaultPrevented) return;
     const target = ev.target;
+    const submitItem = target && target.closest ? target.closest("ui-menu-item[data-ui-submit-name]") : null;
+    if (submitItem) {
+      const form = submitItem.closest ? submitItem.closest("form") : null;
+      if (form) {
+        const sname = submitItem.getAttribute("data-ui-submit-name") || "";
+        const sval = submitItem.getAttribute("data-ui-submit-value") || "1";
+        if (sname) {
+          let hidden = form.querySelector("input[data-ui-split-hidden]");
+          if (!hidden) {
+            hidden = document.createElement("input");
+            hidden.type = "hidden";
+            hidden.setAttribute("data-ui-split-hidden", "1");
+            form.appendChild(hidden);
+          }
+          hidden.name = sname;
+          hidden.value = sval;
+        }
+        if (typeof form.requestSubmit === "function") form.requestSubmit();
+        else form.submit();
+      }
+      return;
+    }
     const item = target && target.closest ? target.closest("ui-menu-item[data-ui-href], ui-command-item[data-ui-href]") : null;
     if (!item) return;
     const skip = !!(clickedAnchor && item.contains(clickedAnchor));
@@ -138,9 +162,137 @@ function wireNavigation() {
   }, true);
 }
 
+function wireInputGroups() {
+  document.addEventListener("click", (ev) => {
+    const clearBtn = ev.target && ev.target.closest ? ev.target.closest("[data-ui-clear]") : null;
+    if (clearBtn) {
+      const grp = clearBtn.closest(".ui-input-group");
+      const inp = grp ? grp.querySelector("input, textarea") : null;
+      if (inp) {
+        inp.value = "";
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+        inp.dispatchEvent(new Event("change", { bubbles: true }));
+        inp.focus();
+      }
+      return;
+    }
+
+    const copyBtn = ev.target && ev.target.closest ? ev.target.closest("[data-ui-copy]") : null;
+    if (copyBtn) {
+      const grp = copyBtn.closest(".ui-input-group");
+      const inp = grp ? grp.querySelector("input, textarea") : null;
+      const text = inp ? inp.value : (copyBtn.getAttribute("data-ui-copy") || "");
+      if (text && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(text).then(() => {
+          copyBtn.setAttribute("data-copied", "1");
+          setTimeout(() => copyBtn.removeAttribute("data-copied"), 1500);
+        }).catch(() => {});
+      }
+      return;
+    }
+
+    const revealBtn = ev.target && ev.target.closest ? ev.target.closest("[data-ui-reveal]") : null;
+    if (revealBtn) {
+      const grp = revealBtn.closest(".ui-input-group");
+      const inp = grp ? grp.querySelector("input") : null;
+      if (inp) {
+        const show = inp.type === "password";
+        inp.type = show ? "text" : "password";
+        revealBtn.setAttribute("aria-pressed", show ? "true" : "false");
+        revealBtn.setAttribute("aria-label", show ? "Hide password" : "Show password");
+      }
+    }
+  });
+}
+
+function wireSubmitLoading() {
+  document.addEventListener("submit", (ev) => {
+    const form = ev.target;
+    if (!form || form.tagName !== "FORM" || ev.defaultPrevented) return;
+    const btns = form.querySelectorAll("button[data-ui-loading-submit]");
+    for (const btn of btns) {
+      if (btn.disabled) { ev.preventDefault(); return; }
+      btn.setAttribute("data-loading", "1");
+      btn.setAttribute("aria-busy", "true");
+      // Defer disabling one tick so the browser includes the clicked button's name/value in the POST body.
+      setTimeout(() => { btn.disabled = true; }, 0);
+    }
+  });
+}
+
+function wireComboboxEnhancements() {
+  // Never let Enter inside a combobox input submit an enclosing form unintentionally.
+  // Listen in bubble phase so @ui-sdk/web handles Enter first (selecting the highlighted item),
+  // then prevent the browser's default form-submission action.
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter") return;
+    const target = ev.target;
+    if (!target || !target.closest) return;
+    const box = target.closest("ui-combobox");
+    if (!box) return;
+    if (target.tagName === "INPUT" && target.closest("ui-combobox-input")) {
+      ev.preventDefault();
+    }
+  }, false);
+
+  // Remote JSON search for `<ui-combobox data-ui-src="...">`
+  const timers = new WeakMap();
+  const controllers = new WeakMap();
+  document.addEventListener("input", (ev) => {
+    const target = ev.target;
+    if (!target || target.tagName !== "INPUT" || !target.closest) return;
+    const box = target.closest("ui-combobox[data-ui-src]");
+    if (!box || !target.closest("ui-combobox-input")) return;
+    const src = box.getAttribute("data-ui-src") || "";
+    const safeBase = safeSameOriginUrl(src);
+    if (!safeBase) return;
+    const list = box.querySelector("ui-combobox-list");
+    if (!list) return;
+
+    const prevTimer = timers.get(box);
+    if (prevTimer) clearTimeout(prevTimer);
+    const q = target.value || "";
+    timers.set(box, setTimeout(() => {
+      const prevCtrl = controllers.get(box);
+      if (prevCtrl) prevCtrl.abort();
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      if (ctrl) controllers.set(box, ctrl);
+      const sep = safeBase.includes("?") ? "&" : "?";
+      const reqUrl = safeBase + sep + "q=" + encodeURIComponent(q);
+      fetch(reqUrl, { credentials: "same-origin", signal: ctrl ? ctrl.signal : undefined })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!data || !Array.isArray(data.results)) return;
+          for (const old of Array.from(list.querySelectorAll("ui-combobox-item[data-ui-remote]"))) {
+            old.remove();
+          }
+          const existing = new Set(
+            Array.from(list.querySelectorAll("ui-combobox-item")).map((el) => el.getAttribute("value"))
+          );
+          for (const row of data.results) {
+            const val = String(row.id ?? row.value ?? "");
+            const lbl = String(row.text ?? row.label ?? val);
+            if (!val || existing.has(val)) continue;
+            existing.add(val);
+            const item = document.createElement("ui-combobox-item");
+            item.setAttribute("value", val);
+            item.setAttribute("data-ui-remote", "1");
+            item.className = "ui-combobox-item";
+            item.textContent = lbl;
+            list.appendChild(item);
+          }
+        })
+        .catch(() => {});
+    }, 150));
+  }, true);
+}
+
 if (typeof document !== "undefined") {
   const boot = () => {
     wireNavigation();
+    wireInputGroups();
+    wireSubmitLoading();
+    wireComboboxEnhancements();
     const runInitial = () => {
       setTimeout(() => hydrateToasts(document), 0);
     };
