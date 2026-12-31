@@ -6,7 +6,7 @@ Open when writing views, Jinja templates, HTML forms, REST/OpenAPI APIs, SSE or 
 
 Declare routes on a `@derive(djugular.Views)` service, one HTTP method per function, and implement them in a `layer .. needs { djugular.Web }`. A `GET` and a `POST` on one path are two functions.
 
-- Request data, from anywhere a view calls: `djugular.Request.get("q")`, `djugular.Request.post()`, `djugular.Request.header("..")`, `djugular.Request.file("photo")`.
+- Request data, from anywhere a view calls: `djugular.Request.get("q")`, `djugular.Request.get_all("tag")`, `djugular.Request.post()`, `djugular.Request.post_value("name")`, `djugular.Request.post_all("tag")`, `djugular.Request.header("..")`, `djugular.Request.file("photo")`.
 - Render with `djugular.render("camp/index.html", IndexPage { .. })?`; the context struct derives `djugular.templatelet.Context`. Paginate with `djugular.paginate(qs, 10)?` (a `djugular.Page<T>`).
 - Redirect with `djugular.redirect("/camp/")`. Stop with `fail djugular.Error.NotFound`, `PermissionDenied`, `Unauthorized`, `BadRequest`, or `Broken { message }`. `djugular.get_object_or_404(qs)?` answers 404 for you.
 - Templates are Jinja: `{{ url("camp:detail", incident.id) }}`, `{{ static("camp/app.css") }}`, `{{ csrf_input }}`, `{% cache "key", 300, tags=["incidents"] %}..{% endcache %}`. Custom filters derive `djugular.templatelet.Filter` and are provided in `main` (`official.Filter`).

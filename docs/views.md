@@ -46,6 +46,8 @@ pub layer IncidentViews: Incidents needs { djugular.Web } {
 | `request.GET.get("q")` | `djugular.Request.get("q")` |
 | `request.GET.getlist("weapon")` | `djugular.Request.get_all("weapon")` |
 | `request.POST` | `djugular.Request.post()`, for [a form](intake.md) |
+| `request.POST.get("title")` | `djugular.Request.post_value("title")` |
+| `request.POST.getlist("weapon")` | `djugular.Request.post_all("weapon")` |
 | `request.FILES["photo"]` | `djugular.Request.file("photo")`, see [uploaded files](files.md) |
 | `request.headers["Accept"]` | `djugular.Request.header("Accept")` |
 | `request.COOKIES["theme"]` | `djugular.Request.cookie("theme")` |
