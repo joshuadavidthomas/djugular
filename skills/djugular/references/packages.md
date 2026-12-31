@@ -45,7 +45,7 @@ Caps for each `Dep`: `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .
 | `djugular.files` | — | a store (`Dir("media")`, `S3(..)`, `Memory`), then `Serve`; `Links` after templates | — | `djugular.files.Storage` |
 | `djugular.tourniquet` | `tourniquet.app()` | `Database` (or `DatabaseWith`), `Registered(Flag.specs())` | `tourniquet.manage(Flag.specs())` | `djugular.tourniquet.Switches` |
 | `djugular.ribosome` | — | `Configured(setup)`, `Compiled` | `ribosome.manage()` (`makemessages`, `compilemessages`) | — (`djugular.Translator` is in `djugular.Web`) |
-| `djugular.ui` | `ui.app()` (no migrations) | — | `ui.manage()` (`ui list`, `ui publish`) | — |
+| `djugular.ui` | `ui.app()` (no migrations) | — | `ui.manage([stories])` (`ui list`, `ui publish`, `ui docs`) | Optional `DocsViews` / `DocsViewsWith(stories)` when mounting `djugular.ui.Docs` (debug-only) |
 | `djugular.vite` | — | `Assets(.{ entry: "frontend/app.tsx" })`, `Dev` | `vite.manage()` (`build`) | `visitors`: `djugular.vite.Runtime` |
 | `djugular.inertia` | — | `Config(layout: "app.html")`, `NoShared`, `Registered([..])` | — | views and `Urls`: `djugular.inertia.Web`; `visitors`: `djugular.inertia.Setup, djugular.inertia.Shared, djugular.vite.Runtime` |
 | `djugular.pulse` | — | `http.SseHub.Memory(..)`, `MemoryBroker()`, socket layers + a `Sockets` layer (or `NoSockets`), `Live`, `Registered(streams: .., sockets: ..)` | — | — |

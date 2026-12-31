@@ -345,3 +345,142 @@ test "ui CLI list, publish, dry-run, diff, and force" {
         assert std.sys.Fs.read_text("$dir/ui/button.html")?.contains("ui-btn")
     }
 }
+
+test "built-in Storybook covers all 50 components and renders every page cleanly in strict mode" {
+    provide { std.sys.Host, djugular.Config.Default, djugular.templatelet.Empty } {
+        let pages = builtin_pages("")
+        let covered: Vec<str> = []
+        for p in pages {
+            for cname in p.components {
+                assert !covered.contains(cname)
+                covered.push(cname.clone())
+            }
+        }
+        // Every single component in component_names() must be documented in the Storybook.
+        for cname in component_names() {
+            assert covered.contains(cname)
+        }
+        assert covered.len() == component_names().len()
+
+        // Overview renders cleanly with 0 template errors.
+        let overview = render_docs_overview("")
+        assert overview.contains("djugular.ui")
+        assert overview.contains("Template check: 0 issues")
+        assert overview.contains("/components/button/")
+        assert overview.contains("/components/combobox/")
+
+        // Every single component page renders cleanly under strict mode with auto-extracted props.
+        for p in pages {
+            let page_html = render_docs_component(p.slug, "")
+            assert page_html is .Some(_)
+            if page_html is .Some(html) {
+                assert !html.contains("Preview render error")
+                assert html.contains(p.title)
+                assert html.contains("Props &amp; slots reference")
+                assert html.contains("ui publish")
+            }
+        }
+
+        // Sub-component slug resolves to parent page (e.g. menu-item -> Menu).
+        let sub = render_docs_component("menu-item", "")
+        assert sub is .Some(_)
+        if sub is .Some(html) {
+            assert html.contains("ref-menu-item") && html.contains("Menu")
+        }
+    }
+}
+
+test "Storybook detects local ui overrides, auto-discovers <x:*> components, and renders WithStories" {
+    let custom_tpls: Vec<(str, str)> = [
+        ("ui/button.html", "{% props variant: str = \"primary\" %}<button class=\"custom-camp-btn\">{{ slot }}</button>")
+        ("components/cabin-tag.html", "{% props tone: \"ok\" | \"warn\" = \"ok\" %}<span class=\"cabin-tag-{{ tone }}\">{{ slot }}</span>")
+        ("components/incident-pill.html", "{% props status: \"open\" | \"closed\" %}<em class=\"pill-{{ status }}\">{{ status }}</em>")
+    ]
+    let stories: Vec<Story> = [
+        Story {
+            slug: "incident-pill"
+            title: "Incident pill"
+            tag: "x:incident-pill"
+            template_path: "components/incident-pill.html"
+            description: "Compact incident status pill."
+            examples: [
+                Example {
+                    title: "States"
+                    template: "<x:incident-pill status=\"open\" /> <x:incident-pill status=\"closed\" />"
+                }
+            ]
+        }
+    ]
+    provide { std.sys.Host, djugular.Config.Default, djugular.templatelet.Memory(custom_tpls) } {
+        // Local button override is rendered live and marked as overridden.
+        let btn_html = render_docs_component("button", "", stories) ?? ""
+        assert btn_html.contains("Overridden locally")
+        assert btn_html.contains("custom-camp-btn")
+
+        // Auto-discovered <x:cabin-tag> (all props have defaults) synthesizes a live preview.
+        let auto_html = render_docs_custom("cabin-tag", "", stories) ?? ""
+        assert !auto_html.contains("Preview render error")
+        assert auto_html.contains("cabin-tag-ok")
+        assert auto_html.contains("Example content")
+        assert auto_html.contains("&lt;x:cabin-tag&gt;")
+
+        // Explicit custom Story entry renders multi-state preview + extracted required prop table.
+        let pill_html = render_docs_custom("incident-pill", "", stories) ?? ""
+        assert !pill_html.contains("Preview render error")
+        assert pill_html.contains("pill-open") && pill_html.contains("pill-closed")
+        assert pill_html.contains("required")
+    }
+}
+
+@derive(djugular.Views)
+priv service DocsHostSite {
+    @http.mount(path: "/__ui")
+    fn docs(mut r: http.At<Docs.Http.Routes>) -> http.Response
+}
+
+priv layer DocsHostUrls: DocsHostSite needs { djugular.Configuration, djugular.Request, djugular.templatelet.Templates } {
+    fn docs(mut r: http.At<Docs.Http.Routes>) -> http.Response {
+        provide { DocsViews } { Docs.Http.handle(mut r) }
+    }
+}
+
+@derive(djugular.Serve)
+priv fn docs_host_visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    provide { DocsHostUrls, DocsHostSite.Http.App } { http.App.handle(mut req) }
+}
+
+test "mounted DocsViews enforces debug-only 404 gate and serves demo search JSON" {
+    let dev_settings = djugular.Settings {
+        apps: [app()]
+        urls: DocsHostSite.Http.urls()
+        secret_key: "dev-secret-key-for-ui-docs-tests"
+        debug: true
+    }
+    provide { djugular.Host, djugular.Config(dev_settings), djugular.hemorm.Memory, djugular.templatelet.Empty, docs_host_visitors.Server } {
+        let c = djugular.testing.client()
+        let idx = c.get("/__ui/")
+        assert idx.status == 200
+        let body = std.text.from_utf8_lossy(idx.body.as_bytes().to_vec())
+        assert body.contains("/__ui/components/button/")
+        assert body.contains("/__ui/assets/docs.css")
+
+        let search = c.get("/__ui/__demo/search?q=rob")
+        assert search.status == 200
+        let sbody = std.text.from_utf8_lossy(search.body.as_bytes().to_vec())
+        assert sbody.contains("\"Robin\"") && !sbody.contains("\"Morgan\"")
+    }
+
+    let prod_settings = djugular.Settings {
+        apps: [app()]
+        urls: DocsHostSite.Http.urls()
+        secret_key: "prod-secret-key-for-ui-docs-tests-0123456789abcdef"
+        debug: false
+        allowed_hosts: ["localhost"]
+    }
+    provide { djugular.Host, djugular.Config(prod_settings), djugular.hemorm.Memory, djugular.templatelet.Empty, docs_host_visitors.Server } {
+        let c = djugular.testing.client()
+        assert c.get("/__ui/").status == 404
+        assert c.get("/__ui/components/button/").status == 404
+        assert c.get("/__ui/__demo/search?q=rob").status == 404
+    }
+}

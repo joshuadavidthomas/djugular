@@ -273,6 +273,80 @@ pub struct ComponentIssue {
     pub fix: str
 }
 
+/// One prop declared in a component template's `{% props %}` header.
+@derive(Eq, Show)
+pub struct PropSpec {
+    pub name: str
+    pub type_expr: str
+    pub required: bool
+    pub default_expr: str
+}
+
+/// Static interface of a component template, extracted from its parsed AST.
+@derive(Eq, Show)
+pub struct ComponentSpec {
+    pub name: str
+    pub props: Vec<PropSpec>
+    pub uses_slot: bool
+    pub slots: Vec<str>
+}
+
+/// Parses `src` and extracts its declared `{% props %}` and referenced `slot` / `slots.<name>` entries.
+pub fn inspect_component(name: str, src: str) -> ComponentSpec fails { Error } {
+    let t = parse(name.clone(), src)?
+    let props: Vec<PropSpec> = []
+    for p in t.props {
+        let type_expr = if p.types.is_empty() { "any" } else { prop_types_summary(p.types) }
+        let (required, default_expr) = match p.default {
+            .Some(expr_id) => (false, format_default_expr(t, expr_id))
+            .None => (true, "")
+        }
+        props.push(PropSpec { name: p.name.clone(), type_expr, required, default_expr })
+    }
+    let uses_slot = false
+    let slots: Vec<str> = []
+    for e in t.exprs {
+        match e.kind {
+            .Name { name: n } if n == "slot" => { uses_slot = true }
+            .Attribute { of, name: attr } => {
+                if of < t.exprs.len() && t.exprs[of].kind is .Name { name: base } && base == "slots" {
+                    if !slots.contains(attr) { slots.push(attr.clone()) }
+                }
+            }
+            _ => ()
+        }
+    }
+    ComponentSpec { name: name.clone(), props, uses_slot, slots }
+}
+
+priv fn format_default_expr(t: Template, expr_id: u64) -> str {
+    if expr_id >= t.exprs.len() { return "" }
+    match t.exprs[expr_id].kind {
+        .Constant { value } => format_const_value(value)
+        .List { items } => {
+            if items.is_empty() { "[]" } else { "[...]" }
+        }
+        .Map { pairs } => {
+            if pairs.is_empty() { "{}" } else { "{...}" }
+        }
+        .Negative { a } => "-${format_default_expr(t, a)}"
+        .Name { name } => name.clone()
+        _ => "(expr)"
+    }
+}
+
+priv fn format_const_value(v: Value) -> str {
+    match v {
+        .Null => "none"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Int { value } => "$value"
+        .Float { value } => "$value"
+        .Str { value } => "\"$value\""
+        .Safe { value } => "\"$value\""
+        _ => "none"
+    }
+}
+
 /// Checks every template visible through the active [[Templates]] layer (project files and app fallbacks).
 pub fn check_templates() -> Vec<ComponentIssue> needs { Templates } {
     check_component_sources(Templates.all_sources())

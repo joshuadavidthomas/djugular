@@ -23,10 +23,10 @@ let settings = djugular.Settings {
 
 `<ui:assets>` emits `<meta property="csp-nonce" nonce="...">` (which the runtime reads for any dynamic style sheets), `<link rel="stylesheet" href="{{ static("ui/ui.css") }}">`, and `<script src="{{ static("ui/ui.js") }}" defer ...></script>`. Under strict CSP, include both `("script-src", "'self' 'nonce'")` and `("style-src", "'self' 'nonce'")` so `@ui-sdk/web`'s runtime positioning styles inherit the per-request nonce. Because `ui/ui.js` is bundled into one file with no relative chunk imports, content-hashed filenames in production (`debug: false`) work without 404s, and htmx partial swaps upgrade newly inserted custom elements automatically without needing per-partial script nonces.
 
-4. Optionally add `if djugular.ui.manage()? { return }` before `djugular.manage()?` in `main` to enable `ui list` and `ui publish`:
+4. Optionally add `if djugular.ui.manage()? { return }` inside your `provide { ... }` block (before `djugular.manage()?`) in `main` to enable `ui list`, `ui publish`, and `ui docs`:
 
 ```blood
-fn run_ui_cli() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { djugular.Error } {
+fn run_ui_cli() needs { djugular.Configuration, djugular.templatelet.Templates, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { djugular.Error } {
     if djugular.ui.manage()? { return }
 }
 ```
@@ -271,6 +271,56 @@ The tokens you're most likely to change:
 | `--ui-radius`, `--ui-radius-sm`, `--ui-radius-lg` | Controls, small parts, and cards |
 | `--ui-shadow`, `--ui-shadow-lg`, `--ui-shadow-xl`, `--ui-btn-shadow` | Cards and inputs, floating lists, dialogs, and buttons |
 | `--ui-field-max` | How wide an input grows (`36rem`) |
+
+## Interactive docs & Storybook (`ui docs`)
+
+Run the built-in component docs and Storybook server against your app's own templates and styles:
+
+```sh
+blood run -- ui docs
+blood run -- ui docs 127.0.0.1:8001
+blood run -- ui docs --css /static/app/theme.css
+```
+
+`ui docs` serves a live preview of all 50 built-in `<ui:*>` components (with `⌘K` search, light/dark toggle, live accent switcher, copyable snippets, and Props & Slots tables extracted straight from each template's `{% props %}` header). Any `templates/ui/<name>.html` override you published with `ui publish` is rendered live and marked as overridden, and any `templates/components/<name>.html` (`<x:*>`) component in your project is discovered automatically under **App components**.
+
+To add multi-state Storybook previews for your own `<x:*>` components, pass them directly to `djugular.ui.manage(app_stories())` (or `djugular.ui.DocsViewsWith(app_stories())`):
+
+```blood
+fn app_stories() -> Vec<djugular.ui.Story> {
+    [
+        djugular.ui.Story {
+            slug: "incident-pill"
+            title: "Incident pill"
+            tag: "x:incident-pill"
+            template_path: "components/incident-pill.html"
+            description: "Compact status badge used across incident tables."
+            examples: [
+                djugular.ui.Example {
+                    title: "States"
+                    template: "<x:incident-pill status=\"open\" /> <x:incident-pill status=\"closed\" />"
+                }
+            ]
+        }
+    ]
+}
+```
+
+You can also mount the docs directly inside your site's `Site` service during development (`djugular.ui.Docs` + `djugular.ui.DocsViews`). Mounted routes return `404` automatically whenever `Settings.debug` is `false`:
+
+```blood
+@derive(djugular.Views)
+pub service UiSite {
+    @http.mount(path: "/__ui")
+    fn ui_docs(mut r: http.At<djugular.ui.Docs.Http.Routes>) -> http.Response
+}
+
+layer UiSiteUrls: UiSite needs { djugular.Configuration, djugular.Request, djugular.templatelet.Templates } {
+    fn ui_docs(mut r: http.At<djugular.ui.Docs.Http.Routes>) -> http.Response {
+        provide { djugular.ui.DocsViews } { djugular.ui.Docs.Http.handle(mut r) }
+    }
+}
+```
 
 ## Own a component (`ui publish`)
 

@@ -1,0 +1,963 @@
+namespace djugular.ui
+
+/// Debug-only mounted routes for the built-in component docs & Storybook.
+/// Mount inside `Site` (for example `@http.mount(path: "/__ui")`) with `DocsViews`.
+/// Returns `404` automatically whenever `Settings.debug` is `false`.
+@derive(djugular.Views)
+pub service Docs {
+    @http.get(path: "/")
+    fn index() -> http.Response fails { djugular.Error }
+    @http.get(path: "/components/{slug}/")
+    fn component(slug: str) -> http.Response fails { djugular.Error }
+    @http.get(path: "/custom/{slug}/")
+    fn custom(slug: str) -> http.Response fails { djugular.Error }
+    @http.get(path: "/__demo/search")
+    fn demo_search() -> http.Response
+    @http.get(path: "/assets/docs.css")
+    fn docs_css() -> http.Response
+    @http.get(path: "/assets/docs.js")
+    fn docs_js() -> http.Response
+    @http.get(path: "/assets/theme.js")
+    fn theme_js() -> http.Response
+}
+
+/// Provides `Docs` views when mounted inside an app's `Site`. Refuses all requests with `404` when `debug` is `false`.
+pub layer DocsViews: Docs needs { djugular.Configuration, djugular.Request, djugular.templatelet.Templates } {
+    fn index() -> http.Response fails { djugular.Error } {
+        if !djugular.Configuration.debug() { return http.Response.text(404, "Not found") }
+        let root = mount_root_for(djugular.Request.path(), "/")
+        docs_response(render_overview_page(root, [], [], true))
+    }
+
+    fn component(slug: str) -> http.Response fails { djugular.Error } {
+        if !djugular.Configuration.debug() { return http.Response.text(404, "Not found") }
+        let root = mount_root_for(djugular.Request.path(), "/components/$slug/")
+        match render_component_page(root, slug, [], [], true) {
+            .Some(html) => docs_response(html)
+            .None => http.Response.text(404, "Not found")
+        }
+    }
+
+    fn custom(slug: str) -> http.Response fails { djugular.Error } {
+        if !djugular.Configuration.debug() { return http.Response.text(404, "Not found") }
+        let root = mount_root_for(djugular.Request.path(), "/custom/$slug/")
+        match render_custom_page(root, slug, [], [], true) {
+            .Some(html) => docs_response(html)
+            .None => http.Response.text(404, "Not found")
+        }
+    }
+
+    fn demo_search() -> http.Response {
+        if !djugular.Configuration.debug() { return http.Response.text(404, "Not found") }
+        demo_search_response(djugular.Request.get("q") ?? "")
+    }
+
+    fn docs_css() -> http.Response {
+        if !djugular.Configuration.debug() { return http.Response.text(404, "Not found") }
+        asset_response("text/css; charset=utf-8", DOCS_CSS)
+    }
+
+    fn docs_js() -> http.Response {
+        if !djugular.Configuration.debug() { return http.Response.text(404, "Not found") }
+        asset_response("text/javascript; charset=utf-8", DOCS_JS)
+    }
+
+    fn theme_js() -> http.Response {
+        if !djugular.Configuration.debug() { return http.Response.text(404, "Not found") }
+        asset_response("text/javascript; charset=utf-8", DOCS_THEME_JS)
+    }
+}
+
+/// Like `DocsViews`, with custom `Story` entries for your app's own `<x:*>` components.
+pub layer DocsViewsWith(stories: Vec<Story>): Docs needs { djugular.Configuration, djugular.Request, djugular.templatelet.Templates } {
+    fn index() -> http.Response fails { djugular.Error } {
+        if !djugular.Configuration.debug() { return http.Response.text(404, "Not found") }
+        let root = mount_root_for(djugular.Request.path(), "/")
+        docs_response(render_overview_page(root, stories, [], true))
+    }
+
+    fn component(slug: str) -> http.Response fails { djugular.Error } {
+        if !djugular.Configuration.debug() { return http.Response.text(404, "Not found") }
+        let root = mount_root_for(djugular.Request.path(), "/components/$slug/")
+        match render_component_page(root, slug, stories, [], true) {
+            .Some(html) => docs_response(html)
+            .None => http.Response.text(404, "Not found")
+        }
+    }
+
+    fn custom(slug: str) -> http.Response fails { djugular.Error } {
+        if !djugular.Configuration.debug() { return http.Response.text(404, "Not found") }
+        let root = mount_root_for(djugular.Request.path(), "/custom/$slug/")
+        match render_custom_page(root, slug, stories, [], true) {
+            .Some(html) => docs_response(html)
+            .None => http.Response.text(404, "Not found")
+        }
+    }
+
+    fn demo_search() -> http.Response {
+        if !djugular.Configuration.debug() { return http.Response.text(404, "Not found") }
+        demo_search_response(djugular.Request.get("q") ?? "")
+    }
+
+    fn docs_css() -> http.Response {
+        if !djugular.Configuration.debug() { return http.Response.text(404, "Not found") }
+        asset_response("text/css; charset=utf-8", DOCS_CSS)
+    }
+
+    fn docs_js() -> http.Response {
+        if !djugular.Configuration.debug() { return http.Response.text(404, "Not found") }
+        asset_response("text/javascript; charset=utf-8", DOCS_JS)
+    }
+
+    fn theme_js() -> http.Response {
+        if !djugular.Configuration.debug() { return http.Response.text(404, "Not found") }
+        asset_response("text/javascript; charset=utf-8", DOCS_THEME_JS)
+    }
+}
+
+/// Runs the standalone interactive component docs & Storybook server on `to` (default `"127.0.0.1:8001"`).
+/// Uses the app's active `Templates` layer (so local `templates/ui/` overrides and `templates/components/*.html`
+/// components render live) and `Configuration` static files. Stops cleanly on `SIGINT` / `SIGTERM`.
+pub fn serve_docs(to: str = "127.0.0.1:8001", stories: Vec<Story> = [], extra_css: Vec<str> = []) needs { djugular.Configuration, djugular.templatelet.Templates, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { djugular.Error } {
+    let (addr, shown, port) = parse_listen_addr(to)?
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail djugular.Error.Broken { message: "Couldn't open signal watcher: ${e.kind.message()}" } }
+    defer { let _: Option<()> = try signals.close() }
+    try {
+        provide { DocsStandaloneApp(stories, extra_css), http.SseHub.Memory(http.SseHubConfig {}), djugular.NoStreams, tls.Unaudited } {
+            let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr, port }) catch { e => fail djugular.Error.Broken { message: "Couldn't listen on $shown:$port: ${e.kind.message()}" } }
+            defer handle.release()
+            std.sys.Stdio.eprintln("djugular.ui docs & Storybook at http://$shown:$port/\nPress Control-C to stop.")
+            djugular.serve_on(move server, signals, 4, 32) catch {
+                std.sys.IoError { kind, .. } => fail djugular.Error.Broken { message: "Docs server stopped with error: $kind" }
+                e => fail djugular.Error.Broken { message: "Docs router conflict: ${std.text.show(e)}" }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail djugular.Error.Broken { message: "Docs server failed: $kind" }
+        e => fail e
+    }
+}
+
+priv layer DocsStandaloneApp(stories: Vec<Story>, extra_css: Vec<str>): http.App needs { djugular.Configuration, djugular.templatelet.Templates } {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let inc = djugular.read_request(req)
+        let path = inc.path.clone()
+        if path == "/" || path == "" {
+            return docs_response(render_overview_page("", stories, extra_css, false))
+        }
+        if path == "/assets/docs.css" { return asset_response("text/css; charset=utf-8", DOCS_CSS) }
+        if path == "/assets/docs.js" { return asset_response("text/javascript; charset=utf-8", DOCS_JS) }
+        if path == "/assets/theme.js" { return asset_response("text/javascript; charset=utf-8", DOCS_THEME_JS) }
+        if path == "/__demo/search" {
+            let q = ""
+            for pair in inc.query {
+                if pair.0 == "q" { q = pair.1.clone(); break }
+            }
+            return demo_search_response(q)
+        }
+        if path.starts_with("/static/") {
+            return serve_docs_static(req.method(), path)
+        }
+        if path.starts_with("/components/") {
+            let slug = trim_slashes(path[12..path.len()].clone())
+            if !slug.is_empty() && !slug.contains("/") {
+                if render_component_page("", slug, stories, extra_css, false) is .Some(html) {
+                    return docs_response(html)
+                }
+            }
+        }
+        if path.starts_with("/custom/") {
+            let slug = trim_slashes(path[8..path.len()].clone())
+            if !slug.is_empty() && !slug.contains("/") {
+                if render_custom_page("", slug, stories, extra_css, false) is .Some(html) {
+                    return docs_response(html)
+                }
+            }
+        }
+        http.Response.text(404, "Not found")
+    }
+}
+
+priv fn serve_docs_static(method: http.Method, path: str) -> http.Response needs { djugular.Configuration } {
+    if djugular.Configuration.serve_static(method, path, "", "") is .Some(res) {
+        return res
+    }
+    let rel = path[8..path.len()].clone()
+    for asset in static_files() {
+        if asset.0 == rel {
+            let ct = if rel.ends_with(".css") { "text/css; charset=utf-8" } else if rel.ends_with(".js") { "text/javascript; charset=utf-8" } else { "application/octet-stream" }
+            return asset_response(ct, asset.1)
+        }
+    }
+    http.Response.text(404, "Not found")
+}
+
+priv fn asset_response(content_type: str, body: str) -> http.Response {
+    http.Response.ok(body.clone())
+        .with_header("Content-Type", content_type)
+        .with_header("Cache-Control", "no-cache")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn docs_response(page: (str, str)) -> http.Response {
+    let (html, nonce) = page
+    let csp = "default-src 'self'; script-src 'self' 'nonce-$nonce'; style-src 'self' 'nonce-$nonce'; img-src 'self' data:; object-src 'none'; base-uri 'self'"
+    http.Response.ok(html.clone())
+        .with_header("Content-Type", "text/html; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+        .with_header("Content-Security-Policy", csp)
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn demo_search_response(q: str) -> http.Response {
+    let needle = std.text.lower(q.trim())
+    let items: Vec<(str, str)> = [
+        ("robin", "Robin")
+        ("alex", "Alex")
+        ("morgan", "Morgan")
+        ("casey", "Casey")
+        ("jordan", "Jordan")
+        ("sam", "Sam")
+    ]
+    let parts: Vec<str> = []
+    for item in items {
+        if needle.is_empty() || std.text.lower(item.1).contains(needle) || item.0.contains(needle) {
+            parts.push("{\"value\":\"${item.0}\",\"label\":\"${item.1}\"}")
+        }
+    }
+    http.Response.ok("{\"results\":[${std.text.join(parts, ",")}]}")
+        .with_header("Content-Type", "application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+}
+
+// ── Page renderers (testable directly without a live socket) ─────────────────
+
+/// Renders the Overview page (`/`) as HTML.
+pub fn render_docs_overview(root: str = "", stories: Vec<Story> = [], extra_css: Vec<str> = []) -> str needs { djugular.Configuration, djugular.templatelet.Templates } {
+    render_overview_page(root, stories, extra_css, false).0
+}
+
+/// Renders one built-in component page (`/components/<slug>/`), or `.None` if `slug` is unknown.
+pub fn render_docs_component(slug: str, root: str = "", stories: Vec<Story> = [], extra_css: Vec<str> = []) -> Option<str> needs { djugular.Configuration, djugular.templatelet.Templates } {
+    match render_component_page(root, slug, stories, extra_css, false) {
+        .Some((html, _)) => .Some(html)
+        .None => .None
+    }
+}
+
+/// Renders one custom `<x:*>` Storybook page (`/custom/<slug>/`), or `.None` if not found.
+pub fn render_docs_custom(slug: str, root: str = "", stories: Vec<Story> = [], extra_css: Vec<str> = []) -> Option<str> needs { djugular.Configuration, djugular.templatelet.Templates } {
+    match render_custom_page(root, slug, stories, extra_css, false) {
+        .Some((html, _)) => .Some(html)
+        .None => .None
+    }
+}
+
+priv struct TocItem {
+    id: str
+    label: str
+}
+
+priv fn render_overview_page(root: str, stories: Vec<Story>, extra_css: Vec<str>, mounted: bool) -> (str, str) needs { djugular.Configuration, djugular.templatelet.Templates } {
+    let nonce = make_nonce()
+    let pages = builtin_pages(root)
+    let custom = all_custom_stories(stories)
+    let overrides = detect_local_overrides()
+    let issues = check_all_docs_templates()
+
+    let body = ""
+    body.push("<div class=\"docs-page-head\">")
+    body.push("<div class=\"docs-title-row\"><h1 class=\"docs-title\">djugular.ui</h1><span class=\"docs-tag-pill\">${component_names().len()} built-in components</span>")
+    if !custom.is_empty() {
+        body.push("<span class=\"docs-tag-pill\">${custom.len()} app component${if custom.len() == 1 { "" } else { "s" }}</span>")
+    }
+    body.push("</div>")
+    body.push("<p class=\"docs-lead\">Server-rendered templatelet components, token-driven CSS, and a strict-CSP Web Components runtime — previewed live against your own templates and theme tokens.</p>")
+    body.push("<div class=\"docs-meta-bar\">")
+    if issues.is_empty() {
+        body.push("<span class=\"ui-badge ui-badge-success ui-badge-sm\">Template check: 0 issues</span>")
+    } else {
+        body.push("<span class=\"ui-badge ui-badge-warning ui-badge-sm\">Template check: ${issues.len()} issue${if issues.len() == 1 { "" } else { "s" }}</span>")
+    }
+    if !overrides.is_empty() {
+        body.push("<span class=\"ui-badge ui-badge-info ui-badge-sm\">${overrides.len()} local override${if overrides.len() == 1 { "" } else { "s" }} in templates/ui/</span>")
+    }
+    body.push("</div></div>")
+
+    let toc: Vec<TocItem> = [TocItem { id: "setup", label: "Quick setup" }]
+    body.push("<section class=\"docs-section\" id=\"setup\">")
+    body.push("<h2 class=\"docs-section-title\">Quick setup</h2>")
+    body.push("<p class=\"docs-section-desc\">Add <code>djugular.ui.app()</code> to <code>Settings.apps</code>, include <code>&lt;ui:assets :nonce=\"csp_nonce\" /&gt;</code> once in your base layout, and publish any component into <code>templates/ui/</code> whenever you want to own it.</p>")
+    body.push(render_code_block("<ui:assets :nonce=\"csp_nonce\" />\n\n<!-- Copy any component into templates/ui/ to customize it -->\n<!-- blood run -- ui publish button card combobox -->"))
+    body.push("</section>")
+
+    if !custom.is_empty() {
+        toc.push(TocItem { id: "group-app", label: "App components" })
+        body.push("<section class=\"docs-section\" id=\"group-app\">")
+        body.push("<h2 class=\"docs-section-title\">App components</h2>")
+        body.push("<p class=\"docs-section-desc\">Discovered from <code>templates/components/*.html</code> and custom <code>djugular.ui.Story</code> entries.</p>")
+        body.push("<div class=\"docs-overview-grid\">")
+        for st in custom {
+            body.push("<a class=\"docs-overview-card\" href=\"$root/custom/${esc_html(st.slug)}/\">")
+            body.push("<div class=\"docs-overview-card-top\"><span class=\"docs-overview-card-title\">${esc_html(st.title)}</span><span class=\"docs-tag-pill\">&lt;${esc_html(st.tag)}&gt;</span></div>")
+            if !st.description.is_empty() {
+                body.push("<span class=\"docs-overview-card-desc\">${format_inline_code(st.description)}</span>")
+            }
+            body.push("</a>")
+        }
+        body.push("</div></section>")
+    }
+
+    for g in docs_groups() {
+        let gid = "group-${slugify_id(g)}"
+        toc.push(TocItem { id: gid.clone(), label: g.clone() })
+        body.push("<section class=\"docs-section\" id=\"$gid\">")
+        body.push("<h2 class=\"docs-section-title\">${esc_html(g)}</h2>")
+        body.push("<div class=\"docs-overview-grid\">")
+        for p in pages {
+            if p.group != g { continue }
+            let primary = if p.components.is_empty() { p.slug.clone() } else { p.components[0].clone() }
+            let overridden = any_overridden(p.components, overrides)
+            body.push("<a class=\"docs-overview-card\" href=\"$root/components/${esc_html(p.slug)}/\">")
+            body.push("<div class=\"docs-overview-card-top\"><span class=\"docs-overview-card-title\">${esc_html(p.title)}</span>")
+            if overridden {
+                body.push("<span class=\"docs-override-dot\" title=\"Overridden in templates/ui/\"></span>")
+            } else {
+                body.push("<span class=\"docs-tag-pill\">&lt;ui:${esc_html(primary)}&gt;</span>")
+            }
+            body.push("</div>")
+            body.push("<span class=\"docs-overview-card-desc\">${format_inline_code(p.description)}</span>")
+            body.push("</a>")
+        }
+        body.push("</div></section>")
+    }
+
+    (render_shell("Overview", "overview", root, body, toc, pages, custom, overrides, extra_css, nonce, mounted), nonce)
+}
+
+priv fn render_component_page(root: str, slug: str, stories: Vec<Story>, extra_css: Vec<str>, mounted: bool) -> Option<(str, str)> needs { djugular.Configuration, djugular.templatelet.Templates } {
+    let pages = builtin_pages(root)
+    let .Some(page) = find_builtin_page(pages, slug) else { return .None }
+    let nonce = make_nonce()
+    let custom = all_custom_stories(stories)
+    let overrides = detect_local_overrides()
+    let primary = if page.components.is_empty() { page.slug.clone() } else { page.components[0].clone() }
+    let publish_cmd = "blood run -- ui publish ${std.text.join(page.components, " ")}"
+
+    let body = ""
+    let toc: Vec<TocItem> = []
+    body.push("<div class=\"docs-page-head\">")
+    body.push("<div class=\"docs-title-row\"><h1 class=\"docs-title\">${esc_html(page.title)}</h1><span class=\"docs-tag-pill\">&lt;ui:${esc_html(primary)}&gt;</span>")
+    if any_overridden(page.components, overrides) {
+        body.push("<span class=\"ui-badge ui-badge-success ui-badge-sm\">Overridden locally</span>")
+    }
+    body.push("</div>")
+    body.push("<p class=\"docs-lead\">${format_inline_code(page.description)}</p>")
+    body.push("<div class=\"docs-meta-bar\"><span class=\"docs-cli-pill\"><code>${esc_html(publish_cmd)}</code>${copy_button_html(publish_cmd, true)}</span></div>")
+    body.push("</div>")
+
+    let demo_ctx = docs_demo_context()
+    let static_prefix = if mounted { djugular.Configuration.static_url() } else { "/static/" }
+    let ex_htmls = render_examples_batch(page.examples, demo_ctx, static_prefix)
+    for idx in 0..page.examples.len() {
+        let ex = page.examples[idx]
+        let sid = slugify_id(ex.title)
+        toc.push(TocItem { id: sid.clone(), label: ex.title.clone() })
+        body.push(wrap_example_section(sid, ex, ex_htmls[idx]))
+    }
+
+    // Auto-extracted Props & Slots reference for every component on this page
+    toc.push(TocItem { id: "reference", label: "Props & slots" })
+    body.push("<section class=\"docs-section\" id=\"reference\">")
+    body.push("<h2 class=\"docs-section-title\">Props &amp; slots reference</h2>")
+    body.push("<p class=\"docs-section-desc\">Extracted automatically from each active template's <code>{% props %}</code> header and slot references.</p>")
+    for cname in page.components {
+        let path = "ui/$cname.html"
+        let src = active_template_source(path) ?? (template_for(cname) ?? "")
+        let is_local = overrides.contains(cname)
+        body.push(render_reference_card("ui:$cname", path, src, is_local, "ref-$cname"))
+    }
+    body.push("</section>")
+
+    // Expandable active template source
+    toc.push(TocItem { id: "source", label: "Template source" })
+    body.push("<section class=\"docs-section\" id=\"source\">")
+    body.push("<h2 class=\"docs-section-title\">Template source</h2>")
+    for cname in page.components {
+        let path = "ui/$cname.html"
+        let src = active_template_source(path) ?? (template_for(cname) ?? "")
+        let summary = if overrides.contains(cname) { "$path (project override)" } else { "$path (built-in)" }
+        body.push("<details class=\"ui-disclosure\"><summary class=\"ui-disclosure-summary\"><span>${esc_html(summary)}</span><svg class=\"ui-icon ui-disclosure-chevron\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path fill-rule=\"evenodd\" d=\"M4.22 6.22a.75.75 0 0 1 1.06 0L8 8.94l2.72-2.72a.75.75 0 1 1 1.06 1.06l-3.25 3.25a.75.75 0 0 1-1.06 0L4.22 7.28a.75.75 0 0 1 0-1.06Z\" clip-rule=\"evenodd\"/></svg></summary><div class=\"ui-disclosure-body\">${render_code_block(src)}</div></details>")
+    }
+    body.push("</section>")
+
+    .Some((render_shell(page.title, "component:${page.slug}", root, body, toc, pages, custom, overrides, extra_css, nonce, mounted), nonce))
+}
+
+priv fn render_custom_page(root: str, slug: str, stories: Vec<Story>, extra_css: Vec<str>, mounted: bool) -> Option<(str, str)> needs { djugular.Configuration, djugular.templatelet.Templates } {
+    let custom = all_custom_stories(stories)
+    let found: Option<Story> = .None
+    for st in custom {
+        if st.slug == slug { found = .Some(st.clone()); break }
+    }
+    let .Some(story) = found else { return .None }
+    let nonce = make_nonce()
+    let pages = builtin_pages(root)
+    let overrides = detect_local_overrides()
+
+    let body = ""
+    let toc: Vec<TocItem> = []
+    body.push("<div class=\"docs-page-head\">")
+    body.push("<div class=\"docs-title-row\"><h1 class=\"docs-title\">${esc_html(story.title)}</h1><span class=\"docs-tag-pill\">&lt;${esc_html(story.tag)}&gt;</span><span class=\"ui-badge ui-badge-info ui-badge-sm\">App component</span></div>")
+    if !story.description.is_empty() {
+        body.push("<p class=\"docs-lead\">${format_inline_code(story.description)}</p>")
+    }
+    body.push("</div>")
+
+    let demo_ctx = docs_demo_context()
+    if story.examples.is_empty() {
+        body.push("<div class=\"docs-tip\"><span>This component has required props. Pass a <code>djugular.ui.Story</code> to <code>djugular.ui.manage(stories)</code> or <code>djugular.ui.DocsViews(stories)</code> to render interactive states here.</span></div>")
+    } else {
+        let static_prefix = if mounted { djugular.Configuration.static_url() } else { "/static/" }
+        let ex_htmls = render_examples_batch(story.examples, demo_ctx, static_prefix)
+        for idx in 0..story.examples.len() {
+            let ex = story.examples[idx]
+            let sid = slugify_id(ex.title)
+            toc.push(TocItem { id: sid.clone(), label: ex.title.clone() })
+            body.push(wrap_example_section(sid, ex, ex_htmls[idx]))
+        }
+    }
+
+    if !story.template_path.is_empty() {
+        if active_template_source(story.template_path) is .Some(src) {
+            toc.push(TocItem { id: "reference", label: "Props & slots" })
+            body.push("<section class=\"docs-section\" id=\"reference\">")
+            body.push("<h2 class=\"docs-section-title\">Props &amp; slots reference</h2>")
+            body.push(render_reference_card(story.tag, story.template_path, src, false, "ref-custom"))
+            body.push("</section>")
+
+            toc.push(TocItem { id: "source", label: "Template source" })
+            body.push("<section class=\"docs-section\" id=\"source\">")
+            body.push("<h2 class=\"docs-section-title\">Template source</h2>")
+            body.push(render_code_block(src))
+            body.push("</section>")
+        }
+    }
+
+    .Some((render_shell(story.title, "custom:${story.slug}", root, body, toc, pages, custom, overrides, extra_css, nonce, mounted), nonce))
+}
+
+priv fn wrap_example_section(sid: str, ex: Example, rendered: str) -> str {
+    let preview_cls = match ex.layout {
+        "stack" => "docs-preview docs-preview-stack"
+        "wide" => "docs-preview docs-preview-wide"
+        _ => "docs-preview"
+    }
+    let out = "<section class=\"docs-section\" id=\"$sid\">"
+    out.push("<h2 class=\"docs-section-title\">${format_inline_code(ex.title)}</h2>")
+    if !ex.description.is_empty() {
+        out.push("<p class=\"docs-section-desc\">${format_inline_code(ex.description)}</p>")
+    }
+    if !ex.tip.is_empty() {
+        out.push("<div class=\"docs-tip\"><svg viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M8 1.5a4.5 4.5 0 0 0-2.65 8.14c.42.3.65.77.65 1.28v.33a.75.75 0 0 0 .75.75h2.5a.75.75 0 0 0 .75-.75v-.33c0-.51.23-.98.65-1.28A4.5 4.5 0 0 0 8 1.5ZM6.5 13.5a.75.75 0 0 1 .75-.75h1.5a.75.75 0 0 1 0 1.5h-1.5a.75.75 0 0 1-.75-.75Z\"/></svg><span>${format_inline_code(ex.tip)}</span></div>")
+    }
+    out.push("<div class=\"docs-frame\">")
+    out.push("<div class=\"$preview_cls\">$rendered</div>")
+    out.push(render_code_block(ex.template))
+    out.push("</div></section>")
+    out
+}
+
+priv fn render_reference_card(tag: str, path: str, src: str, is_local: bool, anchor_id: str) -> str {
+    let spec: Option<djugular.templatelet.ComponentSpec> = try djugular.templatelet.inspect_component(path, src)
+    let out = "<div class=\"docs-ref-card\" id=\"${esc_html(anchor_id)}\">"
+    out.push("<div class=\"docs-ref-head\"><span class=\"docs-ref-tag\">&lt;${esc_html(tag)}&gt;</span><span class=\"docs-ref-path\">${esc_html(path)}${if is_local { " · overridden" } else { "" }}</span></div>")
+    match spec {
+        .None => {
+            out.push("<p class=\"docs-ref-empty\">Couldn't parse template metadata.</p>")
+        }
+        .Some(s) => {
+            if s.props.is_empty() {
+                out.push("<p class=\"docs-ref-empty\">No declared <code>{% props %}</code> — passes all HTML attributes through <code>attrs</code>.</p>")
+            } else {
+                out.push("<table class=\"docs-ref-table\"><thead><tr><th>Prop</th><th>Type</th><th>Default</th></tr></thead><tbody>")
+                for p in s.props {
+                    let req = if p.required { "<span class=\"docs-prop-req\">required</span>" } else { "" }
+                    let def = if p.required { "<span class=\"docs-ref-path\">—</span>" } else { "<code>${esc_html(p.default_expr)}</code>" }
+                    out.push("<tr><td><span class=\"docs-prop-name\">${esc_html(p.name)}</span>$req</td><td><code>${esc_html(p.type_expr)}</code></td><td>$def</td></tr>")
+                }
+                out.push("</tbody></table>")
+            }
+            if s.uses_slot || !s.slots.is_empty() {
+                out.push("<div class=\"docs-slots-bar\"><span>Slots:</span>")
+                if s.uses_slot { out.push("<code>default</code>") }
+                for sl in s.slots { out.push("<code>&lt;x-slot:${esc_html(sl)}&gt;</code>") }
+                out.push("</div>")
+            }
+        }
+    }
+    out.push("</div>")
+    out
+}
+
+priv fn render_code_block(code: str) -> str {
+    "<div class=\"docs-code-wrap\">${copy_button_html("", false)}<pre><code>${highlight_template_html(code)}</code></pre></div>"
+}
+
+priv fn copy_button_html(explicit_value: str, inline_btn: bool) -> str {
+    let cls = if inline_btn { "docs-copy-btn docs-copy-btn-inline" } else { "docs-copy-btn" }
+    "<button type=\"button\" class=\"$cls\" data-docs-copy=\"${esc_html(explicit_value)}\" aria-label=\"Copy to clipboard\"><svg class=\"docs-copy-ic\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M5.5 3.5A1.5 1.5 0 0 1 7 2h5.5A1.5 1.5 0 0 1 14 3.5V9a1.5 1.5 0 0 1-1.5 1.5H11V12a1.5 1.5 0 0 1-1.5 1.5h-6A1.5 1.5 0 0 1 2 12V6.5A1.5 1.5 0 0 1 3.5 5H5V3.5h.5Zm1 1.5H9.5A1.5 1.5 0 0 1 11 6.5V9h1.5V3.5H7V5h-.5ZM3.5 6.5V12h6V6.5h-6Z\"/></svg><svg class=\"docs-copy-ok\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M12.416 3.376a.75.75 0 0 1 .208 1.04l-5 7.5a.75.75 0 0 1-1.154.114l-3-3a.75.75 0 0 1 1.06-1.06l2.353 2.353 4.493-6.74a.75.75 0 0 1 1.04-.207Z\"/></svg></button>"
+}
+
+// ── Live snippet rendering through active Templates + built-in fallback ──────
+
+priv layer DocsPreviewEnv(static_prefix: str): djugular.templatelet.Templates needs { djugular.templatelet.Templates } {
+    fn strict() -> bool { true }
+
+    fn has(kind: djugular.templatelet.Kind, name: str) -> bool {
+        if kind == .Function && name == "static" { return true }
+        djugular.templatelet.Templates.has(kind, name)
+    }
+
+    fn run_function(name: str, args: djugular.templatelet.Args) -> djugular.templatelet.Value fails { djugular.templatelet.Refused } {
+        if name == "static" {
+            let p = (args.get(0, "path") ?? djugular.templatelet.text("")).to_text()
+            return djugular.templatelet.text("$static_prefix$p")
+        }
+        djugular.templatelet.Templates.run_function(name, args)?
+    }
+
+    ..
+}
+
+priv fn build_docs_template_files(extras: Vec<(str, str)>) -> Vec<(str, str)> needs { djugular.templatelet.Templates } {
+    let files: Vec<(str, str)> = []
+    let seen: Vec<str> = []
+    for entry in extras {
+        seen.push(entry.0.clone())
+        files.push(entry.clone())
+    }
+    for entry in djugular.templatelet.Templates.all_sources() {
+        if !seen.contains(entry.0) {
+            seen.push(entry.0.clone())
+            files.push(entry.clone())
+        }
+    }
+    for entry in component_templates() {
+        if !seen.contains(entry.0) {
+            seen.push(entry.0.clone())
+            files.push(entry.clone())
+        }
+    }
+    files
+}
+
+priv fn render_examples_batch(examples: Vec<Example>, base_ctx: djugular.templatelet.Value, static_prefix: str) -> Vec<str> needs { djugular.templatelet.Templates } {
+    if examples.is_empty() { return [] }
+    let extras: Vec<(str, str)> = []
+    for i in 0..examples.len() {
+        extras.push(("__docs_ex_$i.html", examples[i].template.clone()))
+    }
+    let files = build_docs_template_files(extras)
+    let results: Vec<str> = []
+    provide { djugular.templatelet.Memory(files) } {
+        provide { DocsPreviewEnv(static_prefix) } {
+            for i in 0..examples.len() {
+                let ctx = merge_context_values(base_ctx.clone(), examples[i].context.clone())
+                let html = djugular.templatelet.render("__docs_ex_$i.html", ctx) catch { e =>
+                    "<div class=\"ui-alert ui-alert-danger\" role=\"alert\"><div class=\"ui-alert-body\"><p class=\"ui-alert-title\">Preview render error</p><div class=\"ui-alert-content\">${esc_html(e.message())}</div></div></div>"
+                }
+                results.push(html)
+            }
+        }
+    }
+    results
+}
+
+priv fn render_shell_chrome(root: str, pages: Vec<BuiltinPage>, custom: Vec<Story>, nav_html: str, mounted: bool) -> (str, str, str) needs { djugular.Configuration, djugular.templatelet.Templates } {
+    let static_prefix = if mounted { djugular.Configuration.static_url() } else { "/static/" }
+    let items = ""
+    if !custom.is_empty() {
+        items.push("<ui-command-group><ui-command-group-label>App components</ui-command-group-label>")
+        for st in custom {
+            items.push("<ui-command-item value=\"${esc_html(st.title)} ${esc_html(st.tag)}\" data-ui-href=\"$root/custom/${esc_html(st.slug)}/\">${esc_html(st.title)} &lt;${esc_html(st.tag)}&gt;</ui-command-item>")
+        }
+        items.push("</ui-command-group>")
+    }
+    for g in docs_groups() {
+        items.push("<ui-command-group><ui-command-group-label>${esc_html(g)}</ui-command-group-label>")
+        for p in pages {
+            if p.group != g { continue }
+            for cname in p.components {
+                let href = if cname == p.slug || cname == p.components[0] {
+                    "$root/components/${esc_html(p.slug)}/"
+                } else {
+                    "$root/components/${esc_html(p.slug)}/#ref-${esc_html(cname)}"
+                }
+                items.push("<ui-command-item value=\"${esc_html(p.title)} ui:${esc_html(cname)}\" data-ui-href=\"$href\">${esc_html(p.title)} &lt;ui:${esc_html(cname)}&gt;</ui-command-item>")
+            }
+        }
+        items.push("</ui-command-group>")
+    }
+    let extras: Vec<(str, str)> = [
+        ("__docs_cmd__.html", "<ui:dialog id=\"docs-cmd-dialog\" class=\"docs-cmd-dialog\"><ui:command placeholder=\"Jump to a component or tag...\">{{ items|safe }}</ui:command></ui:dialog>")
+        ("__docs_toast__.html", "<ui:toast-region id=\"docs-toast-region\" placement=\"bottom-end\" />")
+        ("__docs_drawer__.html", "<ui:drawer id=\"docs-mobile-nav\" title=\"Components\" side=\"left\"><x-slot:trigger><button type=\"button\" class=\"docs-icon-btn docs-mobile-only\" aria-label=\"Open navigation\"><svg viewBox=\"0 0 16 16\" width=\"15\" height=\"15\" fill=\"currentColor\" aria-hidden=\"true\"><path d=\"M2 3.75A.75.75 0 0 1 2.75 3h10.5a.75.75 0 0 1 0 1.5H2.75A.75.75 0 0 1 2 3.75Zm0 4.25a.75.75 0 0 1 .75-.75h10.5a.75.75 0 0 1 0 1.5H2.75A.75.75 0 0 1 2 8Zm0 4.25a.75.75 0 0 1 .75-.75h10.5a.75.75 0 0 1 0 1.5H2.75a.75.75 0 0 1-.75-.75Z\"/></svg></button></x-slot:trigger>{{ nav_body|safe }}</ui:drawer>")
+    ]
+    let files = build_docs_template_files(extras)
+    let cmd_ctx = djugular.templatelet.Value.Map { entries: [djugular.templatelet.Entry { key: "items", value: djugular.templatelet.text(items) }] }
+    let empty_ctx = djugular.templatelet.Value.Map { entries: [] }
+    let drawer_ctx = djugular.templatelet.Value.Map { entries: [djugular.templatelet.Entry { key: "nav_body", value: djugular.templatelet.text(nav_html.clone()) }] }
+    provide { djugular.templatelet.Memory(files) } {
+        provide { DocsPreviewEnv(static_prefix) } {
+            let cmd = djugular.templatelet.render("__docs_cmd__.html", cmd_ctx) catch { _ => "" }
+            let toast = djugular.templatelet.render("__docs_toast__.html", empty_ctx) catch { _ => "" }
+            let drawer = djugular.templatelet.render("__docs_drawer__.html", drawer_ctx) catch { _ => "" }
+            (cmd, toast, drawer)
+        }
+    }
+}
+
+priv fn render_shell(
+    title: str,
+    active_key: str,
+    root: str,
+    main_html: str,
+    toc: Vec<TocItem>,
+    pages: Vec<BuiltinPage>,
+    custom: Vec<Story>,
+    overrides: Vec<str>,
+    extra_css: Vec<str>,
+    nonce: str,
+    mounted: bool,
+) -> str needs { djugular.Configuration, djugular.templatelet.Templates } {
+    let ui_css_href = resolve_static_href("ui/ui.css", mounted)
+    let ui_js_href = resolve_static_href("ui/ui.js", mounted)
+
+    let nav_html = render_sidebar_nav(root, active_key, pages, custom, overrides)
+    let (cmd_html, toast_html, mobile_drawer_html) = render_shell_chrome(root, pages, custom, nav_html, mounted)
+
+    let out = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
+    out.push("<script src=\"$root/assets/theme.js\" nonce=\"$nonce\"></script>\n")
+    out.push("<title>${esc_html(title)} — djugular.ui</title>\n")
+    out.push("<meta property=\"csp-nonce\" nonce=\"$nonce\">\n")
+    out.push("<link rel=\"stylesheet\" href=\"${esc_html(ui_css_href)}\">\n")
+    for css_href in extra_css {
+        out.push("<link rel=\"stylesheet\" href=\"${esc_html(css_href)}\">\n")
+    }
+    out.push("<link rel=\"stylesheet\" href=\"$root/assets/docs.css\">\n")
+    out.push("<script src=\"${esc_html(ui_js_href)}\" defer nonce=\"$nonce\"></script>\n")
+    out.push("<script src=\"$root/assets/docs.js\" defer nonce=\"$nonce\"></script>\n")
+    out.push("</head>\n<body class=\"docs-body\">\n")
+
+    // Sticky top header
+    out.push("<header class=\"docs-header\"><div class=\"docs-header-inner\">")
+    out.push("<div class=\"docs-header-left\">$mobile_drawer_html<a class=\"docs-brand\" href=\"$root/\"><span class=\"docs-brand-mark\">dj</span><span>djugular.ui</span></a><span class=\"docs-count-pill\">${component_names().len()} components</span></div>")
+    out.push("<div class=\"docs-header-right\">")
+    out.push("<button type=\"button\" class=\"docs-search-btn\" data-docs-cmd-open><svg viewBox=\"0 0 16 16\" width=\"14\" height=\"14\" fill=\"currentColor\" aria-hidden=\"true\"><path fill-rule=\"evenodd\" d=\"M9.965 11.026a5 5 0 1 1 1.06-1.06l2.755 2.754a.75.75 0 1 1-1.06 1.06l-2.755-2.754ZM10.5 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0Z\" clip-rule=\"evenodd\"/></svg><span class=\"docs-search-label\">Search components</span><kbd class=\"ui-kbd\">⌘K</kbd></button>")
+    out.push("<div class=\"docs-swatches\" role=\"group\" aria-label=\"Accent preview\">")
+    out.push("<button type=\"button\" class=\"docs-swatch docs-swatch-default\" data-docs-accent-btn=\"default\" aria-label=\"Default accent\" aria-pressed=\"true\" title=\"Default\"></button>")
+    out.push("<button type=\"button\" class=\"docs-swatch docs-swatch-crimson\" data-docs-accent-btn=\"crimson\" aria-label=\"Crimson accent\" aria-pressed=\"false\" title=\"Crimson\"></button>")
+    out.push("<button type=\"button\" class=\"docs-swatch docs-swatch-indigo\" data-docs-accent-btn=\"indigo\" aria-label=\"Indigo accent\" aria-pressed=\"false\" title=\"Indigo\"></button>")
+    out.push("<button type=\"button\" class=\"docs-swatch docs-swatch-emerald\" data-docs-accent-btn=\"emerald\" aria-label=\"Emerald accent\" aria-pressed=\"false\" title=\"Emerald\"></button>")
+    out.push("<button type=\"button\" class=\"docs-swatch docs-swatch-amber\" data-docs-accent-btn=\"amber\" aria-label=\"Amber accent\" aria-pressed=\"false\" title=\"Amber\"></button>")
+    out.push("</div>")
+    out.push("<button type=\"button\" class=\"docs-icon-btn\" data-docs-theme-toggle aria-label=\"Toggle color theme\" title=\"Toggle light or dark\"><svg class=\"docs-sun\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M8 1a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0v-1.5A.75.75 0 0 1 8 1ZM10.5 8a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0ZM12.95 4.11a.75.75 0 1 0-1.06-1.06l-1.062 1.06a.75.75 0 0 0 1.061 1.062l1.06-1.061ZM15 8a.75.75 0 0 1-.75.75h-1.5a.75.75 0 0 1 0-1.5h1.5A.75.75 0 0 1 15 8ZM11.89 12.95a.75.75 0 0 0 1.06-1.06l-1.062-1.062a.75.75 0 0 0-1.062 1.061l1.061 1.06ZM8 12a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0v-1.5A.75.75 0 0 1 8 12ZM5.172 11.89a.75.75 0 0 0-1.061-1.062L3.05 11.89a.75.75 0 1 0 1.06 1.06l1.06-1.06ZM4 8a.75.75 0 0 1-.75.75h-1.5a.75.75 0 0 1 0-1.5h1.5A.75.75 0 0 1 4 8ZM4.11 5.172A.75.75 0 0 0 5.173 4.11L4.11 3.05a.75.75 0 1 0-1.06 1.06l1.06 1.06Z\"/></svg><svg class=\"docs-moon\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M14.438 10.148c.19-.425-.321-.787-.748-.601A5.5 5.5 0 0 1 6.453 2.31c.186-.427-.176-.938-.6-.748a6.501 6.501 0 1 0 8.585 8.586Z\"/></svg></button>")
+    out.push("</div></div></header>\n")
+
+    // 3-column workspace
+    out.push("<div class=\"docs-shell\">")
+    out.push("<aside class=\"docs-sidebar\" aria-label=\"Components\">$nav_html</aside>")
+    out.push("<main class=\"docs-main\">$main_html</main>")
+    out.push("<aside class=\"docs-toc\" aria-label=\"On this page\">")
+    if !toc.is_empty() {
+        out.push("<p class=\"docs-toc-heading\">On this page</p><ul class=\"docs-toc-list\">")
+        for item in toc {
+            out.push("<li><a class=\"docs-toc-link\" href=\"#${esc_html(item.id)}\">${esc_html(item.label.replace("`", ""))}</a></li>")
+        }
+        out.push("</ul>")
+    }
+    out.push("</aside></div>\n")
+    out.push("$cmd_html\n$toast_html\n</body>\n</html>")
+    out
+}
+
+priv fn render_sidebar_nav(root: str, active_key: str, pages: Vec<BuiltinPage>, custom: Vec<Story>, overrides: Vec<str>) -> str {
+    let out = "<div class=\"docs-nav-group\"><p class=\"docs-nav-heading\">Overview</p><ul class=\"docs-nav-list\">"
+    out.push("<li><a class=\"docs-nav-link${if active_key == "overview" { " is-active" } else { "" }}\" href=\"$root/\"><span>Introduction</span></a></li>")
+    out.push("</ul></div>")
+
+    if !custom.is_empty() {
+        out.push("<div class=\"docs-nav-group\"><p class=\"docs-nav-heading\">App components</p><ul class=\"docs-nav-list\">")
+        for st in custom {
+            let active = active_key == "custom:${st.slug}"
+            out.push("<li><a class=\"docs-nav-link${if active { " is-active" } else { "" }}\" href=\"$root/custom/${esc_html(st.slug)}/\"><span>${esc_html(st.title)}</span></a></li>")
+        }
+        out.push("</ul></div>")
+    }
+
+    for g in docs_groups() {
+        out.push("<div class=\"docs-nav-group\"><p class=\"docs-nav-heading\">${esc_html(g)}</p><ul class=\"docs-nav-list\">")
+        for p in pages {
+            if p.group != g { continue }
+            let active = active_key == "component:${p.slug}"
+            let dot = if any_overridden(p.components, overrides) { "<span class=\"docs-override-dot\" title=\"Overridden locally\"></span>" } else { "" }
+            out.push("<li><a class=\"docs-nav-link${if active { " is-active" } else { "" }}\" href=\"$root/components/${esc_html(p.slug)}/\"><span>${esc_html(p.title)}</span>$dot</a></li>")
+        }
+        out.push("</ul></div>")
+    }
+    out
+}
+
+// ── Helpers: override detection, template checks, syntax highlighting, URLs ──
+
+priv fn active_template_source(path: str) -> Option<str> needs { djugular.templatelet.Templates } {
+    for entry in djugular.templatelet.Templates.all_sources() {
+        if entry.0 == path { return .Some(entry.1.clone()) }
+    }
+    for entry in component_templates() {
+        if entry.0 == path { return .Some(entry.1.clone()) }
+    }
+    .None
+}
+
+priv fn detect_local_overrides() -> Vec<str> needs { djugular.templatelet.Templates } {
+    let sources = djugular.templatelet.Templates.all_sources()
+    let out: Vec<str> = []
+    for cname in component_names() {
+        let path = "ui/$cname.html"
+        let first_src: Option<str> = .None
+        for entry in sources {
+            if entry.0 == path { first_src = .Some(entry.1.clone()); break }
+        }
+        if first_src is .Some(local_src) {
+            if template_for(cname) is .Some(builtin_src) && local_src != builtin_src {
+                out.push(cname.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn any_overridden(names: Vec<str>, overrides: Vec<str>) -> bool {
+    for n in names {
+        if overrides.contains(n) { return true }
+    }
+    false
+}
+
+priv fn check_all_docs_templates() -> Vec<djugular.templatelet.ComponentIssue> needs { djugular.templatelet.Templates } {
+    let all = djugular.templatelet.Templates.all_sources()
+    for entry in component_templates() { all.push(entry.clone()) }
+    djugular.templatelet.check_component_sources(all)
+}
+
+priv fn resolve_static_href(path: str, mounted: bool) -> str needs { djugular.Configuration } {
+    if mounted {
+        let resolved: Option<str> = try djugular.Configuration.static_file(path)
+        if resolved is .Some(u) { return u }
+    }
+    "/static/$path"
+}
+
+priv fn mount_root_for(full_path: str, suffix: str) -> str {
+    let clean = full_path.clone()
+    if clean.ends_with(suffix) {
+        let prefix = clean[0..clean.len() - suffix.len()].clone()
+        return prefix.strip_suffix("/") ?? prefix
+    }
+    let no_slash = suffix.strip_suffix("/") ?? suffix
+    if !no_slash.is_empty() && clean.ends_with(no_slash) {
+        let prefix = clean[0..clean.len() - no_slash.len()].clone()
+        return prefix.strip_suffix("/") ?? prefix
+    }
+    ""
+}
+
+priv fn make_nonce() -> str needs { djugular.Configuration } {
+    let raw = djugular.Configuration.new_secret()
+    if raw.len() >= 24 { raw[0..24].clone() } else if !raw.is_empty() { raw } else { "djugular-ui-docs-nonce" }
+}
+
+priv fn slugify_id(text: str) -> str {
+    let low = std.text.lower(text)
+    let out = ""
+    let prev_dash = false
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        let is_ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if is_ok {
+            out.push(low[i..i + 1].clone())
+            prev_dash = false
+        } else if !prev_dash && !out.is_empty() {
+            out.push("-")
+            prev_dash = true
+        }
+    }
+    out.strip_suffix("-") ?? out
+}
+
+priv fn esc_html(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// Escapes HTML and converts inline backtick spans (`foo`) into styled `<code class="docs-inline-code">` pills.
+priv fn format_inline_code(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == '`' {
+            let j = i + 1
+            while j < n && s.byte(j) != '`' { j += 1 }
+            if j < n && j > i + 1 {
+                out.push("<code class=\"docs-inline-code\">${esc_html(s[i + 1..j].clone())}</code>")
+                i = j + 1
+                continue
+            }
+        }
+        let start = i
+        i += 1
+        while i < n && s.byte(i) != '`' { i += 1 }
+        out.push(esc_html(s[start..i].clone()))
+    }
+    out
+}
+
+/// Lightweight server-side syntax highlighter for HTML + `<ui:*>` / `<x:*>` + Jinja tags.
+priv fn highlight_template_html(src: str) -> str {
+    let out = ""
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        // Jinja {{ ... }} or {% ... %}
+        if b == '{' && i + 1 < n && (src.byte(i + 1) == '{' || src.byte(i + 1) == '%') {
+            let close_b = if src.byte(i + 1) == '{' { '}' } else { '%' }
+            let j = i + 2
+            while j + 1 < n && !(src.byte(j) == close_b && src.byte(j + 1) == '}') { j += 1 }
+            let end = if j + 1 < n { j + 2 } else { n }
+            out.push("<span class=\"hl-tpl\">${esc_html(src[i..end].clone())}</span>")
+            i = end
+            continue
+        }
+        // HTML comment <!-- ... -->
+        if b == '<' && i + 3 < n && src[i..i + 4] == "<!--" {
+            let j = i + 4
+            while j + 2 < n && src[j..j + 3] != "-->" { j += 1 }
+            let end = if j + 2 < n { j + 3 } else { n }
+            out.push("<span class=\"hl-punct\">${esc_html(src[i..end].clone())}</span>")
+            i = end
+            continue
+        }
+        // HTML / component tag <...>
+        if b == '<' && i + 1 < n {
+            let next = src.byte(i + 1)
+            let is_tag = next == '/' || (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z')
+            if is_tag {
+                let j = i + 1
+                let in_q: u8 = 0
+                while j < n {
+                    let c = src.byte(j)
+                    if in_q != 0 {
+                        if c == in_q { in_q = 0 }
+                    } else if c == '"' || c == '\'' {
+                        in_q = c
+                    } else if c == '>' {
+                        j += 1
+                        break
+                    }
+                    j += 1
+                }
+                out.push(highlight_tag(src[i..j].clone()))
+                i = j
+                continue
+            }
+        }
+        // Plain text run
+        let start = i
+        i += 1
+        while i < n && src.byte(i) != '<' && src.byte(i) != '{' { i += 1 }
+        out.push(esc_html(src[start..i].clone()))
+    }
+    out
+}
+
+priv fn highlight_tag(tag: str) -> str {
+    let n = tag.len()
+    if n < 2 { return esc_html(tag) }
+    let out = "<span class=\"hl-punct\">&lt;"
+    let i: u64 = 1
+    if tag.byte(i) == '/' {
+        out.push("/")
+        i += 1
+    }
+    out.push("</span>")
+    let name_start = i
+    while i < n && tag.byte(i) != ' ' && tag.byte(i) != '\n' && tag.byte(i) != '\t' && tag.byte(i) != '/' && tag.byte(i) != '>' {
+        i += 1
+    }
+    out.push("<span class=\"hl-tag\">${esc_html(tag[name_start..i].clone())}</span>")
+    while i < n {
+        let c = tag.byte(i)
+        if c == '>' || (c == '/' && i + 1 < n && tag.byte(i + 1) == '>') {
+            out.push("<span class=\"hl-punct\">${esc_html(tag[i..n].clone())}</span>")
+            break
+        }
+        if c == '/' {
+            out.push("<span class=\"hl-punct\">/</span>")
+            i += 1
+            continue
+        }
+        if c == ' ' || c == '\n' || c == '\t' {
+            let ws = i
+            while i < n && (tag.byte(i) == ' ' || tag.byte(i) == '\n' || tag.byte(i) == '\t') { i += 1 }
+            out.push(tag[ws..i].clone())
+            continue
+        }
+        if c == '=' {
+            out.push("<span class=\"hl-punct\">=</span>")
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let q = c
+            let qs = i
+            i += 1
+            while i < n && tag.byte(i) != q { i += 1 }
+            if i < n { i += 1 }
+            out.push("<span class=\"hl-str\">${esc_html(tag[qs..i].clone())}</span>")
+            continue
+        }
+        let as_ = i
+        while i < n && tag.byte(i) != '=' && tag.byte(i) != ' ' && tag.byte(i) != '\n' && tag.byte(i) != '\t' && tag.byte(i) != '/' && tag.byte(i) != '>' {
+            i += 1
+        }
+        if i == as_ { i += 1 }
+        out.push("<span class=\"hl-attr\">${esc_html(tag[as_..i].clone())}</span>")
+    }
+    out
+}
+
+priv fn trim_slashes(s: str) -> str {
+    let t = s.strip_prefix("/") ?? s
+    t.strip_suffix("/") ?? t
+}
+
+priv fn parse_listen_addr(to: str) -> (u32, str, u16) fails { djugular.Error } {
+    let wrong = "`$to` isn't a port, or an address and a port such as 127.0.0.1:8001"
+    let colon: Option<u64> = try to.find(":")
+    let host = if colon is .Some(at) { to[0..at].clone() } else { "127.0.0.1" }
+    let digits = if colon is .Some(at) { to[at + 1..to.len()].clone() } else { to.clone() }
+    let port: Option<u16> = try std.num.parse_u16(digits)
+    let parts = (if host == "localhost" { "127.0.0.1" } else { host }).split(".")
+    if parts.len() != 4 { fail djugular.Error.Broken { message: wrong } }
+    let addr: u32 = 0
+    for p in parts {
+        let n: Option<u8> = try std.num.parse_u8(p)
+        addr = (addr << 8) | (n ?? fail djugular.Error.Broken { message: wrong }).to_u32()
+    }
+    (addr, host, port ?? fail djugular.Error.Broken { message: wrong })
+}
