@@ -88,6 +88,10 @@ fn case_admin() -> ModelAdmin {
         model: CaseFile.model()
         list_display: [c.title.name(), c.reporter.name(), c.status.name(), c.screams.name(), "words"]
         list_filter: [c.status.name(), c.reporter.name(), c.explained_at.name(), c.tools.name()]
+        saved_views: [
+            saved_view("Unexplained", c.status.eq(.Unexplained))
+            saved_view("Explained", c.status.eq(.Explained))
+        ]
         search_fields: [c.title.name(), c.notes.name(), "reporter__username"]
         list_editable: [c.screams.name()]
         list_per_page: 2
@@ -98,6 +102,7 @@ fn case_admin() -> ModelAdmin {
         added_by: .Some(c.reporter.name())
         columns: [.{ name: "words", filter: "note_words", label: "Word count" }]
         inlines: [.{ model: Clue.model(), key: k.case_file.name(), fields: [k.name.name(), k.statement.name()], extra: 1, max_num: 3 }]
+        timeline: [.{ model: Clue.model(), key: k.case_file.name(), label: "Clues", body: k.statement.name() }]
         actions: [action("Blame raccoons", [c.status.set(.Explained)]).only(c.status.eq(.Unexplained))]
         links: [("Camp notice", "/notice/"), ("Print case", "/cases/{id}/print/")]
     }
@@ -281,10 +286,20 @@ test "morgue.check validates ModelAdmin configs" {
         let bad_search_admins: Vec<ModelAdmin> = [.{ model: CaseFile.model(), search_fields: ["screams"] }]
         check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_search], urls: OfficeSite.Http.urls(), secret_key: "k" }, bad_search_admins, "text or choice")
 
-        // autocomplete_fields targeting a model without search_fields fails.
+        // autocomplete_fields targeting an unregistered model fails; targeting a registered model with a text field passes.
         let bad_auto = djugular.App { name: "bad", models: [Tool.model(), CaseFile.model()] }
-        let bad_auto_admins: Vec<ModelAdmin> = [.{ model: Tool.model() }, .{ model: CaseFile.model(), autocomplete_fields: ["tools"] }]
-        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_auto], urls: OfficeSite.Http.urls(), secret_key: "k" }, bad_auto_admins, "no `search_fields`")
+        let bad_auto_admins: Vec<ModelAdmin> = [.{ model: CaseFile.model(), autocomplete_fields: ["tools"] }]
+        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_auto], urls: OfficeSite.Http.urls(), secret_key: "k" }, bad_auto_admins, "isn't registered")
+
+        // Wrong-model SavedView fails; duplicate SavedView key fails.
+        let bad_sv = djugular.App { name: "bad", models: [Tool.model(), CaseFile.model()] }
+        let bad_sv_admins: Vec<ModelAdmin> = [.{ model: Tool.model(), saved_views: [saved_view("Wrong", CaseFile.fields().screams.gt(0))] }]
+        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_sv], urls: OfficeSite.Http.urls(), secret_key: "k" }, bad_sv_admins, "is for table")
+
+        // TimelineSource with bad FK fails.
+        let bad_tl = djugular.App { name: "bad", models: [Tool.model(), CaseFile.model()] }
+        let bad_tl_admins: Vec<ModelAdmin> = [.{ model: Tool.model(), timeline: [.{ model: CaseFile.model(), key: "reporter" }] }]
+        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_tl], urls: OfficeSite.Http.urls(), secret_key: "k" }, bad_tl_admins, "must be a ForeignKey to")
 
         // hooks: true without skip_hooks fails; passes with skip_hooks: true.
         let bad_hook = djugular.App { name: "bad", models: [Hooked.model()] }
@@ -963,6 +978,195 @@ test "morgue UI templates pass static component check and render sidebar, chips,
             assert err_html.contains("id=\"id_title_error\"")
             // Blank inline inputs must not carry native `required` attribute.
             assert !err_html.contains("name=\"inl_0-__prefix__-name\" maxlength=\"100\" required")
+        }
+    }
+}
+
+// ── 8. Morgue v5: saved views, multi-filters, select-all, picker create, timeline, 3-way conflicts ─
+
+test "morgue v5 saved views, multi-select filters, select-all-matching, inline create, timeline, and 3-way conflicts" {
+    provide { djugular.Host, djugular.auth.Defaults } {
+        let countfree_tool: ModelAdmin = .{
+            model: Tool.model()
+            list_display: [Tool.fields().name.name()]
+            list_per_page: 2
+            show_full_result_count: false
+        }
+        provide {
+            djugular.Config(office_settings())
+            Registered(office_admins([countfree_tool]))
+            djugular.hemorm.Memory
+            djugular.templatelet.Memory([])
+            note_words.Filter
+            djugular.files.Disabled
+            djugular.NoMiddleware
+            djugular.auth.Middleware
+            office_visitors.Server
+        } {
+            djugular.testing.create_tables()?
+            djugular.auth.sync_permissions()?
+            let su = make_staff("director", "director-pw-99", true)?
+            let peer = make_staff("casey", "casey-pw-99", true)?
+            let c1 = CaseFile.create(CaseFile { title: "Boathouse", notes: "Initial notes", status: .Unexplained, screams: 2, reporter: su.key() })?
+            let c2 = CaseFile.create(CaseFile { title: "Dock", notes: "Loud splash", status: .Unexplained, screams: 3, reporter: su.key() })?
+            let c3 = CaseFile.create(CaseFile { title: "Mess hall", notes: "Raccoons again", status: .Explained, screams: 1, reporter: su.key() })?
+            let _ = Clue.create(Clue { name: "Oar mark", statement: "Still damp on the dock", case_file: c1.key() })?
+
+            let client = djugular.testing.client()
+            djugular.auth.login_client(mut client, su)?
+
+            // 1. Project app sorted BEFORE system apps (Authentication, Mail).
+            let idx = body_of(client.get("/office/"))
+            let pos_proj = idx.find("Morguetest") ?? 999999
+            let pos_auth = idx.find("Authentication") ?? 0
+            let pos_mail = idx.find("Mail") ?? 0
+            assert pos_proj < pos_auth && pos_proj < pos_mail
+
+            // 2. Saved views tab strip + live counts + filtering by `?view=unexplained`.
+            let list_all = body_of(client.get("/office/morguetest/casefile/"))
+            assert list_all.contains("morgue-views-tabs") && list_all.contains("Unexplained") && list_all.contains("Explained")
+            let list_un = body_of(client.get("/office/morguetest/casefile/?view=unexplained"))
+            assert list_un.contains("Boathouse") && list_un.contains("Dock") && !list_un.contains("Mess hall")
+
+            // 3. Multi-select filter (OR within a field: both Unexplained and Explained; per_page=2 puts c3 & c2 on page 1).
+            let multi_f = body_of(client.get("/office/morguetest/casefile/?f_status=Unexplained&f_status=Explained"))
+            assert multi_f.contains("Dock") && multi_f.contains("Mess hall") && multi_f.contains("3 total")
+
+            // 4. Select-all-matching across pages (`_select_across=1`) + stale `_expected_count` guard.
+            let stale_bulk = client.post("/office/morguetest/casefile/", [
+                ("action", "act_0")
+                ("_select_across", "1")
+                ("_select_query", "view=unexplained")
+                ("_expected_count", "99")
+            ])
+            assert stale_bulk.status == 302
+            // Neither unexplained row changed because expected count mismatched!
+            assert CaseFile.objects().filter { c => c.id.eq(c1.id) }.get()?.status == .Unexplained
+
+            let ok_bulk = client.post("/office/morguetest/casefile/", [
+                ("action", "act_0")
+                ("_select_across", "1")
+                ("_select_query", "view=unexplained")
+                ("_expected_count", "2")
+            ])
+            assert ok_bulk.status == 302
+            assert CaseFile.objects().filter { c => c.id.eq(c1.id) }.get()?.status == .Explained
+            assert CaseFile.objects().filter { c => c.id.eq(c2.id) }.get()?.status == .Explained
+
+            // 5. Count-free pagination (`show_full_result_count: false` on Tool) + autocomplete without explicit `search_fields`.
+            let _ = Tool.create(Tool { name: "Axe" })?
+            let _ = Tool.create(Tool { name: "Lantern" })?
+            let _ = Tool.create(Tool { name: "Paddle" })?
+            let tp1 = body_of(client.get("/office/morguetest/tool/"))
+            assert tp1.contains("Page 1") && !tp1.contains("Page 1 of") && tp1.contains("Next")
+            let ac_auto = client.get("/office/autocomplete/?app=morguetest&model=tool&q=lant")
+            assert ac_auto.status == 200 && body_of(ac_auto).contains("Lantern")
+
+            // 6. Inline create from picker (`POST /office/autocomplete/create/`): creates, logs, rejects duplicates, enforces perms.
+            let mk = client.post("/office/autocomplete/create/", [("app", "morguetest"), ("model", "tool"), ("value", "Flashlight")])
+            assert mk.status == 201 && body_of(mk).contains("Flashlight")
+            assert Tool.objects().filter { t => t.name.eq("Flashlight") }.exists()?
+            let dup = client.post("/office/autocomplete/create/", [("app", "morguetest"), ("model", "tool"), ("value", "Flashlight")])
+            assert dup.status == 409
+
+            let ro_user = make_staff("reader", "reader-pw-99", false)?
+            grant(mut ro_user, "morguetest", "view_tool")?
+            let rc = djugular.testing.client()
+            djugular.auth.login_client(mut rc, ro_user)?
+            assert rc.post("/office/autocomplete/create/", [("app", "morguetest"), ("model", "tool"), ("value", "Rope")]).status == 403
+
+            // 7. Change form v5 widgets: segmented status, <ui-combobox> picker with creatable, split Save button, timeline rail + Clues tab!
+            let chg_html = body_of(client.get("/office/morguetest/casefile/${c1.id}/change/"))
+            assert chg_html.contains("class=\"ui-segmented\"")
+            assert chg_html.contains("<ui-combobox") && chg_html.contains("<ui-combobox-create")
+            assert chg_html.contains("class=\"ui-split") && chg_html.contains("ui-btn-danger-quiet")
+            assert chg_html.contains("data-morgue-timeline") && chg_html.contains("Oar mark") && chg_html.contains("Still damp on the dock") && chg_html.contains("Clues")
+
+            // 8. 3-way optimistic concurrency: non-conflicting auto-merge + conflict choice cards + resolution!
+            let snap1 = between(chg_html, "name=\"_morgue_snapshot\" value=\"", "\"")
+            assert !snap1.is_empty()
+
+            // Meanwhile `casey` edits `notes` and saves cleanly.
+            let peer_c = djugular.testing.client()
+            djugular.auth.login_client(mut peer_c, peer)?
+            let peer_save = peer_c.post("/office/morguetest/casefile/${c1.id}/change/", [
+                ("title", "Boathouse")
+                ("notes", "Casey updated notes")
+                ("status", "Explained")
+                ("screams", "2")
+                ("_save", "1")
+            ])
+            assert peer_save.status == 302
+
+            // Now `director` submits stale form changing ONLY `title` (leaving `notes` at old value) -> auto-merges without clobbering Casey's notes!
+            let merged = client.post("/office/morguetest/casefile/${c1.id}/change/", [
+                ("_morgue_snapshot", snap1.clone())
+                ("title", "Boathouse West")
+                ("notes", "Initial notes")
+                ("status", "Explained")
+                ("screams", "2")
+                ("_save", "1")
+            ])
+            assert merged.status == 302
+            let after_merge = CaseFile.objects().filter { c => c.id.eq(c1.id) }.get()?
+            assert after_merge.title == "Boathouse West" && after_merge.notes == "Casey updated notes"
+
+            // Now BOTH `director` and `casey` edit `notes` -> conflict! Renders choice cards without overwriting DB.
+            let fresh_html = body_of(client.get("/office/morguetest/casefile/${c1.id}/change/"))
+            let snap2 = between(fresh_html, "name=\"_morgue_snapshot\" value=\"", "\"")
+            let _ = peer_c.post("/office/morguetest/casefile/${c1.id}/change/", [
+                ("title", "Boathouse West")
+                ("notes", "Nothing to see here")
+                ("status", "Explained")
+                ("screams", "2")
+                ("_save", "1")
+            ])
+            let clash = client.post("/office/morguetest/casefile/${c1.id}/change/", [
+                ("_morgue_snapshot", snap2)
+                ("title", "Boathouse West")
+                ("notes", "Check under the floorboards")
+                ("status", "Explained")
+                ("screams", "2")
+                ("_save", "1")
+            ])
+            let clash_html = body_of(clash)
+            assert clash.status == 200 && clash_html.contains("casey saved this") && clash_html.contains("ui-choice-card")
+            assert clash_html.contains("Check under the floorboards") && clash_html.contains("Nothing to see here")
+            assert CaseFile.objects().filter { c => c.id.eq(c1.id) }.get()?.notes == "Nothing to see here"
+
+            // Resolve conflict by choosing `yours` with the refreshed snapshot -> saves cleanly!
+            let snap3 = between(clash_html, "name=\"_morgue_snapshot\" value=\"", "\"")
+            let resolved = client.post("/office/morguetest/casefile/${c1.id}/change/", [
+                ("_morgue_snapshot", snap3)
+                ("_resolving_conflicts", "1")
+                ("title", "Boathouse West")
+                ("_conflict_notes", "yours")
+                ("_conflict_yours_notes", "Check under the floorboards")
+                ("status", "Explained")
+                ("screams", "2")
+                ("_save", "1")
+            ])
+            assert resolved.status == 302
+            assert CaseFile.objects().filter { c => c.id.eq(c1.id) }.get()?.notes == "Check under the floorboards"
+
+            // 9. Stale-row protection on `list_editable`: concurrent edit to screams is flagged instead of silently clobbered.
+            let le_page = body_of(client.get("/office/morguetest/casefile/?f_status=Explained"))
+            let le_snap = between(le_page, "name=\"_list_snapshot\" value=\"", "\"")
+            assert !le_snap.is_empty()
+            // Peer changes c3.screams from 1 -> 9
+            let c3_row = CaseFile.objects().filter { c => c.id.eq(c3.id) }.get()?
+            c3_row.screams = 9
+            c3_row.save()?
+            // Director submits stale edit changing c3.screams to 5 -> rejected with conflict error!
+            let le_clash = client.post("/office/morguetest/casefile/", [
+                ("_list_snapshot", le_snap)
+                ("form-TOTAL_FORMS", "1")
+                ("form-0-id", "${c3.id}")
+                ("form-0-screams", "5")
+                ("_save_list", "1")
+            ])
+            assert le_clash.status == 200 && body_of(le_clash).contains("Changed by someone else")
+            assert CaseFile.objects().filter { c => c.id.eq(c3.id) }.get()?.screams == 9
         }
     }
 }

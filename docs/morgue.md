@@ -99,6 +99,9 @@ pub fn incident_admin() -> djugular.morgue.ModelAdmin {
         model: Incident.model()
         list_display: [i.title.name(), i.reporter.name(), i.status.name(), "words"]
         list_filter: [i.status.name(), i.explained_at.name()]
+        saved_views: [
+            djugular.morgue.saved_view("Unexplained", i.status.eq(.Unexplained))
+        ]
         search_fields: [i.title.name(), i.report.name(), "reporter__username"]
         date_hierarchy: .Some(i.explained_at.name())
         prepopulated_fields: [(i.slug.name(), i.title.name())]
@@ -117,15 +120,15 @@ pub fn incident_admin() -> djugular.morgue.ModelAdmin {
 `djugular.morgue.manage()` runs `djugular.morgue.check()?` before `runserver` and `check` (you can call it in tests too, inside a `provide` with `Registered`). It refuses to start if:
 
 - `Admin` is mounted without `djugular.morgue.app()` in `settings.apps`
-- a `ModelAdmin` or `Inline` names a model not listed in any app's `models`, or a field that doesn't exist
-- a `secret` field appears in any admin option, `display` or `Action`
+- a `ModelAdmin`, `Inline` or `TimelineSource` names a model not listed in any app's `models`, or a field that doesn't exist
+- a `secret` field appears in any admin option, `display`, `Action` or `TimelineSource`
 - `ManyToMany` appears in `list_display` or `list_editable`, or `fields` and `fieldsets` are both set
 - `can_add` is `true` and `fields`/`fieldsets` omits a required field with no default
 - `search_fields` names a non-text field (only `str` and `Choices` fields can be searched)
-- `autocomplete_fields` points at a model not registered with `search_fields`
+- `autocomplete_fields` points at an unregistered model (or one with neither `search_fields` nor a searchable text/choice field)
 - `date_hierarchy` names a non-`Timestamp` field, or `added_by` doesn't point at `djugular.auth.User`
 - `Column.filter` isn't provided on `djugular.templatelet.Templates`, or `Column.name` clashes with a field
-- an `Action` belongs to a different model or writes `id` or a `secret` field
+- an `Action` or `SavedView` belongs to a different model, or an `Action` writes `id` or a `secret` field
 - a writable `ModelAdmin` (`can_add` or `can_change`) registers a model with `hooks: true` without setting `skip_hooks: true`
 
 ## The list
@@ -134,16 +137,18 @@ pub fn incident_admin() -> djugular.morgue.ModelAdmin {
 |---|---|
 | `list_display` | The columns. Without it there's one, the model's `display` field (or its name and id). `ManyToMany` fields can't go here |
 | `list_display_links` | Which columns link to the change page. The first column in `list_display` unless you say |
-| `list_filter` | Filters down the side: booleans, choices, foreign keys, many-to-many fields, timestamps (by UTC date range), and short text fields |
+| `list_filter` | Compact multi-select filter popovers above the table (with option counts when full counts are enabled): booleans, choices, foreign keys, many-to-many fields, timestamps (by UTC date range), and short text fields |
+| `saved_views` | Named filter tabs with counts beside the heading, built with `djugular.morgue.saved_view("Label", q)` using the same typed `Q<M>` queries as `hemorm` |
 | `search_fields` | What the search box looks in (`str` and `Choices` fields). Splits what you type into words; every word has to match at least one field, ignoring capitals. Follow a foreign key with `__`, such as `"reporter__username"` |
 | `list_editable` | Columns you can change right on the list page. Each must be in `list_display`, not in `list_display_links`, and editable |
 | `ordering` | The default sort, such as `["-explained_at", "title"]`, if not the model's own. Staff can also click field column headers to sort |
 | `list_per_page` | How many rows per page, `100` unless you say |
+| `show_full_result_count` | `true` by default. Set to `false` on large tables to skip full `COUNT(*)` queries and page with Next/Previous only |
 | `date_hierarchy` | Drill down by UTC year, month and day above the list. Needs a `Timestamp` field |
 
 The admin loads foreign keys in `list_display` in the same query, so a list of 100 rows is still one query for the rows and one for the count.
 
-Active filters and date drill-downs appear as removable chips above the table with a **Clear all** link, booleans and choices render as compact badges, ticking rows shows a live selected count in the action bar, and search, filter, sort and page links update the table in place (falling back to normal navigation without JavaScript).
+Saved views sit beside the heading as tabs with live counts. Filter popovers above the table accept multiple values per field (OR within a field, AND across fields), show active pills with one-click removal, and never push rows down a sidebar column. Ticking rows reveals a bulk action bar across the table header (with Shift-click range selection, **Select all matching** across pages, and direct action buttons, keeping a `<noscript>` dropdown fallback), and search, filter, sort and page links update the table in place.
 
 ### A column of your own
 
@@ -191,20 +196,23 @@ A link without `{id}` appears on the model's list page. A link with `{id}` appea
 
 ## The form
 
-Every field with `editable` on (except `id` and `secret` fields) is in the form, with the label, help text, widget and validation its model asks for. Saving checks `intake`'s rules, `unique` and `unique_together`, and shows errors next to each field. Forms have **Save**, **Save and add another**, and **Save and continue editing**.
+Every field with `editable` on (except `id` and `secret` fields) is in the form, with the label, help text, widget and validation its model asks for. Required `Choices` fields with 2 to 5 options render as segmented buttons (`<ui:segmented>`). Saving checks `intake`'s rules, `unique` and `unique_together`, shows a top error summary linking to each invalid field, and uses a single split **Save** button (with a loading guard, **Save and add another**, and **Save and continue editing** in its menu) beside a live **Unsaved** indicator that warns before you leave with unsaved edits.
+
+Concurrent edits are protected automatically: each change form carries a signed per-field fingerprint of the row as loaded. If someone else saves the row while you're editing, untouched fields auto-merge without clobbering their changes; only fields you both modified ask you to pick **Yours** or **Theirs** before saving.
 
 | Option | What it does |
 |---|---|
 | `fields` | Which fields, and in what order. Don't set both `fields` and `fieldsets` |
 | `fieldsets` | Fields in groups with headings: `[("Findings", [i.status.name()])]`. An empty heading `""` leaves the title off |
 | `readonly_fields` | Shown on the form, not changed. Works for `editable: false` fields (such as `created_at`) and for custom `columns` |
-| `autocomplete_fields` | Search for related rows instead of a long menu, for `ForeignKey` and `ManyToMany` fields. The target model must be registered in the admin with `search_fields`, and the staff member needs `view` permission on it |
+| `autocomplete_fields` | Unified searchable `<ui:combobox>` picker instead of a long menu, for `ForeignKey` and `ManyToMany` fields. It's one box: the search on top, and for a `ManyToMany` the chosen rows listed under it, each with its own remove button. Works for any registered target model with `search_fields` (or a searchable text/choice display field) that the staff member has `view` permission on; when the target only needs a single text field and staff have `add` permission, you can create a missing row inline from the picker |
 | `prepopulated_fields` | Fill one field from another as you type on the Add page, such as a slug from a title, stopping if you edit it yourself. Leaves existing values alone when editing |
 | `added_by` | A `ForeignKey<djugular.auth.User>` filled in with whoever adds the row, left out of the Add form, and shown read-only on the Change form |
+| `timeline` | Optional related models (`TimelineSource`) shown alongside the row's own change history in the Change page's right-hand Timeline rail, with per-source tabs |
 | `can_add`, `can_change`, `can_delete` | Turn off adding, form/`list_editable` editing, or deleting for a model, even for superusers. All three are `true` by default. `can_change: false` still allows explicitly registered `actions` for staff with `change` permission |
 | `skip_hooks` | Set to `true` to register a writable model that has `hooks: true`, acknowledging that `before_save` doesn't run from the admin |
 
-Fields marked `secret: true` in `@djugular.hemorm.Model` are never shown in lists, forms, `readonly_fields`, search, filters or history.
+Fields marked `secret: true` in `@djugular.hemorm.Model` are never shown in lists, forms, `readonly_fields`, search, filters, timelines or history.
 
 ### Edit related rows on the same page
 
@@ -216,6 +224,9 @@ pub fn incident_with_witnesses() -> djugular.morgue.ModelAdmin {
         added_by: .Some(Incident.fields().reporter.name())
         inlines: [
             .{ model: Witness.model(), key: w.incident.name(), fields: [w.name.name(), w.statement.name()], extra: 1 }
+        ]
+        timeline: [
+            .{ model: Witness.model(), key: w.incident.name(), label: "Witnesses", body: w.statement.name() }
         ]
     }
 }
@@ -250,7 +261,7 @@ A `str` field with `kind: .Image` or `.File` gets a file input (with an inline t
 
 ## History
 
-The admin records who added, changed or deleted what (and which field names changed, never submitted values or `secret` fields) in `admin_logentry`. Each row's **History** page shows its log, and the admin index shows your recent actions. Log entries belong to their staff member, so they go when that account is deleted; staff who delete their own account are logged out and sent to the login page.
+The admin records who added, changed or deleted what (and which field names changed, never submitted values or `secret` fields) in `admin_logentry`. Each row's Change page shows its **Timeline** rail beside the form (its change history plus any `timeline` sources you configure, filterable by tab), its full **History** page lives at `.../<id>/history/`, and the admin index shows your recent actions. Log entries belong to their staff member, so they go when that account is deleted; staff who delete their own account are logged out and sent to the login page.
 
 ## Limit who sees which rows
 

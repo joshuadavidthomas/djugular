@@ -19,6 +19,8 @@ pub service Admin {
     fn password_change_done() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
     @http.get(path: "/autocomplete/")
     fn autocomplete() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
+    @http.post(path: "/autocomplete/create/")
+    fn autocomplete_create() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
     @http.get(path: "/{app}/")
     fn app_index(app: str) -> http.Response fails { djugular.Error, djugular.hemorm.Error }
     @http.get(path: "/{app}/{model}/")
@@ -58,6 +60,7 @@ pub layer AdminViews: Admin needs { Registry, djugular.Web, djugular.files.Stora
     fn change_password() -> http.Response fails { djugular.Error, djugular.hemorm.Error } { self_password_post()? }
     fn password_change_done() -> http.Response fails { djugular.Error, djugular.hemorm.Error } { self_password_done()? }
     fn autocomplete() -> http.Response fails { djugular.Error, djugular.hemorm.Error } { autocomplete_json()? }
+    fn autocomplete_create() -> http.Response fails { djugular.Error, djugular.hemorm.Error } { autocomplete_create_json()? }
     fn app_index(app: str) -> http.Response fails { djugular.Error, djugular.hemorm.Error } { app_index_page(app)? }
     fn changelist(app: str, model: str) -> http.Response fails { djugular.Error, djugular.hemorm.Error } { changelist_get(app, model)? }
     fn changelist_post(app: str, model: str) -> http.Response fails { djugular.Error, djugular.hemorm.Error } { changelist_submit(app, model)? }
@@ -285,7 +288,7 @@ priv fn self_password_done() -> http.Response needs { Registry, djugular.Web, dj
 // ── Index & App Index ───────────────────────────────────────────────────────
 
 @derive(djugular.templatelet.Context)
-struct IndexModelItem { label: str, url: str, add_url: str, count: i64, active: bool }
+struct IndexModelItem { label: str, noun: str, url: str, add_url: str, count: i64, active: bool }
 
 @derive(djugular.templatelet.Context)
 struct IndexAppItem { label: str, url: str, active: bool, models: Vec<IndexModelItem> }
@@ -302,16 +305,23 @@ struct AppIndexCtx { admin_root: str, title: str, nav_apps: Vec<IndexAppItem>, a
 fn visible_apps(u: djugular.auth.User, only_app: str, active_app: str, active_slug: str, include_counts: bool) -> Vec<IndexAppItem> needs { Registry, djugular.Web } fails { djugular.hemorm.Error } {
     let root = admin_root()
     let entries = registry()
-    let app_names: Vec<str> = []
+    let project_apps: Vec<str> = []
+    let system_apps: Vec<str> = []
     let kept: Vec<(Entry, bool, bool)> = []
     for e in entries {
         if !only_app.is_empty() && e.app != only_app { continue }
         let viewable = can_view_entry(u, e)?
         let addable = can_add_entry(u, e)?
         if !viewable && !addable && !can_change_entry(u, e)? && !can_delete_entry(u, e)? { continue }
-        if !app_names.contains(e.app) { app_names.push(e.app.clone()) }
+        if is_system_app(e.app) {
+            if !system_apps.contains(e.app) { system_apps.push(e.app.clone()) }
+        } else {
+            if !project_apps.contains(e.app) { project_apps.push(e.app.clone()) }
+        }
         kept.push((e.clone(), viewable, addable))
     }
+    let app_names = project_apps
+    for sa in system_apps { app_names.push(sa.clone()) }
     let out: Vec<IndexAppItem> = []
     for aname in app_names {
         let items: Vec<IndexModelItem> = []
@@ -323,9 +333,10 @@ fn visible_apps(u: djugular.auth.User, only_app: str, active_app: str, active_sl
             let base = "$root/${e.app}/${e.slug}/"
             let murl = if viewable { base.clone() } else { "" }
             let aurl = if addable { "${base}add/" } else { "" }
-            let count: i64 = if include_counts && viewable { djugular.hemorm.dynamic_count(e.admin.model, [])?.to_i64() } else { -1 }
+            let count: i64 = if include_counts && viewable && e.admin.show_full_result_count { djugular.hemorm.dynamic_count(e.admin.model, [])?.to_i64() } else { -1 }
             items.push(IndexModelItem {
                 label: model_plural(e.admin.model)
+                noun: in_sentence(model_singular(e.admin.model))
                 url: murl
                 add_url: aurl
                 count
@@ -334,7 +345,7 @@ fn visible_apps(u: djugular.auth.User, only_app: str, active_app: str, active_sl
         }
         if !items.is_empty() {
             out.push(IndexAppItem {
-                label: djugular.intake.label_words(aname)
+                label: app_display_label(aname)
                 url: "$root/$aname/"
                 active: aname == active_app
                 models: items
@@ -367,7 +378,7 @@ priv fn index_page() -> http.Response needs { Registry, djugular.Web, djugular.a
                 }
             }
         }
-        recent.push(RecentItem { action: act, action_tone: tone, time: djugular.hemorm.time_text(l.action_time), object_repr: l.object_repr.clone(), model: l.model.clone(), url })
+        recent.push(RecentItem { action: act, action_tone: tone, time: minute_text(l.action_time), object_repr: l.object_repr.clone(), model: l.model.clone(), url })
     }
     djugular.render("admin/index.html", AdminIndexCtx { admin_root: root, title: "Site administration", nav_apps: apps.clone(), apps, recent })?
 }
@@ -408,7 +419,7 @@ priv fn history_page(app_name: str, slug: str, id: i64) -> http.Response needs {
         let who = match loaded { .Some(x) => x.username.clone(), .None => "user ${l.user.id}" }
         let act = match l.action_flag { 1 => "Added.", 2 => "Changed.", 3 => "Deleted.", _ => "" }
         let msg = if l.change_message.is_empty() { act } else { l.change_message.clone() }
-        items.push(HistoryRow { time: djugular.hemorm.time_text(l.action_time), username: who, message: msg })
+        items.push(HistoryRow { time: minute_text(l.action_time), username: who, message: msg })
     }
     let root = admin_root()
     let list_url = "$root/${e.app}/${e.slug}/"
@@ -418,7 +429,7 @@ priv fn history_page(app_name: str, slug: str, id: i64) -> http.Response needs {
         title: "Change history: $repr"
         nav_apps
         app_url: "$root/${e.app}/"
-        app_label: djugular.intake.label_words(e.app)
+        app_label: app_display_label(e.app)
         list_url: list_url.clone()
         model_plural: model_plural(m)
         object_url: "${list_url}$id/change/"
@@ -427,12 +438,14 @@ priv fn history_page(app_name: str, slug: str, id: i64) -> http.Response needs {
     })?
 }
 
-// ── Autocomplete JSON endpoint ──────────────────────────────────────────────
+// ── Autocomplete JSON & inline-create endpoints ─────────────────────────────
 
 @derive(std.Json)
 struct AutoItem { id: i64, text: str }
 @derive(std.Json)
 struct AutoResp { results: Vec<AutoItem> }
+@derive(std.Json)
+struct AutoCreateErr { error: str }
 
 priv fn autocomplete_json() -> http.Response needs { Registry, djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let u = require_staff()?
@@ -440,13 +453,14 @@ priv fn autocomplete_json() -> http.Response needs { Registry, djugular.Web, dju
     let slug = djugular.Request.get("model") ?? ""
     let q = (djugular.Request.get("q") ?? "").trim()
     let e = find_entry(app_name, slug) ?? fail djugular.Error.NotFound
-    if e.admin.search_fields.is_empty() { fail djugular.Error.PermissionDenied }
-    if !can_view(u, e.app, e.slug)? { fail djugular.Error.PermissionDenied }
     let m = e.admin.model
+    let sfields = effective_search_fields(m, e.admin)
+    if sfields.is_empty() { fail djugular.Error.PermissionDenied }
+    if !can_view(u, e.app, e.slug)? { fail djugular.Error.PermissionDenied }
     let app_models = djugular.Configuration.app_models()
     let wheres: Vec<djugular.hemorm.DynamicCond> = []
     if !q.is_empty() {
-        if search_cond(m, e.admin.search_fields, q, app_models) is .Some(c) { wheres.push(c) }
+        if search_cond(m, sfields, q, app_models) is .Some(c) { wheres.push(c) }
     }
     let orders = default_sorts(m, e.admin.ordering)
     let rows = djugular.hemorm.dynamic_select(m, .{ wheres, orders, limit: .Some(20) })?
@@ -456,6 +470,52 @@ priv fn autocomplete_json() -> http.Response needs { Registry, djugular.Web, dju
         results.push(AutoItem { id, text: djugular.hemorm.dynamic_row_label(m, r) })
     }
     djugular.json(AutoResp { results })
+}
+
+priv fn autocomplete_create_json() -> http.Response needs { Registry, djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+    let u = require_staff()?
+    let post = djugular.Request.post()
+    let app_name = (post_last(post, "app") ?? djugular.Request.get("app") ?? "").trim()
+    let slug = (post_last(post, "model") ?? djugular.Request.get("model") ?? "").trim()
+    let raw_val = (post_last(post, "value") ?? "").trim()
+    let e = find_entry(app_name, slug) ?? fail djugular.Error.NotFound
+    if !can_add_entry(u, e)? { fail djugular.Error.PermissionDenied }
+    let m = e.admin.model
+    let .Some(f) = quick_create_field(m, e.admin) else { fail djugular.Error.BadRequest }
+
+    let df = djugular.intake.field_from_model(f, "", false, [])
+    let (cleaned, wrong) = df.validate(raw_val)
+    if !wrong.is_empty() {
+        return http.Response.text(400, std.json.encode(AutoCreateErr { error: wrong[0].clone() })).with_content_type("application/json")
+    }
+    let .Some(val) = djugular.hemorm.dynamic_from_text(f, cleaned) else {
+        return http.Response.text(400, std.json.encode(AutoCreateErr { error: "Invalid value." })).with_content_type("application/json")
+    }
+    let stored = djugular.hemorm.dynamic_stored_fields(m)
+    let full_vals = [djugular.hemorm.dynamic_default_val(sf) for sf in stored]
+    let si = stored_index(stored, f.name)
+    if si < full_vals.len() { full_vals[si] = val }
+
+    let uerrs = djugular.intake.errors_new()
+    djugular.intake.check_model_unique(m, 0, full_vals, mut uerrs)?
+    let elist = uerrs.list()
+    if !elist.is_empty() {
+        return http.Response.text(409, std.json.encode(AutoCreateErr { error: elist[0].1.clone() })).with_content_type("application/json")
+    }
+
+    let created_id: i64 = 0
+    let created_repr = ""
+    let res: Result<(), djugular.hemorm.Error> = try djugular.hemorm.atomic(|| {
+        let inserted = djugular.hemorm.dynamic_insert(m, full_vals.clone())?
+        created_id = djugular.hemorm.Column.from_val<i64>(inserted[0])?
+        created_repr = djugular.hemorm.dynamic_row_label(m, inserted)
+        log_action(u.id, e.app, e.slug, created_id, created_repr, FLAG_ADD, "Added.")?
+    })
+    match res {
+        .Ok(_) => http.Response.text(201, std.json.encode(AutoItem { id: created_id, text: created_repr })).with_content_type("application/json")
+        .Err(.IntegrityError { message }) => http.Response.text(409, std.json.encode(AutoCreateErr { error: message })).with_content_type("application/json")
+        .Err(err) => fail err
+    }
 }
 
 // ── Staff Impersonation from morgue ─────────────────────────────────────────

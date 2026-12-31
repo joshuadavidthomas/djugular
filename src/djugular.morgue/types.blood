@@ -41,10 +41,12 @@ pub struct ModelAdmin {
     pub list_display: Vec<str> = []
     pub list_display_links: Vec<str> = []
     pub list_filter: Vec<str> = []
+    pub saved_views: Vec<SavedView> = []
     pub search_fields: Vec<str> = []
     pub ordering: Vec<str> = []
     pub list_editable: Vec<str> = []
     pub list_per_page: u64 = 100
+    pub show_full_result_count: bool = true
     pub date_hierarchy: Option<str> = .None
     pub fields: Vec<str> = []
     pub fieldsets: Vec<(str, Vec<str>)> = []
@@ -54,6 +56,7 @@ pub struct ModelAdmin {
     pub added_by: Option<str> = .None
     pub columns: Vec<Column> = []
     pub inlines: Vec<Inline> = []
+    pub timeline: Vec<TimelineSource> = []
     pub actions: Vec<Action> = []
     pub links: Vec<(str, str)> = []
     pub can_add: bool = true
@@ -61,6 +64,43 @@ pub struct ModelAdmin {
     pub can_delete: bool = true
     pub superuser_only: bool = false
     pub skip_hooks: bool = false
+}
+
+/// A named filter tab with a live count shown beside a model's changelist heading.
+pub struct SavedView {
+    priv name: str
+    priv slug: str
+    priv table: str
+    priv filter: djugular.hemorm.DynamicCond
+}
+
+/// Builds a typed saved view from a `djugular.hemorm.Q<M>` filter.
+pub fn saved_view<M: djugular.hemorm.Model>(name: str, filter: djugular.hemorm.Q<M>) -> SavedView {
+    let (table, cond) = djugular.hemorm.dynamic_cond_of(filter)
+    SavedView {
+        name: name.clone()
+        slug: slugify_label(name)
+        table
+        filter: cond
+    }
+}
+
+/// The saved view's label as staff see it in the tab strip.
+pub fn SavedView.label(v: SavedView) -> str { v.name.clone() }
+/// The URL query value (`?view=<key>`) for this saved view.
+pub fn SavedView.key(v: SavedView) -> str { v.slug.clone() }
+/// The table of the model this saved view filters.
+pub fn SavedView.model_table(v: SavedView) -> str { v.table.clone() }
+/// The dynamic filter condition applied when this saved view is active.
+pub fn SavedView.condition(v: SavedView) -> djugular.hemorm.DynamicCond { v.filter.clone() }
+
+/// A related model merged alongside change history in a row's Change-page Timeline rail.
+pub struct TimelineSource {
+    pub model: djugular.hemorm.ModelInfo
+    pub key: str
+    pub label: str = ""
+    pub timestamp: str = ""
+    pub body: str = ""
 }
 
 /// A computed column backed by a `djugular.templatelet.Filter`.
@@ -166,6 +206,22 @@ fn model_plural(m: djugular.hemorm.ModelInfo) -> str {
 /// Singular human label for a model.
 fn model_singular(m: djugular.hemorm.ModelInfo) -> str { djugular.intake.choice_words(m.name) }
 
+/// A model label as it reads mid-sentence ("Add incident"). Labels with an acronym in them stay as they are.
+fn in_sentence(label: str) -> str {
+    for i in 1..label.len() {
+        let a = label.byte(i - 1)
+        let b = label.byte(i)
+        if a >= 65u8 && a <= 90u8 && b >= 65u8 && b <= 90u8 { return label.clone() }
+    }
+    std.text.lower(label)
+}
+
+/// A moment to the minute, as people read it ("2026-12-31 03:51").
+fn minute_text(at: std.time.Timestamp) -> str {
+    let full = djugular.hemorm.time_text(at)
+    if full.len() >= 16 { full[0..16].clone() } else { full }
+}
+
 /// Finds the owning `(app_name, ModelInfo)` for `table` in `Configuration.app_models()`.
 fn find_owner(app_models: [(str, Vec<djugular.hemorm.ModelInfo>)], table: str) -> Option<(str, djugular.hemorm.ModelInfo)> {
     for pair in app_models {
@@ -256,4 +312,105 @@ fn clip(text: str, max_len: u64) -> str {
     let end = if max_len > 3 { max_len - 3 } else { max_len }
     while end > 0 && !text.is_char_boundary(end) { end -= 1 }
     if max_len > 3 { "${text[0..end]}..." } else { text[0..end].clone() }
+}
+
+/// Converts a human label like `"This week"` into a URL-safe slug (`"this-week"`).
+fn slugify_label(text: str) -> str {
+    let lower = std.text.lower(text.trim())
+    let out = ""
+    let last_dash = true
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        let is_alnum = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        if is_alnum {
+            out.push(lower[i..i + 1])
+            last_dash = false
+        } else if !last_dash {
+            out.push("-")
+            last_dash = true
+        }
+    }
+    if out.ends_with("-") { out[0..out.len() - 1].clone() } else { out }
+}
+
+/// Human-friendly section title for an app in the sidebar and dashboard (URL slugs stay unchanged).
+fn app_display_label(app_name: str) -> str {
+    match app_name {
+        "auth" => "Authentication"
+        "capillary" => "Mail"
+        "api" => "API"
+        _ => djugular.intake.label_words(app_name)
+    }
+}
+
+/// Whether `app_name` is a built-in framework app (sorted after project apps in navigation).
+fn is_system_app(app_name: str) -> bool {
+    app_name == "auth" || app_name == "capillary" || app_name == "api" || app_name == "drip" || app_name == "tourniquet" || app_name == "social" || app_name == "mfa" || app_name == "admin"
+}
+
+/// Search fields used by `/autocomplete/`: explicit `search_fields`, else `display` (if text/choice),
+/// else the first non-secret `Str` or `Choice` field on the model.
+fn effective_search_fields(m: djugular.hemorm.ModelInfo, ma: ModelAdmin) -> Vec<str> {
+    if !ma.search_fields.is_empty() { return ma.search_fields.clone() }
+    if !m.display.is_empty() {
+        if djugular.hemorm.dynamic_field(m, m.display) is .Some(f) && !f.options.secret && (f.kind == .Str || f.kind == .Choice) {
+            return [f.name.clone()]
+        }
+    }
+    for f in m.fields {
+        if f.name != "id" && !f.options.secret && (f.kind == .Str || f.kind == .Choice) {
+            return [f.name.clone()]
+        }
+    }
+    []
+}
+
+/// Returns the single required plain-text field if `m` is eligible for inline creation from a combobox picker
+/// (e.g. `Weapon` with just `name`). Models with hooks, multiple required fields, or `auth_user` return `.None`.
+fn quick_create_field(m: djugular.hemorm.ModelInfo, ma: ModelAdmin) -> Option<djugular.hemorm.FieldInfo> {
+    if !ma.can_add || is_user_table(m.table) || is_group_table(m.table) || (m.hooks && !ma.skip_hooks) { return .None }
+    if ma.added_by.is_some() { return .None }
+    let req: Vec<djugular.hemorm.FieldInfo> = []
+    for f in m.fields {
+        if is_required_on_add(m, f, "") { req.push(f.clone()) }
+    }
+    if req.len() != 1 { return .None }
+    let f = req[0].clone()
+    if f.kind != .Str || !f.options.editable || f.options.secret || (f.options.kind is .Image | .File) { return .None }
+    .Some(f)
+}
+
+/// Computes a short SHA-256 hex digest for optimistic-concurrency field fingerprinting.
+fn field_fingerprint(text: str) -> str {
+    let raw = std.crypto.sha256(std.bytes.of_str(text))
+    let hex_chars = "0123456789abcdef"
+    let out = ""
+    for i in 0..raw.len() {
+        let b = raw[i].to_u64()
+        let hi = (b >> 4) & 15
+        let lo = b & 15
+        out.push(hex_chars[hi..hi + 1])
+        out.push(hex_chars[lo..lo + 1])
+    }
+    out[0..16].clone()
+}
+
+/// Signs a snapshot payload with `djugular.Configuration.signed("morgue.snapshot", ...)`.
+fn sign_snapshot(payload: str) -> str needs { djugular.Configuration } {
+    let mac = djugular.Configuration.signed("morgue.snapshot", payload)
+    "$mac|$payload"
+}
+
+/// Verifies a signed snapshot token against primary and fallback keys using constant-time comparison.
+fn verify_snapshot(token: str) -> Option<str> needs { djugular.Configuration } {
+    let sep = token.find("|") ?? return .None
+    let mac = token[0..sep].clone()
+    let payload = token[sep + 1..token.len()].clone()
+    if mac.is_empty() || payload.is_empty() { return .None }
+    for pair in djugular.Configuration.signed_keys("morgue.snapshot", payload) {
+        if std.crypto.ct_eq(mac, pair.1) {
+            return .Some(payload)
+        }
+    }
+    .None
 }

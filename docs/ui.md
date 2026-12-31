@@ -40,7 +40,7 @@ Note on `{% cache %}`: because `ui:` components use `attrs` and slots (which can
 | Tag | Props | Notes |
 |---|---|---|
 | `<ui:button>` | `variant` (`"primary"` \| `"secondary"` \| `"danger"` \| `"danger-quiet"` \| `"ghost"`), `size` (`"sm"` \| `"md"` \| `"lg"`), `type`, `disabled`, `loading`, `href`, `tooltip` | Renders `<a>` when `href` is set and not `disabled`, else `<button>`. `loading: true` shows `<ui:spinner>` and disables the button; `tooltip="..."` wraps it in `<ui:tooltip>` |
-| `<ui:split-button>` | `label`, `variant` (`"primary"` \| `"secondary"` \| `"danger"`), `size` (`"sm"` \| `"md"` \| `"lg"`), `type` (`"submit"`), `name`, `value`, `disabled`, `loading`, `align` (`"start"` \| `"center"` \| `"end"`), `menu_label` | Primary button joined to a `<ui:menu>` trigger for secondary actions (such as "Save and add another"). Automatically shows a spinner and prevents double-submission when inside a `<form>` |
+| `<ui:split-button>` | `label`, `variant` (`"primary"` \| `"secondary"` \| `"danger"`), `size` (`"sm"` \| `"md"` \| `"lg"`), `type` (`"submit"`), `name`, `value`, `disabled`, `loading`, `align` (`"start"` \| `"center"` \| `"end"`), `side` (`"bottom"` \| `"top"`, for a bar at the bottom of the page), `menu_label` | Primary button joined to a `<ui:menu>` trigger for secondary actions (such as "Save and add another"). Automatically shows a spinner and prevents double-submission when inside a `<form>` |
 | `<ui:spinner>` | `size` (`"sm"` \| `"md"` \| `"lg"`), `label` (`"Loading"`) | Accessible inline CSS spinner (`role="status"`) |
 
 ```html
@@ -61,7 +61,7 @@ Note on `{% cache %}`: because `ui:` components use `attrs` and slots (which can
 | `<ui:input-group>` | `prefix`, `suffix`, `clearable`, `copyable`, `reveal_password` | Wraps an `<input>` with leading/trailing text or `<x-slot:prefix>`/`<x-slot:suffix>`, plus optional progressive-enhancement clear, copy-to-clipboard, and password-reveal buttons |
 | `<ui:segmented>` | `name`, `choices`, `value`, `label`, `disabled` | Compact button group for 2–5 mutually exclusive choices (native radio inputs styled as a segmented control) |
 | `<ui:choice-card>` | `name`, `value`, `title` (`str \| slot`), `description`, `type` (`"radio"` \| `"checkbox"`), `checked`, `disabled` | Selectable card backed by a real radio or checkbox input (ideal for plans, settings, or conflict resolution) |
-| `<ui:combobox>` | `name`, `choices`, `value`, `values`, `label`, `placeholder`, `empty_text`, `multiple`, `required`, `clearable`, `creatable`, `create_label`, `src` | Form-associated searchable dropdown (`choices` accepts `{ value, label }` items). Supports `multiple` with removable chips, optional remote JSON search (`src="/autocomplete/?q=..."` returning `{ results: [{ id, text }] }`), and inline creation (`creatable: true`) |
+| `<ui:combobox>` | `name`, `choices`, `value`, `values`, `label`, `placeholder`, `empty_text`, `multiple`, `required`, `clearable`, `creatable`, `create_label`, `src` | Form-associated searchable dropdown (`choices` accepts `{ value, label }` items). With `multiple`, what is chosen is listed under the search in the same box, each with a remove button. Supports optional remote JSON search (`src="/autocomplete/?q=..."` returning `{ results: [{ id, text }] }`), and inline creation (`creatable: true`) |
 
 ```html
 <form method="post">

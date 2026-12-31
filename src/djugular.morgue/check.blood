@@ -255,14 +255,62 @@ pub fn check_findings(admins: [ModelAdmin]) -> Vec<djugular.CheckFinding> needs 
                         problems.push("$tag: `autocomplete_fields` `${f.name}` must be a ForeignKey or ManyToMany.")
                     } else {
                         match find_entry_by_table(entries, f.to) {
-                            .Some(target) => if target.admin.search_fields.is_empty() {
-                                problems.push("$tag: `autocomplete_fields` `${f.name}` points at `${target.admin.model.name}`, which has no `search_fields`.")
+                            .Some(target) => if effective_search_fields(target.admin.model, target.admin).is_empty() {
+                                problems.push("$tag: `autocomplete_fields` `${f.name}` points at `${target.admin.model.name}`, which has no `search_fields` or searchable text field.")
                             }
                             .None => problems.push("$tag: `autocomplete_fields` `${f.name}` points at table `${f.to}`, which isn't registered in the admin.")
                         }
                     }
                 }
                 .None => problems.push("$tag: `autocomplete_fields` names `$item`, which isn't a field.")
+            }
+        }
+
+        // saved_views
+        let sv_keys: Vec<str> = []
+        for sv in ma.saved_views {
+            if sv.label().trim().is_empty() || sv.key().is_empty() {
+                problems.push("$tag: a saved view needs a non-empty name.")
+                continue
+            }
+            if sv.model_table() != m.table {
+                problems.push("$tag: saved view `${sv.label()}` is for table `${sv.model_table()}`, not `${m.table}`.")
+            }
+            if sv_keys.contains(sv.key()) {
+                problems.push("$tag: duplicate saved view key `${sv.key()}`.")
+            }
+            sv_keys.push(sv.key())
+        }
+
+        // timeline sources
+        for ts in ma.timeline {
+            let tm = ts.model
+            if find_owner(app_models, tm.table) is .None {
+                problems.push("$tag: timeline source `${tm.name}` isn't listed in any app's `models`.")
+                continue
+            }
+            match djugular.hemorm.dynamic_field(tm, ts.key) {
+                .Some(kf) => {
+                    if kf.kind != .ForeignKey || kf.to != m.table {
+                        problems.push("$tag: timeline source `${tm.name}` key `${kf.name}` must be a ForeignKey to `${m.name}`.")
+                    }
+                }
+                .None => problems.push("$tag: timeline source `${tm.name}` key `${ts.key}` isn't a field on `${tm.name}`.")
+            }
+            if !ts.timestamp.is_empty() {
+                match djugular.hemorm.dynamic_field(tm, ts.timestamp) {
+                    .Some(tf) => {
+                        if tf.options.secret { problems.push("$tag: timeline source `${tm.name}` timestamp `${tf.name}` can't be a secret field.") }
+                        if tf.kind != .Timestamp { problems.push("$tag: timeline source `${tm.name}` timestamp `${tf.name}` must be a Timestamp field.") }
+                    }
+                    .None => problems.push("$tag: timeline source `${tm.name}` timestamp `${ts.timestamp}` isn't a field.")
+                }
+            }
+            if !ts.body.is_empty() {
+                match djugular.hemorm.dynamic_field(tm, ts.body) {
+                    .Some(bf) => if bf.options.secret { problems.push("$tag: timeline source `${tm.name}` body `${bf.name}` can't be a secret field.") }
+                    .None => problems.push("$tag: timeline source `${tm.name}` body `${ts.body}` isn't a field.")
+                }
             }
         }
 

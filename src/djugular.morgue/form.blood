@@ -1,8 +1,24 @@
 namespace djugular.morgue
 
 // Add & Change views: fieldsets, readonly_fields, added_by, prepopulated_fields,
-// autocomplete_fields, searchable ManyToMany checklists with hidden-link preservation,
-// inline formsets, User password handling & superuser privilege guards, and history logging.
+// unified <ui-combobox> picker with optional inline create, segmented short choices,
+// related-object quick links, searchable ManyToMany checklists with hidden-link preservation,
+// inline formsets, Change-page Timeline rail, 3-way optimistic concurrency conflict resolution,
+// User password handling & superuser privilege guards, and history logging.
+
+@derive(djugular.templatelet.Context)
+struct FormErrorLink { id: str, label: str, message: str }
+
+@derive(djugular.templatelet.Context)
+struct ConflictInfo {
+    name: str
+    yours_text: str
+    yours_raw: str
+    theirs_text: str
+    theirs_actor: str
+    theirs_time: str
+    error: str
+}
 
 @derive(djugular.templatelet.Context)
 struct FormFieldItem {
@@ -11,9 +27,17 @@ struct FormFieldItem {
     label_tag: djugular.templatelet.Safe
     html: djugular.templatelet.Safe
     help_text: str
+    merged_note: str
     errors: Vec<str>
     is_readonly: bool
     is_checkbox: bool
+    is_required: bool
+    has_conflict: bool
+    conflict: ConflictInfo
+    rel_edit_url: str
+    rel_add_url: str
+    rel_view_url: str
+    rel_label: str
 }
 
 @derive(djugular.templatelet.Context)
@@ -47,6 +71,23 @@ struct InlineItem {
 }
 
 @derive(djugular.templatelet.Context)
+struct TimelineTab { key: str, label: str }
+
+@derive(djugular.templatelet.Context)
+struct TimelineEvent {
+    kind: str
+    icon: str
+    actor: str
+    summary: str
+    body: str
+    time: str
+    date_label: str
+    /// The day heading this event starts, or `""` when it's on the same day as the one before it.
+    day: str
+    url: str
+}
+
+@derive(djugular.templatelet.Context)
 struct ChangeFormCtx {
     admin_root: str
     title: str
@@ -55,13 +96,23 @@ struct ChangeFormCtx {
     app_label: str
     list_url: str
     model_plural: str
+    model_singular: str
     crumb_title: str
     page_heading: str
+    page_subtitle: str
+    is_add: bool
     row_links: Vec<LinkItem>
     history_url: str
     non_field_errors: Vec<str>
+    error_summary: Vec<FormErrorLink>
+    conflict_banner: str
+    conflict_detail: str
+    snapshot_token: str
     fieldsets: Vec<FieldsetItem>
     inlines: Vec<InlineItem>
+    show_timeline: bool
+    timeline_tabs: Vec<TimelineTab>
+    timeline_events: Vec<TimelineEvent>
     can_save: bool
     can_add_another: bool
     delete_url: str
@@ -82,8 +133,12 @@ struct UserPasswordCtx {
     form: djugular.intake.Bound<djugular.auth.NewPasswordForm>
 }
 
+priv fn empty_conflict() -> ConflictInfo {
+    ConflictInfo { name: "", yours_text: "", yours_raw: "", theirs_text: "", theirs_actor: "", theirs_time: "", error: "" }
+}
+
 fn form_get(app_name: str, slug: str, id: i64) -> http.Response needs { Registry, djugular.Web, djugular.files.Storage, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
-    render_form(app_name, slug, id, [], [], [], [])?
+    render_form(app_name, slug, id, [], [], [], [], [], [], "", "")?
 }
 
 /// Resolves the fieldsets to render on a model's Add/Change form.
@@ -114,6 +169,229 @@ priv fn resolved_fieldsets(m: djugular.hemorm.ModelInfo, ma: ModelAdmin, readonl
     out
 }
 
+/// Computes a signed per-field SHA-256 fingerprint snapshot of the current DB row for 3-way conflict detection.
+priv fn build_row_snapshot(
+    m: djugular.hemorm.ModelInfo
+    row_id: i64
+    existing: [djugular.hemorm.Val]
+    stored_fields: [djugular.hemorm.FieldInfo]
+    editable_fields: [str]
+    readonly_names: [str]
+    added_by: str
+    is_su: bool
+) -> str needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+    let entries: Vec<str> = []
+    for name in editable_fields {
+        let .Some(f) = djugular.hemorm.dynamic_field(m, name) else { continue }
+        if f.options.secret || !f.options.editable || has_str(readonly_names, f.name) || f.name == added_by { continue }
+        if is_user_table(m.table) && !is_su && is_privileged_user_field(f.name) { continue }
+        if f.options.kind is .Image | .File { continue }
+        if f.kind == .ManyToMany {
+            let ids = djugular.hemorm.dynamic_m2m_visible_ids(f.link, f.to, row_id)?
+            entries.push("${f.name}=${field_fingerprint(canonical_id_set(ids))}")
+        } else {
+            let si = stored_index(stored_fields, f.name)
+            if si < existing.len() {
+                let dec = djugular.hemorm.dynamic_decode_val(f, existing[si])?
+                entries.push("${f.name}=${field_fingerprint(djugular.intake.format_val(dec, f.kind))}")
+            }
+        }
+    }
+    if entries.is_empty() { return "" }
+    sign_snapshot("${m.table}|$row_id|${std.text.join(entries, ";")}")
+}
+
+/// Parses a verified row snapshot token `"table|id|f1=fp1;f2=fp2"` into `(field_name, fp)` pairs.
+priv fn parse_row_snapshot(token: str, expected_table: str, expected_id: i64) -> Vec<(str, str)> needs { djugular.Configuration } {
+    let .Some(payload) = verify_snapshot(token) else { return [] }
+    let p1 = payload.find("|") ?? return []
+    let tbl = payload[0..p1].clone()
+    if tbl != expected_table { return [] }
+    let rest1 = payload[p1 + 1..payload.len()].clone()
+    let p2 = rest1.find("|") ?? return []
+    let rid = parse_i64_opt(rest1[0..p2].clone()) ?? return []
+    if rid != expected_id { return [] }
+    let body = rest1[p2 + 1..rest1.len()].clone()
+    let out: Vec<(str, str)> = []
+    for part in body.split(";") {
+        let eq_opt: Option<u64> = try part.find("=")
+        if eq_opt is .Some(eq) {
+            out.push((part[0..eq].clone(), part[eq + 1..part.len()].clone()))
+        }
+    }
+    out
+}
+
+priv fn canonical_id_set(ids: [i64]) -> str {
+    let sorted = ids.to_vec()
+    let n = sorted.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if sorted[j] < sorted[i] {
+                let tmp = sorted[i]
+                sorted[i] = sorted[j]
+                sorted[j] = tmp
+            }
+        }
+    }
+    std.text.join(["$x" for x in sorted], ",")
+}
+
+priv fn find_conflict(all: [ConflictInfo], name: str) -> Option<ConflictInfo> {
+    for c in all { if c.name == name { return .Some(c.clone()) } }
+    .None
+}
+
+priv fn find_merged_note(all: [(str, str)], name: str) -> str {
+    for p in all { if p.0 == name { return p.1.clone() } }
+    ""
+}
+
+/// Builds the Change-page Timeline rail: row's own `LogEntry` history + any configured `TimelineSource`s.
+priv fn build_timeline(
+    u: djugular.auth.User
+    e: Entry
+    row_id: i64
+    app_models: [(str, Vec<djugular.hemorm.ModelInfo>)]
+    root: str
+) -> (Vec<TimelineTab>, Vec<TimelineEvent>) needs { Registry, djugular.Web } fails { djugular.hemorm.Error } {
+    let tabs: Vec<TimelineTab> = [TimelineTab { key: "all", label: "All" }, TimelineTab { key: "history", label: "History" }]
+    let events: Vec<(str, TimelineEvent)> = []
+
+    // 1. Row's own LogEntry history
+    let logs = LogEntry.objects()
+        .filter { l => l.app.eq(e.app).and(l.model.eq(e.slug)).and(l.object_id.eq("$row_id")) }
+        .order_by { l => [l.id.desc()] }
+        .select_related { l => l.user }
+        .limit(25)
+        .all()?
+    for l in logs {
+        let loaded: Option<djugular.auth.User> = try l.user.get()
+        let who = match loaded { .Some(x) => x.username.clone(), .None => "user ${l.user.id}" }
+        let (icon, fallback) = match l.action_flag {
+            1 => ("add", "Added.")
+            2 => ("edit", "Changed.")
+            3 => ("del", "Deleted.")
+            _ => ("info", "Updated.")
+        }
+        let msg = history_summary(if l.change_message.is_empty() { fallback } else { l.change_message.clone() }, e.admin.model)
+        let ts_full = djugular.hemorm.time_text(l.action_time)
+        let d_lbl = if ts_full.len() >= 10 { ts_full[0..10].clone() } else { "" }
+        let t_lbl = if ts_full.len() >= 16 { ts_full[11..16].clone() } else { ts_full.clone() }
+        events.push((ts_full, TimelineEvent {
+            kind: "history"
+            icon
+            actor: who
+            summary: msg
+            body: ""
+            time: t_lbl
+            date_label: d_lbl
+            day: ""
+            url: ""
+        }))
+    }
+
+    // 2. Configured related TimelineSources (respecting `can_view` and `djugular.hemorm.Db` row rules)
+    let entries = registry()
+    for si in 0..e.admin.timeline.len() {
+        let ts = e.admin.timeline[si]
+        let tm = ts.model
+        let .Some(owner) = find_owner(app_models, tm.table) else { continue }
+        let sapp = owner.0
+        let sslug = model_slug(tm)
+        if !can_view(u, sapp, sslug)? { continue }
+        let .Some(kf) = djugular.hemorm.dynamic_field(tm, ts.key) else { continue }
+        let tab_label = if ts.label.is_empty() { model_plural(tm) } else { ts.label.clone() }
+        let tab_key = "src_$si"
+        tabs.push(TimelineTab { key: tab_key.clone(), label: tab_label })
+
+        let orders: Vec<djugular.hemorm.DynamicSort> = default_sorts(tm, [])
+        if !ts.timestamp.is_empty() {
+            if djugular.hemorm.dynamic_field(tm, ts.timestamp) is .Some(tf) {
+                orders = [djugular.hemorm.DynamicSort { column: tf.column, descending: true }]
+            }
+        }
+        let rows = djugular.hemorm.dynamic_select(tm, .{ wheres: [djugular.hemorm.cond_eq(kf.column, .Int { value: row_id })], orders, limit: .Some(15) })?
+        let stored = djugular.hemorm.dynamic_stored_fields(tm)
+        let is_registered = find_entry_by_table(entries, tm.table).is_some()
+        for r in rows {
+            let cid = djugular.hemorm.Column.from_val<i64>(r[0])?
+            let lbl = djugular.hemorm.dynamic_row_label(tm, r)
+            let body = ""
+            if !ts.body.is_empty() {
+                if djugular.hemorm.dynamic_field(tm, ts.body) is .Some(bf) && !bf.options.secret {
+                    let bi = stored_index(stored, bf.name)
+                    if bi < r.len() {
+                        let bv = djugular.hemorm.dynamic_decode_val(bf, r[bi])?
+                        let txt = format_cell_text(bf, bv)
+                        if txt != "-" { body = clip(txt, 140) }
+                    }
+                }
+            }
+            let ts_full = ""
+            let d_lbl = ""
+            let t_lbl = ""
+            if !ts.timestamp.is_empty() {
+                if djugular.hemorm.dynamic_field(tm, ts.timestamp) is .Some(tf) {
+                    let ti = stored_index(stored, tf.name)
+                    if ti < r.len() {
+                        let tv = djugular.hemorm.dynamic_decode_val(tf, r[ti])?
+                        if tv is .Time { value } {
+                            ts_full = djugular.hemorm.time_text(value)
+                            d_lbl = if ts_full.len() >= 10 { ts_full[0..10].clone() } else { "" }
+                            t_lbl = if ts_full.len() >= 16 { ts_full[11..16].clone() } else { ts_full.clone() }
+                        }
+                    }
+                }
+            }
+            let url = if is_registered { "$root/$sapp/$sslug/$cid/change/" } else { "" }
+            events.push((ts_full, TimelineEvent {
+                kind: tab_key.clone()
+                icon: "note"
+                actor: lbl
+                summary: in_sentence(model_singular(tm))
+                body
+                time: t_lbl
+                date_label: d_lbl
+                day: ""
+                url
+            }))
+        }
+    }
+
+    // Sort newest timestamp first (empty timestamps at the end)
+    let n = events.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if events[j].0 > events[i].0 {
+                let tmp = events[i].clone()
+                events[i] = events[j].clone()
+                events[j] = tmp
+            }
+        }
+    }
+    // Head each day once
+    let now_text = djugular.hemorm.time_text(djugular.Configuration.now())
+    let today = if now_text.len() >= 10 { now_text[0..10].clone() } else { "" }
+    let last_day = ""
+    for i in 0..n {
+        let day = events[i].1.date_label.clone()
+        if day.is_empty() || day == last_day { continue }
+        events[i].1.day = if day == today { "Today" } else { day.clone() }
+        last_day = day
+    }
+    let final_tabs = if tabs.len() > 2 { tabs } else { [] }
+    (final_tabs, [ev.1.clone() for ev in events])
+}
+
+/// A history message as it reads after the person's name: "Added." is "added this incident".
+priv fn history_summary(message: str, m: djugular.hemorm.ModelInfo) -> str {
+    if message == "Added." { return "added this ${in_sentence(model_singular(m))}" }
+    let text = message.strip_suffix(".") ?? message.clone()
+    if text.is_empty() || !text.is_char_boundary(1) { return text }
+    "${std.text.lower(text[0..1])}${text[1..text.len()]}"
+}
+
 /// Renders an Add (`id == 0`) or Change (`id > 0`) form.
 priv fn render_form(
     app_name: str
@@ -123,6 +401,10 @@ priv fn render_form(
     non_field_errors: Vec<str>
     field_errors: Vec<(str, Vec<str>)>
     inline_errors: Vec<(str, Vec<str>)>
+    conflicts: Vec<ConflictInfo>
+    merged_notes: Vec<(str, str)>
+    conflict_banner: str
+    conflict_detail: str
 ) -> http.Response needs { Registry, djugular.Web, djugular.files.Storage, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let u = require_staff()?
     let e = find_entry(app_name, slug) ?? fail djugular.Error.NotFound
@@ -177,14 +459,22 @@ priv fn render_form(
     if !is_add && !ma.columns.is_empty() { row_val = .Some(row_to_template_value(m, existing, fk_joins)?) }
 
     let fs_specs = resolved_fieldsets(m, ma, readonly_names, added_by, is_add, u.is_superuser)
+    let all_form_field_names: Vec<str> = []
+    for fs in fs_specs { for n in fs.1 { if !all_form_field_names.contains(n) { all_form_field_names.push(n.clone()) } } }
+
     let fieldsets: Vec<FieldsetItem> = []
+    let error_summary: Vec<FormErrorLink> = []
     for fs in fs_specs {
         let items: Vec<FormFieldItem> = []
         for name in fs.1 {
             if find_column(ma, name) is .Some(cc) {
                 let lbl = if cc.label.is_empty() { djugular.intake.label_words(cc.name) } else { cc.label.clone() }
                 let html = match row_val { .Some(rv) => eval_column_html(cc, rv), .None => djugular.templatelet.Safe { html: "-" } }
-                items.push(FormFieldItem { name: "", label: lbl, label_tag: djugular.templatelet.Safe { html: "" }, html, help_text: "", errors: [], is_readonly: true, is_checkbox: false })
+                items.push(FormFieldItem {
+                    name: "", label: lbl, label_tag: djugular.templatelet.Safe { html: "" }, html, help_text: "", merged_note: "",
+                    errors: [], is_readonly: true, is_checkbox: false, is_required: false,
+                    has_conflict: false, conflict: empty_conflict(), rel_edit_url: "", rel_add_url: "", rel_view_url: "", rel_label: ""
+                })
                 continue
             }
             let .Some(f) = djugular.hemorm.dynamic_field(m, name) else { continue }
@@ -192,7 +482,19 @@ priv fn render_form(
             let ro = !can_save || !f.options.editable || readonly_names.contains(f.name) || (!is_add && f.name == added_by) || (is_user_table(m.table) && !u.is_superuser && is_privileged_user_field(f.name))
             let ferrs = lookup_errs(field_errors, f.name)
             let prepop_src = if is_add { find_prepop_src(prepop_pairs, f.name) } else { "" }
-            items.push(render_one_field(u, m, f, id, existing, stored_fields, post, is_bound, ro, autocomplete_names.contains(f.name), prepop_src, "", false, ferrs, app_models, entries, root)?)
+            let mnote = find_merged_note(merged_notes, f.name)
+            // When auto-merged by another user, show the fresh DB value instead of the stale bound post value.
+            let field_bound = is_bound && mnote.is_empty()
+            let item = render_one_field(u, m, f, id, existing, stored_fields, post, field_bound, ro, autocomplete_names.contains(f.name), prepop_src, "", false, ferrs, app_models, entries, root, true)?
+            item.merged_note = mnote
+            if find_conflict(conflicts, f.name) is .Some(cf) {
+                item.has_conflict = true
+                item.conflict = cf
+            }
+            for msg in item.errors {
+                error_summary.push(FormErrorLink { id: "id_${f.name}", label: item.label.clone(), message: msg.clone() })
+            }
+            items.push(item)
         }
         fieldsets.push(FieldsetItem { title: fs.0.clone(), fields: items })
     }
@@ -202,13 +504,23 @@ priv fn render_form(
         if is_add {
             let p1_errs = lookup_errs(field_errors, "password1")
             let p2_errs = lookup_errs(field_errors, "password2")
+            for msg in p1_errs { error_summary.push(FormErrorLink { id: "id_password1", label: "Password", message: msg.clone() }) }
+            for msg in p2_errs { error_summary.push(FormErrorLink { id: "id_password2", label: "Password confirmation", message: msg.clone() }) }
             let p1 = djugular.intake.dynamic_field("password1", .Str, true, djugular.intake.Options { label: "Password", widget: .Password })
             let p2 = djugular.intake.dynamic_field("password2", .Str, true, djugular.intake.Options { label: "Password confirmation", widget: .Password, help_text: "Enter the same password as before, for verification." })
             fieldsets.push(FieldsetItem {
                 title: "Password"
                 fields: [
-                    FormFieldItem { name: "password1", label: "Password", label_tag: djugular.templatelet.Safe { html: p1.render_label() }, html: djugular.templatelet.Safe { html: p1.render_input("", !p1_errs.is_empty()) }, help_text: "", errors: p1_errs, is_readonly: false, is_checkbox: false }
-                    FormFieldItem { name: "password2", label: "Password confirmation", label_tag: djugular.templatelet.Safe { html: p2.render_label() }, html: djugular.templatelet.Safe { html: p2.render_input("", !p2_errs.is_empty()) }, help_text: p2.help_text(), errors: p2_errs, is_readonly: false, is_checkbox: false }
+                    FormFieldItem {
+                        name: "password1", label: "Password", label_tag: djugular.templatelet.Safe { html: p1.render_label() }, html: djugular.templatelet.Safe { html: p1.render_input("", !p1_errs.is_empty()) },
+                        help_text: "", merged_note: "", errors: p1_errs, is_readonly: false, is_checkbox: false, is_required: true,
+                        has_conflict: false, conflict: empty_conflict(), rel_edit_url: "", rel_add_url: "", rel_view_url: "", rel_label: ""
+                    }
+                    FormFieldItem {
+                        name: "password2", label: "Password confirmation", label_tag: djugular.templatelet.Safe { html: p2.render_label() }, html: djugular.templatelet.Safe { html: p2.render_input("", !p2_errs.is_empty()) },
+                        help_text: p2.help_text(), merged_note: "", errors: p2_errs, is_readonly: false, is_checkbox: false, is_required: true,
+                        has_conflict: false, conflict: empty_conflict(), rel_edit_url: "", rel_add_url: "", rel_view_url: "", rel_label: ""
+                    }
                 ]
             })
         } else {
@@ -220,7 +532,11 @@ priv fn render_form(
             fieldsets.push(FieldsetItem {
                 title: "Password"
                 fields: [
-                    FormFieldItem { name: "", label: "Password", label_tag: djugular.templatelet.Safe { html: "" }, html: djugular.templatelet.Safe { html: pw_html }, help_text: "", errors: [], is_readonly: true, is_checkbox: false }
+                    FormFieldItem {
+                        name: "", label: "Password", label_tag: djugular.templatelet.Safe { html: "" }, html: djugular.templatelet.Safe { html: pw_html },
+                        help_text: "", merged_note: "", errors: [], is_readonly: true, is_checkbox: false, is_required: false,
+                        has_conflict: false, conflict: empty_conflict(), rel_edit_url: "", rel_add_url: "", rel_view_url: "", rel_label: ""
+                    }
                 ]
             })
         }
@@ -235,6 +551,20 @@ priv fn render_form(
         }
     }
 
+    // Signed snapshot for 3-way conflict detection on Change forms
+    let snapshot_token = if !is_add && can_save {
+        build_row_snapshot(m, id, existing, stored_fields, all_form_field_names, readonly_names, added_by, u.is_superuser)?
+    } else { "" }
+
+    // Timeline rail on Change pages
+    let timeline_tabs: Vec<TimelineTab> = []
+    let timeline_events: Vec<TimelineEvent> = []
+    if !is_add {
+        let (tt, te) = build_timeline(u, e, id, app_models, root)?
+        timeline_tabs = tt
+        timeline_events = te
+    }
+
     let list_url = "$root/${e.app}/${e.slug}/"
     let row_links: Vec<LinkItem> = if is_add { [] } else {
         [LinkItem { label: l.0.clone(), url: l.1.replace("{id}", "$id") } for l in ma.links if l.1.contains("{id}")]
@@ -247,22 +577,33 @@ priv fn render_form(
     let can_imp = !is_add && is_user_table(m.table) && imp_opts.enabled && !is_target_su && id != u.id && (u.is_superuser || (!imp_opts.require_superuser && djugular.auth.user_has_perm(u, "auth.impersonate_user")?))
     let impersonate_url = if can_imp { "${list_url}$id/impersonate/" } else { "" }
     let nav_apps = visible_apps(u, "", e.app, e.slug, false)?
+    let noun = in_sentence(model_singular(m))
 
     djugular.render_first(model_templates(e.app, e.slug, "change_form.html"), ChangeFormCtx {
         admin_root: root
-        title: if is_add { "Add ${model_singular(m)}" } else { "Change ${model_singular(m)}: $repr" }
+        title: if is_add { "Add $noun" } else { "Change $noun: $repr" }
         nav_apps
         app_url: "$root/${e.app}/"
-        app_label: djugular.intake.label_words(e.app)
+        app_label: app_display_label(e.app)
         list_url: list_url.clone()
         model_plural: model_plural(m)
-        crumb_title: if is_add { "Add ${model_singular(m)}" } else { repr.clone() }
-        page_heading: if is_add { "Add ${model_singular(m)}" } else if can_save { "Change ${model_singular(m)}: $repr" } else { "View ${model_singular(m)}: $repr" }
+        model_singular: model_singular(m)
+        crumb_title: if is_add { "Add $noun" } else { repr.clone() }
+        page_heading: if is_add { "Add $noun" } else if can_save { "Change $noun" } else { "View $noun" }
+        page_subtitle: if is_add { "" } else { repr.clone() }
+        is_add
         row_links
         history_url: if is_add { "" } else { "${list_url}$id/history/" }
         non_field_errors: non_field_errors.clone()
+        error_summary
+        conflict_banner: conflict_banner.clone()
+        conflict_detail: conflict_detail.clone()
+        snapshot_token
         fieldsets
         inlines
+        show_timeline: !is_add
+        timeline_tabs
+        timeline_events
         can_save
         can_add_another: can_add_entry(u, e)?
         delete_url
@@ -272,9 +613,9 @@ priv fn render_form(
     })?
 }
 
-/// Renders one form field (plain, FK select, FK/M2M autocomplete, M2M searchable checklist, or read-only).
+/// Renders one form field (plain, segmented choices, FK select, unified <ui-combobox> picker, M2M checklist, or read-only).
 priv fn render_one_field(
-    _u: djugular.auth.User
+    u: djugular.auth.User
     m: djugular.hemorm.ModelInfo
     f: djugular.hemorm.FieldInfo
     row_id: i64
@@ -291,9 +632,11 @@ priv fn render_one_field(
     app_models: [(str, Vec<djugular.hemorm.ModelInfo>)]
     entries: [Entry]
     root: str
-) -> FormFieldItem needs { djugular.hemorm.Db, djugular.Configuration, djugular.files.Storage } fails { djugular.hemorm.Error } {
+    allow_rich: bool
+) -> FormFieldItem needs { Registry, djugular.Web, djugular.files.Storage } fails { djugular.hemorm.Error } {
     let lbl = if f.options.label.is_empty() { djugular.intake.label_words(f.name) } else { f.options.label.clone() }
     let full_name = "$prefix${f.name}"
+    let req = !readonly && !suppress_required && !f.optional && !f.options.blank && f.kind != .Bool && f.kind != .ManyToMany
 
     if f.kind == .ManyToMany {
         let selected_ids: Vec<i64> = if is_bound {
@@ -312,20 +655,35 @@ priv fn render_one_field(
                 }
             }
             let text = if names.is_empty() { "-" } else { std.text.join(names, ", ") }
-            return FormFieldItem { name: full_name, label: lbl, label_tag: djugular.templatelet.Safe { html: "" }, html: djugular.templatelet.Safe { html: esc(text) }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: true, is_checkbox: false }
+            return FormFieldItem {
+                name: full_name, label: lbl, label_tag: djugular.templatelet.Safe { html: "" }, html: djugular.templatelet.Safe { html: esc(text) },
+                help_text: f.options.help_text.clone(), merged_note: "", errors: errors.clone(), is_readonly: true, is_checkbox: false, is_required: false,
+                has_conflict: false, conflict: empty_conflict(), rel_edit_url: "", rel_add_url: "", rel_view_url: "", rel_label: ""
+            }
         }
 
         if is_autocomplete {
             if find_entry_by_table(entries, f.to) is .Some(te) {
-                let html = render_autocomplete(full_name, "$root/autocomplete/?app=${enc_param(te.app)}&model=${enc_param(te.slug)}", true, te.admin.model, selected_ids)?
-                return FormFieldItem { name: full_name, label: lbl, label_tag: djugular.templatelet.Safe { html: "<label for=\"id_${esc(full_name)}_ac\">${esc(lbl)}:</label>" }, html: djugular.templatelet.Safe { html: html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: false, is_checkbox: false }
+                let can_create = quick_create_field(te.admin.model, te.admin).is_some() && can_add_entry(u, te)?
+                let html = render_combobox_picker(full_name, root, te, true, selected_ids, can_create, false)?
+                return FormFieldItem {
+                    name: full_name, label: lbl, label_tag: djugular.templatelet.Safe { html: "<label for=\"id_${esc(full_name)}_ac\">${esc(lbl)}</label>" },
+                    html: djugular.templatelet.Safe { html: html }, help_text: f.options.help_text.clone(), merged_note: "", errors: errors.clone(),
+                    is_readonly: false, is_checkbox: false, is_required: false,
+                    has_conflict: false, conflict: empty_conflict(), rel_edit_url: "", rel_add_url: "", rel_view_url: "", rel_label: ""
+                }
             }
         }
 
         // Default searchable checklist for ManyToMany
         let choices = match find_owner(app_models, f.to) { .Some(t) => fk_choices_with(t.1, selected_ids)?, .None => [] }
         let html = render_m2m_checklist(full_name, choices, selected_ids)
-        return FormFieldItem { name: full_name, label: lbl, label_tag: djugular.templatelet.Safe { html: "<label>${esc(lbl)}:</label>" }, html: djugular.templatelet.Safe { html: html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: false, is_checkbox: false }
+        return FormFieldItem {
+            name: full_name, label: lbl, label_tag: djugular.templatelet.Safe { html: "<label>${esc(lbl)}</label>" },
+            html: djugular.templatelet.Safe { html: html }, help_text: f.options.help_text.clone(), merged_note: "", errors: errors.clone(),
+            is_readonly: false, is_checkbox: false, is_required: false,
+            has_conflict: false, conflict: empty_conflict(), rel_edit_url: "", rel_add_url: "", rel_view_url: "", rel_label: ""
+        }
     }
 
     let col_idx = stored_index(stored_fields, f.name)
@@ -355,7 +713,30 @@ priv fn render_one_field(
         } else {
             esc(text)
         }
-        return FormFieldItem { name: full_name, label: lbl, label_tag: djugular.templatelet.Safe { html: "" }, html: djugular.templatelet.Safe { html: ro_html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: true, is_checkbox: false }
+        return FormFieldItem {
+            name: full_name, label: lbl, label_tag: djugular.templatelet.Safe { html: "" }, html: djugular.templatelet.Safe { html: ro_html },
+            help_text: f.options.help_text.clone(), merged_note: "", errors: errors.clone(), is_readonly: true, is_checkbox: false, is_required: false,
+            has_conflict: false, conflict: empty_conflict(), rel_edit_url: "", rel_add_url: "", rel_view_url: "", rel_label: ""
+        }
+    }
+
+    // Related-object icon links for editable ForeignKey fields
+    let rel_edit_url = ""
+    let rel_add_url = ""
+    let rel_view_url = ""
+    let rel_label = ""
+    if allow_rich && f.kind == .ForeignKey {
+        if find_entry_by_table(entries, f.to) is .Some(te) {
+            rel_label = in_sentence(model_singular(te.admin.model))
+            let cur_fk_id: i64 = if is_bound {
+                parse_i64_opt(post_last(post, full_name) ?? "0") ?? 0
+            } else if cur_val is .Int { value: tid } { tid } else { 0 }
+            if can_add_entry(u, te)? { rel_add_url = "$root/${te.app}/${te.slug}/add/" }
+            if cur_fk_id > 0 {
+                if can_change_entry(u, te)? { rel_edit_url = "$root/${te.app}/${te.slug}/$cur_fk_id/change/" }
+                else if can_view_entry(u, te)? { rel_view_url = "$root/${te.app}/${te.slug}/$cur_fk_id/change/" }
+            }
+        }
     }
 
     if f.kind == .ForeignKey && is_autocomplete {
@@ -363,8 +744,14 @@ priv fn render_one_field(
             let sel: Vec<i64> = if is_bound {
                 parse_id_list(post_all(post, full_name))
             } else if cur_val is .Int { value: tid } && tid > 0 { [tid] } else { [] }
-            let html = render_autocomplete(full_name, "$root/autocomplete/?app=${enc_param(te.app)}&model=${enc_param(te.slug)}", false, te.admin.model, sel)?
-            return FormFieldItem { name: full_name, label: lbl, label_tag: djugular.templatelet.Safe { html: "<label for=\"id_${esc(full_name)}_ac\">${esc(lbl)}:</label>" }, html: djugular.templatelet.Safe { html: html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: false, is_checkbox: false }
+            let can_create = quick_create_field(te.admin.model, te.admin).is_some() && can_add_entry(u, te)?
+            let html = render_combobox_picker(full_name, root, te, false, sel, can_create, req)?
+            return FormFieldItem {
+                name: full_name, label: lbl, label_tag: djugular.templatelet.Safe { html: "<label for=\"id_${esc(full_name)}_ac\">${esc(lbl)}</label>" },
+                html: djugular.templatelet.Safe { html: html }, help_text: f.options.help_text.clone(), merged_note: "", errors: errors.clone(),
+                is_readonly: false, is_checkbox: false, is_required: req,
+                has_conflict: false, conflict: empty_conflict(), rel_edit_url, rel_add_url, rel_view_url, rel_label
+            }
         }
     }
 
@@ -378,9 +765,25 @@ priv fn render_one_field(
     let start = if row_id > 0 || f.default.is_some() { djugular.intake.format_val(cur_val, f.kind) } else { "" }
     let df = djugular.intake.field_from_model(f, start, has_start, fk_choices)
     let val = if is_bound { post_last(post, full_name) ?? "" } else { df.start_value() }
+
+    // Short required Choices (2..=5 options) render as <ui:segmented> buttons on main forms!
+    if allow_rich && f.kind == .Choice && !f.optional && !f.options.blank && f.choices.len() >= 2 && f.choices.len() <= 5 {
+        let seg = "<fieldset class=\"ui-segmented\" id=\"id_${esc(full_name)}\"><div class=\"ui-segmented-track\" role=\"radiogroup\" aria-label=\"${esc(lbl)}\">"
+        for c in f.choices {
+            let chk = if val == c { " checked" } else { "" }
+            seg.push("<label class=\"ui-segmented-opt\"><input type=\"radio\" class=\"ui-segmented-input\" name=\"${esc(full_name)}\" value=\"${esc(c)}\"$chk><span class=\"ui-segmented-label\">${esc(djugular.intake.choice_words(c))}</span></label>")
+        }
+        seg.push("</div></fieldset>")
+        return FormFieldItem {
+            name: full_name, label: lbl, label_tag: djugular.templatelet.Safe { html: "<label for=\"id_${esc(full_name)}\">${esc(lbl)}</label>" },
+            html: djugular.templatelet.Safe { html: seg }, help_text: f.options.help_text.clone(), merged_note: "", errors: errors.clone(),
+            is_readonly: false, is_checkbox: false, is_required: req,
+            has_conflict: false, conflict: empty_conflict(), rel_edit_url: "", rel_add_url: "", rel_view_url: "", rel_label: ""
+        }
+    }
+
     let input_html = if f.options.kind is .Image | .File {
         let acc = if f.options.kind == .Image { " accept=\"image/*\"" } else { "" }
-        // What's stored stays unless a new file is chosen; the browser can't send the old key back.
         let kept = if row_id > 0 { df.start_value() } else { "" }
         let preview_html = ""
         if f.options.kind == .Image && !kept.is_empty() {
@@ -404,12 +807,20 @@ priv fn render_one_field(
     FormFieldItem {
         name: full_name
         label: lbl
-        label_tag: djugular.templatelet.Safe { html: df.render_label(prefix) }
+        label_tag: djugular.templatelet.Safe { html: df.render_label(prefix).replace(":</label>", "</label>") }
         html: djugular.templatelet.Safe { html: input_html }
         help_text: f.options.help_text.clone()
+        merged_note: ""
         errors: errors.clone()
         is_readonly: false
         is_checkbox: f.kind == .Bool
+        is_required: req
+        has_conflict: false
+        conflict: empty_conflict()
+        rel_edit_url
+        rel_add_url
+        rel_view_url
+        rel_label
     }
 }
 
@@ -421,7 +832,6 @@ priv fn render_m2m_checklist(full_name: str, choices: [(str, str)], selected: [i
         out.push("<label><input type=\"checkbox\" name=\"${esc(full_name)}\" value=\"${esc(c.0)}\"$chk> ${esc(c.1)}</label>")
     }
     if choices.is_empty() { out.push("<span class=\"muted\">None available.</span>") }
-    // Which boxes this page showed: saving only unticks those, so a link added meanwhile stays.
     out.push("</div><input type=\"hidden\" name=\"${esc(m2m_shown_key(full_name))}\" value=\"${esc(std.text.join([c.0.clone() for c in choices], ","))}\"></div>")
     out
 }
@@ -429,19 +839,59 @@ priv fn render_m2m_checklist(full_name: str, choices: [(str, str)], selected: [i
 /// The hidden field a checklist uses to list the ids it showed.
 fn m2m_shown_key(full_name: str) -> str { "_m2m_shown-$full_name" }
 
-priv fn render_autocomplete(full_name: str, url: str, multi: bool, target: djugular.hemorm.ModelInfo, selected: [i64]) -> str needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
-    let tags = ""
-    let hiddens = ""
-    if !selected.is_empty() {
-        for r in djugular.hemorm.dynamic_select(target, .{ wheres: [djugular.hemorm.cond_in("id", [.Int { value: sid } for sid in selected])] })? {
-            let sid = djugular.hemorm.Column.from_val<i64>(r[0])?
-            let txt = djugular.hemorm.dynamic_row_label(target, r)
-            tags.push("<span class=\"ac-tag\" data-id=\"$sid\">${esc(txt)} <button type=\"button\" data-remove-id=\"$sid\">&times;</button></span>")
-            hiddens.push("<input type=\"hidden\" name=\"${esc(full_name)}\" value=\"$sid\">")
-        }
+/// Renders the unified `<ui-combobox>` picker (remote search, chips, clear, optional inline create).
+/// Uses hidden inputs mirrored by `admin.js` so multi-value and single-value POSTs stay 100% standard.
+priv fn render_combobox_picker(
+    full_name: str
+    root: str
+    target_entry: Entry
+    multi: bool
+    selected: [i64]
+    creatable: bool
+    required: bool
+) -> str needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+    let target = target_entry.admin.model
+    let src_url = "$root/autocomplete/?app=${enc_param(target_entry.app)}&model=${enc_param(target_entry.slug)}"
+    let initial_rows = djugular.hemorm.dynamic_select(target, .{ orders: default_sorts(target, target_entry.admin.ordering), limit: .Some(20) })?
+    let selected_rows = if selected.is_empty() { [] } else {
+        djugular.hemorm.dynamic_select(target, .{ wheres: [djugular.hemorm.cond_in("id", [.Int { value: sid } for sid in selected])] })?
     }
-    let mstr = if multi { "true" } else { "false" }
-    "<div class=\"ac-wrap\" data-ac-url=\"${esc(url)}\" data-ac-name=\"${esc(full_name)}\" data-ac-multi=\"$mstr\"><div class=\"ac-tags\">$tags</div><div class=\"ac-hidden\">$hiddens</div><input type=\"text\" class=\"ac-search\" id=\"id_${esc(full_name)}_ac\" placeholder=\"Search...\" autocomplete=\"off\"><div class=\"ac-results\"></div></div>"
+
+    let hiddens = ""
+    let items_html = ""
+    let seen_ids: Vec<i64> = []
+    let sel_strs: Vec<str> = []
+    for r in selected_rows {
+        let sid = djugular.hemorm.Column.from_val<i64>(r[0])?
+        let txt = djugular.hemorm.dynamic_row_label(target, r)
+        seen_ids.push(sid)
+        sel_strs.push("$sid")
+        hiddens.push("<input type=\"hidden\" name=\"${esc(full_name)}\" value=\"$sid\">")
+        items_html.push("<ui-combobox-item value=\"$sid\" class=\"ui-combobox-item\">${esc(txt)}</ui-combobox-item>")
+    }
+    for r in initial_rows {
+        let rid = djugular.hemorm.Column.from_val<i64>(r[0])?
+        if seen_ids.contains(rid) { continue }
+        seen_ids.push(rid)
+        let txt = djugular.hemorm.dynamic_row_label(target, r)
+        items_html.push("<ui-combobox-item value=\"$rid\" class=\"ui-combobox-item\">${esc(txt)}</ui-combobox-item>")
+    }
+
+    let val_attr = if !sel_strs.is_empty() { " value=\"${esc(std.text.join(sel_strs, ","))}\"" } else { "" }
+    let mult_attr = if multi { " multiple" } else { "" }
+    let create_attrs = if creatable {
+        " data-morgue-create-url=\"${esc("$root/autocomplete/create/")}\" data-morgue-create-app=\"${esc(target_entry.app)}\" data-morgue-create-model=\"${esc(target_entry.slug)}\""
+    } else { "" }
+    let chips_html = if multi { "<ui-combobox-chips class=\"ui-combobox-chips\"></ui-combobox-chips>" } else { "" }
+    let create_el = if creatable { "<ui-combobox-create class=\"ui-combobox-create\"></ui-combobox-create>" } else { "" }
+    let clear_el = if multi || required { "" } else {
+        "<span class=\"ui-combobox-actions\"><ui-combobox-clear><button type=\"button\" class=\"ui-combobox-clear\" aria-label=\"Clear selection\"><svg class=\"ui-icon\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M5.28 4.22a.75.75 0 0 0-1.06 1.06L6.94 8l-2.72 2.72a.75.75 0 1 0 1.06 1.06L8 9.06l2.72 2.72a.75.75 0 1 0 1.06-1.06L9.06 8l2.72-2.72a.75.75 0 0 0-1.06-1.06L8 6.94 5.28 4.22Z\"/></svg></button></ui-combobox-clear></span>"
+    }
+    let req_attr = if required { " aria-required=\"true\"" } else { "" }
+    let nouns = in_sentence(model_plural(target))
+    let ph = "Search $nouns"
+
+    "<div class=\"morgue-picker\" data-morgue-picker data-field-name=\"${esc(full_name)}\" data-multi=\"${if multi { "1" } else { "0" }}\"$create_attrs><div class=\"morgue-picker-hidden\">$hiddens</div><ui-combobox$val_attr$mult_attr data-ui-src=\"${esc(src_url)}\" class=\"ui-combobox\"><div class=\"ui-combobox-box\"><div class=\"ui-combobox-control\"><svg class=\"ui-icon ui-combobox-icon\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path fill-rule=\"evenodd\" d=\"M9.965 11.026a5 5 0 1 1 1.06-1.06l2.755 2.754a.75.75 0 1 1-1.06 1.06l-2.755-2.754ZM10.5 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0Z\" clip-rule=\"evenodd\"/></svg><ui-combobox-input><input type=\"text\" id=\"id_${esc(full_name)}_ac\" class=\"ui-combobox-input\" placeholder=\"${esc(ph)}\" autocomplete=\"off\"$req_attr></ui-combobox-input>$clear_el</div>$chips_html</div><ui-combobox-content class=\"ui-combobox-content\" hidden><ui-combobox-list class=\"ui-combobox-list\">$items_html</ui-combobox-list>$create_el<ui-combobox-empty class=\"ui-combobox-empty\">No ${esc(nouns)} match.</ui-combobox-empty></ui-combobox-content></ui-combobox></div>"
 }
 
 // ── Inline formset rendering ────────────────────────────────────────────────
@@ -508,7 +958,6 @@ priv fn build_inline_item(
     let rows: Vec<InlineRowItem> = []
     let next_index: u64 = 0
     if is_bound {
-        // Walk every posted index (preserving gaps when dynamic rows were removed) so no typed values are lost.
         let posted_n: u64 = parse_u64_opt(post_last(post, "$prefix-TOTAL_FORMS") ?? "") ?? (existing_rows.len() + extra)
         next_index = posted_n
         for ri in 0..posted_n {
@@ -534,7 +983,7 @@ priv fn build_inline_item(
                 let .Some(f) = djugular.hemorm.dynamic_field(im, name) else { continue }
                 let ro = row_ro || !f.options.editable || ro_names.contains(f.name)
                 let ferrs = lookup_errs(field_errors, "$rprefix${f.name}")
-                fitems.push(render_one_field(u, im, f, rid, matched_row, stored, post, true, ro, false, "", rprefix, !has_existing, ferrs, app_models, entries, root)?)
+                fitems.push(render_one_field(u, im, f, rid, matched_row, stored, post, true, ro, false, "", rprefix, !has_existing, ferrs, app_models, entries, root, false)?)
             }
             rows.push(InlineRowItem {
                 id: rid
@@ -560,7 +1009,7 @@ priv fn build_inline_item(
                 let .Some(f) = djugular.hemorm.dynamic_field(im, name) else { continue }
                 let ro = row_ro || !f.options.editable || ro_names.contains(f.name)
                 let ferrs = lookup_errs(field_errors, "$rprefix${f.name}")
-                fitems.push(render_one_field(u, im, f, rid, erow, stored, post, false, ro, false, "", rprefix, !has_existing, ferrs, app_models, entries, root)?)
+                fitems.push(render_one_field(u, im, f, rid, erow, stored, post, false, ro, false, "", rprefix, !has_existing, ferrs, app_models, entries, root, false)?)
             }
             rows.push(InlineRowItem {
                 id: rid
@@ -582,7 +1031,7 @@ priv fn build_inline_item(
         for name in fnames {
             let .Some(f) = djugular.hemorm.dynamic_field(im, name) else { continue }
             let ro = !f.options.editable || ro_names.contains(f.name)
-            efields.push(render_one_field(u, im, f, 0, [], stored, [], false, ro, false, "", eprefix, true, [], app_models, entries, root)?)
+            efields.push(render_one_field(u, im, f, 0, [], stored, [], false, ro, false, "", eprefix, true, [], app_models, entries, root, false)?)
         }
         empty_row = InlineRowItem { id: 0, prefix: eprefix, fields: efields, errors: [], can_delete: false, delete_checked: false, is_dynamic: true }
     }
@@ -604,7 +1053,33 @@ priv fn build_inline_item(
     })
 }
 
-// ── Add / Change POST handling ──────────────────────────────────────────────
+// ── Add / Change POST handling (with 3-way conflict resolution) ─────────────
+
+priv fn last_editor_info(app_name: str, slug: str, id: i64) -> (str, str) needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+    let logs = LogEntry.objects()
+        .filter { l => l.app.eq(app_name).and(l.model.eq(slug)).and(l.object_id.eq("$id")) }
+        .order_by { l => [l.id.desc()] }
+        .select_related { l => l.user }
+        .limit(1)
+        .all()?
+    if logs.is_empty() { return ("Someone else", "") }
+    let l = logs[0]
+    let loaded: Option<djugular.auth.User> = try l.user.get()
+    let who = match loaded { .Some(x) => x.username.clone(), .None => "Someone else" }
+    let ts = djugular.hemorm.time_text(l.action_time)
+    let short_t = if ts.len() >= 16 { ts[11..16].clone() } else { ts }
+    (who, short_t)
+}
+
+priv fn format_val_human(f: djugular.hemorm.FieldInfo, v: djugular.hemorm.Val, app_models: [(str, Vec<djugular.hemorm.ModelInfo>)]) -> str needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+    if f.kind == .ForeignKey && v is .Int { value: tid } && tid > 0 {
+        if find_owner(app_models, f.to) is .Some(t) {
+            let found = djugular.hemorm.dynamic_select(t.1, .{ wheres: [djugular.hemorm.cond_eq("id", .Int { value: tid })], limit: .Some(1) })?
+            if !found.is_empty() { return djugular.hemorm.dynamic_row_label(t.1, found[0]) }
+        }
+    }
+    format_cell_text(f, v)
+}
 
 fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { Registry, djugular.Web, djugular.files.Storage, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let u = require_staff()?
@@ -636,6 +1111,12 @@ fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { Registr
         }
     }
 
+    // Verify optional signed optimistic-concurrency snapshot (for 3-way auto-merge & conflict detection).
+    let snap_fps: Vec<(str, str)> = if !is_add {
+        parse_row_snapshot(post_last(post, "_morgue_snapshot") ?? "", m.table, id)
+    } else { [] }
+    let (theirs_actor, theirs_time) = if !snap_fps.is_empty() { last_editor_info(e.app, e.slug, id)? } else { ("Someone else", "") }
+
     // Build proposed full stored_vals vector (in ModelInfo stored order).
     let full_vals: Vec<djugular.hemorm.Val> = []
     for si in 0..stored_fields.len() {
@@ -649,6 +1130,8 @@ fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { Registr
     let non_field_errors: Vec<str> = []
     let field_errors: Vec<(str, Vec<str>)> = []
     let inline_errors: Vec<(str, Vec<str>)> = []
+    let conflicts: Vec<ConflictInfo> = []
+    let merged_notes: Vec<(str, str)> = []
     let changes: Vec<(str, djugular.hemorm.Val)> = []
     let changed_names: Vec<str> = []
     let m2m_updates: Vec<(djugular.hemorm.FieldInfo, Vec<i64>, Option<Vec<i64>>)> = []
@@ -665,7 +1148,6 @@ fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { Registr
 
         if f.kind == .ManyToMany {
             let ids = parse_id_list(post_all(post, f.name))
-            // A checklist says which ids it showed; only those can be unticked. (Autocomplete widgets carry every selection.)
             let shown: Option<Vec<i64>> = match post_last(post, m2m_shown_key(f.name)) {
                 .Some(raw) => .Some(parse_id_list(raw.split(",")))
                 .None => .None
@@ -676,9 +1158,38 @@ fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { Registr
             }
             if bad {
                 field_errors.push((f.name.clone(), ["Select valid choices. One of the submitted choices is not available."]))
-            } else {
-                m2m_updates.push((f.clone(), ids, shown))
+                continue
             }
+            // 3-way M2M check if snapshot present
+            if !is_add && find_snap_fp(snap_fps, f.name) is .Some(base_fp) {
+                let cur_ids = djugular.hemorm.dynamic_m2m_visible_ids(f.link, f.to, id)?
+                let cur_fp = field_fingerprint(canonical_id_set(cur_ids))
+                let sub_fp = field_fingerprint(canonical_id_set(ids))
+                if cur_fp != base_fp {
+                    if sub_fp == base_fp {
+                        // User didn't change M2M; keep DB's newer links!
+                        let when_s = if theirs_time.is_empty() { "" } else { " at $theirs_time" }
+                        merged_notes.push((f.name.clone(), "$theirs_actor changed this$when_s. You didn't, so it stays."))
+                        continue
+                    } else if sub_fp != cur_fp {
+                        let pick = post_last(post, "_conflict_${f.name}") ?? ""
+                        if pick == "theirs" { continue }
+                        if pick != "yours" {
+                            conflicts.push(ConflictInfo {
+                                name: f.name.clone()
+                                yours_text: "${ids.len()} selected"
+                                yours_raw: std.text.join(["$x" for x in ids], ",")
+                                theirs_text: "${cur_ids.len()} selected"
+                                theirs_actor: theirs_actor.clone()
+                                theirs_time: theirs_time.clone()
+                                error: if has_post_key(post, "_resolving_conflicts") { "Choose which version to keep." } else { "" }
+                            })
+                            continue
+                        }
+                    }
+                }
+            }
+            m2m_updates.push((f.clone(), ids, shown))
             continue
         }
 
@@ -695,6 +1206,11 @@ fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { Registr
             continue
         }
 
+        // If user explicitly picked "theirs" on a conflict card, skip re-validating the old input and keep DB value!
+        if !is_add && post_last(post, "_conflict_${f.name}") == .Some("theirs") {
+            continue
+        }
+
         let fk_choices: Vec<(str, str)> = if f.kind == .ForeignKey && !autocomplete_names.contains(f.name) {
             match find_owner(app_models, f.to) { .Some(t) => fk_choices_with(t.1, parse_id_list(post_all(post, f.name)))?, .None => [] }
         } else { [] }
@@ -703,7 +1219,11 @@ fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { Registr
         } else {
             djugular.intake.field_from_model(f, "", false, fk_choices)
         }
-        let raw = post_last(post, f.name) ?? ""
+        let raw = if !is_add && post_last(post, "_conflict_${f.name}") == .Some("yours") {
+            post_last(post, "_conflict_yours_${f.name}") ?? (post_last(post, f.name) ?? "")
+        } else {
+            post_last(post, f.name) ?? ""
+        }
         let (cleaned, wrong) = df.validate(raw)
         if !wrong.is_empty() {
             field_errors.push((f.name.clone(), wrong))
@@ -726,12 +1246,54 @@ fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { Registr
         }
         let si = stored_index(stored_fields, f.name)
         if si < full_vals.len() {
+            // 3-way concurrency check when snapshot is present on Change
+            if !is_add && find_snap_fp(snap_fps, f.name) is .Some(base_fp) {
+                let cur_fmt = djugular.intake.format_val(full_vals[si], f.kind)
+                let sub_fmt = djugular.intake.format_val(val, f.kind)
+                let cur_fp = field_fingerprint(cur_fmt)
+                let sub_fp = field_fingerprint(sub_fmt)
+                if cur_fp != base_fp {
+                    if sub_fp == base_fp {
+                        // Untouched by us, updated by someone else -> auto-merge (keep DB's newer value)!
+                        let when_s = if theirs_time.is_empty() { "" } else { " at $theirs_time" }
+                        merged_notes.push((f.name.clone(), "$theirs_actor changed this$when_s. You didn't, so it stays."))
+                        continue
+                    } else if sub_fp != cur_fp {
+                        let pick = post_last(post, "_conflict_${f.name}") ?? ""
+                        if pick != "yours" {
+                            let yours_h = format_val_human(f, val, app_models)?
+                            let theirs_h = format_val_human(f, full_vals[si], app_models)?
+                            conflicts.push(ConflictInfo {
+                                name: f.name.clone()
+                                yours_text: yours_h
+                                yours_raw: sub_fmt
+                                theirs_text: theirs_h
+                                theirs_actor: theirs_actor.clone()
+                                theirs_time: theirs_time.clone()
+                                error: if has_post_key(post, "_resolving_conflicts") { "Choose which version to keep." } else { "" }
+                            })
+                            continue
+                        }
+                    }
+                }
+            }
             if is_add || full_vals[si] != val {
                 full_vals[si] = val.clone()
                 changes.push((f.column.clone(), val))
                 changed_names.push(f.name.clone())
             }
         }
+    }
+
+    // If any fields conflicted, re-render the form with choice cards and zero writes.
+    if !conflicts.is_empty() {
+        let cnames = [match djugular.hemorm.dynamic_field(m, c.name) {
+            .Some(f) => if f.options.label.is_empty() { djugular.intake.label_words(f.name) } else { f.options.label.clone() }
+            .None => c.name.clone()
+        } for c in conflicts]
+        let banner = "$theirs_actor saved this ${in_sentence(model_singular(m))} after you opened it."
+        let detail = "You both changed ${std.text.join(cnames, ", ")}, so choose which version to keep. Nothing has been saved yet."
+        return render_form(e.app, e.slug, id, post, non_field_errors, field_errors, inline_errors, conflicts, merged_notes, banner, detail)?
     }
 
     // Apply `added_by` on Add.
@@ -780,7 +1342,7 @@ fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { Registr
     }
 
     if !non_field_errors.is_empty() || !field_errors.is_empty() || !inline_errors.is_empty() {
-        return render_form(e.app, e.slug, id, post, non_field_errors, field_errors, inline_errors)?
+        return render_form(e.app, e.slug, id, post, non_field_errors, field_errors, inline_errors, [], merged_notes, "", "")?
     }
 
     // Store new files only once everything else is valid; a failed save below deletes them again.
@@ -806,7 +1368,7 @@ fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { Registr
     }
     if !field_errors.is_empty() {
         forget_uploads(saved_keys)
-        return render_form(e.app, e.slug, id, post, non_field_errors, field_errors, inline_errors)?
+        return render_form(e.app, e.slug, id, post, non_field_errors, field_errors, inline_errors, [], merged_notes, "", "")?
     }
 
     // Atomic save: parent + M2M (preserving hidden links) + inlines + history!
@@ -825,7 +1387,6 @@ fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { Registr
                     .None => { missing_on_save = true; return }
                 }
             } else {
-                // Still verify row visibility inside the transaction before M2M/inline writes.
                 let check_rows = djugular.hemorm.dynamic_select(m, .{ wheres: [djugular.hemorm.cond_eq("id", .Int { value: id })], limit: .Some(1) })?
                 if check_rows.is_empty() { missing_on_save = true; return }
                 saved_repr = djugular.hemorm.dynamic_row_label(m, check_rows[0])
@@ -864,7 +1425,7 @@ fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { Registr
         .Ok(_) => ()
         .Err(.IntegrityError { message }) => {
             forget_uploads(saved_keys)
-            return render_form(e.app, e.slug, id, post, ["Could not save: $message"], [], [])?
+            return render_form(e.app, e.slug, id, post, ["Could not save: $message"], [], [], [], [], "", "")?
         }
         .Err(err) => {
             forget_uploads(saved_keys)
@@ -877,7 +1438,7 @@ fn form_post(app_name: str, slug: str, id: i64) -> http.Response needs { Registr
     }
 
     let verb = if is_add { "added" } else { "changed" }
-    djugular.messages.success("The ${model_singular(m)} \"$saved_repr\" was $verb successfully.")?
+    djugular.messages.success("The ${in_sentence(model_singular(m))} \"$saved_repr\" was $verb successfully.")?
     let list_url = "${admin_root()}/${e.app}/${e.slug}/"
     if has_post_key(post, "_addanother") && can_add_entry(u, e)? {
         djugular.redirect("${list_url}add/")
@@ -937,7 +1498,6 @@ priv fn validate_inline_post(
         let want_del = has_post_key(post, "${rprefix}DELETE")
 
         if rid > 0 {
-            // Verify this inline row actually belongs to `parent_id` and is visible through `djugular.hemorm.Db`!
             if parent_id == 0 {
                 inline_errors.push((rprefix, ["Cannot edit an existing row before the parent is saved."]))
                 continue
@@ -985,7 +1545,6 @@ priv fn validate_inline_post(
                 if row_ok { updates.push(InlineUpdate { id: rid, changes }) }
             }
         } else {
-            // Blank new row? Skip if every editable field was left empty.
             let any_typed = false
             for name in fnames {
                 if djugular.hemorm.dynamic_field(im, name) is .Some(f) && !f.options.secret && f.options.editable && !ro_names.contains(f.name) {
@@ -1108,7 +1667,6 @@ priv fn user_password_submit(app_name: str, slug: str, id: i64) -> http.Response
             target.set_password(data.new_password1)?
             target.save()?
             log_action(u.id, e.app, e.slug, target.id, target.username, FLAG_CHANGE, "Changed password.")?
-            // Renew session only when changing your own password, so you stay logged in.
             if target.id == u.id { djugular.auth.login(target)? }
             djugular.messages.success("Password changed successfully for \"${target.username}\".")?
             return djugular.redirect("${admin_root()}/${e.app}/${e.slug}/$id/change/")
@@ -1131,7 +1689,6 @@ priv fn user_password_submit(app_name: str, slug: str, id: i64) -> http.Response
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-/// What a file field says when its upload can't be kept.
 priv fn upload_problem(f: djugular.hemorm.FieldInfo, err: djugular.Error) -> str {
     match err {
         .BadRequest => if f.options.kind == .Image {
@@ -1143,7 +1700,6 @@ priv fn upload_problem(f: djugular.hemorm.FieldInfo, err: djugular.Error) -> str
     }
 }
 
-/// Deletes files stored for a form that then didn't save.
 priv fn forget_uploads(keys: [str]) needs { djugular.files.Storage } {
     for k in keys { let _: Result<(), djugular.Error> = try djugular.files.delete(k) }
 }

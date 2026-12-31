@@ -1,7 +1,9 @@
 namespace djugular.morgue
 
-// Changelist GET & POST: search, sidebar filters, UTC date hierarchy, sorting,
-// FK select_related joins, custom template-filter columns, pagination, actions, and list_editable.
+// Changelist GET & POST: saved views with counts, search, multi-select counted filter popovers,
+// UTC date hierarchy, sorting, FK select_related joins, custom template-filter columns,
+// full or count-free pagination, in-header bulk actions with select-all-matching across pages,
+// and list_editable with signed stale-row protection.
 
 @derive(djugular.templatelet.Context)
 struct PairItem { key: str, value: str }
@@ -10,22 +12,28 @@ struct PairItem { key: str, value: str }
 struct LinkItem { label: str, url: str }
 
 @derive(djugular.templatelet.Context)
-struct ActionOption { key: str, label: str }
+struct SavedViewItem { label: str, key: str, url: str, count: i64, active: bool }
 
 @derive(djugular.templatelet.Context)
-struct HeaderCol { label: str, sort_url: str, sort_mark: str, sort_dir: str }
+struct ActionOption { key: str, label: str, danger: bool }
 
 @derive(djugular.templatelet.Context)
-struct ListCell { url: str, html: djugular.templatelet.Safe, errors: Vec<str> }
+struct HeaderCol { label: str, sort_url: str, sort_dir: str, is_bool: bool }
+
+@derive(djugular.templatelet.Context)
+struct ListCell { url: str, html: djugular.templatelet.Safe, errors: Vec<str>, is_bool: bool }
+
+@derive(djugular.templatelet.Context)
+struct PageItem { label: str, url: str, current: bool }
 
 @derive(djugular.templatelet.Context)
 struct ListRow { id: i64, cells: Vec<ListCell> }
 
 @derive(djugular.templatelet.Context)
-struct FilterOpt { label: str, url: str, selected: bool }
+struct FilterOpt { label: str, value: str, url: str, count: i64, selected: bool }
 
 @derive(djugular.templatelet.Context)
-struct FilterGroup { title: str, options: Vec<FilterOpt> }
+struct FilterGroup { title: str, param: str, summary: str, clear_url: str, active: bool, options: Vec<FilterOpt> }
 
 @derive(djugular.templatelet.Context)
 struct ChangeListCtx {
@@ -36,12 +44,17 @@ struct ChangeListCtx {
     app_label: str
     model_plural: str
     model_singular: str
+    noun: str
+    nouns: str
+    count_label: str
     add_url: str
     links: Vec<LinkItem>
+    saved_views: Vec<SavedViewItem>
     has_search: bool
     search_query: str
     clear_search_url: str
     hidden_query: Vec<PairItem>
+    query_string: str
     date_back_url: str
     date_back_label: str
     date_links: Vec<LinkItem>
@@ -52,12 +65,17 @@ struct ChangeListCtx {
     rows: Vec<ListRow>
     filters: Vec<FilterGroup>
     has_editable: bool
+    list_snapshot: str
     list_errors: Vec<str>
+    show_counts: bool
     total_count: u64
     page_number: u64
     num_pages: u64
+    has_prev: bool
+    has_next: bool
     prev_url: str
     next_url: str
+    pages: Vec<PageItem>
 }
 
 /// Multi-word case-insensitive search condition across `search_fields` (supporting `fk__field`).
@@ -145,7 +163,6 @@ fn row_to_template_value(
         if f.options.secret || i >= row.len() { continue }
         let decoded = djugular.hemorm.dynamic_decode_val(f, row[i])?
         if f.kind == .ForeignKey {
-            // Expose `<name>_id`, and if joined, `<name>` as a sanitized Row.
             entries.push(djugular.templatelet.Entry { key: "${f.name}_id", value: djugular.hemorm.dynamic_val_to_template(decoded) })
             let found_join = false
             for j in fk_joins {
@@ -200,14 +217,14 @@ fn format_cell_text(f: djugular.hemorm.FieldInfo, v: djugular.hemorm.Val) -> str
     }
 }
 
-/// Formats a non-editable list cell as semantic HTML (badges for booleans/choices, muted em-dash for nulls).
+/// Formats a non-editable list cell as semantic HTML (crisp boolean icons, choice badges, muted em-dash for nulls).
 priv fn format_list_cell_html(f: djugular.hemorm.FieldInfo, v: djugular.hemorm.Val) -> str {
     match v {
         .Null | .Now { .. } => "<span class=\"morgue-null\">&mdash;</span>"
         .Bool { value } => if value {
-            "<span class=\"ui-badge ui-badge-success ui-badge-sm\">Yes</span>"
+            "<span class=\"morgue-bool morgue-bool-yes\" title=\"Yes\"><svg class=\"ui-icon\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path fill-rule=\"evenodd\" d=\"M8 15A7 7 0 1 0 8 1a7 7 0 0 0 0 14Zm3.844-8.791a.75.75 0 0 0-1.188-.918l-3.7 4.79-1.649-1.833a.75.75 0 1 0-1.114 1.004l2.25 2.5a.75.75 0 0 0 1.15-.043l4.25-5.5Z\" clip-rule=\"evenodd\"/></svg><span class=\"ui-sr-only\">Yes</span></span>"
         } else {
-            "<span class=\"ui-badge ui-badge-neutral ui-badge-sm\">No</span>"
+            "<span class=\"morgue-bool morgue-bool-no\" title=\"No\"><svg class=\"ui-icon\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M5.28 4.22a.75.75 0 0 0-1.06 1.06L6.94 8l-2.72 2.72a.75.75 0 1 0 1.06 1.06L8 9.06l2.72 2.72a.75.75 0 1 0 1.06-1.06L9.06 8l2.72-2.72a.75.75 0 0 0-1.06-1.06L8 6.94 5.28 4.22Z\"/></svg><span class=\"ui-sr-only\">No</span></span>"
         }
         .Int { value } => "<span class=\"morgue-num\">$value</span>"
         .Float { value } => { let s = "$value"; "<span class=\"morgue-num\">${s.strip_suffix(".0") ?? s}</span>" }
@@ -222,6 +239,28 @@ priv fn format_list_cell_html(f: djugular.hemorm.FieldInfo, v: djugular.hemorm.V
     }
 }
 
+/// All query values for `key` (trimmed, deduplicated, preserving order).
+priv fn query_all_vals(pairs: [(str, str)], key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in pairs {
+        if p.0 == key {
+            let v = p.1.trim()
+            if !v.is_empty() && !out.contains(v) { out.push(v) }
+        }
+    }
+    out
+}
+
+/// Last query value for `key`.
+priv fn query_last_val(pairs: [(str, str)], key: str) -> str {
+    let at = pairs.len()
+    while at > 0 {
+        at -= 1
+        if pairs[at].0 == key { return pairs[at].1.trim() }
+    }
+    ""
+}
+
 /// Query-string builder preserving existing params while setting/replacing or removing one key.
 priv fn query_with(pairs: [(str, str)], set_key: str, set_val: Option<str>, drop_keys: [str]) -> str {
     let out: Vec<(str, str)> = []
@@ -231,6 +270,113 @@ priv fn query_with(pairs: [(str, str)], set_key: str, set_val: Option<str>, drop
     }
     if set_val is .Some(v) && !v.is_empty() { out.push((set_key.clone(), v.clone())) }
     if out.is_empty() { "?" } else { "?${djugular.encoded(out)}" }
+}
+
+/// Query-string builder that toggles one value inside a multi-value filter parameter.
+priv fn query_toggle(pairs: [(str, str)], key: str, val: str, drop_keys: [str]) -> str {
+    let present = false
+    for p in pairs { if p.0 == key && p.1.trim() == val { present = true; break } }
+    let out: Vec<(str, str)> = []
+    for p in pairs {
+        if has_str(drop_keys, p.0) { continue }
+        if p.0 == key && p.1.trim() == val { continue }
+        out.push(p.clone())
+    }
+    if !present { out.push((key.clone(), val.clone())) }
+    if out.is_empty() { "?" } else { "?${djugular.encoded(out)}" }
+}
+
+/// Parses an URL-encoded query string (`a=1&b=2`) into `(key, value)` pairs.
+priv fn parse_query_string(qs: str) -> Vec<(str, str)> {
+    let clean = qs.strip_prefix("?") ?? qs.clone()
+    if clean.is_empty() { return [] }
+    let out: Vec<(str, str)> = []
+    for part in clean.split("&") {
+        if part.is_empty() { continue }
+        let eq_opt: Option<u64> = try part.find("=")
+        let (rk, rv) = match eq_opt {
+            .Some(eq) => (part[0..eq].clone(), part[eq + 1..part.len()].clone())
+            .None => (part.clone(), "")
+        }
+        let dk = ""
+        std.enc.push_percent_decode_lossy(mut dk, rk.replace("+", " "))
+        let dv = ""
+        std.enc.push_percent_decode_lossy(mut dv, rv.replace("+", " "))
+        out.push((dk, dv))
+    }
+    out
+}
+
+/// Builds the full changelist `WHERE` clause from query pairs (saved view + search + filters + date hierarchy).
+/// Shared by `render_changelist` and `_select_across=1` bulk actions so both match the exact same rows.
+priv fn build_changelist_wheres(
+    m: djugular.hemorm.ModelInfo
+    ma: ModelAdmin
+    qpairs: [(str, str)]
+    app_models: [(str, Vec<djugular.hemorm.ModelInfo>)]
+    now: std.time.Timestamp
+    skip_filter_field: str = ""
+) -> Vec<djugular.hemorm.DynamicCond> {
+    let wheres: Vec<djugular.hemorm.DynamicCond> = []
+
+    // Saved view
+    let view_key = query_last_val(qpairs, "view")
+    if !view_key.is_empty() {
+        for sv in ma.saved_views {
+            if sv.key() == view_key {
+                wheres.push(sv.condition())
+                break
+            }
+        }
+    }
+
+    // Search
+    let search_q = query_last_val(qpairs, "q")
+    if !search_q.is_empty() {
+        if search_cond(m, ma.search_fields, search_q, app_models) is .Some(c) { wheres.push(c) }
+    }
+
+    // Multi-select filters (OR within each field, AND across fields)
+    for fname in ma.list_filter {
+        let .Some(f) = djugular.hemorm.dynamic_field(m, fname) else { continue }
+        if f.options.secret || f.name == skip_filter_field { continue }
+        let param = "f_${f.name}"
+        let vals = query_all_vals(qpairs, param)
+        let fconds: Vec<djugular.hemorm.DynamicCond> = []
+        for v in vals {
+            if filter_cond(f, v, now) is .Some(c) { fconds.push(c) }
+        }
+        if fconds.len() == 1 {
+            wheres.push(fconds[0].clone())
+        } else if fconds.len() > 1 {
+            wheres.push(djugular.hemorm.cond_any(fconds))
+        }
+    }
+
+    // Date hierarchy
+    if ma.date_hierarchy is .Some(dh_name) {
+        if djugular.hemorm.dynamic_field(m, dh_name) is .Some(dh_field) {
+            let dh_y = query_last_val(qpairs, "dh_year")
+            let dh_m = query_last_val(qpairs, "dh_month")
+            let dh_d = query_last_val(qpairs, "dh_day")
+            if date_range_cond(dh_field.column, dh_y, dh_m, dh_d) is .Some(c) { wheres.push(c) }
+        }
+    }
+
+    wheres
+}
+
+/// The page numbers to link: the first, the last, and those around `current`. A gap has no `url`.
+priv fn page_items(current: u64, last: u64, pairs: [(str, str)]) -> Vec<PageItem> {
+    let out: Vec<PageItem> = []
+    let previous: u64 = 0
+    for n in 1..last + 1 {
+        if n != 1 && n != last && (n + 2 < current || n > current + 2) { continue }
+        if n > previous + 1 { out.push(PageItem { label: "…", url: "", current: false }) }
+        out.push(PageItem { label: "$n", url: query_with(pairs, "page", .Some("$n"), []), current: n == current })
+        previous = n
+    }
+    out
 }
 
 /// Renders the changelist (with optional POST state for `list_editable` validation errors).
@@ -253,38 +399,59 @@ priv fn render_changelist(
     let root = admin_root()
     let app_models = djugular.Configuration.app_models()
     let qpairs = djugular.Request.incoming().query
-    let search_q = (djugular.Request.get("q") ?? "").trim()
-    let sort_param = (djugular.Request.get("o") ?? "").trim()
-    let wheres: Vec<djugular.hemorm.DynamicCond> = []
+    let search_q = query_last_val(qpairs, "q")
+    let sort_param = query_last_val(qpairs, "o")
+    let view_key = query_last_val(qpairs, "view")
+    let now = djugular.Configuration.now()
+    let show_counts = ma.show_full_result_count
 
-    // Search
-    if !search_q.is_empty() {
-        if search_cond(m, ma.search_fields, search_q, app_models) is .Some(c) { wheres.push(c) }
+    // Saved views tab strip (only rendered when declared on ModelAdmin)
+    let saved_views: Vec<SavedViewItem> = []
+    if !ma.saved_views.is_empty() {
+        let all_cnt: i64 = if show_counts { djugular.hemorm.dynamic_count(m, [])?.to_i64() } else { -1 }
+        let matched_any = false
+        for sv in ma.saved_views { if sv.key() == view_key { matched_any = true; break } }
+        saved_views.push(SavedViewItem {
+            label: "All"
+            key: ""
+            url: query_with(qpairs, "view", .None, ["page"])
+            count: all_cnt
+            active: !matched_any
+        })
+        for sv in ma.saved_views {
+            let cnt: i64 = if show_counts { djugular.hemorm.dynamic_count(m, [sv.condition()])?.to_i64() } else { -1 }
+            saved_views.push(SavedViewItem {
+                label: sv.label()
+                key: sv.key()
+                url: query_with(qpairs, "view", .Some(sv.key()), ["page"])
+                count: cnt
+                active: view_key == sv.key()
+            })
+        }
     }
 
-    // Sidebar filters & active filter chips (only add a chip when the filter condition actually applies)
-    let now = djugular.Configuration.now()
+    let wheres = build_changelist_wheres(m, ma, qpairs, app_models, now)
+
+    // Multi-select counted filter popovers & active filter chips
     let filter_groups: Vec<FilterGroup> = []
     let active_filters: Vec<LinkItem> = []
     for fname in ma.list_filter {
         let .Some(f) = djugular.hemorm.dynamic_field(m, fname) else { continue }
         if f.options.secret { continue }
         let param = "f_${f.name}"
-        let active = (djugular.Request.get(param) ?? "").trim()
-        let applied = false
-        if !active.is_empty() {
-            if filter_cond(f, active, now) is .Some(c) {
-                wheres.push(c)
-                applied = true
-            }
+        let raw_vals = query_all_vals(qpairs, param)
+        let applied_vals: Vec<str> = []
+        for v in raw_vals {
+            if filter_cond(f, v, now).is_some() { applied_vals.push(v.clone()) }
         }
-        let grp = build_filter_group(m, f, param, if applied { active.clone() } else { "" }, qpairs, app_models)?
-        if applied {
-            let chosen_lbl = active.clone()
+        let base_wheres = if show_counts { build_changelist_wheres(m, ma, qpairs, app_models, now, f.name) } else { [] }
+        let grp = build_filter_group(m, f, param, applied_vals, qpairs, base_wheres, show_counts, now, app_models)?
+        for av in applied_vals {
+            let chosen_lbl = av.clone()
             for opt in grp.options {
-                if opt.selected { chosen_lbl = opt.label.clone(); break }
+                if opt.value == av { chosen_lbl = opt.label.clone(); break }
             }
-            active_filters.push(LinkItem { label: "${grp.title}: $chosen_lbl", url: query_with(qpairs, param, .None, ["page"]) })
+            active_filters.push(LinkItem { label: "${grp.title}: $chosen_lbl", url: query_toggle(qpairs, param, av, ["page"]) })
         }
         filter_groups.push(grp)
     }
@@ -295,15 +462,10 @@ priv fn render_changelist(
     let date_links: Vec<LinkItem> = []
     if ma.date_hierarchy is .Some(dh_name) {
         if djugular.hemorm.dynamic_field(m, dh_name) is .Some(dh_field) {
-            let dh_y = (djugular.Request.get("dh_year") ?? "").trim()
-            let dh_m = (djugular.Request.get("dh_month") ?? "").trim()
-            let dh_d = (djugular.Request.get("dh_day") ?? "").trim()
-            let dh_applied = false
-            if date_range_cond(dh_field.column, dh_y, dh_m, dh_d) is .Some(c) {
-                wheres.push(c)
-                dh_applied = true
-            }
-            if dh_applied {
+            let dh_y = query_last_val(qpairs, "dh_year")
+            let dh_m = query_last_val(qpairs, "dh_month")
+            let dh_d = query_last_val(qpairs, "dh_day")
+            if date_range_cond(dh_field.column, dh_y, dh_m, dh_d).is_some() {
                 let dh_lbl = if dh_m.is_empty() { dh_y.clone() } else if dh_d.is_empty() { "$dh_y-$dh_m" } else { "$dh_y-$dh_m-$dh_d" }
                 active_filters.push(LinkItem { label: "Date: $dh_lbl", url: query_with(qpairs, "dh_year", .None, ["page", "dh_month", "dh_day"]) })
             }
@@ -355,13 +517,6 @@ priv fn render_changelist(
         }
     }
 
-    // Pagination
-    let per_page = if ma.list_per_page == 0 { 100 } else { ma.list_per_page }
-    let total = djugular.hemorm.dynamic_count(m, wheres.clone())?
-    let num_pages = if total == 0 { 1 } else { (total + per_page - 1) / per_page }
-    let asked: Option<u64> = try std.num.parse_u64(djugular.Request.get("page") ?? "1")
-    let page_num = match asked { .Some(n) => if n == 0 || n > num_pages { num_pages } else { n }, .None => 1 }
-
     // Joins for FK columns in list_display
     let display_cols = effective_display(m, ma)
     let link_cols = effective_display_links(m, ma, display_cols)
@@ -391,28 +546,55 @@ priv fn render_changelist(
         }
     }
 
-    let raw_rows = djugular.hemorm.dynamic_select(m, .{ wheres, orders, joins, limit: .Some(per_page), offset: (page_num - 1) * per_page })?
+    // Pagination (full count vs count-free Next/Previous)
+    let per_page = if ma.list_per_page == 0 { 100 } else { ma.list_per_page }
+    let asked: Option<u64> = try std.num.parse_u64(djugular.Request.get("page") ?? "1")
+    let total: u64 = 0
+    let narrowed = !wheres.is_empty()
+    let num_pages: u64 = 1
+    let page_num: u64 = 1
+    let has_next = false
+    let raw_rows: Vec<Vec<djugular.hemorm.Val>> = []
+    if show_counts {
+        total = djugular.hemorm.dynamic_count(m, wheres.clone())?
+        num_pages = if total == 0 { 1 } else { (total + per_page - 1) / per_page }
+        page_num = match asked { .Some(n) => if n == 0 || n > num_pages { num_pages } else { n }, .None => 1 }
+        has_next = page_num < num_pages
+        raw_rows = djugular.hemorm.dynamic_select(m, .{ wheres, orders, joins, limit: .Some(per_page), offset: (page_num - 1) * per_page })?
+    } else {
+        page_num = match asked { .Some(n) if n > 0 => n, _ => 1 }
+        let fetched = djugular.hemorm.dynamic_select(m, .{ wheres, orders, joins, limit: .Some(per_page + 1), offset: (page_num - 1) * per_page })?
+        if fetched.len() > per_page {
+            has_next = true
+            for i in 0..per_page { raw_rows.push(fetched[i].clone()) }
+        } else {
+            raw_rows = fetched
+        }
+        total = raw_rows.len()
+        num_pages = if has_next { page_num + 1 } else { page_num }
+    }
+    let has_prev = page_num > 1
 
     // Headers
     let headers: Vec<HeaderCol> = []
     for col in display_cols {
         if col == "__str__" {
-            headers.push(HeaderCol { label: model_singular(m), sort_url: "", sort_mark: "", sort_dir: "" })
+            headers.push(HeaderCol { label: model_singular(m), sort_url: "", sort_dir: "", is_bool: false })
         } else if find_column(ma, col) is .Some(cc) {
             let lbl = if cc.label.is_empty() { djugular.intake.label_words(cc.name) } else { cc.label.clone() }
-            headers.push(HeaderCol { label: lbl, sort_url: "", sort_mark: "", sort_dir: "" })
+            headers.push(HeaderCol { label: lbl, sort_url: "", sort_dir: "", is_bool: false })
         } else if djugular.hemorm.dynamic_field(m, col) is .Some(f) {
             let lbl = if f.options.label.is_empty() { djugular.intake.label_words(f.name) } else { f.options.label.clone() }
             let next_o = if active_sort_col == f.name && !active_sort_desc { "-${f.name}" } else { f.name.clone() }
-            let mark = if active_sort_col == f.name { if active_sort_desc { " ▼" } else { " ▲" } } else { "" }
             let sdir = if active_sort_col == f.name { if active_sort_desc { "desc" } else { "asc" } } else { "" }
-            headers.push(HeaderCol { label: lbl, sort_url: query_with(qpairs, "o", .Some(next_o), ["page"]), sort_mark: mark, sort_dir: sdir })
+            headers.push(HeaderCol { label: lbl, sort_url: query_with(qpairs, "o", .Some(next_o), ["page"]), sort_dir: sdir, is_bool: f.kind == .Bool })
         }
     }
 
-    // Rows
+    // Rows + signed list_editable snapshot
     let list_url = "$root/${e.app}/${e.slug}/"
     let rows: Vec<ListRow> = []
+    let snap_entries: Vec<str> = []
     for ridx in 0..raw_rows.len() {
         let r = raw_rows[ridx]
         let id = djugular.hemorm.Column.from_val<i64>(r[0])?
@@ -423,13 +605,13 @@ priv fn render_changelist(
             let url = if link_cols.contains(col) { "${list_url}$id/change/" } else { "" }
             let cerrs = find_cell_errors(cell_errors, "form-$ridx-$col")
             if col == "__str__" {
-                cells.push(ListCell { url, html: djugular.templatelet.Safe { html: esc(djugular.hemorm.dynamic_row_label(m, r)) }, errors: cerrs })
+                cells.push(ListCell { url, html: djugular.templatelet.Safe { html: esc(djugular.hemorm.dynamic_row_label(m, r)) }, errors: cerrs, is_bool: false })
             } else if find_column(ma, col) is .Some(cc) {
                 let rv = match row_val {
                     .Some(v) => v.clone()
                     .None => { let made = row_to_template_value(m, r, fk_joins)?; row_val = .Some(made.clone()); made }
                 }
-                cells.push(ListCell { url, html: eval_column_html(cc, rv), errors: cerrs })
+                cells.push(ListCell { url, html: eval_column_html(cc, rv), errors: cerrs, is_bool: false })
             } else if djugular.hemorm.dynamic_field(m, col) is .Some(f) {
                 let col_idx = stored_index(stored_fields, f.name)
                 let decoded: djugular.hemorm.Val = if col_idx < r.len() { djugular.hemorm.dynamic_decode_val(f, r[col_idx])? } else { djugular.hemorm.Val.Null }
@@ -437,11 +619,13 @@ priv fn render_changelist(
                 if allow_inline_edit {
                     let prefix = "form-$ridx-"
                     let fk_list = lookup_choices(editable_fk_choices, f.name)
-                    let df = djugular.intake.field_from_model(f, djugular.intake.format_val(decoded, f.kind), true, fk_list)
+                    let fmt_v = djugular.intake.format_val(decoded, f.kind)
+                    snap_entries.push("$id:${f.name}=${field_fingerprint(fmt_v)}")
+                    let df = djugular.intake.field_from_model(f, fmt_v, true, fk_list)
                     let val = if !post_data.is_empty() { post_last(post_data, "$prefix${f.name}") ?? "" } else { df.start_value() }
                     let lbl = if f.options.label.is_empty() { djugular.intake.label_words(f.name) } else { f.options.label.clone() }
                     let raw_inp = add_aria_label(df.render_input(val, !cerrs.is_empty(), prefix), "$lbl (row $id)")
-                    cells.push(ListCell { url: "", html: djugular.templatelet.Safe { html: raw_inp }, errors: cerrs })
+                    cells.push(ListCell { url: "", html: djugular.templatelet.Safe { html: raw_inp }, errors: cerrs, is_bool: f.kind == .Bool })
                 } else if f.kind == .ForeignKey {
                     let txt = ""
                     if !(decoded is .Null) {
@@ -453,43 +637,61 @@ priv fn render_changelist(
                         if txt.is_empty() && decoded is .Int { value } { txt = "#$value" }
                     }
                     let cell_html = if txt.is_empty() { "<span class=\"morgue-null\">&mdash;</span>" } else { esc(txt) }
-                    cells.push(ListCell { url, html: djugular.templatelet.Safe { html: cell_html }, errors: cerrs })
+                    cells.push(ListCell { url, html: djugular.templatelet.Safe { html: cell_html }, errors: cerrs, is_bool: false })
                 } else {
-                    cells.push(ListCell { url, html: djugular.templatelet.Safe { html: format_list_cell_html(f, decoded) }, errors: cerrs })
+                    cells.push(ListCell { url, html: djugular.templatelet.Safe { html: format_list_cell_html(f, decoded) }, errors: cerrs, is_bool: f.kind == .Bool })
                 }
             }
         }
         rows.push(ListRow { id, cells })
     }
+    let list_snapshot = if !snap_entries.is_empty() {
+        sign_snapshot("${m.table};${std.text.join(snap_entries, ";")}")
+    } else { "" }
 
-    // Actions dropdown
+    // Bulk actions (custom actions first, Delete selected at the end with danger flag)
     let actions: Vec<ActionOption> = []
-    if can_delete_entry(u, e)? { actions.push(ActionOption { key: "delete_selected", label: "Delete selected ${model_plural(m)}" }) }
     if can_run_actions(u, e)? {
         for i in 0..ma.actions.len() {
-            actions.push(ActionOption { key: "act_$i", label: ma.actions[i].label() })
+            actions.push(ActionOption { key: "act_$i", label: ma.actions[i].label(), danger: false })
         }
+    }
+    if can_delete_entry(u, e)? {
+        actions.push(ActionOption { key: "delete_selected", label: "Delete selected", danger: true })
     }
 
     // List-page links (those without `{id}`)
     let links = [LinkItem { label: l.0.clone(), url: l.1.clone() } for l in ma.links if !l.1.contains("{id}")]
     let hidden_q = [PairItem { key: p.0.clone(), value: p.1.clone() } for p in qpairs if p.0 != "q" && p.0 != "page"]
+    let filter_q = [p.clone() for p in qpairs if p.0 != "page" && p.0 != "o"]
+    let query_string = if filter_q.is_empty() { "" } else { djugular.encoded(filter_q) }
     let nav_apps = visible_apps(u, "", e.app, e.slug, false)?
+
+    let noun = in_sentence(model_singular(m))
+    let nouns = in_sentence(model_plural(m))
+    let everything = if show_counts && narrowed { djugular.hemorm.dynamic_count(m, [])? } else { total }
+    let count_noun = if everything == 1 { noun.clone() } else { nouns.clone() }
+    let count_label = if !show_counts { "Showing $total" } else if total < everything { "$total of $everything $count_noun" } else { "$total $count_noun" }
 
     djugular.render_first(model_templates(e.app, e.slug, "change_list.html"), ChangeListCtx {
         admin_root: root
-        title: "Select ${model_singular(m)}"
+        title: "Select $noun to change"
         nav_apps
         app_url: "$root/${e.app}/"
-        app_label: djugular.intake.label_words(e.app)
+        app_label: app_display_label(e.app)
         model_plural: model_plural(m)
         model_singular: model_singular(m)
+        noun: noun.clone()
+        nouns: nouns.clone()
+        count_label
         add_url: if can_add_entry(u, e)? { "${list_url}add/" } else { "" }
         links
+        saved_views
         has_search: !ma.search_fields.is_empty()
         search_query: search_q
         clear_search_url: query_with(qpairs, "q", .None, ["page"])
         hidden_query: hidden_q
+        query_string
         date_back_url
         date_back_label
         date_links
@@ -500,16 +702,21 @@ priv fn render_changelist(
         rows
         filters: filter_groups
         has_editable: !editable_cols.is_empty()
+        list_snapshot
         list_errors: list_errors.clone()
+        show_counts
         total_count: total
         page_number: page_num
         num_pages
-        prev_url: if page_num > 1 { query_with(qpairs, "page", .Some("${page_num - 1}"), []) } else { "" }
-        next_url: if page_num < num_pages { query_with(qpairs, "page", .Some("${page_num + 1}"), []) } else { "" }
+        has_prev
+        has_next
+        prev_url: if has_prev { query_with(qpairs, "page", .Some("${page_num - 1}"), []) } else { "" }
+        next_url: if has_next { query_with(qpairs, "page", .Some("${page_num + 1}"), []) } else { "" }
+        pages: if show_counts { page_items(page_num, num_pages, qpairs) } else { [] }
     })?
 }
 
-// ── Changelist POST: actions & list_editable ────────────────────────────────
+// ── Changelist POST: actions (selected or select-all-matching) & list_editable ──
 
 fn changelist_submit(app_name: str, slug: str) -> http.Response needs { Registry, djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let u = require_staff()?
@@ -520,16 +727,39 @@ fn changelist_submit(app_name: str, slug: str) -> http.Response needs { Registry
         return save_list_editable(u, e, post)?
     }
     let action_key = (post_last(post, "action") ?? "").trim()
-    let ids: Vec<i64> = []
-    for raw in post_all(post, "_selected_action") {
-        let parsed: Option<i64> = try std.num.parse_i64(raw.trim())
-        if parsed is .Some(n) && !ids.contains(n) { ids.push(n) }
-    }
     let list_url = "${admin_root()}/${e.app}/${e.slug}/"
     if action_key.is_empty() {
         djugular.messages.warning("No action selected.")?
         return djugular.redirect(list_url)
     }
+
+    // Resolve target IDs: either explicit checkboxes or `_select_across=1` (all rows matching the active query).
+    let select_across = post_last(post, "_select_across") == .Some("1")
+    let ids: Vec<i64> = []
+    if select_across {
+        let qs = post_last(post, "_select_query") ?? ""
+        let qpairs = parse_query_string(qs)
+        let app_models = djugular.Configuration.app_models()
+        let wheres = build_changelist_wheres(e.admin.model, e.admin, qpairs, app_models, djugular.Configuration.now())
+        let rows = djugular.hemorm.dynamic_select(e.admin.model, .{ wheres, orders: default_sorts(e.admin.model, e.admin.ordering) })?
+        for r in rows {
+            let id = djugular.hemorm.Column.from_val<i64>(r[0])?
+            if !ids.contains(id) { ids.push(id) }
+        }
+        if post_last(post, "_expected_count") is .Some(exp_s) {
+            if parse_u64_opt(exp_s) is .Some(exp_n) && exp_n != ids.len() {
+                djugular.messages.warning("The matching rows changed while you were viewing this list (expected $exp_n, found ${ids.len()}). Review the list and try again.")?
+                let dest = if qs.is_empty() { list_url.clone() } else { "$list_url?$qs" }
+                return djugular.redirect(dest)
+            }
+        }
+    } else {
+        for raw in post_all(post, "_selected_action") {
+            let parsed: Option<i64> = try std.num.parse_i64(raw.trim())
+            if parsed is .Some(n) && !ids.contains(n) { ids.push(n) }
+        }
+    }
+
     if action_key == "delete_selected" {
         let confirmed = post_last(post, "post") == .Some("yes")
         return handle_delete_selected(u, e, ids, confirmed)?
@@ -588,6 +818,26 @@ fn changelist_submit(app_name: str, slug: str) -> http.Response needs { Registry
     djugular.redirect(list_url)
 }
 
+/// Parses verified list-editable snapshot entries `table;id:field=fp;...` into `(id:field, fp)` pairs.
+priv fn parse_list_snapshot(token: str, expected_table: str) -> Vec<(str, str)> needs { djugular.Configuration } {
+    let .Some(payload) = verify_snapshot(token) else { return [] }
+    let parts = payload.split(";")
+    if parts.is_empty() || parts[0] != expected_table { return [] }
+    let out: Vec<(str, str)> = []
+    for i in 1..parts.len() {
+        let eq_opt: Option<u64> = try parts[i].find("=")
+        if eq_opt is .Some(eq) {
+            out.push((parts[i][0..eq].clone(), parts[i][eq + 1..parts[i].len()].clone()))
+        }
+    }
+    out
+}
+
+priv fn find_snap_fp(snaps: [(str, str)], key: str) -> Option<str> {
+    for p in snaps { if p.0 == key { return .Some(p.1.clone()) } }
+    .None
+}
+
 priv fn save_list_editable(u: djugular.auth.User, e: Entry, post: Vec<(str, str)>) -> http.Response needs { Registry, djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     if !can_change_entry(u, e)? { fail djugular.Error.PermissionDenied }
     let ma = e.admin
@@ -598,6 +848,7 @@ priv fn save_list_editable(u: djugular.auth.User, e: Entry, post: Vec<(str, str)
     let total: u64 = parse_u64_opt(total_str) ?? 0
     let app_models = djugular.Configuration.app_models()
     let stored_fields = djugular.hemorm.dynamic_stored_fields(m)
+    let snap_fps = parse_list_snapshot(post_last(post, "_list_snapshot") ?? "", m.table)
 
     let list_errors: Vec<str> = []
     let cell_errors: Vec<(str, Vec<str>)> = []
@@ -647,6 +898,21 @@ priv fn save_list_editable(u: djugular.auth.User, e: Entry, post: Vec<(str, str)
             }
             let si = stored_index(stored_fields, f.name)
             if si < full_vals.len() {
+                // Stale-row check against signed snapshot: never clobber concurrent edits on untouched or conflicting cells.
+                if find_snap_fp(snap_fps, "$id:${f.name}") is .Some(base_fp) {
+                    let cur_fp = field_fingerprint(djugular.intake.format_val(full_vals[si], f.kind))
+                    let sub_fp = field_fingerprint(djugular.intake.format_val(val, f.kind))
+                    if cur_fp != base_fp {
+                        if sub_fp == base_fp {
+                            // User didn't touch this cell; keep the newer DB value.
+                            continue
+                        } else if sub_fp != cur_fp {
+                            cell_errors.push(("$prefix${f.name}", ["Changed by someone else since you opened this list."]))
+                            row_ok = false
+                            continue
+                        }
+                    }
+                }
                 if f.options.unique && !(val is .Null) {
                     let key = "${f.name}:$cleaned"
                     if seen_unique.contains((f.name.clone(), key.clone())) {
@@ -737,47 +1003,77 @@ priv fn build_filter_group(
     m: djugular.hemorm.ModelInfo
     f: djugular.hemorm.FieldInfo
     param: str
-    active: str
+    active_vals: [str]
     qpairs: [(str, str)]
+    base_wheres: [djugular.hemorm.DynamicCond]
+    show_counts: bool
+    now: std.time.Timestamp
     app_models: [(str, Vec<djugular.hemorm.ModelInfo>)]
 ) -> FilterGroup needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
     let title = if f.options.label.is_empty() { djugular.intake.label_words(f.name) } else { f.options.label.clone() }
-    let opts: Vec<FilterOpt> = [FilterOpt { label: "All", url: query_with(qpairs, param, .None, ["page"]), selected: active.is_empty() }]
+    let raw_opts: Vec<(str, str)> = []
     match f.kind {
         .Bool => {
-            opts.push(FilterOpt { label: "Yes", url: query_with(qpairs, param, .Some("true"), ["page"]), selected: active == "true" })
-            opts.push(FilterOpt { label: "No", url: query_with(qpairs, param, .Some("false"), ["page"]), selected: active == "false" })
+            raw_opts.push(("true", "Yes"))
+            raw_opts.push(("false", "No"))
         }
         .Choice => {
-            for c in f.choices {
-                opts.push(FilterOpt { label: djugular.intake.choice_words(c), url: query_with(qpairs, param, .Some(c.clone()), ["page"]), selected: active == c })
-            }
+            for c in f.choices { raw_opts.push((c.clone(), djugular.intake.choice_words(c))) }
         }
         .ForeignKey | .ManyToMany => {
             if find_owner(app_models, f.to) is .Some(target) {
-                for pair in fk_choices_for(target.1)? {
-                    opts.push(FilterOpt { label: pair.1.clone(), url: query_with(qpairs, param, .Some(pair.0.clone()), ["page"]), selected: active == pair.0 })
-                }
+                for pair in fk_choices_for(target.1)? { raw_opts.push((pair.0.clone(), pair.1.clone())) }
             }
-            if f.optional { opts.push(FilterOpt { label: "(None)", url: query_with(qpairs, param, .Some("__null__"), ["page"]), selected: active == "__null__" }) }
+            if f.optional { raw_opts.push(("__null__", "(None)")) }
         }
         .Timestamp => {
             for (k, lbl) in [("today", "Today"), ("week", "Past 7 days"), ("month", "This month"), ("year", "This year")] {
-                opts.push(FilterOpt { label: lbl.clone(), url: query_with(qpairs, param, .Some(k.clone()), ["page"]), selected: active == k })
+                raw_opts.push((k.clone(), lbl.clone()))
             }
-            if f.optional { opts.push(FilterOpt { label: "(None)", url: query_with(qpairs, param, .Some("__null__"), ["page"]), selected: active == "__null__" }) }
+            if f.optional { raw_opts.push(("__null__", "(None)")) }
         }
         .Str => {
             for v in djugular.hemorm.dynamic_distinct(m, f.column, [], .Some(25))? {
-                if v is .Text { value } && !value.is_empty() {
-                    opts.push(FilterOpt { label: clip(value, 50), url: query_with(qpairs, param, .Some(value.clone()), ["page"]), selected: active == value })
-                }
+                if v is .Text { value } && !value.is_empty() { raw_opts.push((value.clone(), clip(value, 50))) }
             }
-            if f.optional { opts.push(FilterOpt { label: "(None)", url: query_with(qpairs, param, .Some("__null__"), ["page"]), selected: active == "__null__" }) }
+            if f.optional { raw_opts.push(("__null__", "(None)")) }
         }
         _ => ()
     }
-    FilterGroup { title, options: opts }
+
+    let do_opt_counts = show_counts && raw_opts.len() <= 20
+    let opts: Vec<FilterOpt> = []
+    let chosen_labels: Vec<str> = []
+    for pair in raw_opts {
+        let val = pair.0.clone()
+        let lbl = pair.1.clone()
+        let sel = has_str(active_vals, val)
+        if sel { chosen_labels.push(lbl.clone()) }
+        let cnt: i64 = -1
+        if do_opt_counts {
+            if filter_cond(f, val, now) is .Some(c) {
+                let cw = base_wheres.to_vec()
+                cw.push(c)
+                cnt = djugular.hemorm.dynamic_count(m, cw)?.to_i64()
+            }
+        }
+        opts.push(FilterOpt {
+            label: lbl
+            value: val.clone()
+            url: query_toggle(qpairs, param, val, ["page"])
+            count: cnt
+            selected: sel
+        })
+    }
+    let summary = if chosen_labels.is_empty() {
+        ""
+    } else if chosen_labels.len() == 1 {
+        chosen_labels[0].clone()
+    } else {
+        "${chosen_labels.len()} selected"
+    }
+    let clear_url = if !active_vals.is_empty() { query_with(qpairs, param, .None, ["page"]) } else { "" }
+    FilterGroup { title, param: param.clone(), summary, clear_url, active: !active_vals.is_empty(), options: opts }
 }
 
 priv fn date_range_cond(column: str, y: str, mo: str, d: str) -> Option<djugular.hemorm.DynamicCond> {
