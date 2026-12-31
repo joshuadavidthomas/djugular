@@ -5,7 +5,7 @@ Camp Redwater runs on one computer in the office, and the office floods. `djugul
 It works like [`django-simple-deploy`](https://django-simple-deploy.readthedocs.io/)'s plugins. Each target (`vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`, `cloudflare-workers`, or a layer of your own) looks at your project without changing anything, and returns a `DeployPlan`. One engine carries out every plan: it checks git, writes files without overwriting your edits, sends secrets on stdin, keeps them out of the log, and checks that the site came up.
 
 > [!WARNING]
-> **Cloudflare Workers (`cloudflare-workers`) is verified end to end on live Cloudflare Workers** (D1, KV, R2, secrets, templates, and `/readyz`). The other seven built-in targets write configuration and run their provider's command-line tools, and their plans are tested offline, but have not been tried end to end in a live cloud yet. Read what `deploy init` writes, and what `deploy up --dry-run` would do, before you point them at production. See [current limitations](#current-limitations).
+> **Cloudflare Workers (`cloudflare-workers`) and Docker (`docker`) are verified end to end** — Cloudflare Workers on live Cloudflare (D1, KV, R2, secrets, templates, and `/readyz`), and Docker on real Linux containers (`debian:trixie-slim` build, `migrate`, `runserver`, `/healthz`, `/readyz`, Docker `HEALTHCHECK`, static assets, and graceful `SIGTERM` shutdown). The other six built-in targets write configuration and run their provider's command-line tools, and their plans are tested offline, but have not been tried end to end in a live cloud yet. Read what `deploy init` writes, and what `deploy up --dry-run` would do, before you point them at production. See [current limitations](#current-limitations).
 
 `djugular.deploy`, [`djugular.lambda`](#aws-lambda-djugularlambda), [`djugular.edge`](#cloudflare-workers-djugularedge) and [`djugular.bloodbank`](bloodbank.md) are packages of their own, next to `djugular`. Add the ones your site uses to `deps` in its `package.blood`, such as `Dep { name: "djugular.deploy", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }`.
 
@@ -122,7 +122,7 @@ Targets reject incompatible topologies during `doctor` and `init`. For example, 
 
 ## Current limitations
 
-- **Only `cloudflare-workers` has been verified live so far.** The other seven targets (`vps`, `docker`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`) are tested offline only; expect to adjust generated files on first deploy.
+- **Only `cloudflare-workers` and `docker` have been verified live so far.** The other six targets (`vps`, `fly`, `kamal`, `cloudflare-containers`, `lambda`, `cloud-run`) are tested offline only; expect to adjust generated files on first deploy.
 - **Fly with SQLite** migrates in the `app` process at boot, not in `release_command` (Fly's release Machine doesn't mount volumes).
 - **Cloudflare Containers** only see Worker secrets that `worker/index.ts` forwards through `envVars`; secrets you add outside `env_schema` need adding there too.
 - **Cloudflare Workers** run in a Wasm isolate with no interactive SQL transactions on D1 (`begin`/`commit`/`rollback` fail closed), no bulk `Cache.clear()` on Workers KV (and a 60-second minimum TTL), and tight CPU budgets for Argon2id password hashing on Workers Free.
