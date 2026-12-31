@@ -29,6 +29,9 @@ import "@ui-sdk/web/popover";
 import "@ui-sdk/web/tooltip";
 import "@ui-sdk/web/combobox";
 import "@ui-sdk/web/command";
+import "@ui-sdk/web/select";
+import "@ui-sdk/web/otp-input";
+import "@ui-sdk/web/switch";
 import { toast, createToaster } from "@ui-sdk/web/toast";
 
 const djugularUi = {
@@ -184,8 +187,14 @@ function wireInputGroups() {
       const text = inp ? inp.value : (copyBtn.getAttribute("data-ui-copy") || "");
       if (text && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
         navigator.clipboard.writeText(text).then(() => {
+          const said = copyBtn.getAttribute("aria-label") || "Copy";
+          if (copyBtn.hasAttribute("data-copied")) return;
           copyBtn.setAttribute("data-copied", "1");
-          setTimeout(() => copyBtn.removeAttribute("data-copied"), 1500);
+          copyBtn.setAttribute("aria-label", "Copied");
+          setTimeout(() => {
+            copyBtn.removeAttribute("data-copied");
+            copyBtn.setAttribute("aria-label", said);
+          }, 1500);
         }).catch(() => {});
       }
       return;
@@ -234,6 +243,52 @@ function wireComboboxEnhancements() {
       ev.preventDefault();
     }
   }, false);
+
+  // `<ui:combobox creatable>`: `create` only reports what was typed, so by default the text itself becomes
+  // a chosen option, and submits as its own value. A page that saves it on the server first listens for
+  // `create` and passes a promise to `event.detail.waitUntil()`, which leaves adding the option to the page.
+  document.addEventListener("create", (ev) => {
+    const box = ev.target;
+    if (!box || !box.matches || !box.matches("ui-combobox[data-ui-creatable]") || !ev.detail) return;
+    const text = String(ev.detail.value || "").trim();
+    if (!text) return;
+    let handled = false;
+    const wait = ev.detail.waitUntil;
+    ev.detail.waitUntil = (promise) => {
+      handled = true;
+      if (typeof wait === "function") wait(promise);
+    };
+    // The page's own listeners run after this capture-phase one.
+    setTimeout(() => {
+      const list = box.querySelector("ui-combobox-list");
+      if (handled || !list) return;
+      const known = Array.from(list.querySelectorAll("ui-combobox-item")).some((el) => el.getAttribute("value") === text);
+      if (!known) {
+        const item = document.createElement("ui-combobox-item");
+        item.setAttribute("value", text);
+        item.className = "ui-combobox-item";
+        item.textContent = text;
+        list.appendChild(item);
+      }
+      if (box.hasAttribute("multiple")) {
+        const chosen = Array.isArray(box.value) ? box.value.map(String) : [];
+        if (!chosen.includes(text)) box.value = [...chosen, text];
+        box.query = "";
+      } else {
+        box.value = text;
+        if (typeof box.close === "function") box.close();
+      }
+      box.dispatchEvent(new Event("change", { bubbles: true }));
+    }, 0);
+  }, true);
+
+  // The gaps between chips belong to the text box, like the padding of any input.
+  document.addEventListener("click", (ev) => {
+    const target = ev.target;
+    if (!target || !target.matches || !target.matches(".ui-combobox-tokens")) return;
+    const input = target.querySelector("ui-combobox-input > input");
+    if (input && !input.disabled) input.focus();
+  });
 
   // Remote JSON search for `<ui-combobox data-ui-src="...">`
   const timers = new WeakMap();
