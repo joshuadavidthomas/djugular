@@ -35,6 +35,10 @@ struct InlineItem {
     stacked: bool
     headers: Vec<str>
     can_delete: bool
+    can_add_more: bool
+    max_num: u64
+    has_empty_row: bool
+    empty_row: InlineRowItem
     rows: Vec<InlineRowItem>
     errors: Vec<str>
 }
@@ -43,6 +47,7 @@ struct InlineItem {
 struct ChangeFormCtx {
     admin_root: str
     title: str
+    nav_apps: Vec<IndexAppItem>
     app_url: str
     app_label: str
     list_url: str
@@ -66,6 +71,7 @@ struct ChangeFormCtx {
 struct UserPasswordCtx {
     admin_root: str
     title: str
+    nav_apps: Vec<IndexAppItem>
     app_url: str
     list_url: str
     object_url: str
@@ -237,10 +243,12 @@ priv fn render_form(
     let imp_opts = djugular.auth.Config.options().account.impersonation
     let can_imp = !is_add && is_user_table(m.table) && imp_opts.enabled && !is_target_su && id != u.id && (u.is_superuser || (!imp_opts.require_superuser && djugular.auth.user_has_perm(u, "auth.impersonate_user")?))
     let impersonate_url = if can_imp { "${list_url}$id/impersonate/" } else { "" }
+    let nav_apps = visible_apps(u, "", e.app, e.slug, false)?
 
     djugular.render_first(model_templates(e.app, e.slug, "change_form.html"), ChangeFormCtx {
         admin_root: root
         title: if is_add { "Add ${model_singular(m)}" } else { "Change ${model_singular(m)}: $repr" }
+        nav_apps
         app_url: "$root/${e.app}/"
         app_label: djugular.intake.label_words(e.app)
         list_url: list_url.clone()
@@ -279,7 +287,7 @@ priv fn render_one_field(
     app_models: [(str, Vec<djugular.hemorm.ModelInfo>)]
     entries: [Entry]
     root: str
-) -> FormFieldItem needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+) -> FormFieldItem needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
     let lbl = if f.options.label.is_empty() { djugular.intake.label_words(f.name) } else { f.options.label.clone() }
     let full_name = "$prefix${f.name}"
 
@@ -300,7 +308,12 @@ priv fn render_one_field(
                 }
             }
             let text = if names.is_empty() { "-" } else { std.text.join(names, ", ") }
-            return FormFieldItem { label: lbl, label_tag: djugular.templatelet.Safe { html: "" }, html: djugular.templatelet.Safe { html: esc(text) }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: true, is_checkbox: false }
+            let ro_html = if text.contains("\n") || ((text.starts_with("{") || text.starts_with("[")) && text.len() > 40) {
+            "<pre class=\"morgue-readonly-pre\">${esc(text)}</pre>"
+        } else {
+            esc(text)
+        }
+        return FormFieldItem { label: lbl, label_tag: djugular.templatelet.Safe { html: "" }, html: djugular.templatelet.Safe { html: ro_html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: true, is_checkbox: false }
         }
 
         if is_autocomplete {
@@ -338,7 +351,12 @@ priv fn render_one_field(
         } else {
             format_cell_text(f, cur_val)
         }
-        return FormFieldItem { label: lbl, label_tag: djugular.templatelet.Safe { html: "" }, html: djugular.templatelet.Safe { html: esc(text) }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: true, is_checkbox: false }
+        let ro_html = if text.contains("\n") || ((text.starts_with("{") || text.starts_with("[")) && text.len() > 40) {
+            "<pre class=\"morgue-readonly-pre\">${esc(text)}</pre>"
+        } else {
+            esc(text)
+        }
+        return FormFieldItem { label: lbl, label_tag: djugular.templatelet.Safe { html: "" }, html: djugular.templatelet.Safe { html: ro_html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: true, is_checkbox: false }
     }
 
     if f.kind == .ForeignKey && is_autocomplete {
@@ -365,7 +383,15 @@ priv fn render_one_field(
         let acc = if f.options.kind == .Image { " accept=\"image/*\"" } else { "" }
         // What's stored stays unless a new file is chosen; the browser can't send the old key back.
         let kept = if row_id > 0 { df.start_value() } else { "" }
-        let cur_note = if !kept.is_empty() { "<div class=\"helptext\">Currently: <code>${esc(kept)}</code></div>" } else { "" }
+        let preview_html = ""
+        if f.options.kind == .Image && !kept.is_empty() && !kept.starts_with("/") && !kept.contains("..") {
+            let mbase = djugular.Configuration.media_url()
+            if !mbase.is_empty() {
+                let slash = if mbase.ends_with("/") { "" } else { "/" }
+                preview_html = "<img class=\"morgue-thumb\" src=\"${esc(mbase)}$slash${esc(kept)}\" alt=\"${esc(lbl)}\" loading=\"lazy\">"
+            }
+        }
+        let cur_note = if !kept.is_empty() { "<div class=\"morgue-file-current\">$preview_html<div class=\"helptext\">Currently: <code>${esc(kept)}</code></div></div>" } else { "" }
         "$cur_note<input type=\"file\" name=\"${esc(full_name)}\" id=\"id_${esc(full_name)}\"$acc>"
     } else {
         df.render_input(val, !errors.is_empty(), prefix)
@@ -504,12 +530,30 @@ priv fn build_inline_item(
         })
     }
 
+    let has_empty_row = p_add
+    let empty_row = InlineRowItem { id: 0, prefix: "$prefix-__prefix__-", fields: [], errors: [], can_delete: false, delete_checked: false }
+    if p_add {
+        let eprefix = "$prefix-__prefix__-"
+        let efields: Vec<FormFieldItem> = []
+        for name in fnames {
+            let .Some(f) = djugular.hemorm.dynamic_field(im, name) else { continue }
+            let ro = !f.options.editable || ro_names.contains(f.name)
+            efields.push(render_one_field(u, im, f, 0, [], stored, [], false, ro, false, "", eprefix, [], app_models, entries, root)?)
+        }
+        empty_row = InlineRowItem { id: 0, prefix: eprefix, fields: efields, errors: [], can_delete: false, delete_checked: false }
+    }
+    let can_add_more = p_add && (inl.max_num == 0 || rows.len() < inl.max_num)
+
     .Some(InlineItem {
         title: model_plural(im)
         prefix: prefix.clone()
         stacked: inl.stacked
         headers
         can_delete: p_del
+        can_add_more
+        max_num: inl.max_num
+        has_empty_row
+        empty_row
         rows
         errors: lookup_errs(inline_errors, prefix)
     })
@@ -987,9 +1031,11 @@ priv fn user_password_get(app_name: str, slug: str, id: i64) -> http.Response ne
     if target.is_superuser && !u.is_superuser { fail djugular.Error.PermissionDenied }
     let root = admin_root()
     let list_url = "$root/${e.app}/${e.slug}/"
+    let nav_apps = visible_apps(u, "", e.app, e.slug, false)?
     djugular.render("admin/auth/user/change_password.html", UserPasswordCtx {
         admin_root: root
         title: "Change password: ${target.username}"
+        nav_apps
         app_url: "$root/${e.app}/"
         list_url: list_url.clone()
         object_url: "${list_url}$id/change/"
@@ -1025,9 +1071,11 @@ priv fn user_password_submit(app_name: str, slug: str, id: i64) -> http.Response
     }
     let root = admin_root()
     let list_url = "$root/${e.app}/${e.slug}/"
+    let nav_apps = visible_apps(u, "", e.app, e.slug, false)?
     djugular.render("admin/auth/user/change_password.html", UserPasswordCtx {
         admin_root: root
         title: "Change password: ${target.username}"
+        nav_apps
         app_url: "$root/${e.app}/"
         list_url: list_url.clone()
         object_url: "${list_url}$id/change/"

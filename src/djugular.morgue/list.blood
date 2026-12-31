@@ -13,7 +13,7 @@ struct LinkItem { label: str, url: str }
 struct ActionOption { key: str, label: str }
 
 @derive(djugular.templatelet.Context)
-struct HeaderCol { label: str, sort_url: str, sort_mark: str }
+struct HeaderCol { label: str, sort_url: str, sort_mark: str, sort_dir: str }
 
 @derive(djugular.templatelet.Context)
 struct ListCell { url: str, html: djugular.templatelet.Safe, errors: Vec<str> }
@@ -31,6 +31,7 @@ struct FilterGroup { title: str, options: Vec<FilterOpt> }
 struct ChangeListCtx {
     admin_root: str
     title: str
+    nav_apps: Vec<IndexAppItem>
     app_url: str
     app_label: str
     model_plural: str
@@ -44,6 +45,8 @@ struct ChangeListCtx {
     date_back_url: str
     date_back_label: str
     date_links: Vec<LinkItem>
+    active_filters: Vec<LinkItem>
+    clear_filters_url: str
     actions: Vec<ActionOption>
     headers: Vec<HeaderCol>
     rows: Vec<ListRow>
@@ -197,6 +200,28 @@ fn format_cell_text(f: djugular.hemorm.FieldInfo, v: djugular.hemorm.Val) -> str
     }
 }
 
+/// Formats a non-editable list cell as semantic HTML (badges for booleans/choices, muted em-dash for nulls).
+priv fn format_list_cell_html(f: djugular.hemorm.FieldInfo, v: djugular.hemorm.Val) -> str {
+    match v {
+        .Null | .Now { .. } => "<span class=\"morgue-null\">&mdash;</span>"
+        .Bool { value } => if value {
+            "<span class=\"ui-badge ui-badge-success ui-badge-sm\">Yes</span>"
+        } else {
+            "<span class=\"ui-badge ui-badge-neutral ui-badge-sm\">No</span>"
+        }
+        .Int { value } => "<span class=\"morgue-num\">$value</span>"
+        .Float { value } => { let s = "$value"; "<span class=\"morgue-num\">${s.strip_suffix(".0") ?? s}</span>" }
+        .Text { value } => if f.kind == .Choice {
+            "<span class=\"ui-badge ui-badge-neutral ui-badge-sm\">${esc(djugular.intake.choice_words(value))}</span>"
+        } else if value.is_empty() {
+            "<span class=\"morgue-null\">&mdash;</span>"
+        } else {
+            esc(clip(value, 120))
+        }
+        .Time { value } => "<span class=\"morgue-mono\">${esc(djugular.hemorm.time_text(value))}</span>"
+    }
+}
+
 /// Query-string builder preserving existing params while setting/replacing or removing one key.
 priv fn query_with(pairs: [(str, str)], set_key: str, set_val: Option<str>, drop_keys: [str]) -> str {
     let out: Vec<(str, str)> = []
@@ -237,9 +262,10 @@ priv fn render_changelist(
         if search_cond(m, ma.search_fields, search_q, app_models) is .Some(c) { wheres.push(c) }
     }
 
-    // Sidebar filters
+    // Sidebar filters & active filter chips
     let now = djugular.Configuration.now()
     let filter_groups: Vec<FilterGroup> = []
+    let active_filters: Vec<LinkItem> = []
     for fname in ma.list_filter {
         let .Some(f) = djugular.hemorm.dynamic_field(m, fname) else { continue }
         if f.options.secret { continue }
@@ -248,7 +274,15 @@ priv fn render_changelist(
         if !active.is_empty() {
             if filter_cond(f, active, now) is .Some(c) { wheres.push(c) }
         }
-        filter_groups.push(build_filter_group(m, f, param, active, qpairs, app_models)?)
+        let grp = build_filter_group(m, f, param, active, qpairs, app_models)?
+        if !active.is_empty() {
+            let chosen_lbl = active.clone()
+            for opt in grp.options {
+                if opt.selected { chosen_lbl = opt.label.clone(); break }
+            }
+            active_filters.push(LinkItem { label: "${grp.title}: $chosen_lbl", url: query_with(qpairs, param, .None, ["page"]) })
+        }
+        filter_groups.push(grp)
     }
 
     // Date hierarchy (UTC year / month / day)
@@ -261,6 +295,10 @@ priv fn render_changelist(
             let dh_m = (djugular.Request.get("dh_month") ?? "").trim()
             let dh_d = (djugular.Request.get("dh_day") ?? "").trim()
             if date_range_cond(dh_field.column, dh_y, dh_m, dh_d) is .Some(c) { wheres.push(c) }
+            if !dh_y.is_empty() {
+                let dh_lbl = if dh_m.is_empty() { dh_y.clone() } else if dh_d.is_empty() { "$dh_y-$dh_m" } else { "$dh_y-$dh_m-$dh_d" }
+                active_filters.push(LinkItem { label: "Date: $dh_lbl", url: query_with(qpairs, "dh_year", .None, ["page", "dh_month", "dh_day"]) })
+            }
             if dh_y.is_empty() {
                 for y in djugular.hemorm.dynamic_date_buckets(m, dh_field.column, .Year, wheres.clone())? {
                     date_links.push(LinkItem { label: y.clone(), url: query_with(qpairs, "dh_year", .Some(y.clone()), ["page", "dh_month", "dh_day"]) })
@@ -289,6 +327,11 @@ priv fn render_changelist(
             }
         }
     }
+
+    let clear_filters_url = if !active_filters.is_empty() {
+        let kept = [p.clone() for p in qpairs if !p.0.starts_with("f_") && p.0 != "dh_year" && p.0 != "dh_month" && p.0 != "dh_day" && p.0 != "page"]
+        if kept.is_empty() { "?" } else { "?${djugular.encoded(kept)}" }
+    } else { "" }
 
     // Sorting
     let orders = default_sorts(m, ma.ordering)
@@ -346,15 +389,16 @@ priv fn render_changelist(
     let headers: Vec<HeaderCol> = []
     for col in display_cols {
         if col == "__str__" {
-            headers.push(HeaderCol { label: model_singular(m), sort_url: "", sort_mark: "" })
+            headers.push(HeaderCol { label: model_singular(m), sort_url: "", sort_mark: "", sort_dir: "" })
         } else if find_column(ma, col) is .Some(cc) {
             let lbl = if cc.label.is_empty() { djugular.intake.label_words(cc.name) } else { cc.label.clone() }
-            headers.push(HeaderCol { label: lbl, sort_url: "", sort_mark: "" })
+            headers.push(HeaderCol { label: lbl, sort_url: "", sort_mark: "", sort_dir: "" })
         } else if djugular.hemorm.dynamic_field(m, col) is .Some(f) {
             let lbl = if f.options.label.is_empty() { djugular.intake.label_words(f.name) } else { f.options.label.clone() }
             let next_o = if active_sort_col == f.name && !active_sort_desc { "-${f.name}" } else { f.name.clone() }
             let mark = if active_sort_col == f.name { if active_sort_desc { " ▼" } else { " ▲" } } else { "" }
-            headers.push(HeaderCol { label: lbl, sort_url: query_with(qpairs, "o", .Some(next_o), ["page"]), sort_mark: mark })
+            let sdir = if active_sort_col == f.name { if active_sort_desc { "desc" } else { "asc" } } else { "" }
+            headers.push(HeaderCol { label: lbl, sort_url: query_with(qpairs, "o", .Some(next_o), ["page"]), sort_mark: mark, sort_dir: sdir })
         }
     }
 
@@ -389,18 +433,19 @@ priv fn render_changelist(
                     let val = if !post_data.is_empty() { post_last(post_data, "$prefix${f.name}") ?? "" } else { df.start_value() }
                     cells.push(ListCell { url: "", html: djugular.templatelet.Safe { html: df.render_input(val, !cerrs.is_empty(), prefix) }, errors: cerrs })
                 } else if f.kind == .ForeignKey {
-                    let txt = "-"
+                    let txt = ""
                     if !(decoded is .Null) {
                         for j in fk_joins {
                             if j.0 == f.name && j.2 < r.len() && !(r[j.2] is .Null) {
                                 txt = djugular.hemorm.dynamic_row_label(j.1, r[j.2..j.3].to_vec())
                             }
                         }
-                        if txt == "-" && decoded is .Int { value } { txt = "#$value" }
+                        if txt.is_empty() && decoded is .Int { value } { txt = "#$value" }
                     }
-                    cells.push(ListCell { url, html: djugular.templatelet.Safe { html: esc(txt) }, errors: cerrs })
+                    let cell_html = if txt.is_empty() { "<span class=\"morgue-null\">&mdash;</span>" } else { esc(txt) }
+                    cells.push(ListCell { url, html: djugular.templatelet.Safe { html: cell_html }, errors: cerrs })
                 } else {
-                    cells.push(ListCell { url, html: djugular.templatelet.Safe { html: esc(format_cell_text(f, decoded)) }, errors: cerrs })
+                    cells.push(ListCell { url, html: djugular.templatelet.Safe { html: format_list_cell_html(f, decoded) }, errors: cerrs })
                 }
             }
         }
@@ -419,10 +464,12 @@ priv fn render_changelist(
     // List-page links (those without `{id}`)
     let links = [LinkItem { label: l.0.clone(), url: l.1.clone() } for l in ma.links if !l.1.contains("{id}")]
     let hidden_q = [PairItem { key: p.0.clone(), value: p.1.clone() } for p in qpairs if p.0 != "q" && p.0 != "page"]
+    let nav_apps = visible_apps(u, "", e.app, e.slug, false)?
 
     djugular.render_first(model_templates(e.app, e.slug, "change_list.html"), ChangeListCtx {
         admin_root: root
         title: "Select ${model_singular(m)}"
+        nav_apps
         app_url: "$root/${e.app}/"
         app_label: djugular.intake.label_words(e.app)
         model_plural: model_plural(m)
@@ -436,6 +483,8 @@ priv fn render_changelist(
         date_back_url
         date_back_label
         date_links
+        active_filters
+        clear_filters_url
         actions
         headers
         rows

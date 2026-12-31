@@ -849,3 +849,64 @@ test "morgue works on PostgreSQL" {
         }
     }
 }
+
+// ── 7. UI overhaul: djugular.ui components, sidebar, chips, dynamic inlines ─
+
+test "morgue UI templates pass static component check and render sidebar, chips, badges, and dynamic inlines" {
+    provide { djugular.Host, djugular.auth.Defaults } {
+        provide {
+            djugular.Config(office_settings())
+            Registered(office_admins())
+            djugular.hemorm.Memory
+            djugular.templatelet.Memory([])
+            note_words.Filter
+            djugular.files.Disabled
+            djugular.NoMiddleware
+            djugular.auth.Middleware
+            office_visitors.Server
+        } {
+            // Every built-in admin template and djugular.ui component must pass static component checking cleanly.
+            let issues = djugular.testing.check_templates()
+            assert issues.is_empty()
+
+            djugular.testing.create_tables()?
+            djugular.auth.sync_permissions()?
+            let su = make_staff("director", "director-pw-99", true)?
+            let c1 = CaseFile.create(CaseFile {
+                title: "Dock lantern"
+                notes: "flickering light"
+                status: .Unexplained
+                screams: 3
+                reporter: su.key()
+            })?
+            let client = djugular.testing.client()
+            djugular.auth.login_client(mut client, su)?
+
+            // Dashboard: sidebar, command palette, row count badge, ui assets, zero inline styles.
+            let idx = body_of(client.get("/office/"))
+            assert idx.contains("ui/ui.") && idx.contains("morgue-sidebar") && idx.contains("morgue-cmd")
+            assert idx.contains("data-ui-href=\"/office/morguetest/casefile/\"")
+            assert idx.contains("ui-badge") && !idx.contains("style=\"")
+
+            // Changelist: active sidebar item, choice badge, active filter chip + Clear all filters, live count hook.
+            let filtered = body_of(client.get("/office/morguetest/casefile/?f_status=Unexplained"))
+            assert filtered.contains("aria-current=\"page\"")
+            assert filtered.contains("morgue-chips-bar") && filtered.contains("Status: Unexplained") && filtered.contains("Clear all filters")
+            assert filtered.contains("data-morgue-selected-count") && !filtered.contains("style=\"")
+
+            // Change form: dynamic inline template, + Add another trigger, sticky save bar.
+            let chg = body_of(client.get("/office/morguetest/casefile/${c1.id}/change/"))
+            assert chg.contains("data-inline-template") && chg.contains("inl_0-__prefix__-") && chg.contains("data-inline-add=\"inl_0\"")
+            assert chg.contains("morgue-sticky-actions") && !chg.contains("style=\"")
+
+            // User without `add_clue` permission does NOT get the dynamic inline add button or template.
+            let viewer = make_staff("viewer", "viewer-pw-99", false)?
+            grant(mut viewer, "morguetest", "view_casefile")?
+            grant(mut viewer, "morguetest", "view_clue")?
+            let vc = djugular.testing.client()
+            djugular.auth.login_client(mut vc, viewer)?
+            let vchg = body_of(vc.get("/office/morguetest/casefile/${c1.id}/change/"))
+            assert !vchg.contains("data-inline-add=\"inl_0\"") && !vchg.contains("data-inline-template")
+        }
+    }
+}

@@ -168,13 +168,13 @@ fn model_templates(app: str, slug: str, name: str) -> Vec<str> {
 // ── Login, logout, password change ──────────────────────────────────────────
 
 @derive(djugular.templatelet.Context)
-struct AdminLoginCtx { admin_root: str, title: str, form: djugular.intake.Bound<djugular.auth.LoginForm>, next: str, not_staff_message: str, allow_passkey_login: bool, passkey_begin_url: str, passkey_finish_url: str }
+struct AdminLoginCtx { admin_root: str, title: str, nav_apps: Vec<IndexAppItem>, form: djugular.intake.Bound<djugular.auth.LoginForm>, next: str, not_staff_message: str, allow_passkey_login: bool, passkey_begin_url: str, passkey_finish_url: str }
 
 @derive(djugular.templatelet.Context)
-struct AdminPlainCtx { admin_root: str, title: str }
+struct AdminPlainCtx { admin_root: str, title: str, nav_apps: Vec<IndexAppItem> }
 
 @derive(djugular.templatelet.Context)
-struct AdminPasswordCtx { admin_root: str, title: str, form: djugular.intake.Bound<djugular.auth.PasswordForm> }
+struct AdminPasswordCtx { admin_root: str, title: str, nav_apps: Vec<IndexAppItem>, form: djugular.intake.Bound<djugular.auth.PasswordForm> }
 
 /// The passkey sign-in URLs `djugular.auth.SecondStep` offers, or `("", "")` when it offers none.
 priv fn passkey_urls() -> (str, str) needs { djugular.auth.SecondStep } {
@@ -194,7 +194,7 @@ priv fn login_get() -> http.Response needs { djugular.Web, djugular.auth.SecondS
     }
     let (pk_begin, pk_finish) = passkey_urls()
     djugular.render("admin/login.html", AdminLoginCtx {
-        admin_root: root, title: "Log in", form: djugular.auth.LoginForm.blank(), next, not_staff_message: not_staff,
+        admin_root: root, title: "Log in", nav_apps: [], form: djugular.auth.LoginForm.blank(), next, not_staff_message: not_staff,
         allow_passkey_login: !pk_begin.is_empty(), passkey_begin_url: pk_begin, passkey_finish_url: pk_finish
     })?
 }
@@ -209,7 +209,7 @@ priv fn login_post() -> http.Response needs { djugular.Web, djugular.auth.Accoun
     if djugular.auth.check_lockout("login", typed_user)? is .Some(wait) {
         form.add_error("", "Too many failed login attempts. Please wait and try again.")
         let r = djugular.render("admin/login.html", AdminLoginCtx {
-            admin_root: root, title: "Log in", form, next, not_staff_message: "",
+            admin_root: root, title: "Log in", nav_apps: [], form, next, not_staff_message: "",
             allow_passkey_login: !pk_begin.is_empty(), passkey_begin_url: pk_begin, passkey_finish_url: pk_finish
         })?
         return http.Response.bytes(429, r.body.as_bytes().to_vec()).with_content_type("text/html; charset=utf-8").with_header("Retry-After", "$wait")
@@ -224,7 +224,7 @@ priv fn login_post() -> http.Response needs { djugular.Web, djugular.auth.Accoun
                 if djugular.auth.record_auth_failure("login", data.username)? is .Some(wait) {
                     form.add_error("", "Too many failed login attempts. Please wait and try again.")
                     let r = djugular.render("admin/login.html", AdminLoginCtx {
-                        admin_root: root, title: "Log in", form, next, not_staff_message: "",
+                        admin_root: root, title: "Log in", nav_apps: [], form, next, not_staff_message: "",
                         allow_passkey_login: !pk_begin.is_empty(), passkey_begin_url: pk_begin, passkey_finish_url: pk_finish
                     })?
                     return http.Response.bytes(429, r.body.as_bytes().to_vec()).with_content_type("text/html; charset=utf-8").with_header("Retry-After", "$wait")
@@ -234,22 +234,23 @@ priv fn login_post() -> http.Response needs { djugular.Web, djugular.auth.Accoun
         }
     }
     djugular.render("admin/login.html", AdminLoginCtx {
-        admin_root: root, title: "Log in", form, next, not_staff_message: "",
+        admin_root: root, title: "Log in", nav_apps: [], form, next, not_staff_message: "",
         allow_passkey_login: !pk_begin.is_empty(), passkey_begin_url: pk_begin, passkey_finish_url: pk_finish
     })?
 }
 
 priv fn logout_post() -> http.Response needs { djugular.Web } fails { djugular.Error, djugular.hemorm.Error } {
     djugular.auth.logout()?
-    djugular.render("admin/logged_out.html", AdminPlainCtx { admin_root: admin_root(), title: "Logged out" })?
+    djugular.render("admin/logged_out.html", AdminPlainCtx { admin_root: admin_root(), title: "Logged out", nav_apps: [] })?
 }
 
-priv fn self_password_get() -> http.Response needs { djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
-    let _ = require_staff()?
-    djugular.render("admin/password_change_form.html", AdminPasswordCtx { admin_root: admin_root(), title: "Password change", form: djugular.auth.PasswordForm.blank() })?
+priv fn self_password_get() -> http.Response needs { Registry, djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+    let u = require_staff()?
+    let nav_apps = visible_apps(u, "", "", "", false)?
+    djugular.render("admin/password_change_form.html", AdminPasswordCtx { admin_root: admin_root(), title: "Password change", nav_apps, form: djugular.auth.PasswordForm.blank() })?
 }
 
-priv fn self_password_post() -> http.Response needs { djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+priv fn self_password_post() -> http.Response needs { Registry, djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let u = require_staff()?
     let form = djugular.auth.PasswordForm.bind(djugular.Request.post())
     if form.clean() is .Some(data) {
@@ -267,32 +268,34 @@ priv fn self_password_post() -> http.Response needs { djugular.Web, djugular.aut
             return djugular.redirect("${admin_root()}/password_change/done/")
         }
     }
-    djugular.render("admin/password_change_form.html", AdminPasswordCtx { admin_root: admin_root(), title: "Password change", form })?
+    let nav_apps = visible_apps(u, "", "", "", false)?
+    djugular.render("admin/password_change_form.html", AdminPasswordCtx { admin_root: admin_root(), title: "Password change", nav_apps, form })?
 }
 
-priv fn self_password_done() -> http.Response needs { djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
-    let _ = require_staff()?
-    djugular.render("admin/password_change_done.html", AdminPlainCtx { admin_root: admin_root(), title: "Password change successful" })?
+priv fn self_password_done() -> http.Response needs { Registry, djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+    let u = require_staff()?
+    let nav_apps = visible_apps(u, "", "", "", false)?
+    djugular.render("admin/password_change_done.html", AdminPlainCtx { admin_root: admin_root(), title: "Password change successful", nav_apps })?
 }
 
 // ── Index & App Index ───────────────────────────────────────────────────────
 
 @derive(djugular.templatelet.Context)
-struct IndexModelItem { label: str, url: str, add_url: str }
+struct IndexModelItem { label: str, url: str, add_url: str, count: i64, active: bool }
 
 @derive(djugular.templatelet.Context)
-struct IndexAppItem { label: str, url: str, models: Vec<IndexModelItem> }
+struct IndexAppItem { label: str, url: str, active: bool, models: Vec<IndexModelItem> }
 
 @derive(djugular.templatelet.Context)
-struct RecentItem { action: str, object_repr: str, model: str, url: str }
+struct RecentItem { action: str, action_tone: str, time: str, object_repr: str, model: str, url: str }
 
 @derive(djugular.templatelet.Context)
-struct AdminIndexCtx { admin_root: str, title: str, apps: Vec<IndexAppItem>, recent: Vec<RecentItem> }
+struct AdminIndexCtx { admin_root: str, title: str, nav_apps: Vec<IndexAppItem>, apps: Vec<IndexAppItem>, recent: Vec<RecentItem> }
 
 @derive(djugular.templatelet.Context)
-struct AppIndexCtx { admin_root: str, title: str, app: IndexAppItem }
+struct AppIndexCtx { admin_root: str, title: str, nav_apps: Vec<IndexAppItem>, app: IndexAppItem }
 
-priv fn visible_apps(u: djugular.auth.User, only_app: str) -> Vec<IndexAppItem> needs { Registry, djugular.Web } fails { djugular.hemorm.Error } {
+fn visible_apps(u: djugular.auth.User, only_app: str, active_app: str, active_slug: str, include_counts: bool) -> Vec<IndexAppItem> needs { Registry, djugular.Web } fails { djugular.hemorm.Error } {
     let root = admin_root()
     let entries = registry()
     let app_names: Vec<str> = []
@@ -308,10 +311,22 @@ priv fn visible_apps(u: djugular.auth.User, only_app: str) -> Vec<IndexAppItem> 
             if e.app != aname || !has_any_perm(u, e)? { continue }
             let murl = "$root/${e.app}/${e.slug}/"
             let aurl = if can_add_entry(u, e)? { "${murl}add/" } else { "" }
-            items.push(IndexModelItem { label: model_plural(e.admin.model), url: murl, add_url: aurl })
+            let count: i64 = if include_counts { djugular.hemorm.dynamic_count(e.admin.model, [])?.to_i64() } else { -1 }
+            items.push(IndexModelItem {
+                label: model_plural(e.admin.model)
+                url: murl
+                add_url: aurl
+                count
+                active: e.app == active_app && e.slug == active_slug
+            })
         }
         if !items.is_empty() {
-            out.push(IndexAppItem { label: djugular.intake.label_words(aname), url: "$root/$aname/", models: items })
+            out.push(IndexAppItem {
+                label: djugular.intake.label_words(aname)
+                url: "$root/$aname/"
+                active: aname == active_app
+                models: items
+            })
         }
     }
     out
@@ -320,12 +335,17 @@ priv fn visible_apps(u: djugular.auth.User, only_app: str) -> Vec<IndexAppItem> 
 priv fn index_page() -> http.Response needs { Registry, djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let u = require_staff()?
     let root = admin_root()
-    let apps = visible_apps(u, "")?
+    let apps = visible_apps(u, "", "", "", true)?
     let entries = registry()
     let logs = LogEntry.objects().filter { l => l.user.eq(u.key()) }.limit(10).all()?
     let recent: Vec<RecentItem> = []
     for l in logs {
-        let act = match l.action_flag { 1 => "Added", 2 => "Changed", 3 => "Deleted", _ => "Action" }
+        let (act, tone) = match l.action_flag {
+            1 => ("Added", "success")
+            2 => ("Changed", "info")
+            3 => ("Deleted", "danger")
+            _ => ("Action", "neutral")
+        }
         let url = ""
         if l.action_flag != FLAG_DELETE {
             for e in entries {
@@ -335,17 +355,18 @@ priv fn index_page() -> http.Response needs { Registry, djugular.Web, djugular.a
                 }
             }
         }
-        recent.push(RecentItem { action: act, object_repr: l.object_repr.clone(), model: l.model.clone(), url })
+        recent.push(RecentItem { action: act, action_tone: tone, time: djugular.hemorm.time_text(l.action_time), object_repr: l.object_repr.clone(), model: l.model.clone(), url })
     }
-    djugular.render("admin/index.html", AdminIndexCtx { admin_root: root, title: "Site administration", apps, recent })?
+    djugular.render("admin/index.html", AdminIndexCtx { admin_root: root, title: "Site administration", nav_apps: apps.clone(), apps, recent })?
 }
 
 priv fn app_index_page(app_name: str) -> http.Response needs { Registry, djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let u = require_staff()?
-    let apps = visible_apps(u, app_name)?
+    let apps = visible_apps(u, app_name, app_name, "", true)?
     if apps.is_empty() { fail djugular.Error.NotFound }
     let app = apps[0].clone()
-    djugular.render_first(["admin/$app_name/app_index.html", "admin/app_index.html"], AppIndexCtx { admin_root: admin_root(), title: app.label.clone(), app })?
+    let nav_apps = visible_apps(u, "", app_name, "", false)?
+    djugular.render_first(["admin/$app_name/app_index.html", "admin/app_index.html"], AppIndexCtx { admin_root: admin_root(), title: app.label.clone(), nav_apps, app })?
 }
 
 // ── History page ────────────────────────────────────────────────────────────
@@ -354,7 +375,7 @@ priv fn app_index_page(app_name: str) -> http.Response needs { Registry, djugula
 struct HistoryRow { time: str, username: str, message: str }
 
 @derive(djugular.templatelet.Context)
-struct HistoryCtx { admin_root: str, title: str, app_url: str, app_label: str, list_url: str, model_plural: str, object_url: str, object_repr: str, entries: Vec<HistoryRow> }
+struct HistoryCtx { admin_root: str, title: str, nav_apps: Vec<IndexAppItem>, app_url: str, app_label: str, list_url: str, model_plural: str, object_url: str, object_repr: str, entries: Vec<HistoryRow> }
 
 priv fn history_page(app_name: str, slug: str, id: i64) -> http.Response needs { Registry, djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let u = require_staff()?
@@ -379,9 +400,11 @@ priv fn history_page(app_name: str, slug: str, id: i64) -> http.Response needs {
     }
     let root = admin_root()
     let list_url = "$root/${e.app}/${e.slug}/"
+    let nav_apps = visible_apps(u, "", e.app, e.slug, false)?
     djugular.render_first(model_templates(e.app, e.slug, "object_history.html"), HistoryCtx {
         admin_root: root
         title: "Change history: $repr"
+        nav_apps
         app_url: "$root/${e.app}/"
         app_label: djugular.intake.label_words(e.app)
         list_url: list_url.clone()

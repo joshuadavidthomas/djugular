@@ -143,6 +143,8 @@ pub fn incident_admin() -> djugular.morgue.ModelAdmin {
 
 The admin loads foreign keys in `list_display` in the same query, so a list of 100 rows is still one query for the rows and one for the count.
 
+Active filters and date drill-downs appear as removable chips above the table with a **Clear all** link, booleans and choices render as compact badges, ticking rows shows a live selected count in the action bar, and search, filter, sort and page links update the table in place (falling back to normal navigation without JavaScript).
+
 ### A column of your own
 
 A column that isn't a field is a [template filter](templatelet.md#add-a-filter-a-function-or-a-test) that's given the row as a `djugular.templatelet.Value`:
@@ -228,7 +230,7 @@ pub fn incident_with_witnesses() -> djugular.morgue.ModelAdmin {
 | `max_num` | At most this many rows (`0` for no limit) |
 | `stacked` | `false` by default (a table); `true` gives each row its own block |
 
-The parent row, its `ManyToMany` selections and all inline rows save together in one `djugular.hemorm.atomic` transaction. A `ManyToMany` checklist or `ForeignKey` menu offers the first 500 rows plus every row already chosen, and saving only unticks boxes the page showed, so links past the first 500, or added by someone else meanwhile, stay. Staff only see inlines for models they have `view`, `add`, `change` or `delete` permission on: without `add` permission there are no blank `extra` rows, without `change` permission existing rows are read-only, and without `delete` permission there are no Delete checkboxes.
+The parent row, its `ManyToMany` selections and all inline rows save together in one `djugular.hemorm.atomic` transaction. Staff with `add` permission get an **+ Add another** button to append blank inline rows in the browser (up to `max_num` when set). A `ManyToMany` checklist or `ForeignKey` menu offers the first 500 rows plus every row already chosen, and saving only unticks boxes the page showed, so links past the first 500, or added by someone else meanwhile, stay. Staff only see inlines for models they have `view`, `add`, `change` or `delete` permission on: without `add` permission there are no blank `extra` rows, without `change` permission existing rows are read-only, and without `delete` permission there are no Delete checkboxes.
 
 ### Read-only models
 
@@ -244,7 +246,7 @@ pub fn weapon_log_admin() -> djugular.morgue.ModelAdmin {
 }
 ```
 
-A `str` field with `kind: .Image` or `.File` gets a file input. A file sent with the form is saved through `djugular.files.Storage` (store `"default"`, under `morgue/<app>/<model>/<field>/`, 25 MB at most, `.Image` only taking raster images) once everything else on the form is valid, and its key is stored on the row; without one, the stored key stays. A file that's refused or can't be stored is an error on that field, and a file saved for a form that then fails is deleted again.
+A `str` field with `kind: .Image` or `.File` gets a file input (with an inline thumbnail preview for `.Image` fields that already have a file). A file sent with the form is saved through `djugular.files.Storage` (store `"default"`, under `morgue/<app>/<model>/<field>/`, 25 MB at most, `.Image` only taking raster images) once everything else on the form is valid, and its key is stored on the row; without one, the stored key stays. A file that's refused or can't be stored is an error on that field, and a file saved for a form that then fails is deleted again. Long forms keep their Save and Delete controls in a sticky footer bar.
 
 ## History
 
@@ -274,9 +276,11 @@ Make sure your rule lets `djugular.Session` and `djugular.auth.User` through so 
 
 ## Change how it looks
 
-`djugular.morgue.app()` ships the admin's stylesheet and script in its `static_assets`, and its templates in its `templates`, so it works with `debug` on or off, without `collectstatic`. To override them, put your own `admin/admin.css` or `admin/admin.js` in `static/`. With `debug` off, they're hashed and compressed alongside your own [static files](project.md#static-files) (and exported by `collectstatic`).
+The admin is built on [`djugular.ui`](ui.md) components: a persistent collapsible sidebar (a slide-over drawer on narrow screens), a `⌘K` / `Ctrl+K` quick-jump palette across every model you can view or add, and a light/dark theme toggle that follows your system preference and remembers overrides. It ships with no inline scripts or inline styles, so it works under a strict `Content-Security-Policy` with nonces.
 
-Its templates are [Jinja](templatelet.md), under Django's admin names:
+`djugular.morgue.app()` bundles the admin's stylesheet and script (`admin/admin.css`, `admin/admin.js`), the `djugular.ui` kit (`ui/ui.css`, `ui/ui.js`), and all of their templates, so it works with `debug` on or off, without `collectstatic` and without adding `djugular.ui.app()` separately. To override the look, put your own `admin/admin.css` or `admin/admin.js` in `static/`, or override the default crimson accent (`--brand` / `--ui-accent`) in `{% block extrastyle %}`. With `debug` off, they're hashed and compressed alongside your own [static files](project.md#static-files) (and exported by `collectstatic`).
+
+Its templates are [Jinja](templatelet.md), under Django's admin names (including `title`, `site_title`, `extrastyle`, `branding`, `nav_global`, `sidebar`, `breadcrumbs`, `content` and `extrajs` blocks in `admin/base.html`):
 
 | Template | Used for |
 |---|---|
