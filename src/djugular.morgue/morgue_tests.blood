@@ -303,6 +303,11 @@ test "morgue.check validates ModelAdmin configs" {
         let bad_req = djugular.App { name: "bad", models: [Tool.model(), CaseFile.model()] }
         let bad_req_admins: Vec<ModelAdmin> = [.{ model: CaseFile.model(), fields: ["notes"] }]
         check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_req], urls: OfficeSite.Http.urls(), secret_key: "k" }, bad_req_admins, "omits required field")
+
+        // Inline including ManyToMany field fails.
+        let bad_inl = djugular.App { name: "bad", models: [Tool.model(), CaseFile.model()] }
+        let bad_inl_admins: Vec<ModelAdmin> = [.{ model: djugular.auth.User.model(), inlines: [.{ model: CaseFile.model(), key: "reporter", fields: ["title", "tools"] }] }]
+        check_fails(djugular.Settings { apps: [djugular.auth.app(), app(), bad_inl], urls: OfficeSite.Http.urls(), secret_key: "k" }, bad_inl_admins, "ManyToMany")
     }
 }
 
@@ -907,6 +912,57 @@ test "morgue UI templates pass static component check and render sidebar, chips,
             djugular.auth.login_client(mut vc, viewer)?
             let vchg = body_of(vc.get("/office/morguetest/casefile/${c1.id}/change/"))
             assert !vchg.contains("data-inline-add=\"inl_0\"") && !vchg.contains("data-inline-template")
+
+            // Read-only parent (view_casefile + add_clue, no change_casefile) must NOT get editable inlines or + Add another.
+            grant(mut viewer, "morguetest", "add_clue")?
+            let vchg2 = body_of(vc.get("/office/morguetest/casefile/${c1.id}/change/"))
+            assert !vchg2.contains("data-inline-add=\"inl_0\"") && !vchg2.contains("data-inline-template")
+
+            // Add-only user (only add_clue, no view/change_clue): no changelist link, no row count leak, Add link kept.
+            let adder = make_staff("adder", "adder-pw-99", false)?
+            grant(mut adder, "morguetest", "add_clue")?
+            let ac = djugular.testing.client()
+            djugular.auth.login_client(mut ac, adder)?
+            let aidx = body_of(ac.get("/office/"))
+            assert aidx.contains("/office/morguetest/clue/add/")
+            assert !aidx.contains("href=\"/office/morguetest/clue/\"")
+            assert !aidx.contains("data-ui-href=\"/office/morguetest/clue/\"")
+            assert !aidx.contains("<td class=\"morgue-col-count\"><span class=\"ui-badge")
+
+            // Invalid filter & date query params must NOT show active filter chips.
+            let bad_f = body_of(client.get("/office/morguetest/casefile/?f_reporter=notanid&dh_year=badyear"))
+            assert !bad_f.contains("morgue-chips-bar")
+
+            // Keyboard logout menu item + noscript fallback + stable messages region are present.
+            assert idx.contains("data-morgue-logout") && idx.contains("<noscript") && idx.contains("id=\"morgue-messages\"")
+
+            // Bound form re-render with a gap in dynamic inline indices (0, 2, 3 with max_num=3) preserves ALL typed rows.
+            let existing_clue = Clue.create(Clue { name: "Old clue", statement: "by dock", case_file: c1.key() })?
+            let err_post = client.post("/office/morguetest/casefile/${c1.id}/change/", [
+                ("title", "") // triggers parent required error
+                ("status", "Unexplained")
+                ("screams", "3")
+                ("inl_0-TOTAL_FORMS", "4")
+                ("inl_0-0-id", "${existing_clue.id}")
+                ("inl_0-0-name", "Old clue")
+                ("inl_0-0-statement", "by dock")
+                // index 1 intentionally omitted (dynamically removed)
+                ("inl_0-2-id", "0")
+                ("inl_0-2-name", "Second clue")
+                ("inl_0-2-statement", "by cabin")
+                ("inl_0-3-id", "0")
+                ("inl_0-3-name", "Third clue")
+                ("inl_0-3-statement", "by lake")
+                ("_save", "1")
+            ])
+            let err_html = body_of(err_post)
+            assert err_post.status == 200
+            assert err_html.contains("Second clue") && err_html.contains("Third clue")
+            assert err_html.contains("name=\"inl_0-TOTAL_FORMS\" value=\"4\"")
+            assert err_html.contains("data-inline-dynamic") && err_html.contains("data-inline-remove")
+            assert err_html.contains("id=\"id_title_error\"")
+            // Blank inline inputs must not carry native `required` attribute.
+            assert !err_html.contains("name=\"inl_0-__prefix__-name\" maxlength=\"100\" required")
         }
     }
 }

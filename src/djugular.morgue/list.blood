@@ -262,7 +262,7 @@ priv fn render_changelist(
         if search_cond(m, ma.search_fields, search_q, app_models) is .Some(c) { wheres.push(c) }
     }
 
-    // Sidebar filters & active filter chips
+    // Sidebar filters & active filter chips (only add a chip when the filter condition actually applies)
     let now = djugular.Configuration.now()
     let filter_groups: Vec<FilterGroup> = []
     let active_filters: Vec<LinkItem> = []
@@ -271,11 +271,15 @@ priv fn render_changelist(
         if f.options.secret { continue }
         let param = "f_${f.name}"
         let active = (djugular.Request.get(param) ?? "").trim()
+        let applied = false
         if !active.is_empty() {
-            if filter_cond(f, active, now) is .Some(c) { wheres.push(c) }
+            if filter_cond(f, active, now) is .Some(c) {
+                wheres.push(c)
+                applied = true
+            }
         }
-        let grp = build_filter_group(m, f, param, active, qpairs, app_models)?
-        if !active.is_empty() {
+        let grp = build_filter_group(m, f, param, if applied { active.clone() } else { "" }, qpairs, app_models)?
+        if applied {
             let chosen_lbl = active.clone()
             for opt in grp.options {
                 if opt.selected { chosen_lbl = opt.label.clone(); break }
@@ -294,8 +298,12 @@ priv fn render_changelist(
             let dh_y = (djugular.Request.get("dh_year") ?? "").trim()
             let dh_m = (djugular.Request.get("dh_month") ?? "").trim()
             let dh_d = (djugular.Request.get("dh_day") ?? "").trim()
-            if date_range_cond(dh_field.column, dh_y, dh_m, dh_d) is .Some(c) { wheres.push(c) }
-            if !dh_y.is_empty() {
+            let dh_applied = false
+            if date_range_cond(dh_field.column, dh_y, dh_m, dh_d) is .Some(c) {
+                wheres.push(c)
+                dh_applied = true
+            }
+            if dh_applied {
                 let dh_lbl = if dh_m.is_empty() { dh_y.clone() } else if dh_d.is_empty() { "$dh_y-$dh_m" } else { "$dh_y-$dh_m-$dh_d" }
                 active_filters.push(LinkItem { label: "Date: $dh_lbl", url: query_with(qpairs, "dh_year", .None, ["page", "dh_month", "dh_day"]) })
             }
@@ -431,7 +439,9 @@ priv fn render_changelist(
                     let fk_list = lookup_choices(editable_fk_choices, f.name)
                     let df = djugular.intake.field_from_model(f, djugular.intake.format_val(decoded, f.kind), true, fk_list)
                     let val = if !post_data.is_empty() { post_last(post_data, "$prefix${f.name}") ?? "" } else { df.start_value() }
-                    cells.push(ListCell { url: "", html: djugular.templatelet.Safe { html: df.render_input(val, !cerrs.is_empty(), prefix) }, errors: cerrs })
+                    let lbl = if f.options.label.is_empty() { djugular.intake.label_words(f.name) } else { f.options.label.clone() }
+                    let raw_inp = add_aria_label(df.render_input(val, !cerrs.is_empty(), prefix), "$lbl (row $id)")
+                    cells.push(ListCell { url: "", html: djugular.templatelet.Safe { html: raw_inp }, errors: cerrs })
                 } else if f.kind == .ForeignKey {
                     let txt = ""
                     if !(decoded is .Null) {
@@ -841,4 +851,13 @@ priv fn lookup_choices(all: [(str, Vec<(str, str)>)], name: str) -> Vec<(str, st
 priv fn find_cell_errors(all: [(str, Vec<str>)], key: str) -> Vec<str> {
     for p in all { if p.0 == key { return p.1.clone() } }
     []
+}
+
+/// Inserts an `aria-label` attribute into the first HTML control tag (`<input`, `<select`, `<textarea`).
+fn add_aria_label(html: str, label: str) -> str {
+    let al = " aria-label=\"${esc(label)}\""
+    if html.starts_with("<input ") { return "<input$al ${html[7..html.len()]}" }
+    if html.starts_with("<select ") { return "<select$al ${html[8..html.len()]}" }
+    if html.starts_with("<textarea ") { return "<textarea$al ${html[10..html.len()]}" }
+    html.clone()
 }

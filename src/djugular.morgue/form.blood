@@ -6,6 +6,7 @@ namespace djugular.morgue
 
 @derive(djugular.templatelet.Context)
 struct FormFieldItem {
+    name: str
     label: str
     label_tag: djugular.templatelet.Safe
     html: djugular.templatelet.Safe
@@ -26,6 +27,7 @@ struct InlineRowItem {
     errors: Vec<str>
     can_delete: bool
     delete_checked: bool
+    is_dynamic: bool
 }
 
 @derive(djugular.templatelet.Context)
@@ -37,6 +39,7 @@ struct InlineItem {
     can_delete: bool
     can_add_more: bool
     max_num: u64
+    next_index: u64
     has_empty_row: bool
     empty_row: InlineRowItem
     rows: Vec<InlineRowItem>
@@ -79,7 +82,7 @@ struct UserPasswordCtx {
     form: djugular.intake.Bound<djugular.auth.NewPasswordForm>
 }
 
-fn form_get(app_name: str, slug: str, id: i64) -> http.Response needs { Registry, djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+fn form_get(app_name: str, slug: str, id: i64) -> http.Response needs { Registry, djugular.Web, djugular.files.Storage, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     render_form(app_name, slug, id, [], [], [], [])?
 }
 
@@ -120,7 +123,7 @@ priv fn render_form(
     non_field_errors: Vec<str>
     field_errors: Vec<(str, Vec<str>)>
     inline_errors: Vec<(str, Vec<str>)>
-) -> http.Response needs { Registry, djugular.Web, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
+) -> http.Response needs { Registry, djugular.Web, djugular.files.Storage, djugular.auth.SecondStep, djugular.auth.Config } fails { djugular.Error, djugular.hemorm.Error } {
     let u = require_staff()?
     let e = find_entry(app_name, slug) ?? fail djugular.Error.NotFound
     let is_add = id == 0
@@ -181,7 +184,7 @@ priv fn render_form(
             if find_column(ma, name) is .Some(cc) {
                 let lbl = if cc.label.is_empty() { djugular.intake.label_words(cc.name) } else { cc.label.clone() }
                 let html = match row_val { .Some(rv) => eval_column_html(cc, rv), .None => djugular.templatelet.Safe { html: "-" } }
-                items.push(FormFieldItem { label: lbl, label_tag: djugular.templatelet.Safe { html: "" }, html, help_text: "", errors: [], is_readonly: true, is_checkbox: false })
+                items.push(FormFieldItem { name: "", label: lbl, label_tag: djugular.templatelet.Safe { html: "" }, html, help_text: "", errors: [], is_readonly: true, is_checkbox: false })
                 continue
             }
             let .Some(f) = djugular.hemorm.dynamic_field(m, name) else { continue }
@@ -189,7 +192,7 @@ priv fn render_form(
             let ro = !can_save || !f.options.editable || readonly_names.contains(f.name) || (!is_add && f.name == added_by) || (is_user_table(m.table) && !u.is_superuser && is_privileged_user_field(f.name))
             let ferrs = lookup_errs(field_errors, f.name)
             let prepop_src = if is_add { find_prepop_src(prepop_pairs, f.name) } else { "" }
-            items.push(render_one_field(u, m, f, id, existing, stored_fields, post, is_bound, ro, autocomplete_names.contains(f.name), prepop_src, "", ferrs, app_models, entries, root)?)
+            items.push(render_one_field(u, m, f, id, existing, stored_fields, post, is_bound, ro, autocomplete_names.contains(f.name), prepop_src, "", false, ferrs, app_models, entries, root)?)
         }
         fieldsets.push(FieldsetItem { title: fs.0.clone(), fields: items })
     }
@@ -204,8 +207,8 @@ priv fn render_form(
             fieldsets.push(FieldsetItem {
                 title: "Password"
                 fields: [
-                    FormFieldItem { label: "Password", label_tag: djugular.templatelet.Safe { html: p1.render_label() }, html: djugular.templatelet.Safe { html: p1.render_input("", !p1_errs.is_empty()) }, help_text: "", errors: p1_errs, is_readonly: false, is_checkbox: false }
-                    FormFieldItem { label: "Password confirmation", label_tag: djugular.templatelet.Safe { html: p2.render_label() }, html: djugular.templatelet.Safe { html: p2.render_input("", !p2_errs.is_empty()) }, help_text: p2.help_text(), errors: p2_errs, is_readonly: false, is_checkbox: false }
+                    FormFieldItem { name: "password1", label: "Password", label_tag: djugular.templatelet.Safe { html: p1.render_label() }, html: djugular.templatelet.Safe { html: p1.render_input("", !p1_errs.is_empty()) }, help_text: "", errors: p1_errs, is_readonly: false, is_checkbox: false }
+                    FormFieldItem { name: "password2", label: "Password confirmation", label_tag: djugular.templatelet.Safe { html: p2.render_label() }, html: djugular.templatelet.Safe { html: p2.render_input("", !p2_errs.is_empty()) }, help_text: p2.help_text(), errors: p2_errs, is_readonly: false, is_checkbox: false }
                 ]
             })
         } else {
@@ -217,7 +220,7 @@ priv fn render_form(
             fieldsets.push(FieldsetItem {
                 title: "Password"
                 fields: [
-                    FormFieldItem { label: "Password", label_tag: djugular.templatelet.Safe { html: "" }, html: djugular.templatelet.Safe { html: pw_html }, help_text: "", errors: [], is_readonly: true, is_checkbox: false }
+                    FormFieldItem { name: "", label: "Password", label_tag: djugular.templatelet.Safe { html: "" }, html: djugular.templatelet.Safe { html: pw_html }, help_text: "", errors: [], is_readonly: true, is_checkbox: false }
                 ]
             })
         }
@@ -227,7 +230,7 @@ priv fn render_form(
     let inlines: Vec<InlineItem> = []
     for ii in 0..ma.inlines.len() {
         let inl = ma.inlines[ii]
-        if build_inline_item(u, inl, ii, id, post, is_bound, field_errors, inline_errors, app_models, entries, root)? is .Some(item) {
+        if build_inline_item(u, inl, ii, id, can_save, post, is_bound, field_errors, inline_errors, app_models, entries, root)? is .Some(item) {
             inlines.push(item)
         }
     }
@@ -283,11 +286,12 @@ priv fn render_one_field(
     is_autocomplete: bool
     prepop_src: str
     prefix: str
+    suppress_required: bool
     errors: Vec<str>
     app_models: [(str, Vec<djugular.hemorm.ModelInfo>)]
     entries: [Entry]
     root: str
-) -> FormFieldItem needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+) -> FormFieldItem needs { djugular.hemorm.Db, djugular.Configuration, djugular.files.Storage } fails { djugular.hemorm.Error } {
     let lbl = if f.options.label.is_empty() { djugular.intake.label_words(f.name) } else { f.options.label.clone() }
     let full_name = "$prefix${f.name}"
 
@@ -308,25 +312,20 @@ priv fn render_one_field(
                 }
             }
             let text = if names.is_empty() { "-" } else { std.text.join(names, ", ") }
-            let ro_html = if text.contains("\n") || ((text.starts_with("{") || text.starts_with("[")) && text.len() > 40) {
-            "<pre class=\"morgue-readonly-pre\">${esc(text)}</pre>"
-        } else {
-            esc(text)
-        }
-        return FormFieldItem { label: lbl, label_tag: djugular.templatelet.Safe { html: "" }, html: djugular.templatelet.Safe { html: ro_html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: true, is_checkbox: false }
+            return FormFieldItem { name: full_name, label: lbl, label_tag: djugular.templatelet.Safe { html: "" }, html: djugular.templatelet.Safe { html: esc(text) }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: true, is_checkbox: false }
         }
 
         if is_autocomplete {
             if find_entry_by_table(entries, f.to) is .Some(te) {
                 let html = render_autocomplete(full_name, "$root/autocomplete/?app=${enc_param(te.app)}&model=${enc_param(te.slug)}", true, te.admin.model, selected_ids)?
-                return FormFieldItem { label: lbl, label_tag: djugular.templatelet.Safe { html: "<label for=\"id_${esc(full_name)}_ac\">${esc(lbl)}:</label>" }, html: djugular.templatelet.Safe { html: html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: false, is_checkbox: false }
+                return FormFieldItem { name: full_name, label: lbl, label_tag: djugular.templatelet.Safe { html: "<label for=\"id_${esc(full_name)}_ac\">${esc(lbl)}:</label>" }, html: djugular.templatelet.Safe { html: html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: false, is_checkbox: false }
             }
         }
 
         // Default searchable checklist for ManyToMany
         let choices = match find_owner(app_models, f.to) { .Some(t) => fk_choices_with(t.1, selected_ids)?, .None => [] }
         let html = render_m2m_checklist(full_name, choices, selected_ids)
-        return FormFieldItem { label: lbl, label_tag: djugular.templatelet.Safe { html: "<label>${esc(lbl)}:</label>" }, html: djugular.templatelet.Safe { html: html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: false, is_checkbox: false }
+        return FormFieldItem { name: full_name, label: lbl, label_tag: djugular.templatelet.Safe { html: "<label>${esc(lbl)}:</label>" }, html: djugular.templatelet.Safe { html: html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: false, is_checkbox: false }
     }
 
     let col_idx = stored_index(stored_fields, f.name)
@@ -356,7 +355,7 @@ priv fn render_one_field(
         } else {
             esc(text)
         }
-        return FormFieldItem { label: lbl, label_tag: djugular.templatelet.Safe { html: "" }, html: djugular.templatelet.Safe { html: ro_html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: true, is_checkbox: false }
+        return FormFieldItem { name: full_name, label: lbl, label_tag: djugular.templatelet.Safe { html: "" }, html: djugular.templatelet.Safe { html: ro_html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: true, is_checkbox: false }
     }
 
     if f.kind == .ForeignKey && is_autocomplete {
@@ -365,7 +364,7 @@ priv fn render_one_field(
                 parse_id_list(post_all(post, full_name))
             } else if cur_val is .Int { value: tid } && tid > 0 { [tid] } else { [] }
             let html = render_autocomplete(full_name, "$root/autocomplete/?app=${enc_param(te.app)}&model=${enc_param(te.slug)}", false, te.admin.model, sel)?
-            return FormFieldItem { label: lbl, label_tag: djugular.templatelet.Safe { html: "<label for=\"id_${esc(full_name)}_ac\">${esc(lbl)}:</label>" }, html: djugular.templatelet.Safe { html: html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: false, is_checkbox: false }
+            return FormFieldItem { name: full_name, label: lbl, label_tag: djugular.templatelet.Safe { html: "<label for=\"id_${esc(full_name)}_ac\">${esc(lbl)}:</label>" }, html: djugular.templatelet.Safe { html: html }, help_text: f.options.help_text.clone(), errors: errors.clone(), is_readonly: false, is_checkbox: false }
         }
     }
 
@@ -384,22 +383,26 @@ priv fn render_one_field(
         // What's stored stays unless a new file is chosen; the browser can't send the old key back.
         let kept = if row_id > 0 { df.start_value() } else { "" }
         let preview_html = ""
-        if f.options.kind == .Image && !kept.is_empty() && !kept.starts_with("/") && !kept.contains("..") {
-            let mbase = djugular.Configuration.media_url()
-            if !mbase.is_empty() {
-                let slash = if mbase.ends_with("/") { "" } else { "/" }
-                preview_html = "<img class=\"morgue-thumb\" src=\"${esc(mbase)}$slash${esc(kept)}\" alt=\"${esc(lbl)}\" loading=\"lazy\">"
+        if f.options.kind == .Image && !kept.is_empty() {
+            let resolved: Option<str> = try djugular.files.url(kept)
+            if resolved is .Some(img_url) && !img_url.is_empty() {
+                preview_html = "<img class=\"morgue-thumb\" src=\"${esc(img_url)}\" alt=\"${esc(lbl)}\" loading=\"lazy\">"
             }
         }
         let cur_note = if !kept.is_empty() { "<div class=\"morgue-file-current\">$preview_html<div class=\"helptext\">Currently: <code>${esc(kept)}</code></div></div>" } else { "" }
         "$cur_note<input type=\"file\" name=\"${esc(full_name)}\" id=\"id_${esc(full_name)}\"$acc>"
     } else {
-        df.render_input(val, !errors.is_empty(), prefix)
+        let rendered = df.render_input(val, !errors.is_empty(), prefix)
+        if suppress_required { strip_required_attr(rendered) } else { rendered }
     }
     if !prepop_src.is_empty() && input_html.starts_with("<input ") {
         input_html = "<input data-prepopulate-from=\"${esc(prepop_src)}\" ${input_html[7..input_html.len()]}"
     }
+    if !prefix.is_empty() {
+        input_html = add_aria_label(input_html, lbl)
+    }
     FormFieldItem {
+        name: full_name
         label: lbl
         label_tag: djugular.templatelet.Safe { html: df.render_label(prefix) }
         html: djugular.templatelet.Safe { html: input_html }
@@ -460,6 +463,7 @@ priv fn build_inline_item(
     inl: Inline
     index: u64
     parent_id: i64
+    parent_can_save: bool
     post: [(str, str)]
     is_bound: bool
     field_errors: [(str, Vec<str>)]
@@ -467,15 +471,15 @@ priv fn build_inline_item(
     app_models: [(str, Vec<djugular.hemorm.ModelInfo>)]
     entries: [Entry]
     root: str
-) -> Option<InlineItem> needs { Registry, djugular.Web } fails { djugular.hemorm.Error } {
+) -> Option<InlineItem> needs { Registry, djugular.Web, djugular.files.Storage } fails { djugular.hemorm.Error } {
     let im = inl.model
     let .Some(owner) = find_owner(app_models, im.table) else { return .None }
     let capp = owner.0
     let cslug = model_slug(im)
     let p_view = can_view(u, capp, cslug)?
-    let p_add = djugular.auth.user_has_perm(u, "$capp.add_$cslug")? && (!is_group_table(im.table) || u.is_superuser)
-    let p_chg = djugular.auth.user_has_perm(u, "$capp.change_$cslug")? && (!is_group_table(im.table) || u.is_superuser)
-    let p_del = djugular.auth.user_has_perm(u, "$capp.delete_$cslug")? && (!is_group_table(im.table) || u.is_superuser)
+    let p_add = parent_can_save && djugular.auth.user_has_perm(u, "$capp.add_$cslug")? && (!is_group_table(im.table) || u.is_superuser)
+    let p_chg = parent_can_save && djugular.auth.user_has_perm(u, "$capp.change_$cslug")? && (!is_group_table(im.table) || u.is_superuser)
+    let p_del = parent_can_save && djugular.auth.user_has_perm(u, "$capp.delete_$cslug")? && (!is_group_table(im.table) || u.is_superuser)
     if !p_view && !p_add && !p_chg && !p_del { return .None }
 
     let .Some(kf) = djugular.hemorm.dynamic_field(im, inl.key) else { return .None }
@@ -493,11 +497,6 @@ priv fn build_inline_item(
         let room = if inl.max_num > existing_rows.len() { inl.max_num - existing_rows.len() } else { 0 }
         if extra > room { extra = room }
     }
-    let total = existing_rows.len() + extra
-    if is_bound {
-        let posted_n: u64 = parse_u64_opt(post_last(post, "$prefix-TOTAL_FORMS") ?? "") ?? total
-        if posted_n > total && p_add { total = if inl.max_num > 0 && posted_n > inl.max_num { inl.max_num } else { posted_n } }
-    }
 
     let headers: Vec<str> = []
     for name in fnames {
@@ -507,40 +506,85 @@ priv fn build_inline_item(
     }
 
     let rows: Vec<InlineRowItem> = []
-    for ri in 0..total {
-        let rprefix = "$prefix-$ri-"
-        let has_existing = ri < existing_rows.len()
-        let erow: Vec<djugular.hemorm.Val> = if has_existing { existing_rows[ri].clone() } else { [] }
-        let rid: i64 = if has_existing { djugular.hemorm.Column.from_val<i64>(erow[0])? } else { 0 }
-        let row_ro = if has_existing { !p_chg } else { !p_add }
-        let fitems: Vec<FormFieldItem> = []
-        for name in fnames {
-            let .Some(f) = djugular.hemorm.dynamic_field(im, name) else { continue }
-            let ro = row_ro || !f.options.editable || ro_names.contains(f.name)
-            let ferrs = lookup_errs(field_errors, "$rprefix${f.name}")
-            fitems.push(render_one_field(u, im, f, rid, erow, stored, post, is_bound, ro, false, "", rprefix, ferrs, app_models, entries, root)?)
+    let next_index: u64 = 0
+    if is_bound {
+        // Walk every posted index (preserving gaps when dynamic rows were removed) so no typed values are lost.
+        let posted_n: u64 = parse_u64_opt(post_last(post, "$prefix-TOTAL_FORMS") ?? "") ?? (existing_rows.len() + extra)
+        next_index = posted_n
+        for ri in 0..posted_n {
+            let rprefix = "$prefix-$ri-"
+            if !has_post_key(post, "${rprefix}id") { continue }
+            let posted_id: i64 = parse_i64_opt(post_last(post, "${rprefix}id") ?? "0") ?? 0
+            let matched_row: Vec<djugular.hemorm.Val> = []
+            let has_existing = false
+            if posted_id > 0 {
+                for er in existing_rows {
+                    let er_id = djugular.hemorm.Column.from_val<i64>(er[0])?
+                    if er_id == posted_id {
+                        matched_row = er.clone()
+                        has_existing = true
+                        break
+                    }
+                }
+            }
+            let rid: i64 = if has_existing { posted_id } else { 0 }
+            let row_ro = if has_existing { !p_chg } else { !p_add }
+            let fitems: Vec<FormFieldItem> = []
+            for name in fnames {
+                let .Some(f) = djugular.hemorm.dynamic_field(im, name) else { continue }
+                let ro = row_ro || !f.options.editable || ro_names.contains(f.name)
+                let ferrs = lookup_errs(field_errors, "$rprefix${f.name}")
+                fitems.push(render_one_field(u, im, f, rid, matched_row, stored, post, true, ro, false, "", rprefix, !has_existing, ferrs, app_models, entries, root)?)
+            }
+            rows.push(InlineRowItem {
+                id: rid
+                prefix: rprefix.clone()
+                fields: fitems
+                errors: lookup_errs(inline_errors, rprefix)
+                can_delete: has_existing && p_del
+                delete_checked: has_post_key(post, "${rprefix}DELETE")
+                is_dynamic: !has_existing && p_add
+            })
         }
-        rows.push(InlineRowItem {
-            id: rid
-            prefix: rprefix.clone()
-            fields: fitems
-            errors: lookup_errs(inline_errors, rprefix)
-            can_delete: has_existing && p_del
-            delete_checked: is_bound && has_post_key(post, "${rprefix}DELETE")
-        })
+    } else {
+        let total = existing_rows.len() + extra
+        next_index = total
+        for ri in 0..total {
+            let rprefix = "$prefix-$ri-"
+            let has_existing = ri < existing_rows.len()
+            let erow: Vec<djugular.hemorm.Val> = if has_existing { existing_rows[ri].clone() } else { [] }
+            let rid: i64 = if has_existing { djugular.hemorm.Column.from_val<i64>(erow[0])? } else { 0 }
+            let row_ro = if has_existing { !p_chg } else { !p_add }
+            let fitems: Vec<FormFieldItem> = []
+            for name in fnames {
+                let .Some(f) = djugular.hemorm.dynamic_field(im, name) else { continue }
+                let ro = row_ro || !f.options.editable || ro_names.contains(f.name)
+                let ferrs = lookup_errs(field_errors, "$rprefix${f.name}")
+                fitems.push(render_one_field(u, im, f, rid, erow, stored, post, false, ro, false, "", rprefix, !has_existing, ferrs, app_models, entries, root)?)
+            }
+            rows.push(InlineRowItem {
+                id: rid
+                prefix: rprefix.clone()
+                fields: fitems
+                errors: lookup_errs(inline_errors, rprefix)
+                can_delete: has_existing && p_del
+                delete_checked: false
+                is_dynamic: false
+            })
+        }
     }
 
     let has_empty_row = p_add
-    let empty_row = InlineRowItem { id: 0, prefix: "$prefix-__prefix__-", fields: [], errors: [], can_delete: false, delete_checked: false }
+    let empty_row = InlineRowItem { id: 0, prefix: "$prefix-__prefix__-", fields: [], errors: [], can_delete: false, delete_checked: false, is_dynamic: true }
     if p_add {
         let eprefix = "$prefix-__prefix__-"
         let efields: Vec<FormFieldItem> = []
         for name in fnames {
             let .Some(f) = djugular.hemorm.dynamic_field(im, name) else { continue }
             let ro = !f.options.editable || ro_names.contains(f.name)
-            efields.push(render_one_field(u, im, f, 0, [], stored, [], false, ro, false, "", eprefix, [], app_models, entries, root)?)
+            efields.push(render_one_field(u, im, f, 0, [], stored, [], false, ro, false, "", eprefix, true, [], app_models, entries, root)?)
         }
-        empty_row = InlineRowItem { id: 0, prefix: eprefix, fields: efields, errors: [], can_delete: false, delete_checked: false }
+        empty_row = InlineRowItem { id: 0, prefix: eprefix, fields: efields, errors: [], can_delete: false, delete_checked: false, is_dynamic: true }
     }
     let can_add_more = p_add && (inl.max_num == 0 || rows.len() < inl.max_num)
 
@@ -552,6 +596,7 @@ priv fn build_inline_item(
         can_delete: p_del
         can_add_more
         max_num: inl.max_num
+        next_index
         has_empty_row
         empty_row
         rows
@@ -1138,4 +1183,12 @@ priv fn lookup_errs(all: [(str, Vec<str>)], key: str) -> Vec<str> {
 priv fn find_prepop_src(pairs: [(str, str)], dst: str) -> str {
     for p in pairs { if p.0 == dst { return p.1.clone() } }
     ""
+}
+
+/// Removes the boolean ` required` attribute from the opening tag of a rendered HTML form control
+/// so untouched optional inline rows don't trip native browser validation.
+priv fn strip_required_attr(html: str) -> str {
+    let end = html.find(">") ?? return html.clone()
+    let head = html[0..end].clone().replace(" required", "")
+    "$head${html[end..html.len()]}"
 }

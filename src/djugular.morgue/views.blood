@@ -133,6 +133,10 @@ fn require_staff() -> djugular.auth.User needs { djugular.Web, djugular.auth.Sec
     }
 }
 
+fn can_view_entry(u: djugular.auth.User, e: Entry) -> bool needs { djugular.Request, djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+    if e.admin.superuser_only && !u.is_superuser { return false }
+    djugular.auth.user_has_perm(u, "${e.app}.view_${e.slug}")? || djugular.auth.user_has_perm(u, "${e.app}.change_${e.slug}")?
+}
 fn can_view(u: djugular.auth.User, app: str, slug: str) -> bool needs { Registry, djugular.Request, djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
     if find_entry(app, slug) is .Some(e) && e.admin.superuser_only && !u.is_superuser { return false }
     djugular.auth.user_has_perm(u, "$app.view_$slug")? || djugular.auth.user_has_perm(u, "$app.change_$slug")?
@@ -299,19 +303,27 @@ fn visible_apps(u: djugular.auth.User, only_app: str, active_app: str, active_sl
     let root = admin_root()
     let entries = registry()
     let app_names: Vec<str> = []
+    let kept: Vec<(Entry, bool, bool)> = []
     for e in entries {
         if !only_app.is_empty() && e.app != only_app { continue }
-        if !has_any_perm(u, e)? { continue }
+        let viewable = can_view_entry(u, e)?
+        let addable = can_add_entry(u, e)?
+        if !viewable && !addable && !can_change_entry(u, e)? && !can_delete_entry(u, e)? { continue }
         if !app_names.contains(e.app) { app_names.push(e.app.clone()) }
+        kept.push((e.clone(), viewable, addable))
     }
     let out: Vec<IndexAppItem> = []
     for aname in app_names {
         let items: Vec<IndexModelItem> = []
-        for e in entries {
-            if e.app != aname || !has_any_perm(u, e)? { continue }
-            let murl = "$root/${e.app}/${e.slug}/"
-            let aurl = if can_add_entry(u, e)? { "${murl}add/" } else { "" }
-            let count: i64 = if include_counts { djugular.hemorm.dynamic_count(e.admin.model, [])?.to_i64() } else { -1 }
+        for row in kept {
+            let e = row.0
+            let viewable = row.1
+            let addable = row.2
+            if e.app != aname { continue }
+            let base = "$root/${e.app}/${e.slug}/"
+            let murl = if viewable { base.clone() } else { "" }
+            let aurl = if addable { "${base}add/" } else { "" }
+            let count: i64 = if include_counts && viewable { djugular.hemorm.dynamic_count(e.admin.model, [])?.to_i64() } else { -1 }
             items.push(IndexModelItem {
                 label: model_plural(e.admin.model)
                 url: murl
