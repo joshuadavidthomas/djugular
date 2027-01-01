@@ -82,21 +82,38 @@ function safeSameOriginUrl(href) {
   }
 }
 
+function closeOverlay(el) {
+  if (!el) return;
+  if (typeof el.close === "function") el.close();
+  else if ("open" in el) el.open = false;
+}
+
+function closeContainingOverlay(node) {
+  if (!node || !node.closest) return;
+  const direct = node.closest("ui-dialog, ui-drawer, ui-alert-dialog, ui-popover");
+  if (direct) { closeOverlay(direct); return; }
+  // @ui-sdk/web portals overlay content panels under document.body.
+  const panel = node.closest("ui-dialog-content, ui-drawer-content, ui-alert-dialog-content, ui-popover-content");
+  if (!panel) return;
+  const tag = panel.tagName.toLowerCase().replace(/-content$/, "");
+  document.querySelectorAll(tag).forEach((el) => {
+    if ("open" in el && el.open) closeOverlay(el);
+  });
+}
+
 function activateNavItem(item, skipNativeAnchor) {
   if (!item) return;
   const innerLink = item.querySelector ? item.querySelector("a[href]") : null;
   if (innerLink) {
     if (skipNativeAnchor) return;
-    const dlg = item.closest ? item.closest("ui-dialog") : null;
-    if (dlg && typeof dlg.close === "function") dlg.close();
+    closeContainingOverlay(item);
     innerLink.click();
     return;
   }
   const href = item.getAttribute ? item.getAttribute("data-ui-href") || "" : "";
   const dest = safeSameOriginUrl(href);
   if (!dest) return;
-  const dlg = item.closest ? item.closest("ui-dialog") : null;
-  if (dlg && typeof dlg.close === "function") dlg.close();
+  closeContainingOverlay(item);
   window.location.assign(dest);
 }
 
@@ -105,7 +122,9 @@ function wireNavigation() {
   document.addEventListener("pointerdown", (ev) => {
     clickedAnchor = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
   }, true);
-  document.addEventListener("click", () => {
+  document.addEventListener("click", (ev) => {
+    const closeBtn = ev.target && ev.target.closest ? ev.target.closest("[data-ui-close]") : null;
+    if (closeBtn) closeContainingOverlay(closeBtn);
     setTimeout(() => { clickedAnchor = null; }, 0);
   }, true);
 
@@ -276,7 +295,7 @@ function wireComboboxEnhancements() {
         box.query = "";
       } else {
         box.value = text;
-        if (typeof box.close === "function") box.close();
+        closeOverlay(box);
       }
       box.dispatchEvent(new Event("change", { bubbles: true }));
     }, 0);

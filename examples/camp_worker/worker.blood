@@ -22,6 +22,29 @@ priv layer DemoD1: sql.Db needs { sql.Db } {
     fn rollback(_tx_id: u64) fails { sql.Error } { () }
 }
 
+/// Prevents visitors on the public demo from changing the shared `demo` account's password.
+priv layer DemoPasswordGuard: djugular.Middleware needs { djugular.Middleware } {
+    fn names() -> Vec<str> { djugular.Middleware.names() }
+    fn request(visiting: djugular.Visiting) -> djugular.Visited {
+        let out = djugular.Middleware.request(visiting)
+        if out.answer is .Some(_) { return out }
+        let path = out.visiting.incoming.path
+        if out.visiting.incoming.method is .Post && (path == "/admin/password_change/" || path == "/accounts/password_change/") {
+            return djugular.Visited {
+                visiting: out.visiting
+                answer: .Some(http.Response.text(403, "Password changes are disabled on the shared demo account."))
+            }
+        }
+        out
+    }
+    fn response(move res: http.Response, visiting: djugular.Visiting) -> http.Response {
+        djugular.Middleware.response(move res, visiting)
+    }
+    fn variable(name: str, visiting: djugular.Visiting) -> djugular.Visited {
+        djugular.Middleware.variable(name, visiting)
+    }
+}
+
 @derive(djugular.Serve)
 fn camp_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.morgue.Registry, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
     provide { Urls, Site.Http.App } { http.App.handle(mut req) }
@@ -227,10 +250,14 @@ pub fn djugular_fetch(req: [u8]) -> i32 {
                 djugular.auth.Middleware
                 djugular.auth.Letters
                 djugular.morgue.Registered(camp_admins())
-                camp_visitors.Server
             } {
-                ensure_seeded()
-                djugular.edge.dispatch_wasm(req)
+                provide {
+                    DemoPasswordGuard
+                    camp_visitors.Server
+                } {
+                    ensure_seeded()
+                    djugular.edge.dispatch_wasm(req)
+                }
             }
         }
     }
