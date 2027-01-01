@@ -142,10 +142,9 @@ export default {
     const outHeaders = new Headers();
     for (const [k, v] of parsed.headers) outHeaders.append(k, v);
     const nullBody = request.method === "HEAD" || parsed.status === 204 || parsed.status === 304;
-    return new Response(nullBody ? null : b64Decode(parsed.body_b64), {
-      status: parsed.status,
-      headers: outHeaders,
-    });
+    const respInit = { status: parsed.status, headers: outHeaders };
+    if (outHeaders.has("content-encoding")) respInit.encodeBody = "manual";
+    return new Response(nullBody ? null : b64Decode(parsed.body_b64), respInit);
   },
 
   async scheduled(_event, env, _ctx) {
