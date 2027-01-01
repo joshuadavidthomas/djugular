@@ -1,0 +1,175 @@
+namespace camp_worker
+
+// Camp Redwater models, views, and Morgue ModelAdmin configuration for the standalone
+// Cloudflare Workers demo (mirrors `examples/camp` without pulling native `sql.sqlite`,
+// `djugular.coroner`, or `djugular.pulse` into the Wasm package graph).
+
+@derive(djugular.hemorm.Model)
+@djugular.hemorm.Model(table: "camp_counselor", display: "name")
+pub struct Counselor {
+    id: i64 = 0
+    @djugular.hemorm.Model(max_length: 150, unique: true) name: str
+    @djugular.hemorm.Model(on_delete: .SetNull, unique: true) user: Option<djugular.hemorm.ForeignKey<djugular.auth.User>> = .None
+}
+
+pub fn counselor_for(user: djugular.auth.User) -> Counselor needs { djugular.hemorm.Db } fails { djugular.hemorm.Error } {
+    let (counselor, _) = Counselor.objects()
+        .filter { c => c.user.eq(user.key()) }
+        .get_or_create(Counselor { name: user.username.clone(), user: .Some(user.key()) })?
+    counselor
+}
+
+@derive(djugular.hemorm.Model)
+@djugular.hemorm.Model(table: "camp_weapon", ordering: "name", display: "name")
+pub struct Weapon { id: i64 = 0, @djugular.hemorm.Model(max_length: 50, unique: true) name: str }
+
+@derive(djugular.hemorm.Model)
+@djugular.hemorm.Model(table: "camp_incident", ordering: "id", display: "title")
+pub struct Incident {
+    id: i64 = 0
+    @djugular.hemorm.Model(max_length: 200) title: str
+    report: str
+    explanation: Option<str> = .None
+    weapons: djugular.hemorm.ManyToMany<Weapon> = djugular.hemorm.many()
+    @djugular.hemorm.Model(on_delete: .Cascade) reporter: djugular.hemorm.ForeignKey<Counselor>
+}
+
+@derive(djugular.Views)
+pub service Incidents {
+    @http.get(path: "/")
+    fn index() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
+
+    @http.get(path: "/incidents/new/")
+    fn new() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
+
+    @http.post(path: "/incidents/new/")
+    fn create() -> http.Response fails { djugular.Error, djugular.hemorm.Error }
+
+    @http.get(path: "/incidents/{id}/")
+    fn detail(id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error }
+}
+
+@derive(djugular.templatelet.Context)
+struct IndexPage { incidents: djugular.Page<Incident>, search: str }
+
+@derive(djugular.templatelet.Context)
+struct DetailPage { incident: Incident }
+
+@derive(djugular.intake.Form)
+pub struct IncidentForm {
+    title: str
+    @djugular.intake.Form(widget: .Textarea, help_text: "What you saw, and who was with you when you saw it.") report: str
+}
+
+@derive(djugular.templatelet.Context)
+struct FormPage { form: djugular.intake.Bound<IncidentForm> }
+
+layer IncidentViews: Incidents needs { djugular.Web, djugular.auth.Config } {
+    fn index() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
+        let search = djugular.Request.get("q") ?? ""
+        let found = Incident.objects()
+            .filter { i => i.title.icontains(search) }
+            .select_related { i => i.reporter }
+            .prefetch_related { i => i.weapons }
+        djugular.render("camp/index.html", IndexPage { incidents: djugular.paginate(found, 10)?, search })?
+    }
+
+    fn new() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
+        let _ = djugular.auth.login_required()?
+        djugular.render("camp/form.html", FormPage { form: IncidentForm.blank().model(Incident.model()) })?
+    }
+
+    fn create() -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
+        let user = djugular.auth.login_required()?
+        let form = IncidentForm.bind(djugular.Request.post()).model(Incident.model())
+        match form.clean() {
+            .Some(data) => {
+                let filed = Incident.create(Incident { title: data.title, report: data.report, reporter: counselor_for(user)?.key() })?
+                djugular.messages.success("Your report is filed. Lock your cabin door.")?
+                djugular.redirect("/camp/incidents/${filed.id}/")
+            }
+            .None => djugular.render("camp/form.html", FormPage { form })?
+        }
+    }
+
+    fn detail(id: i64) -> http.Response fails { djugular.Error, djugular.hemorm.Error } {
+        let incident = djugular.get_object_or_404(
+            Incident.objects()
+                .filter { i => i.id.eq(id) }
+                .select_related { i => i.reporter }
+                .prefetch_related { i => i.weapons },
+        )?
+        djugular.render("camp/detail.html", DetailPage { incident })?
+    }
+}
+
+@derive(djugular.Views)
+pub service Site {
+    @http.get(path: "/")
+    fn root() -> http.Response
+    @http.mount(path: "/camp")
+    fn camp(mut r: http.At<Incidents.Http.Routes>) -> http.Response
+    @http.mount(path: "/accounts")
+    fn accounts(mut r: http.At<djugular.auth.Accounts.Http.Routes>) -> http.Response
+    @http.mount(path: "/admin")
+    fn admin(mut r: http.At<djugular.morgue.Admin.Http.Routes>) -> http.Response
+}
+
+layer Urls: Site needs { djugular.Web, djugular.morgue.Registry, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
+    fn root() -> http.Response { djugular.redirect("/camp/") }
+
+    fn camp(mut r: http.At<Incidents.Http.Routes>) -> http.Response {
+        provide { IncidentViews } { Incidents.Http.handle(mut r) }
+    }
+
+    fn accounts(mut r: http.At<djugular.auth.Accounts.Http.Routes>) -> http.Response {
+        provide { djugular.auth.AccountsViews } { djugular.auth.Accounts.Http.handle(mut r) }
+    }
+
+    fn admin(mut r: http.At<djugular.morgue.Admin.Http.Routes>) -> http.Response {
+        provide { djugular.files.Disabled, djugular.morgue.AdminViews } { djugular.morgue.Admin.Http.handle(mut r) }
+    }
+}
+
+@derive(djugular.templatelet.Filter)
+fn official(value: djugular.templatelet.Value, _args: djugular.templatelet.Args) -> djugular.templatelet.Value {
+    if value.is_true() { value.clone() } else { djugular.templatelet.text("Under review.") }
+}
+
+fn camp_app() -> djugular.App {
+    djugular.App {
+        name: "camp"
+        models: [Counselor.model(), Weapon.model(), Incident.model()]
+    }
+}
+
+fn camp_admins() -> Vec<djugular.morgue.ModelAdmin> {
+    let c = Counselor.fields()
+    let w = Weapon.fields()
+    let i = Incident.fields()
+    let all = djugular.morgue.auth_admins()
+    all.append_cloned(djugular.morgue.capillary_admins())
+    all.append_cloned([
+        .{ model: Counselor.model(), list_display: [c.name.name(), c.user.name()], search_fields: [c.name.name()] }
+        .{ model: Weapon.model(), list_display: [w.name.name()], search_fields: [w.name.name()] }
+        .{
+            model: Incident.model()
+            list_display: [i.title.name(), i.reporter.name(), i.explanation.name()]
+            list_filter: [i.reporter.name(), i.weapons.name()]
+            saved_views: [
+                djugular.morgue.saved_view("Unexplained", i.explanation.is_null())
+                djugular.morgue.saved_view("Explained", i.explanation.is_null().not())
+            ]
+            search_fields: [i.title.name(), i.report.name(), "reporter__name"]
+            fieldsets: [
+                ("What happened", [i.title.name(), i.reporter.name(), i.report.name(), i.weapons.name()])
+                ("For the parents", [i.explanation.name()])
+            ]
+            autocomplete_fields: [i.reporter.name(), i.weapons.name()]
+            actions: [djugular.morgue.action("Blame raccoons", [i.explanation.set(.Some("Raccoons."))]).only(i.explanation.is_null())]
+        }
+    ])
+    all
+}
+
+fn camp_auth_options() -> djugular.auth.Options { djugular.auth.Options { login_redirect_url: "/camp/" } }

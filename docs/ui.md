@@ -306,7 +306,7 @@ fn app_stories() -> Vec<djugular.ui.Story> {
 }
 ```
 
-You can also mount the docs directly inside your site's `Site` service during development (`djugular.ui.Docs` + `djugular.ui.DocsViews`). Mounted routes return `404` automatically whenever `Settings.debug` is `false`:
+You can also mount the docs directly inside your site's `Site` service during development (`djugular.ui.Docs` + `djugular.ui.DocsViews`). Mounted routes return `404` automatically whenever `Settings.debug` is `false`. For a dedicated public component docs site (where `Settings.debug` is `false`), use `djugular.ui.PublicDocsViews` (or `djugular.ui.PublicDocsViewsWith(stories)`):
 
 ```blood
 @derive(djugular.Views)

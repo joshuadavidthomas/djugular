@@ -1,0 +1,73 @@
+namespace ui_worker
+
+// Public Cloudflare Workers deployment of the built-in `djugular.ui` 50-component
+// docs & Storybook (`djugular.ui.Docs` + `djugular.ui.PublicDocsViews`).
+// Routes strictly through `@derive(djugular.Views)` and `@derive(djugular.Serve)` with
+// zero POSIX/WASI/SQLite dependencies.
+
+@derive(djugular.Serve)
+fn ui_visitors(mut req: http.Request) -> http.Response needs { djugular.Web } {
+    provide { djugular.ui.PublicDocsViews, djugular.ui.Docs.Http.App } { http.App.handle(mut req) }
+}
+
+fn ui_settings() -> djugular.Settings needs { djugular.edge.Bindings } {
+    let secret = djugular.edge.env_var("SECRET_KEY") ?? "djugular-ui-public-storybook-stateless-key-0123456789abcdef"
+    let extra_host = djugular.edge.env_var("ALLOWED_HOST") ?? ""
+    let hosts: Vec<str> = ["djugular-ui.joshthomasdev.workers.dev", "localhost", "127.0.0.1"]
+    if !extra_host.is_empty() && !hosts.contains(extra_host) {
+        hosts.push(extra_host)
+    }
+    djugular.Settings {
+        apps: [djugular.ui.app()]
+        urls: djugular.ui.Docs.Http.urls()
+        secret_key: secret
+        debug: false
+        allowed_hosts: hosts
+        https: true
+        ssl_redirect: true
+        health: djugular.HealthOptions { check_db: false }
+    }
+}
+
+priv layer NoDb: sql.Db {
+    fn dialect() -> sql.Dialect { sql.Dialect.Sqlite }
+    fn run(_tx: sql.TxScope, _kind: sql.BatchKind, _s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn exec_script(_s: str) fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Transaction }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Transaction }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Transaction }
+}
+
+@export("djugular_fetch")
+pub fn djugular_fetch(req: [u8]) -> i32 {
+    provide {
+        djugular.edge.WasmHost
+        djugular.edge.WasmBindings
+    } {
+        provide {
+            djugular.edge.Clock
+            djugular.edge.Random
+            djugular.edge.Console
+            djugular.edge.Env
+            std.sys.MemFs()
+            NoDb
+            djugular.hemorm.Sql
+            djugular.Config(ui_settings())
+            djugular.templatelet.Empty
+            djugular.NoShared
+            djugular.PrintCoroner
+            djugular.telemetry.NoTelemetry
+            djugular.NoObserver
+            djugular.NoMiddleware
+            djugular.NoTranslator
+            djugular.health.Healthy
+            ui_visitors.Server
+        } {
+            djugular.edge.dispatch_wasm(req)
+        }
+    }
+}

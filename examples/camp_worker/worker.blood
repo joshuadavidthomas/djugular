@@ -1,0 +1,271 @@
+namespace camp_worker
+
+// Live Cloudflare Workers + D1 deployment of Camp Redwater (`examples/camp`) and
+// Morgue v5 Admin, with automatic first-boot seeding and hourly Cron reset (`djugular_reset`).
+// Routes strictly through `camp.Site` (`@derive(djugular.Views)`) and `@derive(djugular.Serve)`.
+
+/// Demo-only D1 wrapper that satisfies `hemorm.atomic(...)` non-transactionally over
+/// Cloudflare D1's statement API so Morgue v5 saves, bulk actions, and deletes work live
+/// in the demo while `djugular.edge.D1` itself remains strictly fail-closed on transactions.
+priv layer DemoD1: sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let up = std.text.upper(s.trim())
+        if up.starts_with("SAVEPOINT ") || up.starts_with("RELEASE ") || up.starts_with("ROLLBACK TO ") {
+            return sql.BatchOut.Exec { changes: 0 }
+        }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { 1u64 }
+    fn commit(_tx_id: u64) fails { sql.Error } { () }
+    fn rollback(_tx_id: u64) fails { sql.Error } { () }
+}
+
+@derive(djugular.Serve)
+fn camp_visitors(mut req: http.Request) -> http.Response needs { djugular.Web, djugular.morgue.Registry, djugular.auth.SignInProviders, djugular.auth.SecondStep, djugular.auth.AccountHook, djugular.auth.BearerTokens, djugular.auth.Config, djugular.capillary.Mailer } {
+    provide { Urls, Site.Http.App } { http.App.handle(mut req) }
+}
+
+fn demo_apps() -> Vec<djugular.App> {
+    [djugular.auth.app(), djugular.capillary.app(), djugular.morgue.app(), camp_app()]
+}
+
+fn camp_settings() -> djugular.Settings needs { djugular.edge.Bindings } {
+    let secret = djugular.edge.env_var("SECRET_KEY") ?? "djugular-camp-demo-fallback-secret-0123456789abcdef0123456789"
+    let extra_host = djugular.edge.env_var("ALLOWED_HOST") ?? ""
+    let hosts: Vec<str> = ["djugular-camp.joshthomasdev.workers.dev", "localhost", "127.0.0.1"]
+    if !extra_host.is_empty() && !hosts.contains(extra_host) {
+        hosts.push(extra_host)
+    }
+    let site_url = djugular.edge.env_var("SITE_URL") ?? "https://djugular-camp.joshthomasdev.workers.dev"
+    djugular.Settings {
+        apps: demo_apps()
+        urls: Site.Http.urls()
+        secret_key: secret
+        debug: false
+        allowed_hosts: hosts
+        site_url
+        https: true
+        ssl_redirect: true
+        embedded_static: embedded_static()
+    }
+}
+
+/// Checks whether the demo database has already been initialized with the `demo` user.
+/// On a brand-new empty D1 database, triggers `reset_demo_db()` automatically.
+priv fn ensure_seeded() needs { djugular.hemorm.Db, djugular.Configuration, djugular.edge.WasmHost } {
+    let ready = try {
+        let rows = djugular.hemorm.raw_rows("SELECT 1 FROM auth_user WHERE username = ? LIMIT 1", [djugular.hemorm.value("demo")])?
+        !rows.is_empty()
+    } catch { _ => false }
+    if ready { return }
+    let res: Result<(), djugular.hemorm.Error> = try reset_demo_db()
+    if res is .Err(e) {
+        djugular.edge.WasmHost.log("camp_worker: auto-seed failed: ${djugular.hemorm.Error.message(e)}")
+    }
+}
+
+/// Wipes and cleanly re-seeds all Camp Redwater demo tables in Cloudflare D1.
+/// Invoked automatically on first request to an empty DB and hourly by Cloudflare Cron (`djugular_reset`).
+priv fn reset_demo_db() needs { djugular.hemorm.Db, djugular.Configuration } fails { djugular.hemorm.Error } {
+    let drop_order: Vec<str> = [
+        "camp_incident_weapons"
+        "camp_incident"
+        "camp_weapon"
+        "camp_counselor"
+        "admin_logentry"
+        "capillary_waiting"
+        "auth_impersonationlog"
+        "auth_authlockout"
+        "auth_emailchallenge"
+        "auth_user_permissions"
+        "auth_user_groups"
+        "auth_group_permissions"
+        "auth_user"
+        "auth_group"
+        "auth_permission"
+        "auth_session"
+        "djugular_migrations"
+    ]
+    for table in drop_order {
+        let _ = djugular.hemorm.execute("DROP TABLE IF EXISTS \"$table\"", [])?
+    }
+
+    let models: Vec<djugular.hemorm.ModelInfo> = []
+    for a in demo_apps() {
+        for m in a.models { models.push(m.clone()) }
+    }
+    djugular.hemorm.create_tables(models)?
+    djugular.auth.sync_permissions()?
+
+    // Public staff demo account (`demo` / `redwater-demo`): full CRUD on Camp models,
+    // view-only on Auth & Mail so visitors can explore Morgue v5 without locking each other out.
+    let demo_user = djugular.auth.create_user("demo", "demo@campredwater.example", "redwater-demo")?
+    demo_user.first_name = "Camp"
+    demo_user.last_name = "Director"
+    demo_user.is_staff = true
+    demo_user.is_superuser = false
+    demo_user.is_active = true
+    demo_user.save()?
+
+    let allowed_perms: Vec<(str, str)> = [
+        ("camp", "view_counselor"), ("camp", "add_counselor"), ("camp", "change_counselor"), ("camp", "delete_counselor")
+        ("camp", "view_weapon"), ("camp", "add_weapon"), ("camp", "change_weapon"), ("camp", "delete_weapon")
+        ("camp", "view_incident"), ("camp", "add_incident"), ("camp", "change_incident"), ("camp", "delete_incident")
+        ("auth", "view_user"), ("auth", "view_group")
+        ("capillary", "view_waiting")
+    ]
+    let all_perms = djugular.auth.Permission.objects().all()?
+    for perm in all_perms {
+        for pair in allowed_perms {
+            if perm.app == pair.0 && perm.codename == pair.1 {
+                demo_user.permissions.add(perm.clone())?
+                break
+            }
+        }
+    }
+
+    // Counselors (some linked to non-staff counselor accounts for realistic Morgue relations)
+    let u_robin = djugular.auth.User.create(djugular.auth.User { username: "robin", first_name: "Robin", last_name: "Mercer", email: "robin@campredwater.example", is_active: true })?
+    let u_alex = djugular.auth.User.create(djugular.auth.User { username: "alex", first_name: "Alex", last_name: "Vega", email: "alex@campredwater.example", is_active: true })?
+    let u_morgan = djugular.auth.User.create(djugular.auth.User { username: "morgan", first_name: "Morgan", last_name: "Hale", email: "morgan@campredwater.example", is_active: true })?
+
+    let robin = Counselor.create(Counselor { name: "Robin", user: .Some(u_robin.key()) })?
+    let alex = Counselor.create(Counselor { name: "Alex", user: .Some(u_alex.key()) })?
+    let morgan = Counselor.create(Counselor { name: "Morgan", user: .Some(u_morgan.key()) })?
+    let casey = Counselor.create(Counselor { name: "Casey" })?
+    let _ = Counselor.create(Counselor { name: "Camp Director", user: .Some(demo_user.key()) })?
+
+    // Weapons / evidence items
+    let paddle = Weapon.create(Weapon { name: "canoe paddle" })?
+    let rope = Weapon.create(Weapon { name: "rope" })?
+    let bell = Weapon.create(Weapon { name: "bell" })?
+    let flashlight = Weapon.create(Weapon { name: "flashlight" })?
+    let oar = Weapon.create(Weapon { name: "oar" })?
+    let whistle = Weapon.create(Weapon { name: "whistle" })?
+
+    // Incidents (mix of Unexplained & Explained for Morgue saved views, filters, and "Blame raccoons")
+    let i1 = Incident.create(Incident {
+        title: "Blood in the boathouse"
+        report: "About a gallon. It's been mopped twice and it comes back.\n\nCasey went to look for more towels on Tuesday."
+        reporter: robin.key()
+    })?
+    i1.weapons.add(paddle.clone())?
+    i1.weapons.add(rope.clone())?
+
+    let _ = Incident.create(Incident {
+        title: "Lights under the lake"
+        report: "Seen from the dock after curfew. They follow the canoes."
+        explanation: .Some("Raccoons.")
+        reporter: alex.key()
+    })?
+
+    let i3 = Incident.create(Incident {
+        title: "The bell rang <13> times"
+        report: "The bell has no rope. The rope is in the boathouse."
+        reporter: morgan.key()
+    })?
+    i3.weapons.add(bell.clone())?
+
+    let i4 = Incident.create(Incident {
+        title: "All six canoes tied in a circle"
+        report: "Found at sunrise in the middle of the cove. Knots were wet from the inside."
+        reporter: casey.key()
+    })?
+    i4.weapons.add(rope.clone())?
+    i4.weapons.add(oar.clone())?
+
+    let i5 = Incident.create(Incident {
+        title: "Footprints on the mess hall roof"
+        report: "Barefoot prints leading up the chimney and stopping at the ridge."
+        explanation: .Some("Wind and raccoons.")
+        reporter: robin.key()
+    })?
+    i5.weapons.add(flashlight.clone())?
+
+    let i6 = Incident.create(Incident {
+        title: "Whistle blowing from Cabin 4 at 3 a.m."
+        report: "Cabin 4 has been boarded shut since last summer."
+        reporter: alex.key()
+    })?
+    i6.weapons.add(whistle.clone())?
+}
+
+@export("djugular_fetch")
+pub fn djugular_fetch(req: [u8]) -> i32 {
+    provide {
+        djugular.edge.WasmHost
+        djugular.edge.WasmBindings
+    } {
+        provide {
+            djugular.edge.Clock
+            djugular.edge.Random
+            djugular.edge.Console
+            djugular.edge.Env
+            std.sys.MemFs()
+            djugular.edge.D1("DB")
+            djugular.NoShared
+            djugular.NoExtras
+            djugular.NoMiddleware
+            djugular.PrintCoroner
+            djugular.telemetry.NoTelemetry
+            djugular.NoObserver
+            djugular.NoTranslator
+            djugular.health.Healthy
+        } {
+            provide {
+                DemoD1
+                djugular.hemorm.Sql
+                djugular.Config(camp_settings())
+                djugular.templatelet.Memory(embedded_templates())
+                official.Filter
+                djugular.capillary.Memory
+                djugular.capillary.NoErrorReports
+                djugular.auth.Defaults
+                djugular.auth.Configured(camp_auth_options())
+                djugular.auth.Middleware
+                djugular.auth.Letters
+                djugular.morgue.Registered(camp_admins())
+                camp_visitors.Server
+            } {
+                ensure_seeded()
+                djugular.edge.dispatch_wasm(req)
+            }
+        }
+    }
+}
+
+@export("djugular_reset")
+pub fn djugular_reset() -> i32 {
+    provide {
+        djugular.edge.WasmHost
+        djugular.edge.WasmBindings
+    } {
+        provide {
+            djugular.edge.Clock
+            djugular.edge.Random
+            djugular.edge.Console
+            djugular.edge.Env
+            std.sys.MemFs()
+            djugular.edge.D1("DB")
+        } {
+            provide {
+                DemoD1
+                djugular.hemorm.Sql
+                djugular.Config(camp_settings())
+            } {
+                match try reset_demo_db() {
+                    .Ok(_) => {
+                        djugular.edge.WasmHost.log("camp_worker: hourly D1 demo reset complete")
+                        0
+                    }
+                    .Err(e) => {
+                        djugular.edge.WasmHost.log("camp_worker: hourly D1 demo reset failed: ${djugular.hemorm.Error.message(e)}")
+                        1
+                    }
+                }
+            }
+        }
+    }
+}
