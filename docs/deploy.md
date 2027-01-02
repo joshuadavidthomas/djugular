@@ -253,7 +253,7 @@ On Cloudflare Workers, a site is WebAssembly (`wasm32-unknown-unknown`) in an is
 | `djugular.edge.Kv("CACHE")` | Implements `djugular.cache.Cache` (not atomic `Counters`) over Workers KV, clamping non-zero TTLs to Cloudflare's 60-second minimum. Workers KV has no bulk delete, so `Cache.clear()` fails with `djugular.Error.Broken` |
 | `djugular.edge.R2("MEDIA")` / `R2Public` | Implements `djugular.storage.ObjectStore` (`put`, `get`, `get_range`, `head`, `copy`, `list`, `delete`, `if_none_match`) over Cloudflare R2 |
 | `djugular.edge.dispatch_wasm(req)` | Parses the Worker shim's JSON fetch envelope, dispatches against `djugular.Website`, and returns the JSON response envelope via `WasmHost.set_response` (preserving repeated `Set-Cookie` headers, binary bodies, and `204`/`HEAD` empty bodies) |
-| `djugular.edge.handle_fetch(req_json)` | Pure Blood dispatcher used by `dispatch_wasm` and offline `MemoryBindings` tests |
+| `djugular.edge.handle_fetch(req_json)` | Pure Blood dispatcher used by `dispatch_wasm` and offline `MemoryBindings` tests; strips visitor-supplied `X-Djugular-Peer` and maps Cloudflare's edge-set `CF-Connecting-IP` header into `djugular.auth_client_ip()` automatically without needing `trust_proxy_headers` |
 
 Put your `@export("djugular_fetch")` entrypoint in a small sibling package (for example `edge/package.blood`) with Wasm linker flags, so your main app package still runs `blood run` and `blood test` natively on macOS and Linux without passing Wasm flags to the native linker:
 
